@@ -1,7 +1,11 @@
-# Working on BloodCell (DNA Calc in Blood)
+# Working on BloodCell (DNA Calc — BloodCell Edition)
 
-BloodCell is a clean-sheet, MIT-licensed re-implementation of **DNA Calc**
-(excluding `CalcDb`) in **Blood (`v0.0.23`)**.
+**DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed parallel product
+edition of **DNA Calc** (excluding `CalcDb`) written in **Blood (`v0.0.23`)**.
+All user-facing UI, CLI (`--version`/`--about`), splash, About, and installer
+surfaces must follow [`docs/specs/EDITION_BRANDING.md`](docs/specs/EDITION_BRANDING.md)
+(one-word `BloodCell Edition`, Strand palette with Amber `#FFB301` highlight/bleed,
+never red).
 
 ## 1. Truth Hierarchy (Non-Negotiable)
 

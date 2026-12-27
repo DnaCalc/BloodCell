@@ -3,8 +3,7 @@
 Clean-sheet, MIT-licensed re-implementation of the **DNA Calc** Excel-compatible
 calculation stack in **[Blood](https://blood-lang.org) (`v0.0.23`)**.
 
-- **Product name:** DNA Calc
-- **Port code name:** BloodCell
+- **Product name:** DNA Calc — **BloodCell Edition** (parallel Blood-based edition on `dnacalc.com`)
 - **Excluded scope:** `CalcDb`
 - **Core standard:** **100% bit-exact parity with Excel for Windows**
   (`f64::to_bits()` 0-ULP equality, `-0.0`, error codes, coercions, dynamic
@@ -28,4 +27,5 @@ calculation stack in **[Blood](https://blood-lang.org) (`v0.0.23`)**.
 - [AGENTS.md](AGENTS.md) — Engineering, honesty, Complication Audit, and Blood `v0.0.23` standards
 - [docs/specs/ENGINE_INVARIANTS.md](docs/specs/ENGINE_INVARIANTS.md) — Required recalculation & dynamic dependency invariants (S1–S8, B1–B3)
 - [docs/specs/REVIEW_AND_MAC_CHECKLIST.md](docs/specs/REVIEW_AND_MAC_CHECKLIST.md) — Baseline review (`2026-12-25`) & Mac PRs `#1`–`#5` requirements checklist
+- [docs/specs/EDITION_BRANDING.md](docs/specs/EDITION_BRANDING.md) — `DNA Calc — BloodCell Edition` naming and Amber (`#FFB301`) visual identity spec
 - [docs/BLOOD_TOOLCHAIN_NOTES.md](docs/BLOOD_TOOLCHAIN_NOTES.md) — Blood `v0.0.23` CLI & syntax reference
