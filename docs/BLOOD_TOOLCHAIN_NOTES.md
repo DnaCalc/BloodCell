@@ -1,17 +1,26 @@
-# Blood `v0.0.23` Toolchain Notes
+# Blood `v0.0.25` Toolchain Notes
 
-- **Install:** `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`
-- **Built-in guides:** `blood guide`, `blood guide std`, `blood guide list`; clone `https://github.com/anomalyco/blood` (shallow) for `skills/blood/SKILL.md`, `docs/guide/{effects,testing,perf,ffi,ownership}.md`, and `pkg/verify/`.
-- **Verified syntax gotchas (`v0.0.23`):**
+- **Adopted version:** Blood **`v0.0.25`** (pinned in `workspace.blood` as `toolchain: "0.0.25"` — upgraded from initial `v0.0.23` notes with 0 breaking changes over `v0.0.24` and 5 targeted compiler/ownership/LTO/check-perf fixes: `#8147`, `#8148`, `#8143`, `#8352`, `#8367`).
+- **Install & PATH:** `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`. The binary installs to `~/.blood/bin/blood` (on this VM: `/home/antigravity/.blood/bin/blood`), which is **not** on the default shell `$PATH` — always prepend `export PATH="/home/antigravity/.blood/bin:$PATH"` (or `${HOME}/.blood/bin`) in shells, scripts, and hooks.
+- **Authoritative `v0.0.25` API reference (avoid `ref-blood` HEAD drift!):**
+  - Always treat **`/home/antigravity/.blood/toolchains/v0.0.25/share/skill/std.sig`**, **`pkg.sig`**, and offline **`blood guide <topic>`** (`blood guide`, `blood guide std`, `blood guide list`, `packages`, `effects`, `bytes`, `testing`, `perf`, `ffi`, `ownership`, `traps`) as the exact `v0.0.25` API authority.
+  - A shallow clone of `https://github.com/anomalyco/blood` (`~/ref-blood`) is useful for `skills/blood/SKILL.md`, `docs/guide/*.md`, and `pkg/verify/`, **but** its `HEAD` is post-`v0.0.25` (e.g., `std.bytes.Writer` was removed and `Task.is_finished`/`Barrier` were added after `v0.0.25`). Always cross-check against installed `v0.0.25` `std.sig`/`pkg.sig` before calling new symbols.
+- **Verified `v0.0.25` `std` & capability gotchas:**
+  - **`std.sys.IoKind.NotPermitted`:** Added in `v0.0.24`; any exhaustive `match` on `std.sys.IoKind` must handle `.NotPermitted`.
+  - **Filesystem byte reads (`Fs.read`, NOT `Fs.read_bytes`):** Use `std.sys.Fs.read(path) -> Vec<u8> fails { std.sys.IoError }`, `std.sys.Fs.read_into(path, mut bytes)`, or `std.sys.Fs.read_text(path) -> str`. There is no `std.sys.Fs.read_bytes`.
+  - **Stderr writes (`Stdio.write_err_bytes` / `eprintln`, NOT `write_err`):** Use `std.sys.Stdio.write_err_bytes(bytes: [u8]) fails { std.sys.IoError }` or infallible `std.sys.Stdio.eprintln(s: str)`. There is no `std.sys.Stdio.write_err`.
+  - **Narrow `caps` vs. `provide { std.sys.Host }`:** `std.sys.Host` bundles `.Net`, `.Process`, `.Clock`, `.Random`, `.Tty`, etc. In binaries with narrow capabilities such as `caps: [.Env, .Fs, .Stdio]` (`tools/parity_driver`), **do NOT `provide { std.sys.Host }`**; instead declare `pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }` (which uses default `SystemEnv`/`SystemFs`/`SystemStdio`) or provide only the narrow layers explicitly.
+  - **`std.os.args()` excludes `argv[0]`:** `args[0]` is the **first user CLI argument**, not the executable path (use `std.os.argv0_bytes()` if the program name is needed).
+  - **Attribute colon syntax & architecture gating:** `@target(os: "linux" | "macos" | "windows" | "wasm")` uses colon syntax (`:` not `=`) and is OS-only in `v0.0.25` (no `@target(arch: ...)`). Gate `x86_64` vs. `aarch64` at runtime via `std.os.host_arch_raw() is .Some(.X86_64)` (needs no capabilities) paired with C `#if defined(__x86_64__) || defined(_M_X64)` in `c/x87_hw.c`.
+- **Verified syntax gotchas (`v0.0.23`–`v0.0.25`):**
   - `let x: u64 = 0` is already mutable (never `let mut`); pass `mut x` / `move x` at call sites.
   - `fn f(x: T) -> U needs { S } fails { E }` — return type comes **before** `needs` and `fails`.
   - Literal `$` inside interpolated strings is escaped as `$$` (not `\$`).
   - `provide { std.tasks.PoolTasks }` is roots-only (`main` / `test`); non-entry helpers declare `needs { std.tasks.Tasks }`.
-  - C FFI shims live in `c/*.c` declared in `package.blood`; keep `caps: []` on pure packages so WASM32 stays clean.
+  - C FFI shims live in `c/*.c` declared in `package.blood`; keep `caps: []` explicitly on pure packages (omitting `caps` allows all host capabilities!) so WASM32 stays clean.
   - Inner loop: `blood test -k <pat>`, `blood test --fuzz --replay <token>`. Finish gate: `blood check && blood lint`. Head-to-head benchmarks: `blood profile --against "<rust-cmd>"` and `blood bench --save`.
-- **Verified runtime & test runner gotchas (`v0.0.23`):**
-  - **Integer overflow traps:** Integer `*` and `-` trap on overflow at runtime (known to crash PRNG/`RAND` and `LCM` if left unchecked). Use explicit wrapping/widening arithmetic wherever modulo wrap or large intermediates are intended.
-  - **`str.push_byte` is ASCII-only:** `str.push_byte` traps on non-ASCII bytes (`>= 0x80`). Always build non-ASCII / UTF-8 Excel text via UTF-8-safe char/byte-slice operations, never `str.push_byte`.
-  - **Test timeouts & verdict caching:** `blood test` applies a **30-second default timeout** and **caches test results** across runs unless `BLOOD_NO_VERDICT_CACHE=1` is set. Always export `BLOOD_NO_VERDICT_CACHE=1` in `./tools/parity-gate` and verification runs so cached verdicts never mask regressions, and run large witness/corpus sweeps via the compiled parity driver (or explicit timeout overrides).
+- **Verified runtime & test runner gotchas (`v0.0.23`–`v0.0.25`):**
+  - **Integer overflow traps:** Integer `+`, `-`, `*`, unary `-`, and shifts trap on overflow at runtime (known to crash PRNG/`RAND` and `LCM` if left unchecked). Use explicit wrapping/widening arithmetic (`@overflow(wrap)`, `std.u64.{Wide, mul_wide, div_rem_wide, add_carry, sub_borrow, checked_mul, wrapping_*}`) wherever modulo wrap or large intermediates are intended.
+  - **`str.push_byte` is ASCII-only:** `str.push_byte` traps on non-ASCII bytes (`>= 0x80`). Always build non-ASCII / UTF-8 Excel text via UTF-8-safe operations (`std.bytes.Bytes` + `Bytes.into_str`, `std.text.Builder`, `push_utf8`, `push_scalar`), never `str.push_byte`.
+  - **Test timeouts & verdict caching:** `blood test` applies a **30-second default timeout** and **caches test results** across runs unless `BLOOD_NO_VERDICT_CACHE=1` is set. Always export `BLOOD_NO_VERDICT_CACHE=1` in `./tools/parity-gate` and verification runs so cached verdicts never mask regressions, and run large witness/corpus sweeps via the compiled parity driver (or explicit `--timeout` / `BLOOD_TEST_TIMEOUT_MS` overrides).
   - **Cross-platform paths & architectures:** Never hard-code Linux home paths to `DnaCalc` or fixtures (always resolve via `DNACALC_ROOT` env var or CLI flags). Gate hardware x87 execution/tests (`calc_x87_hw`) to `x86_64`; `aarch64` (Apple Silicon / ARM64) runs on `calc_soft87`.
-

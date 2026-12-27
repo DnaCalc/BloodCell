@@ -1,0 +1,1444 @@
+namespace parity_driver
+
+/// Failure raised when parsing or validating canonical wire JSONL or ModelRoot snapshots.
+@derive(Show)
+pub struct WireError {
+    pub msg: str
+}
+
+/// Canonical Wire Value covering all 7 types shared by Rust and BloodCell drivers.
+///
+/// Wire formats:
+/// - `Num`:   `{"t":"n","bits":"<16-lower-hex>"}`
+/// - `Bool`:  `{"t":"b","v":true|false}`
+/// - `Text`:  `{"t":"s","v":"..."}` (plus optional `"u16":[...]` for lone surrogates)
+/// - `Empty`: `{"t":"e"}`
+/// - `Err`:   `{"t":"err","code":"#DIV/0!"|...}`
+/// - `Arr`:   `{"t":"arr","r":<rows>,"c":<cols>,"cells":[...]}` (row-major)
+/// - `Fault`: `{"t":"fault","kind":"..."}`
+pub enum WireVal {
+    Num { bits: u64 }
+    Bool { v: bool }
+    Text { v: str, u16_units: Option<Vec<u16>> }
+    Empty
+    Err { code: str }
+    Arr { rows: u64, cols: u64, cells: Vec<WireVal> }
+    Fault { kind: str }
+}
+
+/// Optional engine recalc trace metadata attached to evaluation rows.
+@derive(Copy, Eq, Show)
+pub struct EngineTrace {
+    pub waits: Option<u64>
+    pub stages: Option<u64>
+    pub stale: Option<bool>
+    pub dirty: Option<bool>
+    pub cycle: Option<bool>
+}
+
+/// A single row from an expected or actual evaluation JSONL stream.
+pub struct EvalRow {
+    pub id: str
+    pub value: WireVal
+    pub trace: Option<EngineTrace>
+}
+
+/// A paired row containing expected, actual, optional pinned override, and optional traces.
+pub struct PairedRow {
+    pub id: str
+    pub expected: WireVal
+    pub actual: WireVal
+    pub pinned: Option<WireVal>
+    pub expected_trace: Option<EngineTrace>
+    pub actual_trace: Option<EngineTrace>
+}
+
+/// Selects field-lookup priority when decoding single-value JSONL rows.
+@derive(Copy, Eq, Show)
+pub enum RowRole {
+    Expected
+    Actual
+}
+
+/// Validation counts returned by `validate_model_jsonl`.
+pub struct ModelValidationReport {
+    pub lines: u64
+    pub settings: u64
+    pub sheets: u64
+    pub cells: u64
+    pub formulas: u64
+    pub inventory: u64
+    pub arrays: u64
+    pub names: u64
+    pub tables: u64
+    pub hidden_rows: u64
+    pub other_records: u64
+    pub error_count: u64
+    pub errors: Vec<str>
+}
+
+const MAX_ARRAY_DEPTH: u64 = 16u64
+const MAX_JSON_DEPTH: u64 = 64u64
+
+/// Formats an IEEE-754 `u64` bit pattern as exactly 16 lowercase hex characters.
+pub fn fmt_hex16(bits: u64) -> str {
+    std.text.fmt_hex_u64(bits, 16u64)
+}
+
+/// Strictly parses a 16-character lowercase hexadecimal `u64` bit pattern.
+/// Rejects short, long, uppercase, `+`-prefixed, whitespace-padded, or non-hex inputs.
+pub fn parse_hex16(s: str) -> u64 fails { WireError } {
+    if s.len() != 16u64 || !std.enc.is_lower_hex(s) {
+        fail WireError { msg: "invalid 16-lower-hex bits: \"$s\"" }
+    }
+    try {
+        std.num.parse_u64_radix(s, 16u8)?
+    } catch {
+        std.Malformed => fail WireError { msg: "malformed 16-lower-hex bits: \"$s\"" }
+        std.Overflow => fail WireError { msg: "overflow parsing 16-lower-hex bits: \"$s\"" }
+    }
+}
+
+/// Returns true iff every byte in `bytes` is ASCII whitespace.
+pub fn is_blank_line(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b != 32u8 && b != 9u8 && b != 13u8 && b != 10u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Deep-clones an `Option<Vec<u16>>`.
+priv fn clone_opt_u16_vec(src: Option<Vec<u16>>) -> Option<Vec<u16>> {
+    match src {
+        .None => .None
+        .Some(xs) => {
+            let out: Vec<u16> = Vec.with_capacity<u16>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                out.push(xs[i])
+                i = i + 1u64
+            }
+            .Some(move out)
+        }
+    }
+}
+
+/// Deep-clones a `WireVal`.
+pub fn wire_val_clone(v: WireVal) -> WireVal {
+    match v {
+        .Num { bits } => .Num { bits }
+        .Bool { v: b } => .Bool { v: b }
+        .Text { v: s, u16_units } => .Text {
+            v: std.text.concat("", s)
+            u16_units: clone_opt_u16_vec(u16_units)
+        }
+        .Empty => .Empty
+        .Err { code } => .Err { code: std.text.concat("", code) }
+        .Arr { rows, cols, cells } => {
+            let out: Vec<WireVal> = Vec.with_capacity<WireVal>(cells.len())
+            let i: u64 = 0u64
+            while i < cells.len() {
+                out.push(wire_val_clone(cells[i]))
+                i = i + 1u64
+            }
+            .Arr { rows, cols, cells: move out }
+        }
+        .Fault { kind } => .Fault { kind: std.text.concat("", kind) }
+    }
+}
+
+/// Deep-clones an `EvalRow`.
+pub fn eval_row_clone(r: EvalRow) -> EvalRow {
+    EvalRow {
+        id: std.text.concat("", r.id)
+        value: wire_val_clone(r.value)
+        trace: r.trace
+    }
+}
+
+/// Compares two optional UTF-16 code unit vectors for exact equality.
+priv fn opt_u16_eq(a: Option<Vec<u16>>, b: Option<Vec<u16>>) -> bool {
+    match a {
+        .None => match b {
+            .None => true
+            .Some(_) => false
+        }
+        .Some(xs) => match b {
+            .None => false
+            .Some(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if xs[i] != ys[i] {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Exact bit-for-bit 0-ULP equality on `WireVal`.
+/// Distinguishes `-0.0` (`8000000000000000`) from `+0.0` (`0000000000000000`)
+/// and distinct NaN bit patterns.
+pub fn wire_val_eq(a: WireVal, b: WireVal) -> bool {
+    match a {
+        .Num { bits: ab } => match b {
+            .Num { bits: bb } => ab == bb
+            _ => false
+        }
+        .Bool { v: av } => match b {
+            .Bool { v: bv } => av == bv
+            _ => false
+        }
+        .Text { v: av, u16_units: au } => match b {
+            .Text { v: bv, u16_units: bu } => av == bv && opt_u16_eq(au, bu)
+            _ => false
+        }
+        .Empty => match b {
+            .Empty => true
+            _ => false
+        }
+        .Err { code: ac } => match b {
+            .Err { code: bc } => ac == bc
+            _ => false
+        }
+        .Arr { rows: ar, cols: ac, cells: acells } => match b {
+            .Arr { rows: br, cols: bc, cells: bcells } => {
+                if ar != br || ac != bc || acells.len() != bcells.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < acells.len() {
+                    if !wire_val_eq(acells[i], bcells[i]) {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                true
+            }
+            _ => false
+        }
+        .Fault { kind: ak } => match b {
+            .Fault { kind: bk } => ak == bk
+            _ => false
+        }
+    }
+}
+
+/// Returns true iff `v` is a `Fault` or contains any `Fault` element recursively.
+pub fn wire_val_has_fault(v: WireVal) -> bool {
+    match v {
+        .Fault { .. } => true
+        .Arr { cells, .. } => {
+            let i: u64 = 0u64
+            while i < cells.len() {
+                if wire_val_has_fault(cells[i]) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Formats a concise diagnostic description of a `WireVal`, including exact hex bits for numbers.
+pub fn wire_val_summary(v: WireVal) -> str {
+    match v {
+        .Num { bits } => {
+            let h: str = fmt_hex16(bits)
+            "num(0x$h)"
+        }
+        .Bool { v: b } => if b { "bool(true)" } else { "bool(false)" }
+        .Text { v: s, u16_units } => match u16_units {
+            .None => "str(\"$s\")"
+            .Some(u) => "str(\"$s\", u16_len=${u.len()})"
+        }
+        .Empty => "empty"
+        .Err { code } => "err($code)"
+        .Arr { rows, cols, cells } => "arr(${rows}x${cols}, len=${cells.len()})"
+        .Fault { kind } => "fault($kind)"
+    }
+}
+
+/// Formats a concise diagnostic description of an `EngineTrace`.
+pub fn trace_summary(t: EngineTrace) -> str {
+    let w: str = match t.waits { .None => "-", .Some(x) => "$x" }
+    let s: str = match t.stages { .None => "-", .Some(x) => "$x" }
+    let st: str = match t.stale { .None => "-", .Some(b) => if b { "true" } else { "false" } }
+    let d: str = match t.dirty { .None => "-", .Some(b) => if b { "true" } else { "false" } }
+    let c: str = match t.cycle { .None => "-", .Some(b) => if b { "true" } else { "false" } }
+    "trace(waits=$w,stages=$s,stale=$st,dirty=$d,cycle=$c)"
+}
+
+/// Writes a canonical `WireVal` JSON object into `w`.
+pub fn write_wire_val(mut w: std.json.Writer, v: WireVal) {
+    match v {
+        .Num { bits } => {
+            w.begin_object()
+            w.field_str("t", "n")
+            w.field_str("bits", fmt_hex16(bits))
+            w.end_object()
+        }
+        .Bool { v: b } => {
+            w.begin_object()
+            w.field_str("t", "b")
+            w.field_bool("v", b)
+            w.end_object()
+        }
+        .Text { v: s, u16_units } => {
+            w.begin_object()
+            w.field_str("t", "s")
+            w.field_str("v", s)
+            match u16_units {
+                .None => {}
+                .Some(xs) => {
+                    w.key("u16")
+                    w.begin_array()
+                    let i: u64 = 0u64
+                    while i < xs.len() {
+                        w.u64(xs[i].to_u64())
+                        i = i + 1u64
+                    }
+                    w.end_array()
+                }
+            }
+            w.end_object()
+        }
+        .Empty => {
+            w.begin_object()
+            w.field_str("t", "e")
+            w.end_object()
+        }
+        .Err { code } => {
+            w.begin_object()
+            w.field_str("t", "err")
+            w.field_str("code", code)
+            w.end_object()
+        }
+        .Arr { rows, cols, cells } => {
+            w.begin_object()
+            w.field_str("t", "arr")
+            w.field_u64("r", rows)
+            w.field_u64("c", cols)
+            w.key("cells")
+            w.begin_array()
+            let i: u64 = 0u64
+            while i < cells.len() {
+                write_wire_val(mut w, cells[i])
+                i = i + 1u64
+            }
+            w.end_array()
+            w.end_object()
+        }
+        .Fault { kind } => {
+            w.begin_object()
+            w.field_str("t", "fault")
+            w.field_str("kind", kind)
+            w.end_object()
+        }
+    }
+}
+
+/// Encodes a `WireVal` to its canonical JSON string.
+pub fn encode_wire_val(v: WireVal) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_wire_val(mut w, v)
+    w.finish()
+}
+
+/// Writes an `EngineTrace` object into `w`.
+pub fn write_engine_trace(mut w: std.json.Writer, t: EngineTrace) {
+    w.begin_object()
+    match t.waits {
+        .Some(x) => w.field_u64("waits", x)
+        .None => {}
+    }
+    match t.stages {
+        .Some(x) => w.field_u64("stages", x)
+        .None => {}
+    }
+    match t.stale {
+        .Some(b) => w.field_bool("stale", b)
+        .None => {}
+    }
+    match t.dirty {
+        .Some(b) => w.field_bool("dirty", b)
+        .None => {}
+    }
+    match t.cycle {
+        .Some(b) => w.field_bool("cycle", b)
+        .None => {}
+    }
+    w.end_object()
+}
+
+/// Encodes an `EvalRow` as a single canonical JSON line (without trailing newline).
+pub fn encode_eval_row(row: EvalRow) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.key("value")
+    write_wire_val(mut w, row.value)
+    match row.trace {
+        .Some(tr) => {
+            w.key("trace")
+            write_engine_trace(mut w, tr)
+        }
+        .None => {}
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `PairedRow` as a single canonical JSON line (without trailing newline).
+pub fn encode_paired_row(row: PairedRow) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.key("expected")
+    write_wire_val(mut w, row.expected)
+    w.key("actual")
+    write_wire_val(mut w, row.actual)
+    match row.pinned {
+        .Some(pv) => {
+            w.key("pinned")
+            write_wire_val(mut w, pv)
+        }
+        .None => {}
+    }
+    match row.expected_trace {
+        .Some(et) => {
+            w.key("expected_trace")
+            write_engine_trace(mut w, et)
+        }
+        .None => {}
+    }
+    match row.actual_trace {
+        .Some(at) => {
+            w.key("actual_trace")
+            write_engine_trace(mut w, at)
+        }
+        .None => {}
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses an optional JSON array of u16 code units (`"u16"`).
+priv fn parse_u16_array(c: std.json.Cursor) -> Vec<u16> fails { WireError } {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid u16 field: ${b.format()}" }
+    }
+    if !(kind is .Array) {
+        fail WireError { msg: "expected JSON array for u16 code units" }
+    }
+    let out: Vec<u16> = []
+    let cur: std.json.Cursor = c
+    while true {
+        let next_opt: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            b => fail WireError { msg: "invalid u16 array element: ${b.format()}" }
+        }
+        match next_opt {
+            .None => break
+            .Some(elem) => {
+                let n: u64 = try {
+                    elem.as_u64()?
+                } catch {
+                    b => fail WireError { msg: "u16 element must be non-negative integer: ${b.format()}" }
+                }
+                if n > 65535u64 {
+                    fail WireError { msg: "u16 code unit out of range: $n" }
+                }
+                out.push(n.to_u16())
+            }
+        }
+    }
+    move out
+}
+
+/// Recursively rejects any JSON object containing duplicate keys (including JSON escape-equivalent keys).
+priv fn reject_duplicate_json_keys(c: std.json.Cursor, depth: u64) fails { WireError } {
+    if depth > MAX_JSON_DEPTH {
+        fail WireError { msg: "JSON nesting exceeds max depth ($MAX_JSON_DEPTH)" }
+    }
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid JSON value: ${b.format()}" }
+    }
+    match kind {
+        .Object => {
+            let count: u64 = 0u64
+            let k0: str = ""
+            let k1: str = ""
+            let k2: str = ""
+            let seen: Set<str> = Set.new<str>()
+            let cur: std.json.Cursor = c
+            while true {
+                let f_opt: Option<std.json.Field> = try {
+                    cur.next_field()?
+                } catch {
+                    b => fail WireError { msg: "malformed JSON object field: ${b.format()}" }
+                }
+                match f_opt {
+                    .None => break
+                    .Some(f) => {
+                        let k: str = try {
+                            f.key_str()?
+                        } catch {
+                            b => fail WireError { msg: "malformed JSON object key: ${b.format()}" }
+                        }
+                        if count == 0u64 {
+                            k0 = move k
+                        } else if count == 1u64 {
+                            if k == k0 {
+                                fail WireError { msg: "duplicate JSON object key: \"$k\"" }
+                            }
+                            k1 = move k
+                        } else if count == 2u64 {
+                            if k == k0 || k == k1 {
+                                fail WireError { msg: "duplicate JSON object key: \"$k\"" }
+                            }
+                            k2 = move k
+                        } else if count == 3u64 {
+                            if k == k0 || k == k1 || k == k2 {
+                                fail WireError { msg: "duplicate JSON object key: \"$k\"" }
+                            }
+                            let _a: bool = seen.insert(std.text.concat("", k0))
+                            let _b: bool = seen.insert(std.text.concat("", k1))
+                            let _c: bool = seen.insert(std.text.concat("", k2))
+                            let _d: bool = seen.insert(move k)
+                        } else {
+                            let k_copy: str = std.text.concat("", k)
+                            if !seen.insert(move k_copy) {
+                                fail WireError { msg: "duplicate JSON object key: \"$k\"" }
+                            }
+                        }
+                        count = count + 1u64
+                        reject_duplicate_json_keys(f.value, depth + 1u64)?
+                    }
+                }
+            }
+        }
+        .Array => {
+            let cur: std.json.Cursor = c
+            while true {
+                let e_opt: Option<std.json.Cursor> = try {
+                    cur.next_elem()?
+                } catch {
+                    b => fail WireError { msg: "malformed JSON array element: ${b.format()}" }
+                }
+                match e_opt {
+                    .None => break
+                    .Some(ec) => {
+                        reject_duplicate_json_keys(ec, depth + 1u64)?
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses a `WireVal` from a `std.json.Cursor` with strict canonical validation.
+pub fn parse_wire_val_cursor(c: std.json.Cursor, depth: u64) -> WireVal fails { WireError } {
+    if depth > MAX_ARRAY_DEPTH {
+        fail WireError { msg: "array nesting exceeds max depth ($MAX_ARRAY_DEPTH)" }
+    }
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid wire value JSON: ${b.format()}" }
+    }
+    if !(kind is .Object) {
+        fail WireError { msg: "wire value must be a JSON object" }
+    }
+    let tag_c: std.json.Cursor = try {
+        c.field("t")?
+    } catch {
+        b => fail WireError { msg: "wire value missing string tag \"t\": ${b.format()}" }
+    }
+    let tag: str = try {
+        tag_c.as_str()?
+    } catch {
+        b => fail WireError { msg: "wire value \"t\" must be a string: ${b.format()}" }
+    }
+
+    if tag == "n" {
+        let bits_c: std.json.Cursor = try {
+            c.field("bits")?
+        } catch {
+            b => fail WireError { msg: "number wire value missing \"bits\": ${b.format()}" }
+        }
+        let bits_str: str = try {
+            bits_c.as_str()?
+        } catch {
+            b => fail WireError { msg: "number \"bits\" must be a string: ${b.format()}" }
+        }
+        let bits: u64 = parse_hex16(bits_str)?
+        .Num { bits }
+    } else if tag == "b" {
+        let v_c: std.json.Cursor = try {
+            c.field("v")?
+        } catch {
+            b => fail WireError { msg: "bool wire value missing \"v\": ${b.format()}" }
+        }
+        let v: bool = try {
+            v_c.as_bool()?
+        } catch {
+            b => fail WireError { msg: "bool \"v\" must be boolean: ${b.format()}" }
+        }
+        .Bool { v }
+    } else if tag == "s" {
+        let v_c: std.json.Cursor = try {
+            c.field("v")?
+        } catch {
+            b => fail WireError { msg: "text wire value missing \"v\": ${b.format()}" }
+        }
+        let v: str = try {
+            v_c.as_str()?
+        } catch {
+            b => fail WireError { msg: "text \"v\" must be string: ${b.format()}" }
+        }
+        let u16_opt: Option<std.json.Cursor> = try {
+            c.opt_field("u16")?
+        } catch {
+            b => fail WireError { msg: "invalid text \"u16\" field: ${b.format()}" }
+        }
+        let units: Option<Vec<u16>> = match u16_opt {
+            .None => .None
+            .Some(uc) => .Some(parse_u16_array(uc)?)
+        }
+        .Text { v, u16_units: move units }
+    } else if tag == "e" {
+        .Empty
+    } else if tag == "err" {
+        let code_c: std.json.Cursor = try {
+            c.field("code")?
+        } catch {
+            b => fail WireError { msg: "error wire value missing \"code\": ${b.format()}" }
+        }
+        let code: str = try {
+            code_c.as_str()?
+        } catch {
+            b => fail WireError { msg: "error \"code\" must be string: ${b.format()}" }
+        }
+        if code.len() == 0u64 || std.text.byte(code, 0u64) != 35u8 {
+            fail WireError { msg: "invalid Excel error code: \"$code\"" }
+        }
+        .Err { code }
+    } else if tag == "arr" {
+        let r_c: std.json.Cursor = try {
+            c.field("r")?
+        } catch {
+            b => fail WireError { msg: "array wire value missing \"r\": ${b.format()}" }
+        }
+        let c_c: std.json.Cursor = try {
+            c.field("c")?
+        } catch {
+            b => fail WireError { msg: "array wire value missing \"c\": ${b.format()}" }
+        }
+        let rows: u64 = try {
+            r_c.as_u64()?
+        } catch {
+            b => fail WireError { msg: "array \"r\" must be u64: ${b.format()}" }
+        }
+        let cols: u64 = try {
+            c_c.as_u64()?
+        } catch {
+            b => fail WireError { msg: "array \"c\" must be u64: ${b.format()}" }
+        }
+        let expected_len: u64 = try {
+            std.u64.checked_mul(rows, cols)?
+        } catch {
+            std.Overflow => fail WireError { msg: "array dimensions overflow u64: ${rows}x${cols}" }
+        }
+        let cells_c: std.json.Cursor = try {
+            c.field("cells")?
+        } catch {
+            b => fail WireError { msg: "array wire value missing \"cells\": ${b.format()}" }
+        }
+        let cells_kind: std.json.Kind = try {
+            cells_c.kind()?
+        } catch {
+            b => fail WireError { msg: "invalid array \"cells\": ${b.format()}" }
+        }
+        if !(cells_kind is .Array) {
+            fail WireError { msg: "array \"cells\" must be a JSON array" }
+        }
+        let cells: Vec<WireVal> = []
+        let iter: std.json.Cursor = cells_c
+        while true {
+            let elem_opt: Option<std.json.Cursor> = try {
+                iter.next_elem()?
+            } catch {
+                b => fail WireError { msg: "invalid array cell element: ${b.format()}" }
+            }
+            match elem_opt {
+                .None => break
+                .Some(ec) => {
+                    let cell: WireVal = parse_wire_val_cursor(ec, depth + 1u64)?
+                    cells.push(move cell)
+                }
+            }
+        }
+        if cells.len() != expected_len {
+            fail WireError { msg: "array cell count mismatch: ${rows}x${cols} expects $expected_len, got ${cells.len()}" }
+        }
+        .Arr { rows, cols, cells: move cells }
+    } else if tag == "fault" {
+        let kind_c: std.json.Cursor = try {
+            c.field("kind")?
+        } catch {
+            b => fail WireError { msg: "fault wire value missing \"kind\": ${b.format()}" }
+        }
+        let fk: str = try {
+            kind_c.as_str()?
+        } catch {
+            b => fail WireError { msg: "fault \"kind\" must be string: ${b.format()}" }
+        }
+        if fk.len() == 0u64 {
+            fail WireError { msg: "fault \"kind\" must be non-empty" }
+        }
+        .Fault { kind: fk }
+    } else {
+        fail WireError { msg: "unknown wire value tag \"t\": \"$tag\"" }
+    }
+}
+
+/// Parses an `EngineTrace` from a JSON object cursor.
+pub fn parse_engine_trace_cursor(c: std.json.Cursor) -> EngineTrace fails { WireError } {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid engine trace JSON: ${b.format()}" }
+    }
+    if !(kind is .Object) {
+        fail WireError { msg: "engine trace must be a JSON object" }
+    }
+    let waits: Option<u64> = try {
+        c.opt_u64("waits")?
+    } catch {
+        b => fail WireError { msg: "invalid trace \"waits\": ${b.format()}" }
+    }
+    let stages: Option<u64> = try {
+        c.opt_u64("stages")?
+    } catch {
+        b => fail WireError { msg: "invalid trace \"stages\": ${b.format()}" }
+    }
+    let stale: Option<bool> = try {
+        c.opt_bool("stale")?
+    } catch {
+        b => fail WireError { msg: "invalid trace \"stale\": ${b.format()}" }
+    }
+    let dirty: Option<bool> = try {
+        c.opt_bool("dirty")?
+    } catch {
+        b => fail WireError { msg: "invalid trace \"dirty\": ${b.format()}" }
+    }
+    let cycle: Option<bool> = try {
+        c.opt_bool("cycle")?
+    } catch {
+        b => fail WireError { msg: "invalid trace \"cycle\": ${b.format()}" }
+    }
+    EngineTrace { waits, stages, stale, dirty, cycle }
+}
+
+/// Extracts optional `EngineTrace` either from a `"trace"` sub-object or top-level trace fields.
+priv fn parse_optional_row_trace(c: std.json.Cursor) -> Option<EngineTrace> fails { WireError } {
+    let sub: Option<std.json.Cursor> = try {
+        c.opt_field("trace")?
+    } catch {
+        b => fail WireError { msg: "invalid \"trace\" field: ${b.format()}" }
+    }
+    match sub {
+        .Some(tc) => .Some(parse_engine_trace_cursor(tc)?)
+        .None => {
+            let waits: Option<u64> = try {
+                c.opt_u64("waits")?
+            } catch {
+                b => fail WireError { msg: "invalid top-level \"waits\": ${b.format()}" }
+            }
+            let stages: Option<u64> = try {
+                c.opt_u64("stages")?
+            } catch {
+                b => fail WireError { msg: "invalid top-level \"stages\": ${b.format()}" }
+            }
+            let stale: Option<bool> = try {
+                c.opt_bool("stale")?
+            } catch {
+                b => fail WireError { msg: "invalid top-level \"stale\": ${b.format()}" }
+            }
+            let dirty: Option<bool> = try {
+                c.opt_bool("dirty")?
+            } catch {
+                b => fail WireError { msg: "invalid top-level \"dirty\": ${b.format()}" }
+            }
+            let cycle: Option<bool> = try {
+                c.opt_bool("cycle")?
+            } catch {
+                b => fail WireError { msg: "invalid top-level \"cycle\": ${b.format()}" }
+            }
+            let any_present: bool = (waits is .Some(_)) || (stages is .Some(_)) || (stale is .Some(_)) || (dirty is .Some(_)) || (cycle is .Some(_))
+            if any_present {
+                .Some(EngineTrace { waits, stages, stale, dirty, cycle })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Validates that a JSON line contains exactly one valid JSON object with no trailing garbage
+/// and no duplicate keys in any object at any nesting level.
+pub fn validate_single_object_line(line: [u8]) -> std.json.Cursor fails { WireError } {
+    let chk: std.json.Cursor = std.json.Cursor.new(line)
+    let kind: std.json.Kind = try {
+        chk.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid JSON line: ${b.format()}" }
+    }
+    if !(kind is .Object) {
+        fail WireError { msg: "JSONL row must be a JSON object" }
+    }
+    try {
+        chk.skip_value()?
+    } catch {
+        b => fail WireError { msg: "malformed JSON object: ${b.format()}" }
+    }
+    if !chk.at_end() {
+        fail WireError { msg: "unexpected trailing tokens on JSONL line" }
+    }
+    let dup_chk: std.json.Cursor = std.json.Cursor.new(line)
+    reject_duplicate_json_keys(dup_chk, 0u64)?
+    std.json.Cursor.new(line)
+}
+
+/// Parses a single-value JSONL row (`{"id":...,"value":<WireVal>}` or `"expected"`/`"actual"`).
+pub fn parse_eval_row_bytes(line: [u8], role: RowRole) -> EvalRow fails { WireError } {
+    let c: std.json.Cursor = validate_single_object_line(line)?
+    let id_c: std.json.Cursor = try {
+        c.field("id")?
+    } catch {
+        b => fail WireError { msg: "row missing string \"id\": ${b.format()}" }
+    }
+    let id: str = try {
+        id_c.as_str()?
+    } catch {
+        b => fail WireError { msg: "row \"id\" must be string: ${b.format()}" }
+    }
+    if id.len() == 0u64 {
+        fail WireError { msg: "row \"id\" must be non-empty" }
+    }
+
+    let val_opt: Option<std.json.Cursor> = try {
+        c.get_field("value")?
+    } catch {
+        b => fail WireError { msg: "invalid \"value\" field: ${b.format()}" }
+    }
+    let primary_key: str = match role {
+        .Expected => "expected"
+        .Actual => "actual"
+    }
+    let secondary_key: str = match role {
+        .Expected => "actual"
+        .Actual => "expected"
+    }
+    let val_cursor: std.json.Cursor = match val_opt {
+        .Some(vc) => vc
+        .None => {
+            let p_opt: Option<std.json.Cursor> = try {
+                c.get_field(primary_key)?
+            } catch {
+                b => fail WireError { msg: "invalid \"$primary_key\" field: ${b.format()}" }
+            }
+            match p_opt {
+                .Some(pc) => pc
+                .None => {
+                    let s_opt: Option<std.json.Cursor> = try {
+                        c.get_field(secondary_key)?
+                    } catch {
+                        b => fail WireError { msg: "invalid \"$secondary_key\" field: ${b.format()}" }
+                    }
+                    match s_opt {
+                        .Some(sc) => sc
+                        .None => fail WireError { msg: "row \"$id\" missing value field (\"value\", \"expected\", or \"actual\")" }
+                    }
+                }
+            }
+        }
+    }
+
+    let value: WireVal = parse_wire_val_cursor(val_cursor, 0u64)?
+    let trace: Option<EngineTrace> = parse_optional_row_trace(c)?
+    EvalRow { id, value: move value, trace }
+}
+
+/// Parses a paired JSONL row (`{"id":...,"expected":<WireVal>,"actual":<WireVal>}`).
+pub fn parse_paired_row_bytes(line: [u8]) -> PairedRow fails { WireError } {
+    let c: std.json.Cursor = validate_single_object_line(line)?
+    let id_c: std.json.Cursor = try {
+        c.field("id")?
+    } catch {
+        b => fail WireError { msg: "paired row missing string \"id\": ${b.format()}" }
+    }
+    let id: str = try {
+        id_c.as_str()?
+    } catch {
+        b => fail WireError { msg: "paired row \"id\" must be string: ${b.format()}" }
+    }
+    if id.len() == 0u64 {
+        fail WireError { msg: "paired row \"id\" must be non-empty" }
+    }
+    let exp_c: std.json.Cursor = try {
+        c.field("expected")?
+    } catch {
+        b => fail WireError { msg: "paired row \"$id\" missing \"expected\": ${b.format()}" }
+    }
+    let act_c: std.json.Cursor = try {
+        c.field("actual")?
+    } catch {
+        b => fail WireError { msg: "paired row \"$id\" missing \"actual\": ${b.format()}" }
+    }
+    let expected: WireVal = parse_wire_val_cursor(exp_c, 0u64)?
+    let actual: WireVal = parse_wire_val_cursor(act_c, 0u64)?
+
+    let pin_opt: Option<std.json.Cursor> = try {
+        c.opt_field("pinned")?
+    } catch {
+        b => fail WireError { msg: "paired row \"$id\" invalid \"pinned\": ${b.format()}" }
+    }
+    let pinned: Option<WireVal> = match pin_opt {
+        .None => .None
+        .Some(pc) => .Some(parse_wire_val_cursor(pc, 0u64)?)
+    }
+
+    let et_opt: Option<std.json.Cursor> = try {
+        c.opt_field("expected_trace")?
+    } catch {
+        b => fail WireError { msg: "paired row \"$id\" invalid \"expected_trace\": ${b.format()}" }
+    }
+    let expected_trace: Option<EngineTrace> = match et_opt {
+        .None => .None
+        .Some(tc) => .Some(parse_engine_trace_cursor(tc)?)
+    }
+
+    let at_opt: Option<std.json.Cursor> = try {
+        c.opt_field("actual_trace")?
+    } catch {
+        b => fail WireError { msg: "paired row \"$id\" invalid \"actual_trace\": ${b.format()}" }
+    }
+    let actual_trace: Option<EngineTrace> = match at_opt {
+        .None => .None
+        .Some(tc) => .Some(parse_engine_trace_cursor(tc)?)
+    }
+
+    PairedRow {
+        id
+        expected: move expected
+        actual: move actual
+        pinned: move pinned
+        expected_trace
+        actual_trace
+    }
+}
+
+/// Validates a cell payload inside a `ModelRoot` snapshot (formula `"t":"f"` or canonical `WireVal`).
+/// Returns `true` if the payload is a formula cell, `false` if a constant value cell.
+priv fn validate_model_cell_payload(c: std.json.Cursor) -> bool fails { WireError } {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => fail WireError { msg: "invalid cell payload: ${b.format()}" }
+    }
+    if !(kind is .Object) {
+        fail WireError { msg: "cell payload must be a JSON object" }
+    }
+    let tag_c: std.json.Cursor = try {
+        c.field("t")?
+    } catch {
+        b => fail WireError { msg: "cell payload missing \"t\": ${b.format()}" }
+    }
+    let tag: str = try {
+        tag_c.as_str()?
+    } catch {
+        b => fail WireError { msg: "cell payload \"t\" must be string: ${b.format()}" }
+    }
+    if tag == "f" {
+        let text_c: std.json.Cursor = try {
+            c.field("text")?
+        } catch {
+            b => fail WireError { msg: "formula cell missing \"text\": ${b.format()}" }
+        }
+        let _text: str = try {
+            text_c.as_str()?
+        } catch {
+            b => fail WireError { msg: "formula cell \"text\" must be string: ${b.format()}" }
+        }
+        let form_opt: Option<str> = try {
+            c.opt_str("form")?
+        } catch {
+            b => fail WireError { msg: "formula cell \"form\" must be string: ${b.format()}" }
+        }
+        match form_opt {
+            .None => {}
+            .Some(f) => {
+                if f != "Legacy" && f != "Dynamic" && f != "legacy" && f != "dynamic" {
+                    fail WireError { msg: "unknown formula form: \"$f\"" }
+                }
+            }
+        }
+        true
+    } else {
+        let _v: WireVal = parse_wire_val_cursor(c, 0u64)?
+        false
+    }
+}
+
+/// Validates a workbook settings object in a `ModelRoot` snapshot.
+priv fn validate_model_settings(c: std.json.Cursor) fails { WireError } {
+    let _d1904: Option<bool> = try {
+        c.opt_bool("date1904")?
+    } catch {
+        b => fail WireError { msg: "settings \"date1904\" must be bool: ${b.format()}" }
+    }
+    let _iter: Option<bool> = try {
+        c.opt_bool("iteration")?
+    } catch {
+        b => fail WireError { msg: "settings \"iteration\" must be bool: ${b.format()}" }
+    }
+    let _max_it: Option<u64> = try {
+        c.opt_u64("max_iterations")?
+    } catch {
+        b => fail WireError { msg: "settings \"max_iterations\" must be u64: ${b.format()}" }
+    }
+    let _pad: Option<bool> = try {
+        c.opt_bool("precision_as_displayed")?
+    } catch {
+        b => fail WireError { msg: "settings \"precision_as_displayed\" must be bool: ${b.format()}" }
+    }
+    let mc_opt: Option<str> = try {
+        c.opt_str("max_change_bits")?
+    } catch {
+        b => fail WireError { msg: "settings \"max_change_bits\" must be string: ${b.format()}" }
+    }
+    match mc_opt {
+        .None => {}
+        .Some(s) => {
+            let _bits: u64 = parse_hex16(s)?
+        }
+    }
+    let clk_opt: Option<str> = try {
+        c.opt_str("clock_bits")?
+    } catch {
+        b => fail WireError { msg: "settings \"clock_bits\" must be string: ${b.format()}" }
+    }
+    match clk_opt {
+        .None => {}
+        .Some(s) => {
+            let _bits: u64 = parse_hex16(s)?
+        }
+    }
+}
+
+/// Validates a sheet entry object in a `ModelRoot` snapshot.
+priv fn validate_model_sheet(c: std.json.Cursor) fails { WireError } {
+    let name_c: std.json.Cursor = try {
+        c.field("name")?
+    } catch {
+        b => fail WireError { msg: "sheet missing \"name\": ${b.format()}" }
+    }
+    let name: str = try {
+        name_c.as_str()?
+    } catch {
+        b => fail WireError { msg: "sheet \"name\" must be string: ${b.format()}" }
+    }
+    if name.len() == 0u64 {
+        fail WireError { msg: "sheet \"name\" must be non-empty" }
+    }
+    let _lotus: Option<bool> = try {
+        c.opt_bool("lotus_evaluation")?
+    } catch {
+        b => fail WireError { msg: "sheet \"lotus_evaluation\" must be bool: ${b.format()}" }
+    }
+}
+
+/// Validates a cell entry object in a `ModelRoot` snapshot.
+/// Returns `true` if formula cell, `false` if value cell.
+priv fn validate_model_cell(c: std.json.Cursor) -> bool fails { WireError } {
+    let row_c: std.json.Cursor = try {
+        c.field("row")?
+    } catch {
+        b => fail WireError { msg: "cell missing \"row\": ${b.format()}" }
+    }
+    let col_c: std.json.Cursor = try {
+        c.field("col")?
+    } catch {
+        b => fail WireError { msg: "cell missing \"col\": ${b.format()}" }
+    }
+    let row: u64 = try {
+        row_c.as_u64()?
+    } catch {
+        b => fail WireError { msg: "cell \"row\" must be u64: ${b.format()}" }
+    }
+    let col: u64 = try {
+        col_c.as_u64()?
+    } catch {
+        b => fail WireError { msg: "cell \"col\" must be u64: ${b.format()}" }
+    }
+    if row == 0u64 || row > 1_048_576u64 {
+        fail WireError { msg: "cell \"row\" out of Excel bounds (1..=1048576): $row" }
+    }
+    if col == 0u64 || col > 16_384u64 {
+        fail WireError { msg: "cell \"col\" out of Excel bounds (1..=16384): $col" }
+    }
+    let val_opt: Option<std.json.Cursor> = try {
+        c.opt_field("value")?
+    } catch {
+        b => fail WireError { msg: "cell invalid \"value\": ${b.format()}" }
+    }
+    let payload: std.json.Cursor = match val_opt {
+        .Some(vc) => vc
+        .None => {
+            let inp_opt: Option<std.json.Cursor> = try {
+                c.opt_field("input")?
+            } catch {
+                b => fail WireError { msg: "cell invalid \"input\": ${b.format()}" }
+            }
+            match inp_opt {
+                .Some(ic) => ic
+                .None => fail WireError { msg: "cell at R${row}C${col} missing \"value\" or \"input\"" }
+            }
+        }
+    }
+    validate_model_cell_payload(payload)?
+}
+
+/// Validates an inventory/target formula record in a `ModelRoot` snapshot.
+priv fn validate_model_inventory(c: std.json.Cursor) fails { WireError } {
+    let row_c: std.json.Cursor = try {
+        c.field("row")?
+    } catch {
+        b => fail WireError { msg: "inventory missing \"row\": ${b.format()}" }
+    }
+    let col_c: std.json.Cursor = try {
+        c.field("col")?
+    } catch {
+        b => fail WireError { msg: "inventory missing \"col\": ${b.format()}" }
+    }
+    let row: u64 = try {
+        row_c.as_u64()?
+    } catch {
+        b => fail WireError { msg: "inventory \"row\" must be u64: ${b.format()}" }
+    }
+    let col: u64 = try {
+        col_c.as_u64()?
+    } catch {
+        b => fail WireError { msg: "inventory \"col\" must be u64: ${b.format()}" }
+    }
+    if row == 0u64 || row > 1_048_576u64 || col == 0u64 || col > 16_384u64 {
+        fail WireError { msg: "inventory coordinates out of Excel bounds: R${row}C${col}" }
+    }
+    let exp_opt: Option<std.json.Cursor> = try {
+        c.opt_field("expected")?
+    } catch {
+        b => fail WireError { msg: "inventory invalid \"expected\": ${b.format()}" }
+    }
+    match exp_opt {
+        .None => {}
+        .Some(ec) => {
+            // Support both parity-driver-rust `ExpectedJson` (`{"origin":...,"value":<WireVal>}`)
+            // and bare `WireVal` (`{"t":...}`).
+            let orig_opt: Option<str> = try {
+                ec.opt_str("origin")?
+            } catch {
+                b => fail WireError { msg: "inventory expected invalid \"origin\": ${b.format()}" }
+            }
+            match orig_opt {
+                .Some(orig) => {
+                    if orig == "excel_raw" || orig == "excel_saved_cache" || orig == "unknown_freshness_cache" {
+                        let vc: std.json.Cursor = try {
+                            ec.field("value")?
+                        } catch {
+                            b => fail WireError { msg: "inventory expected \"$orig\" missing \"value\": ${b.format()}" }
+                        }
+                        let _v: WireVal = parse_wire_val_cursor(vc, 0u64)?
+                    } else if orig == "entry_rejected" {
+                        let fc: std.json.Cursor = try {
+                            ec.field("form")?
+                        } catch {
+                            b => fail WireError { msg: "inventory expected \"entry_rejected\" missing \"form\": ${b.format()}" }
+                        }
+                        let _f: str = try {
+                            fc.as_str()?
+                        } catch {
+                            b => fail WireError { msg: "inventory expected \"entry_rejected\" form must be string: ${b.format()}" }
+                        }
+                    } else {
+                        fail WireError { msg: "unknown inventory expected origin: \"$orig\"" }
+                    }
+                }
+                .None => {
+                    let _v: WireVal = parse_wire_val_cursor(ec, 0u64)?
+                }
+            }
+        }
+    }
+}
+
+/// Validates a single-object workbook snapshot containing nested arrays (`settings`, `sheets`, `cells`, `inventory`).
+priv fn validate_bundled_workbook(c: std.json.Cursor, mut rep: ModelValidationReport) fails { WireError } {
+    let set_opt: Option<std.json.Cursor> = try {
+        c.opt_field("settings")?
+    } catch {
+        b => fail WireError { msg: "workbook invalid \"settings\": ${b.format()}" }
+    }
+    match set_opt {
+        .None => {}
+        .Some(sc) => {
+            validate_model_settings(sc)?
+            rep.settings = rep.settings + 1u64
+        }
+    }
+    let sheets_opt: Option<std.json.Cursor> = try {
+        c.opt_field("sheets")?
+    } catch {
+        b => fail WireError { msg: "workbook invalid \"sheets\": ${b.format()}" }
+    }
+    match sheets_opt {
+        .None => {}
+        .Some(shc) => {
+            let iter: std.json.Cursor = shc
+            while true {
+                let elem: Option<std.json.Cursor> = try {
+                    iter.next_elem()?
+                } catch {
+                    b => fail WireError { msg: "invalid sheet list element: ${b.format()}" }
+                }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        validate_model_sheet(ec)?
+                        rep.sheets = rep.sheets + 1u64
+                    }
+                }
+            }
+        }
+    }
+    let cells_opt: Option<std.json.Cursor> = try {
+        c.opt_field("cells")?
+    } catch {
+        b => fail WireError { msg: "workbook invalid \"cells\": ${b.format()}" }
+    }
+    match cells_opt {
+        .None => {}
+        .Some(cc) => {
+            let iter: std.json.Cursor = cc
+            while true {
+                let elem: Option<std.json.Cursor> = try {
+                    iter.next_elem()?
+                } catch {
+                    b => fail WireError { msg: "invalid cell list element: ${b.format()}" }
+                }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        let is_f: bool = validate_model_cell(ec)?
+                        rep.cells = rep.cells + 1u64
+                        if is_f {
+                            rep.formulas = rep.formulas + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let inv_opt: Option<std.json.Cursor> = try {
+        c.opt_field("inventory")?
+    } catch {
+        b => fail WireError { msg: "workbook invalid \"inventory\": ${b.format()}" }
+    }
+    match inv_opt {
+        .None => {}
+        .Some(ic) => {
+            let iter: std.json.Cursor = ic
+            while true {
+                let elem: Option<std.json.Cursor> = try {
+                    iter.next_elem()?
+                } catch {
+                    b => fail WireError { msg: "invalid inventory list element: ${b.format()}" }
+                }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        validate_model_inventory(ec)?
+                        rep.inventory = rep.inventory + 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates a single JSONL line of a `ModelRoot` snapshot.
+priv fn validate_model_line(line: [u8], mut rep: ModelValidationReport) fails { WireError } {
+    let c: std.json.Cursor = validate_single_object_line(line)?
+
+    // Support tagged record lines ("record", "kind", or "type") AND bundled workbook lines.
+    let rec_opt: Option<str> = try {
+        c.opt_str("record")?
+    } catch {
+        b => fail WireError { msg: "invalid \"record\" field: ${b.format()}" }
+    }
+    let tag_opt: Option<str> = match rec_opt {
+        .Some(r) => .Some(r)
+        .None => {
+            let k_opt: Option<str> = try {
+                c.opt_str("kind")?
+            } catch {
+                b => fail WireError { msg: "invalid \"kind\" field: ${b.format()}" }
+            }
+            match k_opt {
+                .Some(k) => .Some(k)
+                .None => try {
+                    c.opt_str("type")?
+                } catch {
+                    b => fail WireError { msg: "invalid \"type\" field: ${b.format()}" }
+                }
+            }
+        }
+    }
+
+    match tag_opt {
+        .Some(tag) => {
+            if tag == "settings" || tag == "workbook" || tag == "meta" || tag == "header" {
+                let nested_rc: Option<std.json.Cursor> = try {
+                    c.opt_field("recalc_context")?
+                } catch {
+                    b => fail WireError { msg: "invalid nested \"recalc_context\": ${b.format()}" }
+                }
+                match nested_rc {
+                    .Some(rc) => validate_model_settings(rc)?
+                    .None => {}
+                }
+                let nested: Option<std.json.Cursor> = try {
+                    c.opt_field("settings")?
+                } catch {
+                    b => fail WireError { msg: "invalid nested \"settings\": ${b.format()}" }
+                }
+                match nested {
+                    .Some(sc) => validate_model_settings(sc)?
+                    .None => {}
+                }
+                validate_model_settings(c)?
+                rep.settings = rep.settings + 1u64
+            } else if tag == "sheet" {
+                validate_model_sheet(c)?
+                rep.sheets = rep.sheets + 1u64
+            } else if tag == "cell" {
+                let is_f: bool = validate_model_cell(c)?
+                rep.cells = rep.cells + 1u64
+                if is_f {
+                    rep.formulas = rep.formulas + 1u64
+                }
+            } else if tag == "inventory" || tag == "formula" || tag == "target" {
+                validate_model_inventory(c)?
+                rep.inventory = rep.inventory + 1u64
+            } else if tag == "array" || tag == "array_formula" {
+                rep.arrays = rep.arrays + 1u64
+            } else if tag == "name" || tag == "defined_name" {
+                rep.names = rep.names + 1u64
+            } else if tag == "table" {
+                rep.tables = rep.tables + 1u64
+            } else if tag == "hidden_row" {
+                rep.hidden_rows = rep.hidden_rows + 1u64
+            } else if tag == "data_table" || tag == "unloaded" || tag == "unloaded_cell" || tag == "style" || tag == "external_book" || tag == "observation" {
+                rep.other_records = rep.other_records + 1u64
+            } else {
+                fail WireError { msg: "unknown ModelRoot record kind: \"$tag\"" }
+            }
+        }
+        .None => {
+            // Bundled single-object workbook format: must have at least "settings" or "sheets".
+            let has_s: Option<std.json.Cursor> = try {
+                c.opt_field("settings")?
+            } catch {
+                b => fail WireError { msg: "invalid \"settings\": ${b.format()}" }
+            }
+            let has_sh: Option<std.json.Cursor> = try {
+                c.opt_field("sheets")?
+            } catch {
+                b => fail WireError { msg: "invalid \"sheets\": ${b.format()}" }
+            }
+            if (has_s is .None) && (has_sh is .None) {
+                fail WireError { msg: "ModelRoot record missing \"record\"/\"kind\"/\"type\" tag (or workbook \"settings\"/\"sheets\")" }
+            }
+            validate_bundled_workbook(c, mut rep)?
+        }
+    }
+}
+
+/// Parses and validates an exported `ModelRoot` JSONL snapshot.
+pub fn validate_model_jsonl(bytes: [u8]) -> ModelValidationReport {
+    let rep: ModelValidationReport = ModelValidationReport {
+        lines: 0u64
+        settings: 0u64
+        sheets: 0u64
+        cells: 0u64
+        formulas: 0u64
+        inventory: 0u64
+        arrays: 0u64
+        names: 0u64
+        tables: 0u64
+        hidden_rows: 0u64
+        other_records: 0u64
+        error_count: 0u64
+        errors: []
+    }
+    let at: u64 = 0u64
+    let line_no: u64 = 0u64
+    while at < bytes.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        line_no = line_no + 1u64
+        let slice: [u8] = bytes[start..end]
+        if is_blank_line(slice) {
+            continue
+        }
+        rep.lines = rep.lines + 1u64
+        try {
+            validate_model_line(slice, mut rep)?
+        } catch {
+            WireError { msg } => {
+                rep.error_count = rep.error_count + 1u64
+                if rep.errors.len() < 20u64 {
+                    rep.errors.push("line $line_no: $msg")
+                }
+            }
+        }
+    }
+    if rep.lines == 0u64 {
+        rep.error_count = rep.error_count + 1u64
+        rep.errors.push("snapshot is empty (0 records)")
+    } else if rep.error_count == 0u64 && rep.settings == 0u64 && rep.sheets == 0u64 {
+        rep.error_count = rep.error_count + 1u64
+        rep.errors.push("snapshot has neither settings nor sheets")
+    }
+    move rep
+}

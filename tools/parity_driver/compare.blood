@@ -1,0 +1,875 @@
+namespace parity_driver
+
+/// A single discrepancy recorded during differential comparison.
+pub struct DiffEntry {
+    pub id: str
+    pub kind: str
+    pub detail: str
+    pub expected: str
+    pub actual: str
+}
+
+/// Options controlling differential comparison.
+@derive(Copy, Eq, Show)
+pub struct CompareOptions {
+    pub max_diffs: u64
+    pub allow_fault_match: bool
+    pub allow_pinned: bool
+}
+
+/// Fail-closed aggregate counts and first N diffs from a comparison run.
+pub struct CompareSummary {
+    pub total: u64
+    pub expected_count: u64
+    pub actual_count: u64
+    pub passed: u64
+    pub pinned_matched: u64
+    pub failed: u64
+    pub missing: u64
+    pub extra: u64
+    pub parse_errors: u64
+    pub duplicate_ids: u64
+    pub diffs: Vec<DiffEntry>
+}
+
+/// Result of one planted fault probe inside `verify-fault-detection`.
+pub struct FaultProbeResult {
+    pub name: str
+    pub caught: bool
+    pub detail: str
+}
+
+/// Aggregate report from `verify-fault-detection`.
+pub struct FaultDetectionReport {
+    pub baseline_rows: u64
+    pub baseline_ok: bool
+    pub baseline_error: str
+    pub probes: Vec<FaultProbeResult>
+    pub caught_count: u64
+    pub total_probes: u64
+}
+
+/// Default strict comparison options (max 20 diffs, faults rejected, pinned overrides disabled).
+pub fn default_compare_options() -> CompareOptions {
+    CompareOptions {
+        max_diffs: 20u64
+        allow_fault_match: false
+        allow_pinned: false
+    }
+}
+
+/// Returns true iff every row in the denominator passed with zero failures,
+/// zero missing/extra rows, zero parse errors, zero duplicates, and non-empty input.
+pub fn summary_is_ok(s: CompareSummary) -> bool {
+    s.total > 0u64
+        && s.failed == 0u64
+        && s.missing == 0u64
+        && s.extra == 0u64
+        && s.parse_errors == 0u64
+        && s.duplicate_ids == 0u64
+        && (s.passed + s.pinned_matched) == s.total
+}
+
+/// Checks whether a single `(expected, actual)` pair + optional traces match bit-for-bit.
+/// Returns `.None` on exact match, or `.Some((kind, detail))` on mismatch.
+priv fn check_pair_mismatch(
+    expected: WireVal,
+    actual: WireVal,
+    expected_trace: Option<EngineTrace>,
+    actual_trace: Option<EngineTrace>,
+    allow_fault_match: bool,
+) -> Option<(str, str)> {
+    let exp_fault: bool = wire_val_has_fault(expected)
+    let act_fault: bool = wire_val_has_fault(actual)
+    if exp_fault || act_fault {
+        if !(allow_fault_match && exp_fault && act_fault && wire_val_eq(expected, actual)) {
+            let exp_s: str = wire_val_summary(expected)
+            let act_s: str = wire_val_summary(actual)
+            return .Some(("fault", "fault value encountered: expected=$exp_s actual=$act_s"))
+        }
+    } else if !wire_val_eq(expected, actual) {
+        let exp_s: str = wire_val_summary(expected)
+        let act_s: str = wire_val_summary(actual)
+        return .Some(("value_mismatch", "bit-exact mismatch: expected=$exp_s actual=$act_s"))
+    }
+
+    // Compare optional engine traces fail-closed: both present must match; asymmetric presence fails.
+    match expected_trace {
+        .Some(et) => match actual_trace {
+            .Some(at) => {
+                if et != at {
+                    let ets: str = trace_summary(et)
+                    let ats: str = trace_summary(at)
+                    return .Some(("trace_mismatch", "engine trace mismatch: expected=$ets actual=$ats"))
+                }
+            }
+            .None => {
+                let ets: str = trace_summary(et)
+                return .Some(("trace_mismatch", "engine trace mismatch: expected=$ets actual=<missing>"))
+            }
+        }
+        .None => match actual_trace {
+            .Some(at) => {
+                let ats: str = trace_summary(at)
+                return .Some(("trace_mismatch", "engine trace mismatch: expected=<missing> actual=$ats"))
+            }
+            .None => {}
+        }
+    }
+
+    .None
+}
+
+/// Helper to push a diff entry if `diffs.len() < max_diffs`.
+priv fn record_diff(
+    mut diffs: Vec<DiffEntry>,
+    max_diffs: u64,
+    move entry: DiffEntry,
+) {
+    if diffs.len() < max_diffs {
+        diffs.push(move entry)
+    }
+}
+
+/// Compares two in-memory row sets with fail-closed denominator accounting.
+pub fn compare_row_sets(
+    expected_rows: Vec<EvalRow>,
+    actual_rows: Vec<EvalRow>,
+    opts: CompareOptions,
+) -> CompareSummary {
+    let exp_index: Map<str, u64> = Map.with_capacity<str, u64>(expected_rows.len())
+    let exp_unique: Vec<u64> = Vec.with_capacity<u64>(expected_rows.len())
+    let act_index: Map<str, u64> = Map.with_capacity<str, u64>(actual_rows.len())
+    let act_unique: Vec<u64> = Vec.with_capacity<u64>(actual_rows.len())
+    let diffs: Vec<DiffEntry> = []
+    let duplicate_ids: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < expected_rows.len() {
+        let row_id: str = std.text.concat("", expected_rows[i].id)
+        if exp_index.contains_str(row_id) {
+            duplicate_ids = duplicate_ids + 1u64
+            record_diff(
+                mut diffs,
+                opts.max_diffs,
+                move DiffEntry {
+                    id: row_id.clone()
+                    kind: "duplicate_expected_id"
+                    detail: "duplicate row id in expected stream"
+                    expected: encode_wire_val(expected_rows[i].value)
+                    actual: ""
+                },
+            )
+        } else {
+            let _slot: u64 = exp_index.put(move row_id, i)
+            exp_unique.push(i)
+        }
+        i = i + 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < actual_rows.len() {
+        let row_id: str = std.text.concat("", actual_rows[j].id)
+        if act_index.contains_str(row_id) {
+            duplicate_ids = duplicate_ids + 1u64
+            record_diff(
+                mut diffs,
+                opts.max_diffs,
+                move DiffEntry {
+                    id: row_id.clone()
+                    kind: "duplicate_actual_id"
+                    detail: "duplicate row id in actual stream"
+                    expected: ""
+                    actual: encode_wire_val(actual_rows[j].value)
+                },
+            )
+        } else {
+            let _slot: u64 = act_index.put(move row_id, j)
+            act_unique.push(j)
+        }
+        j = j + 1u64
+    }
+
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let missing: u64 = 0u64
+    let extra: u64 = 0u64
+
+    let k: u64 = 0u64
+    while k < exp_unique.len() {
+        let ei: u64 = exp_unique[k]
+        let eid: str = std.text.concat("", expected_rows[ei].id)
+        match act_index.lookup_str(eid) {
+            .None => {
+                missing = missing + 1u64
+                record_diff(
+                    mut diffs,
+                    opts.max_diffs,
+                    move DiffEntry {
+                        id: eid.clone()
+                        kind: "missing"
+                        detail: "expected row absent from actual stream"
+                        expected: encode_wire_val(expected_rows[ei].value)
+                        actual: "<missing>"
+                    },
+                )
+            }
+            .Some(ai) => {
+                let mm: Option<(str, str)> = check_pair_mismatch(
+                    expected_rows[ei].value,
+                    actual_rows[ai].value,
+                    expected_rows[ei].trace,
+                    actual_rows[ai].trace,
+                    opts.allow_fault_match,
+                )
+                match mm {
+                    .None => {
+                        passed = passed + 1u64
+                    }
+                    .Some((dk, dd)) => {
+                        failed = failed + 1u64
+                        record_diff(
+                            mut diffs,
+                            opts.max_diffs,
+                            move DiffEntry {
+                                id: eid.clone()
+                                kind: dk
+                                detail: dd
+                                expected: encode_wire_val(expected_rows[ei].value)
+                                actual: encode_wire_val(actual_rows[ai].value)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        k = k + 1u64
+    }
+
+    let m: u64 = 0u64
+    while m < act_unique.len() {
+        let ai: u64 = act_unique[m]
+        let aid: str = std.text.concat("", actual_rows[ai].id)
+        if !exp_index.contains_str(aid) {
+            extra = extra + 1u64
+            record_diff(
+                mut diffs,
+                opts.max_diffs,
+                move DiffEntry {
+                    id: aid.clone()
+                    kind: "extra"
+                    detail: "unexpected extra row in actual stream"
+                    expected: "<absent>"
+                    actual: encode_wire_val(actual_rows[ai].value)
+                },
+            )
+        }
+        m = m + 1u64
+    }
+
+    let total: u64 = exp_unique.len() + extra + duplicate_ids
+    CompareSummary {
+        total
+        expected_count: exp_unique.len()
+        actual_count: act_unique.len()
+        passed
+        pinned_matched: 0u64
+        failed
+        missing
+        extra
+        parse_errors: 0u64
+        duplicate_ids
+        diffs: move diffs
+    }
+}
+
+/// Parses a single-value JSONL byte stream, accumulating valid rows and parse errors.
+priv fn parse_eval_stream(
+    bytes: [u8],
+    role: RowRole,
+    label: str,
+    max_diffs: u64,
+    mut out_rows: Vec<EvalRow>,
+    mut out_diffs: Vec<DiffEntry>,
+) -> u64 {
+    let parse_errors: u64 = 0u64
+    let at: u64 = 0u64
+    let line_no: u64 = 0u64
+    while at < bytes.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        line_no = line_no + 1u64
+        let slice: [u8] = bytes[start..end]
+        if is_blank_line(slice) {
+            continue
+        }
+        try {
+            let row: EvalRow = parse_eval_row_bytes(slice, role)?
+            out_rows.push(move row)
+        } catch {
+            WireError { msg } => {
+                parse_errors = parse_errors + 1u64
+                record_diff(
+                    mut out_diffs,
+                    max_diffs,
+                    move DiffEntry {
+                        id: "${label}:line:${line_no}"
+                        kind: "parse_error"
+                        detail: msg
+                        expected: ""
+                        actual: ""
+                    },
+                )
+            }
+        }
+    }
+    parse_errors
+}
+
+/// Compares two JSONL streams (`expected` vs `actual`) bit-for-bit with fail-closed accounting.
+pub fn compare_jsonl_streams(
+    expected_bytes: [u8],
+    actual_bytes: [u8],
+    opts: CompareOptions,
+) -> CompareSummary {
+    let exp_rows: Vec<EvalRow> = []
+    let act_rows: Vec<EvalRow> = []
+    let parse_diffs: Vec<DiffEntry> = []
+
+    let exp_errs: u64 = parse_eval_stream(
+        expected_bytes,
+        .Expected,
+        "expected",
+        opts.max_diffs,
+        mut exp_rows,
+        mut parse_diffs,
+    )
+    let act_errs: u64 = parse_eval_stream(
+        actual_bytes,
+        .Actual,
+        "actual",
+        opts.max_diffs,
+        mut act_rows,
+        mut parse_diffs,
+    )
+    let parse_errors: u64 = exp_errs + act_errs
+
+    let summary: CompareSummary = compare_row_sets(exp_rows, act_rows, opts)
+    let merged_diffs: Vec<DiffEntry> = []
+    let i: u64 = 0u64
+    while i < parse_diffs.len() && merged_diffs.len() < opts.max_diffs {
+        merged_diffs.push(DiffEntry {
+            id: std.text.concat("", parse_diffs[i].id)
+            kind: std.text.concat("", parse_diffs[i].kind)
+            detail: std.text.concat("", parse_diffs[i].detail)
+            expected: std.text.concat("", parse_diffs[i].expected)
+            actual: std.text.concat("", parse_diffs[i].actual)
+        })
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < summary.diffs.len() && merged_diffs.len() < opts.max_diffs {
+        merged_diffs.push(DiffEntry {
+            id: std.text.concat("", summary.diffs[j].id)
+            kind: std.text.concat("", summary.diffs[j].kind)
+            detail: std.text.concat("", summary.diffs[j].detail)
+            expected: std.text.concat("", summary.diffs[j].expected)
+            actual: std.text.concat("", summary.diffs[j].actual)
+        })
+        j = j + 1u64
+    }
+
+    CompareSummary {
+        total: summary.total + parse_errors
+        expected_count: summary.expected_count
+        actual_count: summary.actual_count
+        passed: summary.passed
+        pinned_matched: summary.pinned_matched
+        failed: summary.failed
+        missing: summary.missing
+        extra: summary.extra
+        parse_errors
+        duplicate_ids: summary.duplicate_ids
+        diffs: move merged_diffs
+    }
+}
+
+/// Compares a single paired JSONL stream (`{"id":...,"expected":...,"actual":...}`).
+pub fn compare_paired_jsonl(bytes: [u8], opts: CompareOptions) -> CompareSummary {
+    let seen: Set<str> = Set.new<str>()
+    let diffs: Vec<DiffEntry> = []
+    let valid_rows: u64 = 0u64
+    let passed: u64 = 0u64
+    let pinned_matched: u64 = 0u64
+    let failed: u64 = 0u64
+    let parse_errors: u64 = 0u64
+    let duplicate_ids: u64 = 0u64
+
+    let at: u64 = 0u64
+    let line_no: u64 = 0u64
+    while at < bytes.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        line_no = line_no + 1u64
+        let slice: [u8] = bytes[start..end]
+        if is_blank_line(slice) {
+            continue
+        }
+        try {
+            let row: PairedRow = parse_paired_row_bytes(slice)?
+            valid_rows = valid_rows + 1u64
+            let id_copy: str = std.text.concat("", row.id)
+            if !seen.insert(move id_copy) {
+                duplicate_ids = duplicate_ids + 1u64
+                record_diff(
+                    mut diffs,
+                    opts.max_diffs,
+                    move DiffEntry {
+                        id: row.id.clone()
+                        kind: "duplicate_id"
+                        detail: "duplicate row id in paired stream"
+                        expected: encode_wire_val(row.expected)
+                        actual: encode_wire_val(row.actual)
+                    },
+                )
+                continue
+            }
+
+            let mm: Option<(str, str)> = check_pair_mismatch(
+                row.expected,
+                row.actual,
+                row.expected_trace,
+                row.actual_trace,
+                opts.allow_fault_match,
+            )
+            match mm {
+                .None => {
+                    passed = passed + 1u64
+                }
+                .Some((dk, dd)) => {
+                    let matched_pin: bool = if opts.allow_pinned {
+                        match row.pinned {
+                            .None => false
+                            .Some(pv) => {
+                                let pin_mm: Option<(str, str)> = check_pair_mismatch(
+                                    pv,
+                                    row.actual,
+                                    row.expected_trace,
+                                    row.actual_trace,
+                                    true,
+                                )
+                                pin_mm is .None
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if matched_pin {
+                        pinned_matched = pinned_matched + 1u64
+                    } else {
+                        failed = failed + 1u64
+                        record_diff(
+                            mut diffs,
+                            opts.max_diffs,
+                            move DiffEntry {
+                                id: row.id.clone()
+                                kind: dk
+                                detail: dd
+                                expected: encode_wire_val(row.expected)
+                                actual: encode_wire_val(row.actual)
+                            },
+                        )
+                    }
+                }
+            }
+        } catch {
+            WireError { msg } => {
+                parse_errors = parse_errors + 1u64
+                record_diff(
+                    mut diffs,
+                    opts.max_diffs,
+                    move DiffEntry {
+                        id: "line:${line_no}"
+                        kind: "parse_error"
+                        detail: msg
+                        expected: ""
+                        actual: ""
+                    },
+                )
+            }
+        }
+    }
+
+    CompareSummary {
+        total: valid_rows + parse_errors
+        expected_count: valid_rows
+        actual_count: valid_rows
+        passed
+        pinned_matched
+        failed
+        missing: 0u64
+        extra: 0u64
+        parse_errors
+        duplicate_ids
+        diffs: move diffs
+    }
+}
+
+/// Clones a vector of `EvalRow`s.
+priv fn clone_eval_rows(rows: Vec<EvalRow>) -> Vec<EvalRow> {
+    let out: Vec<EvalRow> = Vec.with_capacity<EvalRow>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out.push(eval_row_clone(rows[i]))
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Parses a baseline JSONL (either paired or single-value) into `EvalRow`s for fault-detection probes.
+priv fn load_baseline_rows(bytes: [u8]) -> (Vec<EvalRow>, bool, str) {
+    // Peek at the first non-blank line to detect paired ("expected" + "actual") vs single-value JSONL.
+    let is_paired: bool = false
+    let peek_at: u64 = 0u64
+    while peek_at < bytes.len() {
+        let start: u64 = peek_at
+        let end: u64 = std.bytes.next_line(bytes, mut peek_at)
+        let slice: [u8] = bytes[start..end]
+        if is_blank_line(slice) {
+            continue
+        }
+        let c: std.json.Cursor = std.json.Cursor.new(slice)
+        let has_exp: bool = try {
+            (c.opt_field("expected")?) is .Some(_)
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        let has_act: bool = try {
+            (c.opt_field("actual")?) is .Some(_)
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        is_paired = has_exp && has_act
+        break
+    }
+
+    let rows: Vec<EvalRow> = []
+    if is_paired {
+        // Strict zero-fault self-check: paired baselines with pinned or unpinned Faults must not
+        // pre-satisfy `r.failed >= 1` in planted fault probes.
+        let opts: CompareOptions = CompareOptions {
+            max_diffs: 5u64
+            allow_fault_match: false
+            allow_pinned: false
+        }
+        let chk: CompareSummary = compare_paired_jsonl(bytes, opts)
+        if !summary_is_ok(chk) {
+            return (move rows, false, "paired baseline is not clean (failed=${chk.failed}, parse_errors=${chk.parse_errors}, duplicates=${chk.duplicate_ids})")
+        }
+        let at: u64 = 0u64
+        while at < bytes.len() {
+            let start: u64 = at
+            let end: u64 = std.bytes.next_line(bytes, mut at)
+            let slice: [u8] = bytes[start..end]
+            if is_blank_line(slice) {
+                continue
+            }
+            try {
+                let pr: PairedRow = parse_paired_row_bytes(slice)?
+                rows.push(EvalRow {
+                    id: pr.id
+                    value: move pr.actual
+                    trace: pr.actual_trace
+                })
+            } catch {
+                WireError { msg } => return (move rows, false, "paired baseline parse error: $msg")
+            }
+        }
+        (move rows, true, "")
+    } else {
+        let diffs: Vec<DiffEntry> = []
+        let errs: u64 = parse_eval_stream(bytes, .Expected, "baseline", 5u64, mut rows, mut diffs)
+        if errs > 0u64 {
+            let detail: str = if diffs.len() > 0u64 { std.text.concat("", diffs[0].detail) } else { "parse error" }
+            return (move rows, false, "baseline has $errs parse errors ($detail)")
+        }
+        if rows.len() == 0u64 {
+            return (move rows, false, "baseline is empty (0 rows)")
+        }
+        // Self-compare to verify no duplicate IDs and no Fault values.
+        let self_res: CompareSummary = compare_row_sets(rows, rows, default_compare_options())
+        if !summary_is_ok(self_res) {
+            return (move rows, false, "baseline failed self-check (failed=${self_res.failed}, duplicates=${self_res.duplicate_ids})")
+        }
+        (move rows, true, "")
+    }
+}
+
+/// Runs 4 explicit planted fault probes against the real comparator:
+/// 1. 1-ULP LSB flip (`bits ^ 1u64`)
+/// 2. `-0.0` sign bit drop (`0x8000000000000000` -> `0x0000000000000000`)
+/// 3. Error-code swap (`#DIV/0!` -> `#NUM!`)
+/// 4. Missing/omitted row (drop 1 row from `actual`)
+pub fn run_fault_detection(baseline_bytes: [u8]) -> FaultDetectionReport {
+    let (base_rows, base_ok, base_err) = load_baseline_rows(baseline_bytes)
+    let probes: Vec<FaultProbeResult> = []
+    if !base_ok {
+        return FaultDetectionReport {
+            baseline_rows: base_rows.len()
+            baseline_ok: false
+            baseline_error: base_err
+            probes: move probes
+            caught_count: 0u64
+            total_probes: 4u64
+        }
+    }
+
+    let strict: CompareOptions = default_compare_options()
+    let caught_count: u64 = 0u64
+
+    // Probe 1: 1-ULP LSB flip (bits ^ 1u64)
+    {
+        let exp1: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let act1: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let found_num: bool = false
+        let idx: u64 = 0u64
+        while idx < act1.len() {
+            match act1[idx].value {
+                .Num { bits } => {
+                    let flipped: u64 = bits ^ 1u64
+                    let mutated: EvalRow = EvalRow {
+                        id: std.text.concat("", act1[idx].id)
+                        value: .Num { bits: flipped }
+                        trace: act1[idx].trace
+                    }
+                    let _old: Option<EvalRow> = try {
+                        .Some(std.Vec.replace<EvalRow>(mut act1, idx, move mutated)?)
+                    } catch {
+                        std.NotFound => .None
+                    }
+                    found_num = true
+                    break
+                }
+                _ => {}
+            }
+            idx = idx + 1u64
+        }
+        if !found_num {
+            let one_bits: u64 = std.f64.to_bits(1.0)
+            exp1.push(EvalRow { id: "__fault_probe_1ulp", value: .Num { bits: one_bits }, trace: .None })
+            act1.push(EvalRow { id: "__fault_probe_1ulp", value: .Num { bits: one_bits ^ 1u64 }, trace: .None })
+        }
+        let r1: CompareSummary = compare_row_sets(exp1, act1, strict)
+        let ok1: bool = !summary_is_ok(r1) && r1.failed >= 1u64
+        if ok1 {
+            caught_count = caught_count + 1u64
+        }
+        let d1: str = if r1.diffs.len() > 0u64 { std.text.concat("", r1.diffs[0].detail) } else { "no diff recorded" }
+        probes.push(FaultProbeResult { name: "ulp_lsb_flip", caught: ok1, detail: d1 })
+    }
+
+    // Probe 2: -0.0 sign bit drop (0x8000000000000000 -> 0x0000000000000000)
+    {
+        let exp2: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let act2: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let neg_zero_bits: u64 = 0x8000_0000_0000_0000u64
+        let pos_zero_bits: u64 = 0x0000_0000_0000_0000u64
+        let found_nz: bool = false
+        let idx: u64 = 0u64
+        while idx < act2.len() {
+            match act2[idx].value {
+                .Num { bits } => {
+                    if bits == neg_zero_bits {
+                        let mutated: EvalRow = EvalRow {
+                            id: std.text.concat("", act2[idx].id)
+                            value: .Num { bits: pos_zero_bits }
+                            trace: act2[idx].trace
+                        }
+                        let _old: Option<EvalRow> = try {
+                            .Some(std.Vec.replace<EvalRow>(mut act2, idx, move mutated)?)
+                        } catch {
+                            std.NotFound => .None
+                        }
+                        found_nz = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+            idx = idx + 1u64
+        }
+        if !found_nz {
+            exp2.push(EvalRow { id: "__fault_probe_neg_zero", value: .Num { bits: neg_zero_bits }, trace: .None })
+            act2.push(EvalRow { id: "__fault_probe_neg_zero", value: .Num { bits: pos_zero_bits }, trace: .None })
+        }
+        let r2: CompareSummary = compare_row_sets(exp2, act2, strict)
+        let ok2: bool = !summary_is_ok(r2) && r2.failed >= 1u64
+        if ok2 {
+            caught_count = caught_count + 1u64
+        }
+        let d2: str = if r2.diffs.len() > 0u64 { std.text.concat("", r2.diffs[0].detail) } else { "no diff recorded" }
+        probes.push(FaultProbeResult { name: "neg_zero_sign_drop", caught: ok2, detail: d2 })
+    }
+
+    // Probe 3: Error-code swap (#DIV/0! -> #NUM!)
+    {
+        let exp3: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let act3: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let found_err: bool = false
+        let idx: u64 = 0u64
+        while idx < act3.len() {
+            match act3[idx].value {
+                .Err { code } => {
+                    let swapped: str = if code == "#DIV/0!" { "#NUM!" } else { "#DIV/0!" }
+                    let mutated: EvalRow = EvalRow {
+                        id: std.text.concat("", act3[idx].id)
+                        value: .Err { code: swapped }
+                        trace: act3[idx].trace
+                    }
+                    let _old: Option<EvalRow> = try {
+                        .Some(std.Vec.replace<EvalRow>(mut act3, idx, move mutated)?)
+                    } catch {
+                        std.NotFound => .None
+                    }
+                    found_err = true
+                    break
+                }
+                _ => {}
+            }
+            idx = idx + 1u64
+        }
+        if !found_err {
+            exp3.push(EvalRow { id: "__fault_probe_err_swap", value: .Err { code: "#DIV/0!" }, trace: .None })
+            act3.push(EvalRow { id: "__fault_probe_err_swap", value: .Err { code: "#NUM!" }, trace: .None })
+        }
+        let r3: CompareSummary = compare_row_sets(exp3, act3, strict)
+        let ok3: bool = !summary_is_ok(r3) && r3.failed >= 1u64
+        if ok3 {
+            caught_count = caught_count + 1u64
+        }
+        let d3: str = if r3.diffs.len() > 0u64 { std.text.concat("", r3.diffs[0].detail) } else { "no diff recorded" }
+        probes.push(FaultProbeResult { name: "error_code_swap", caught: ok3, detail: d3 })
+    }
+
+    // Probe 4: Missing/omitted row (drop 1 row from actual)
+    {
+        let exp4: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let act4: Vec<EvalRow> = clone_eval_rows(base_rows)
+        let _dropped: Option<EvalRow> = try {
+            .Some(act4.pop()?)
+        } catch {
+            std.NotFound => .None
+        }
+        let r4: CompareSummary = compare_row_sets(exp4, act4, strict)
+        let ok4: bool = !summary_is_ok(r4) && r4.missing >= 1u64
+        if ok4 {
+            caught_count = caught_count + 1u64
+        }
+        let d4: str = if r4.diffs.len() > 0u64 { std.text.concat("", r4.diffs[0].detail) } else { "no diff recorded" }
+        probes.push(FaultProbeResult { name: "missing_row", caught: ok4, detail: d4 })
+    }
+
+    FaultDetectionReport {
+        baseline_rows: base_rows.len()
+        baseline_ok: true
+        baseline_error: ""
+        probes: move probes
+        caught_count
+        total_probes: 4u64
+    }
+}
+
+/// Encodes a `CompareSummary` as a concise single-line JSON report.
+pub fn encode_compare_summary_json(s: CompareSummary) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", summary_is_ok(s))
+    w.field_u64("total", s.total)
+    w.field_u64("expected_count", s.expected_count)
+    w.field_u64("actual_count", s.actual_count)
+    w.field_u64("passed", s.passed)
+    w.field_u64("pinned_matched", s.pinned_matched)
+    w.field_u64("failed", s.failed)
+    w.field_u64("missing", s.missing)
+    w.field_u64("extra", s.extra)
+    w.field_u64("parse_errors", s.parse_errors)
+    w.field_u64("duplicate_ids", s.duplicate_ids)
+    w.key("diffs")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < s.diffs.len() {
+        w.begin_object()
+        w.field_str("id", s.diffs[i].id)
+        w.field_str("kind", s.diffs[i].kind)
+        w.field_str("detail", s.diffs[i].detail)
+        w.field_str("expected", s.diffs[i].expected)
+        w.field_str("actual", s.diffs[i].actual)
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes a `FaultDetectionReport` as a concise single-line JSON report.
+pub fn encode_fault_detection_json(rep: FaultDetectionReport) -> str {
+    let ok: bool = rep.baseline_ok && rep.caught_count == rep.total_probes
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_u64("baseline_rows", rep.baseline_rows)
+    w.field_bool("baseline_ok", rep.baseline_ok)
+    if rep.baseline_error.len() > 0u64 {
+        w.field_str("baseline_error", rep.baseline_error)
+    }
+    w.field_u64("caught", rep.caught_count)
+    w.field_u64("total_probes", rep.total_probes)
+    w.key("probes")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < rep.probes.len() {
+        w.begin_object()
+        w.field_str("name", rep.probes[i].name)
+        w.field_bool("caught", rep.probes[i].caught)
+        w.field_str("detail", rep.probes[i].detail)
+        w.end_object()
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes a `ModelValidationReport` as a concise single-line JSON report.
+pub fn encode_model_validation_json(rep: ModelValidationReport) -> str {
+    let ok: bool = rep.error_count == 0u64 && rep.lines > 0u64
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_u64("lines", rep.lines)
+    w.field_u64("settings", rep.settings)
+    w.field_u64("sheets", rep.sheets)
+    w.field_u64("cells", rep.cells)
+    w.field_u64("formulas", rep.formulas)
+    w.field_u64("inventory", rep.inventory)
+    w.field_u64("arrays", rep.arrays)
+    w.field_u64("names", rep.names)
+    w.field_u64("tables", rep.tables)
+    w.field_u64("hidden_rows", rep.hidden_rows)
+    w.field_u64("other_records", rep.other_records)
+    w.field_u64("error_count", rep.error_count)
+    w.key("errors")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < rep.errors.len() {
+        w.str(rep.errors[i])
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}

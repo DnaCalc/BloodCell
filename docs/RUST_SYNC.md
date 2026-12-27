@@ -10,9 +10,27 @@ same captured Excel witness/formula corpora.
 | Field | Value |
 |---|---|
 | Upstream repository | `DnaCalc/DnaCalc` |
-| Last synced commit | *(populated in Chunk 0 by `./tools/parity-gate --record-baseline`)* |
-| Sync date | *(populated in Chunk 0)* |
+| Last synced commit | `77ec2d12ff138f566a396ca492e795b833f336f1` |
+| Sync date | `2026-12-27T11:19:13Z` |
 | Oracle root env var | `DNACALC_ROOT` (default `../DnaCalc`) |
+
+## Recorded Rust-vs-Excel Baseline
+
+Recorded verbatim by `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --record-baseline` against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`2026-12-27T11:19:13Z`):
+
+| Corpus | Mode | Files | Passed / Matched | Pinned / Agreed / Deferred | Failed / Mismatched | Total Denominator |
+|---|---|---:|---:|---|---:|---:|
+| `x87_excel_ground_truth.tsv` | `Processor::Amd` | 1 | 252 (`EXP` 139/139, `LN` 113/113) | 0 | 0 | 252 |
+| `tools/arm-batch/questions.tsv` | `Processor::Amd` | 1 | 224 (`answers-amd` 224/224) | 0 | 0 | 224 |
+| `tools/intel-batch/questions.tsv` | `Processor::Amd` | 1 | 558 (`last-bit` 222/222, `ordinary` 336/336) | 0 | 0 | 558 |
+| `tools/intel-batch/questions.tsv` | `Processor::Intel` (vs silicon) | 1 | 557 (`last-bit` 221/222, `ordinary` 336/336) | 1 documented upstream diff (row `87` `EXP`; all 558 canonical rows emitted) | 1 | 558 |
+| `crates/calc-func/tests/witnesses/*.json` | `Processor::Amd` | 288 | 41,017 Excel-matched (41,030 w/ pins) | 13 pinned (`WEEKNUM`: 13) | 0 | 41,030 |
+| `crates/calc-func/tests/captures/` (`.xlsx`-backed) | `Processor::Amd` | 85 | 75,845 | 31 `agreed_rejection` (75,876/75,876 = 100.0%) | 0 | 75,876 |
+| `crates/calc-func/tests/captures/` (`fn4_questions` synthetic) | `Processor::Amd` | 5 | 7,020 | 260 `not_modeled` (`WEEKNUM`), 4,663 `missing_fixture` | 0 | 11,943 |
+| `crates/calc-func/tests/captures/` (combined) | `Processor::Amd` | 90 | 82,865 | 31 `agreed_rejection`, 260 `not_modeled`, 4,663 `missing_fixture` | 0 | 87,819 |
+| `crates/calc-fml/tests/captures/` | `Processor::Amd` | 3 | 323 | 0 | 0 | 323 |
+| `crates/calc-engine/tests/captures/` | `Processor::Amd` | 7 | 1,719 | 0 | 0 | 1,719 |
+| **Grand Total (5 AMD Excel Oracle Corpora)** | `Processor::Amd` | **391** | **126,958** | **13 pinned + 31 agreed_rej + 260 not_modeled + 4,663 missing_fixture** | **0** | **131,925** |
 
 ## Crate-to-Package Alignment
 
