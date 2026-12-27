@@ -1,31 +1,42 @@
 # Working on BloodCell (DNA Calc — BloodCell Edition)
 
-**DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed parallel product
-edition of **DNA Calc** (excluding `CalcDb`) written in **Blood (`v0.0.23`)**.
+**DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed, long-term
+parallel implementation of **DNA Calc** written in **Blood (`v0.0.23`)**,
+maintained alongside the Rust `DnaCalc` codebase.
 All user-facing UI, CLI (`--version`/`--about`), splash, About, and installer
 surfaces must follow [`docs/specs/EDITION_BRANDING.md`](docs/specs/EDITION_BRANDING.md)
 (one-word `BloodCell Edition`, Strand palette with Amber `#FFB301` highlight/bleed,
 never red).
 
-## 1. Truth Hierarchy (Non-Negotiable)
+## 1. Truth Hierarchy & Ongoing Rust Synchronization (Non-Negotiable)
 
 1. **Excel for Windows is the ultimate ground truth** — exact IEEE-754
    `f64::to_bits()` 0-ULP equality, `-0.0` preservation, error codes and
    precedence, coercions, dynamic-array spill geometry, and recalculation /
    volatility / cycle semantics.
-2. **Compiled Rust `DnaCalc` (`../DnaCalc`) is our code-transparent stand-in
-   oracle** alongside the captured Excel ground-truth datasets on disk:
-   - `DnaCalc/crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv` (252 rows)
-   - `DnaCalc/tools/arm-batch/questions.tsv` (224 rows)
-   - `DnaCalc/tools/intel-batch/questions.tsv` (558 rows; AMD & Intel modes)
-   - `DnaCalc/crates/calc-func/tests/witnesses/*.json` (**41,030 bit-exact rows** across 288 functions)
-   - `DnaCalc/crates/calc-func/tests/captures/` (**87,819 captured formulas**; 14,553 across 25 catalogue sections)
-   - `DnaCalc/crates/calc-fml/tests/captures/` (**323**), `calc-engine/tests/captures/` (**1,719**), `calc-host/tests/captures/` (**378**)
-3. **Conflict rule:** Where Excel captures and Rust agree, BloodCell MUST match
-   both bit-for-bit (`0 ULP`). Where a captured Excel witness or
-   `DnaCalc/docs/reviews/2026-12-25-baseline-review/pass4-executive-synthesis.md`
-   proves Rust itself has a bug, BloodCell matches **Excel** and records the
-   witness/review ID in `docs/deviations/EXCEL_VS_RUST.md`. Never diverge silently.
+2. **Compiled Rust `DnaCalc` (`$DNACALC_ROOT`, defaulting to `../DnaCalc`) is
+   our live code-transparent stand-in oracle** alongside the shared Excel
+   ground-truth datasets on disk:
+   - `crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv` (252 rows)
+   - `tools/arm-batch/questions.tsv` (224 rows)
+   - `tools/intel-batch/questions.tsv` (558 rows; AMD & Intel modes)
+   - `crates/calc-func/tests/witnesses/*.json` (**41,030 bit-exact rows** across 288 functions)
+   - `crates/calc-func/tests/captures/` (**87,819 captured formulas**; 14,553 across 25 catalogue sections)
+   - `crates/calc-fml/tests/captures/` (**323**), `calc-engine/tests/captures/` (**1,719**), `calc-host/tests/captures/` (**378**)
+3. **Built for long-term parallel maintenance (not a one-time port):**
+   - Track the synced Rust `DnaCalc` commit SHA and per-package status in
+     [`docs/RUST_SYNC.md`](docs/RUST_SYNC.md) so future syncs diff cleanly via
+     `git log <synced-sha>..HEAD`.
+   - Keep BloodCell package boundaries aligned with Rust `DnaCalc` crates and
+     maintain a short `docs/design/<pkg>-map.md` per package mapping Rust
+     modules/tests to BloodCell equivalents.
+   - Read witnesses, captures, and `function-sweep.tsv` directly from
+     `$DNACALC_ROOT` (never vendor stale copies).
+4. **Conflict rule:** Where Excel captures and Rust agree, BloodCell MUST match
+   both bit-for-bit (`0 ULP`). If an Excel capture proves Rust itself has a bug,
+   BloodCell matches **Excel** and records a minimal reproducer in
+   `docs/deviations/EXCEL_VS_RUST.md` so it can be fixed upstream in Rust too.
+   Never diverge silently.
 
 ## 2. Honesty & Anti-Facade Rules
 
@@ -34,14 +45,17 @@ never red).
 - **Zero facades / zero shortcuts:** Never ship textbook IEEE-754 approximations
   where Excel/Rust has a float80/cancellation kernel. Never weaken assertions,
   add ULP tolerances, hardcode witness outputs, or skip a chunk gate.
+- **No cached verdicts on gates:** Always run verification gates with
+  `BLOOD_NO_VERDICT_CACHE=1`.
 - **Stage gating:** Do not move to Chunk N+1 while Chunk N has ANY failing
   parity case unless explicitly approved by the owner with a logged deviation.
-- **Repo boundary:** Never modify `../DnaCalc` from BloodCell sessions.
+- **Repo boundary:** Never modify `$DNACALC_ROOT` from BloodCell sessions.
 
 ## 3. Mandatory Pre-Code Complication Audit
 
 Before writing Blood code for any subsystem, write `docs/design/<pkg>-audit.md`
-classifying every non-trivial mechanism in the Rust crate into:
+(and `docs/design/<pkg>-map.md`) classifying every non-trivial mechanism in the
+current Rust crate into:
 
 1. **Bucket 1 — Essential Excel Invariant:** Must be preserved 100% intact (e.g.,
    x87 rounding chains, `FPREM1`, `Attempt::Waits` cold `INDIRECT` ordering,
@@ -50,14 +64,16 @@ classifying every non-trivial mechanism in the Rust crate into:
 2. **Bucket 2 — Real Invariant, Upgradeable in Blood:** Preserve the exact
    observable invariant, replacing Rust's mechanism with a cleaner, faster
    Blood-native design.
-3. **Bucket 3 — Accidental Rust / Historical Bloat:** OxFunc/OxFml adapter
-   leftovers, borrow-checker workarounds, or known baseline-review bugs — drop
-   only with proof that no Excel corner case depends on it.
+3. **Bucket 3 — Accidental Rust / Borrow-Checker Ceremony:** Rust-specific
+   plumbing or historical adapter glue — simplify only with proof that no Excel
+   corner case depends on it, and record the mapping in `<pkg>-map.md` so future
+   Rust commits remain straightforward to translate.
 
 ## 4. Idiomatic Blood `v0.0.23` Architecture & Verification
 
-Read Blood's own `skills/blood/SKILL.md` and `docs/guide/{effects,testing,perf}.md`
-before coding.
+Read Blood's own `skills/blood/SKILL.md`, `docs/guide/{effects,testing,perf}.md`,
+and [`docs/BLOOD_TOOLCHAIN_NOTES.md`](docs/BLOOD_TOOLCHAIN_NOTES.md) before
+coding.
 
 - **Compile-time Services & Effects (`service`, `layer`, `needs`, `provide`, `fails`):**
   - Model cell storage, runtime read-footprint interception (`TraceReads` wrapping
@@ -65,13 +81,18 @@ before coding.
     `Clock`/`Random` as services — zero vtable overhead, no `RefCell`/trait
     plumbing.
   - Use typed `fails { EvalWait }` to park cold `INDIRECT`/`OFFSET` evaluations
-    cleanly across arbitrary call depth without wrapping all 521 functions in
-    custom result enums.
+    cleanly across arbitrary call depth without wrapping all functions in custom
+    result enums.
 - **Memory & Data-Oriented Layout:**
   - Use `provide { std.mem.Arena }` for per-cell/per-wave evaluation scratch.
   - Use `std.SlotMap`, `@derive(std.SoA)`, `std.Worklist`, and leveled spatial
     block indices for `calc_engine`. Zero `unsafe` in `.blood` (keep C/FFI shims
     minimal and isolated to hardware x87, PCRE2, or external runtimes).
+- **Cross-Platform Portability (Linux / macOS / Windows):**
+  - Resolve `$DNACALC_ROOT` and fixture paths via env/CLI (never hard-code Linux
+    home paths).
+  - Gate hardware x87 execution/tests (`calc_x87_hw`) to `x86_64`; `aarch64`
+    (Apple Silicon / ARM64) runs on `calc_soft87`.
 - **Blood-Native Verification (`pkg/verify` + `std.Tape`):**
   - Use `verify.compare` and `(seed: u64, mut t: std.Tape)` (`blood test --fuzz --replay`)
     to shrink differential Rust-vs-BloodCell mismatches to minimal repros.

@@ -1,0 +1,58 @@
+# Rust `DnaCalc` ↔ BloodCell Synchronization Ledger
+
+**DNA Calc — BloodCell Edition** is a long-term parallel implementation
+maintained alongside the Rust [`DnaCalc`](https://github.com/DnaCalc/DnaCalc)
+codebase. Both editions share the same Excel for Windows 0-ULP target and the
+same captured Excel witness/formula corpora.
+
+## Synced Rust Baseline
+
+| Field | Value |
+|---|---|
+| Upstream repository | `DnaCalc/DnaCalc` |
+| Last synced commit | *(populated in Chunk 0 by `./tools/parity-gate --record-baseline`)* |
+| Sync date | *(populated in Chunk 0)* |
+| Oracle root env var | `DNACALC_ROOT` (default `../DnaCalc`) |
+
+## Crate-to-Package Alignment
+
+Keeping package boundaries aligned makes ongoing `git log <last-synced>..HEAD`
+diffs in Rust straightforward to translate into BloodCell while allowing
+idiomatic Blood architecture inside each package.
+
+| Rust Crate (`DnaCalc`) | BloodCell Package | Design & Sync Map | Campaign | Status |
+|---|---|---|---|---|
+| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Pending |
+| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Pending |
+| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Pending |
+| `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Pending |
+| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Pending |
+| `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | Pending |
+| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Pending |
+| `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
+
+## Ongoing Sync Workflow
+
+1. **Zero stale oracle copies:** `./tools/parity-gate` reads witnesses,
+   captures, `x87_excel_ground_truth.tsv`, `arm-batch`, `intel-batch`, and
+   `function-sweep.tsv` directly from `$DNACALC_ROOT`.
+2. **Pulling Rust changes into BloodCell:**
+   - Run `git -C "$DNACALC_ROOT" log --stat <last-synced>..HEAD` to inspect
+     behavioral changes and newly added witnesses/captures.
+   - Re-run `./tools/parity-gate` against the updated `$DNACALC_ROOT` to list
+     exact deltas, update the corresponding BloodCell packages and
+     `docs/design/<pkg>-map.md`, and advance `Last synced commit` above once
+     100% green.
+3. **Feeding Excel discoveries back to Rust:**
+   - Whenever BloodCell (or Excel testing) uncovers an edge case where Rust
+     `DnaCalc` disagrees with Excel, log a minimal reproducer in
+     `docs/deviations/EXCEL_VS_RUST.md` so the Rust codebase can be updated too.
+
+## Platform Portability Notes (Tracked Across Syncs)
+
+- **Campaign 1:** Never hard-code Linux home paths for `$DNACALC_ROOT` or
+  fixtures; gate hardware x87 tests (`calc_x87_hw`) to `x86_64` while
+  `calc_soft87` runs identically on `x86_64` and Apple Silicon (`aarch64`).
+- **Campaign 2+ (VBA JIT):** Support both `x86_64` and `aarch64` backends with
+  exact VBA runtime error semantics (division by zero → runtime error 11;
+  integer overflow → runtime error 6).
