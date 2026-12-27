@@ -1,0 +1,3120 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Exponential Triple Smoothing (ETS) Forecast Family:
+//   FORECAST.ETS, FORECAST.ETS.CONFINT, FORECAST.ETS.SEASONALITY, FORECAST.ETS.STAT
+// 100% faithful port from $DNACALC_ROOT/crates/calc-func/src/catalogue/statistics/ets.rs
+// @ 77ec2d12ff (preserving PARAMETERS, calendar-snap fix, c_sort, and @overflow(wrap) 2h-1)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EtsOutput {
+    Forecast
+    Confidence
+    Seasonality
+    Statistic
+}
+
+priv const ETS_LAST_BIN: f64 = 2999.0
+priv const ETS_MINIMUM_BIN_SCALE: f64 = 1e-5
+priv const ETS_LEAST_CORRELATION: f64 = 0.45
+priv const ETS_SHORT: u64 = 5u64
+priv const ETS_TWO_POW_31: f64 = 2_147_483_648.0
+priv const ETS_I32_MAX_F64: f64 = 2_147_483_647.0
+
+priv const ETS_PARAMETERS: [(f64, f64); 25] = [
+    (0.9, 0.001),
+    (0.75, 0.001),
+    (0.5, 0.001),
+    (0.25, 0.001),
+    (0.126, 0.001),
+    (0.1, 0.001),
+    (0.002, 0.001),
+    (0.833333, 0.0833333),
+    (0.166667, 0.0833333),
+    (0.998, 0.099),
+    (0.1, 0.099),
+    (0.126, 0.125),
+    (0.666667, 0.166667),
+    (0.333333, 0.166667),
+    (0.998, 0.249),
+    (0.25, 0.249),
+    (0.5, 0.25),
+    (0.998, 0.499),
+    (0.5, 0.499),
+    (0.666667, 0.5),
+    (0.998, 0.749),
+    (0.75, 0.749),
+    (0.833333, 0.75),
+    (0.998, 0.899),
+    (0.9, 0.899),
+]
+
+priv const ETS_SEASONAL_PARAMETERS: [(f64, f64, f64); 38] = [
+    (0.751, 0.001, 0.001),
+    (0.501, 0.001, 0.001),
+    (0.251, 0.001, 0.001),
+    (0.126, 0.001, 0.001),
+    (0.998, 0.099, 0.001),
+    (0.126, 0.125, 0.001),
+    (0.998, 0.249, 0.001),
+    (0.5, 0.25, 0.001),
+    (0.251, 0.25, 0.001),
+    (0.998, 0.499, 0.001),
+    (0.501, 0.5, 0.001),
+    (0.998, 0.749, 0.001),
+    (0.751, 0.75, 0.001),
+    (0.998, 0.899, 0.001),
+    (0.833333, 0.0833333, 0.0833333),
+    (0.166667, 0.0833333, 0.0833333),
+    (0.833333, 0.75, 0.0833333),
+    (0.9, 0.001, 0.099),
+    (0.9, 0.899, 0.099),
+    (0.002, 0.001, 0.125),
+    (0.666667, 0.166667, 0.166667),
+    (0.333333, 0.166667, 0.166667),
+    (0.666667, 0.5, 0.166667),
+    (0.75, 0.001, 0.249),
+    (0.75, 0.749, 0.249),
+    (0.251, 0.001, 0.25),
+    (0.002, 0.001, 0.25),
+    (0.5, 0.25, 0.25),
+    (0.251, 0.25, 0.25),
+    (0.5, 0.001, 0.499),
+    (0.5, 0.499, 0.499),
+    (0.002, 0.001, 0.5),
+    (0.333333, 0.166667, 0.5),
+    (0.25, 0.001, 0.749),
+    (0.25, 0.249, 0.749),
+    (0.002, 0.001, 0.75),
+    (0.166667, 0.0833333, 0.75),
+    (0.1, 0.001, 0.899),
+]
+
+priv const ETS_SHORT_TWO_PARAMETERS: [(f64, f64, f64); 5] = [
+    (0.751, 0.001, 0.001),
+    (0.501, 0.001, 0.001),
+    (0.251, 0.001, 0.001),
+    (0.126, 0.001, 0.001),
+    (0.002, 0.001, 0.125),
+]
+
+priv fn ets_unfinished(site: Site) -> Exit {
+    .Fault { fault: .NotHeld { id: site.id(), owner: "dc-j9k" } }
+}
+
+priv fn ets_fract(x: f64) -> f64 {
+    x - std.f64.trunc(x)
+}
+
+priv fn ets_div_ceil(a: u64, b: u64) -> u64 {
+    (a + b - 1u64) / b
+}
+
+priv fn ets_ilog2_pos(x: i64) -> u32 {
+    (63u64 - std.u64.leading_zeros(x.to_u64())).to_u32()
+}
+
+@overflow(wrap)
+priv fn ets_twice_h_minus_one(h: f64) -> f64 {
+    let hi: i32 = h.to_i32()
+    ((hi * 2i32) - 1i32).to_f64()
+}
+
+@derive(Copy, Show)
+priv enum EtsPoint {
+    Number { value: f64 }
+    Beyond { value: f64 }
+    Blank
+    NoNumber
+}
+
+priv fn ets_vector(data: Grid, count_nonempty: bool) -> Result<Vec<EtsPoint>, Exit> {
+    let out: Vec<EtsPoint> = Vec.with_capacity(data.cells.len())
+    let i: u64 = 0u64
+    while i < data.cells.len() {
+        let v: view calc_value.CalcValue = data.cells[i]
+        let pt: EtsPoint = match v.core() {
+            .Number { value: n } => {
+                if v.is_excel_overflow() {
+                    .Beyond { value: n }
+                } else {
+                    .Number { value: n }
+                }
+            }
+            .Error { code } => return kit_fail<Vec<EtsPoint>>(code)
+            .Logical { .. } | .Text { .. } => {
+                if count_nonempty { .Number { value: 1.0 } } else { .NoNumber }
+            }
+            .Empty | .Missing => .Blank
+            _ => .NoNumber
+        }
+        out.push(pt)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ets_numeric_pairs(
+    y: [EtsPoint],
+    t: [EtsPoint],
+    completion: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let n: u64 = if y.len() < t.len() { y.len() } else { t.len() }
+    let ys: Vec<f64> = []
+    let ts: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < n {
+        let tv_opt: Option<f64> = match t[i] {
+            .Number { value } => .Some(value)
+            .Beyond { value } => .Some(value)
+            _ => .None
+        }
+        match tv_opt {
+            .Some(tv) => {
+                match y[i] {
+                    .Number { value: yv } => { ys.push(yv); ts.push(tv) }
+                    .Beyond { value: yv } => { ys.push(calc_soft87.beyond_every_number(yv)); ts.push(tv) }
+                    .Blank => {
+                        if completion == 0.0 {
+                            ys.push(0.0)
+                            ts.push(tv)
+                        }
+                    }
+                    .NoNumber => {}
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    (ys, ts)
+}
+
+priv struct EtsSeries {
+    pub values: Vec<f64>
+    pub first: f64
+    pub last: f64
+    pub step: f64
+    pub calendar: Option<i64>
+}
+
+@derive(Copy, Eq, Show)
+priv enum EtsSlotting {
+    Walk
+    Anchored
+    BinStart { width: f64 }
+}
+
+priv struct EtsGridTimes {
+    pub times: Vec<f64>
+    pub last: u64
+}
+
+@derive(Copy)
+priv struct EtsWindowStep {
+    pub step: f64
+    pub support: u64
+    pub at_start: bool
+    pub width: f64
+}
+
+priv fn ets_calendar_days(months: i64) -> f64 {
+    match months {
+        1i64 => 30.5
+        3i64 => 91.0
+        6i64 => 183.0
+        _ => {
+            let years: i64 = months / 12i64
+            (365i64 * years + years / 4i64).to_f64()
+        }
+    }
+}
+
+priv fn ets_subannual_grid(
+    months: i64,
+    step: f64,
+    minimum: f64,
+    width: f64,
+    intervals: [f64],
+) -> bool {
+    if intervals.len() < 3u64 {
+        return true
+    }
+    if width == 0.0 {
+        return intervals.len() == 3u64 && (months == 1i64 || (months == 3i64 && step > 90.5))
+    }
+    if months == 6i64 {
+        return true
+    }
+    if months == 1i64 {
+        let short: u64 = ets_subannual_count(30.0, minimum, width, intervals)
+        let long: u64 = ets_subannual_count(31.0, minimum, width, intervals)
+        if (short >= 3u64 && long == 0u64) || (long >= 5u64 && short == 0u64) {
+            return false
+        }
+        let feb_lo: f64 = std.f64.floor((27.5 - minimum) / width)
+        let feb_hi: f64 = std.f64.floor((29.5 - minimum) / width)
+        let ord_lo: f64 = std.f64.floor((29.5 - minimum) / width)
+        let ord_hi: f64 = std.f64.floor((31.5 - minimum) / width)
+        let touches: u64 = 0u64
+        let ord_cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < intervals.len() {
+            let idx: f64 = std.f64.floor((intervals[i] - minimum) / width)
+            if idx >= feb_lo && idx < feb_hi {
+                touches = touches + 1u64
+            }
+            if idx >= ord_lo && idx <= ord_hi {
+                ord_cnt = ord_cnt + 1u64
+            }
+            i = i + 1u64
+        }
+        return touches <= 2u64 || ord_cnt >= 10u64
+    }
+    let short: u64 = ets_subannual_count(90.0, minimum, width, intervals)
+    let mid: u64 = ets_subannual_count(91.0, minimum, width, intervals)
+    let long: u64 = ets_subannual_count(92.0, minimum, width, intervals)
+    !((short >= 3u64 && (mid == 0u64 || long == 0u64))
+        || (mid >= 4u64 && long == 0u64)
+        || (long >= 4u64 && mid == 0u64))
+}
+
+priv fn ets_subannual_count(days: f64, minimum: f64, width: f64, intervals: [f64]) -> u64 {
+    let first: f64 = std.f64.floor((days - 0.5 - minimum) / width)
+    let last: f64 = std.f64.floor((days + 0.5 - minimum) / width)
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        let idx: f64 = std.f64.floor((intervals[i] - minimum) / width)
+        if idx >= first && idx <= last {
+            cnt = cnt + 1u64
+        }
+        i = i + 1u64
+    }
+    cnt
+}
+
+priv fn ets_calendar_months(
+    step: f64,
+    first: f64,
+    last: f64,
+    intervals: [f64],
+    slotting: EtsSlotting,
+) -> Option<i64> {
+    if !(first >= 0.0 && last <= 2_958_465.0) {
+        return .None
+    }
+    let years: i64 = std.f64.round(step / 365.0).to_i64()
+    if years >= 1i64 && years <= 100i64 {
+        let days: f64 = ets_calendar_days(years * 12i64)
+        let band: f64 = (2u32 + ets_ilog2_pos(years)).to_f64()
+        let bin: f64 = match slotting {
+            .BinStart { width } => width
+            _ => 0.0
+        }
+        if step <= days + band && step + bin >= days - band {
+            return .Some(years * 12i64)
+        }
+    }
+    if step * 1.04 < 30.0 || step > 184.5 * 1.04 {
+        return .None
+    }
+    let minimum: f64 = std.f64.INFINITY
+    let maximum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        minimum = std.f64.min(minimum, intervals[i])
+        maximum = std.f64.max(maximum, intervals[i])
+        i = i + 1u64
+    }
+    let width: f64 = match slotting {
+        .BinStart { width: w } => w
+        _ => {
+            if minimum == maximum {
+                0.0
+            } else {
+                (maximum - minimum) / (std.f64.floor(25.0 * (maximum - minimum) / minimum) + 1.0)
+            }
+        }
+    }
+    let candidates_m: [i64; 3] = [1i64, 3i64, 6i64]
+    let candidates_b: [f64; 3] = [0.5, 1.0, 1.5]
+    let matched: Option<i64> = .None
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let m: i64 = candidates_m[ci]
+        let b: f64 = candidates_b[ci]
+        let days: f64 = ets_calendar_days(m)
+        if step <= days + b && step + width >= days - b {
+            matched = .Some(m)
+            break
+        }
+        ci = ci + 1u64
+    }
+    match matched {
+        .Some(m) => {
+            if ets_subannual_grid(m, step, minimum, width, intervals) { .Some(m) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+@derive(Copy)
+priv struct EtsCalendarAnchor {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub fraction: f64
+    pub months: i64
+    pub clip: bool
+}
+
+priv fn ets_make_calendar_anchor(last: f64, months: i64, clip: bool) -> EtsCalendarAnchor {
+    let base: f64 = std.f64.floor(last)
+    let fraction: f64 = last - base
+    let seconds: f64 = std.f64.round(fraction * 86400.0)
+    if seconds >= 86400.0 {
+        base = base + 1.0
+        fraction = 0.0
+    } else {
+        fraction = seconds / 86400.0
+    }
+    let (year, month, day) = ymd_1900(base.to_i64())
+    EtsCalendarAnchor { year, month, day, fraction, months, clip }
+}
+
+priv fn EtsCalendarAnchor.at(a: EtsCalendarAnchor, j: i64) -> f64 {
+    let total: i64 = a.year * 12i64 + (a.month - 1i64) + j * a.months
+    let y: i64 = i64_div_euclid(total, 12i64)
+    let m: i64 = i64_rem_euclid(total, 12i64) + 1i64
+    if y < 1900i64 && a.clip {
+        0.0
+    } else {
+        serial_unbounded_1900(y, m, a.day).to_f64() + a.fraction
+    }
+}
+
+priv fn ets_calendar_horizon(last: f64, target: f64, months: i64) -> Option<f64> {
+    if !(std.f64.is_finite(last) && std.f64.is_finite(target))
+        || std.f64.abs(last) > 3.0e6
+        || std.f64.abs(target) > 3.0e6
+    {
+        return .None
+    }
+    let anchor: EtsCalendarAnchor = ets_make_calendar_anchor(last, months, target >= 0.0)
+    let n: i64 = std.f64.floor((target - last) / ets_calendar_days(months)).to_i64()
+    while anchor.at(n) > target {
+        n = n - 1i64
+    }
+    if target == 0.0 && anchor.at(n) == 0.0 {
+        return .Some(n.to_f64())
+    }
+    while anchor.at(n + 1i64) <= target {
+        n = n + 1i64
+    }
+    let a: f64 = anchor.at(n)
+    let b: f64 = anchor.at(n + 1i64)
+    .Some(n.to_f64() + (target - a) / (b - a))
+}
+
+priv fn ets_run_interval(distance: f64, step: f64) -> bool {
+    distance > 0.9 * step && distance < 1.1 * step
+}
+
+priv fn ets_bin_interval(members: [f64]) -> Option<f64> {
+    if members.len() == 0u64 {
+        return .None
+    }
+    let first: f64 = members[0u64]
+    let i: u64 = 1u64
+    while i < members.len() {
+        if std.f64.abs(members[i] - first) > 3e-7 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(first)
+}
+
+priv fn ets_displaces_bin(support: u64, count: u64) -> bool {
+    let extra: u64 = if support > count { support - count } else { 0u64 }
+    extra >= 2u64 && 20u64 * extra >= 3u64 * support
+}
+
+priv fn ets_histogram_step(
+    intervals: [f64],
+    minimum: f64,
+    bins: f64,
+    width: f64,
+    span: Option<f64>,
+) -> Option<EtsWindowStep> {
+    let filled: Vec<(f64, u64)> = []
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        let k: f64 = std.f64.floor((intervals[i] - minimum) / width)
+        if k >= 0.0 && k <= bins {
+            let found_idx: Option<u64> = .None
+            let fi: u64 = 0u64
+            while fi < filled.len() {
+                if filled[fi].0 == k {
+                    found_idx = .Some(fi)
+                    break
+                }
+                fi = fi + 1u64
+            }
+            match found_idx {
+                .Some(idx) => filled[idx] = (filled[idx].0, filled[idx].1 + 1u64)
+                .None => filled.push((k, 1u64))
+            }
+        }
+        i = i + 1u64
+    }
+    std.Vec.sort_by<(f64, u64)>(mut filled, { a, b => f64_total_cmp(a.0, b.0) })
+    let range: f64 = match span { .Some(s) => s, .None => 1.0 }
+    let base: f64 = match span { .Some(_) => minimum * bins, .None => minimum / width }
+    let entries: Vec<f64> = Vec.with_capacity(filled.len())
+    let fi: u64 = 0u64
+    while fi < filled.len() {
+        let bin_k: f64 = filled[fi].0
+        let raw_k: f64 = std.f64.ceil(((minimum + bin_k * width) / 1.1 - minimum) / width)
+        let k: f64 = if raw_k < 0.0 { 0.0 } else if raw_k > bin_k { bin_k } else { raw_k }
+        while k > 0.0 && (10.0 * std.f64.abs(bin_k - (k - 1.0)) - (k - 1.0)) * range <= base {
+            k = k - 1.0
+        }
+        while k < bin_k && !((10.0 * std.f64.abs(bin_k - k) - k) * range <= base) {
+            k = k + 1.0
+        }
+        entries.push(k)
+        fi = fi + 1u64
+    }
+    let most: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let h: u64 = ets_hist_held(filled.view_of(), entries[ei], range, base)
+        if h > most {
+            most = h
+        }
+        ei = ei + 1u64
+    }
+    let count: u64 = intervals.len()
+    if !(2u64 * most > count && (most >= 3u64 || most == count)) {
+        return .None
+    }
+    let fullest: Vec<(f64, u64)> = filled.clone()
+    std.Vec.sort_by<(f64, u64)>(mut fullest, { a, b =>
+        if b.1 < a.1 { .Less } else if b.1 > a.1 { .Greater } else { f64_total_cmp(a.0, b.0) }
+    })
+    if (span is .Some(_)) && fullest.len() > 0u64 {
+        let (k0, h0) = fullest[0u64]
+        if 2u64 * h0 > count && !ets_displaces_bin(most, h0) {
+            let ws: EtsWindowStep = ets_hist_found(intervals, minimum, width, k0, h0)
+            return .Some(EtsWindowStep { width: ws.width, step: ws.step, support: ws.support, at_start: false })
+        }
+    }
+    let picked: Option<(f64, u64)> = .None
+    fi = 0u64
+    while fi < fullest.len() {
+        if ets_hist_held(filled.view_of(), fullest[fi].0, range, base) == most {
+            picked = .Some(fullest[fi])
+            break
+        }
+        fi = fi + 1u64
+    }
+    let (k_sel, own) = match picked {
+        .Some(p) => p
+        .None => {
+            let best_e: Option<f64> = .None
+            ei = 0u64
+            while ei < entries.len() {
+                if ets_hist_held(filled.view_of(), entries[ei], range, base) == most {
+                    best_e = match best_e {
+                        .Some(cur) => .Some(std.f64.min(cur, entries[ei]))
+                        .None => .Some(entries[ei])
+                    }
+                }
+                ei = ei + 1u64
+            }
+            match best_e {
+                .Some(ek) => (ek, 0u64)
+                .None => return .None
+            }
+        }
+    }
+    fi = 0u64
+    while fi < filled.len() {
+        let bin_k: f64 = filled[fi].0
+        let bin_c: u64 = filled[fi].1
+        let in_win: bool = (10.0 * std.f64.abs(bin_k - k_sel) - k_sel) * range <= base
+        if in_win && bin_c > own && !ets_displaces_bin(most, bin_c) {
+            return .None
+        }
+        fi = fi + 1u64
+    }
+    .Some(ets_hist_found(intervals, minimum, width, k_sel, most))
+}
+
+priv fn ets_hist_held(filled: [(f64, u64)], k: f64, range: f64, base: f64) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < filled.len() {
+        let j: f64 = filled[i].0
+        if (10.0 * std.f64.abs(j - k) - k) * range <= base {
+            sum = sum + filled[i].1
+        }
+        i = i + 1u64
+    }
+    sum
+}
+
+priv fn ets_hist_found(
+    intervals: [f64],
+    minimum: f64,
+    width: f64,
+    k: f64,
+    support: u64,
+) -> EtsWindowStep {
+    let members: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        if std.f64.floor((intervals[i] - minimum) / width) == k {
+            members.push(intervals[i])
+        }
+        i = i + 1u64
+    }
+    match ets_bin_interval(members.view_of()) {
+        .Some(iv) => EtsWindowStep { width, step: iv, support, at_start: false }
+        .None => EtsWindowStep { width, step: minimum + k * width, support, at_start: true }
+    }
+}
+
+priv fn ets_window_step(
+    intervals: [f64],
+    minimum: f64,
+    maximum: f64,
+    finest: f64,
+    bins: f64,
+) -> Option<EtsWindowStep> {
+    let span: f64 = maximum - minimum
+    if span / finest <= ETS_LAST_BIN {
+        return ets_histogram_step(intervals, minimum, bins, span / bins, .Some(span))
+    }
+    let previous: f64 = span / ETS_LAST_BIN
+    let result: EtsWindowStep = match ets_histogram_step(intervals, minimum, ETS_LAST_BIN, previous, .None) {
+        .Some(r) => r
+        .None => return .None
+    }
+    while result.at_start {
+        let center: f64 = result.step
+        let half_span: f64 = center / 5.0 * 4.0
+        let width: f64 = finest
+        while half_span / width * 2.0 >= 2900.0 {
+            width = width * 2.0
+        }
+        let count: f64 = std.f64.floor(half_span / width * 2.0)
+        result = match ets_histogram_step(intervals, center - count * (width / 2.0), ETS_LAST_BIN, width, .None) {
+            .Some(r) => r
+            .None => return .None
+        }
+        if width >= previous || width == finest {
+            break
+        }
+        previous = width
+    }
+    .Some(result)
+}
+
+priv fn ets_three_interval_step(
+    intervals: [f64],
+    minimum: f64,
+    maximum: f64,
+    bins: f64,
+) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        let a: f64 = intervals[i]
+        let cnt: u64 = 0u64
+        let j: u64 = 0u64
+        while j < intervals.len() {
+            let b: f64 = intervals[j]
+            let diff: f64 = std.f64.abs(a - b)
+            if diff <= 3e-7 && diff < std.f64.min(a, b) * 0.01 {
+                cnt = cnt + 1u64
+            }
+            j = j + 1u64
+        }
+        if cnt >= 2u64 {
+            return .Some(a)
+        }
+        i = i + 1u64
+    }
+    let width: f64 = (maximum - minimum) / bins
+    let filled_raw: Vec<f64> = []
+    i = 0u64
+    while i < intervals.len() {
+        let k: f64 = std.f64.floor((intervals[i] - minimum) / width)
+        if k < bins {
+            filled_raw.push(k)
+        }
+        i = i + 1u64
+    }
+    std.Vec.sort_by<f64>(mut filled_raw, { a, b => f64_total_cmp(a, b) })
+    let filled: Vec<f64> = []
+    i = 0u64
+    while i < filled_raw.len() {
+        if filled.len() == 0u64 || filled[filled.len() - 1u64] != filled_raw[i] {
+            filled.push(filled_raw[i])
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < filled.len() {
+        let k: f64 = filled[i]
+        let mems: Vec<f64> = []
+        let j: u64 = 0u64
+        while j < intervals.len() {
+            if std.f64.floor((intervals[j] - minimum) / width) == k {
+                mems.push(intervals[j])
+            }
+            j = j + 1u64
+        }
+        if mems.len() >= 2u64 {
+            return .Some(ets_bin_interval(mems.view_of()) ?? (minimum + k * width))
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < filled.len() {
+        let k: f64 = filled[i]
+        let x: f64 = minimum + k * width
+        let all_in: bool = true
+        let j: u64 = 0u64
+        while j < intervals.len() {
+            let g: f64 = intervals[j]
+            if !(g >= 0.9 * x && g <= 1.1 * x) {
+                all_in = false
+                break
+            }
+            j = j + 1u64
+        }
+        if all_in {
+            j = 0u64
+            while j < intervals.len() {
+                if std.f64.floor((intervals[j] - minimum) / width) == k {
+                    return .Some(intervals[j])
+                }
+                j = j + 1u64
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    let last_k: u64 = std.f64.min(std.f64.floor((minimum / 0.9 - minimum) / width), bins - 1.0).to_u64()
+    let ku: u64 = 0u64
+    while ku <= last_k + 1u64 {
+        let kf: f64 = ku.to_f64()
+        if kf < bins {
+            let x: f64 = minimum + kf * width
+            let all_in: bool = true
+            let j: u64 = 0u64
+            while j < intervals.len() {
+                let g: f64 = intervals[j]
+                if !(g >= 0.9 * x && g <= 1.1 * x) {
+                    all_in = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if all_in {
+                return .Some(x)
+            }
+        }
+        ku = ku + 1u64
+    }
+    let upper: f64 = std.f64.floor((maximum - minimum) / width)
+    i = 0u64
+    while i < filled.len() {
+        let k: f64 = filled[i]
+        let includes_longest: bool = 10.0 * (upper - k) - k <= minimum / width
+        let held_cnt: u64 = 0u64
+        let first_in: Option<f64> = .None
+        let j: u64 = 0u64
+        while j < intervals.len() {
+            let g: f64 = intervals[j]
+            let gi: f64 = std.f64.floor((g - minimum) / width)
+            if gi == k {
+                if first_in is .None {
+                    first_in = .Some(g)
+                }
+                held_cnt = held_cnt + 1u64
+            } else if gi > k {
+                let ok: bool = if g == maximum { includes_longest } else { g < 1.1 * (minimum + k * width) }
+                if ok {
+                    held_cnt = held_cnt + 1u64
+                }
+            }
+            j = j + 1u64
+        }
+        if held_cnt >= 2u64 {
+            return first_in
+        }
+        i = i + 1u64
+    }
+    let close: u64 = 0u64
+    let s3: f64 = minimum + 3.0 * width
+    i = 0u64
+    while i < intervals.len() {
+        if intervals[i] < s3 {
+            close = close + 1u64
+        }
+        i = i + 1u64
+    }
+    if intervals[0u64] == minimum && close >= 2u64 { .Some(minimum) } else { .None }
+}
+
+priv fn ets_timeline_step(intervals: [f64]) -> Result<(f64, EtsSlotting), Exit> {
+    let minimum: f64 = std.f64.INFINITY
+    let maximum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < intervals.len() {
+        minimum = std.f64.min(minimum, intervals[i])
+        maximum = std.f64.max(maximum, intervals[i])
+        i = i + 1u64
+    }
+    if !std.f64.is_finite(maximum) {
+        return kit_fail<(f64, EtsSlotting)>(.Num)
+    }
+    if minimum == maximum {
+        return .Ok((minimum, .Anchored))
+    }
+    let count: u64 = intervals.len()
+    let finest: f64 = std.f64.max(minimum, ETS_MINIMUM_BIN_SCALE) / 5.0 / 5.0
+    let bins: f64 = std.f64.floor((maximum - minimum) / finest) + 1.0
+    if !std.f64.is_finite(bins) {
+        return kit_fail<(f64, EtsSlotting)>(.Num)
+    }
+    if bins <= 3.0 {
+        let width: f64 = (maximum - minimum) / bins
+        let counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        i = 0u64
+        while i < intervals.len() {
+            let idx: u64 = std.f64.min((intervals[i] - minimum) / width, bins).to_u64()
+            counts[idx] = counts[idx] + 1u64
+            i = i + 1u64
+        }
+        let fullest: u64 = 0u64
+        let k: u64 = 1u64
+        while k < 4u64 {
+            if counts[k] > counts[fullest] {
+                fullest = k
+            }
+            k = k + 1u64
+        }
+        let members: Vec<f64> = []
+        i = 0u64
+        while i < intervals.len() {
+            let idx: u64 = std.f64.min((intervals[i] - minimum) / width, bins).to_u64()
+            if idx == fullest {
+                members.push(intervals[i])
+            }
+            i = i + 1u64
+        }
+        let chosen_step: f64 = ets_bin_interval(members.view_of()) ?? (minimum + fullest.to_f64() * width)
+        return .Ok((chosen_step, .Walk))
+    }
+    if count == 2u64 {
+        return kit_fail<(f64, EtsSlotting)>(.Num)
+    }
+    if count == 3u64 {
+        return match ets_three_interval_step(intervals, minimum, maximum, bins) {
+            .Some(s) => .Ok((s, .Anchored))
+            .None => kit_fail<(f64, EtsSlotting)>(.Num)
+        }
+    }
+    match ets_window_step(intervals, minimum, maximum, finest, bins) {
+        .Some(win) => {
+            let slotting: EtsSlotting = if win.support == count {
+                .Walk
+            } else if win.at_start {
+                .BinStart { width: win.width }
+            } else {
+                .Anchored
+            }
+            .Ok((win.step, slotting))
+        }
+        .None => kit_fail<(f64, EtsSlotting)>(.Num)
+    }
+}
+
+priv fn ets_anchor_run(times: [f64], step: f64) -> Option<(u64, u64)> {
+    let run: Option<(u64, u64)> = .None
+    let best: f64 = 0.0
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    while end < times.len() {
+        if end + 1u64 < times.len() && ets_run_interval(times[end + 1u64] - times[end], step) {
+            end = end + 1u64
+            continue
+        }
+        let score: f64 = (end - start).to_f64() * (times[end] - times[0u64])
+        if (end - start >= 2u64 || (start == 0u64 && end == 1u64)) && score > best {
+            best = score
+            run = .Some((start, end))
+        }
+        start = end + 1u64
+        end = end + 1u64
+    }
+    run
+}
+
+priv fn ets_place_tail(
+    times: [f64],
+    step: f64,
+    mut slots: [f64],
+    mut grid: [f64],
+) -> Option<u64> {
+    let last: u64 = times.len() - 1u64
+    let raw0: f64 = (times[last] - times[0u64]) / step
+    let count0: f64 = if ets_fract(raw0) == -0.5 && raw0 > -2.0 {
+        std.f64.trunc(raw0)
+    } else {
+        std.f64.round(raw0)
+    }
+    let projected: f64 = times[0u64] + count0 * step
+    slots[last] = slots[0u64] + count0
+    grid[last] = if count0 != 0.0 && std.f64.abs(times[last] - projected) <= 0.1 * step {
+        times[last]
+    } else {
+        projected
+    }
+    let nearest: u64 = last
+    let horizon: u64 = last
+    let ii: i64 = last.to_i64() - 1i64
+    while ii >= 1i64 {
+        let i: u64 = ii.to_u64()
+        let raw: f64 = (times[i] - grid[i + 1u64]) / step
+        let shift: f64 = if ets_fract(raw) == -0.5 && raw > -2.0 {
+            std.f64.trunc(raw)
+        } else {
+            std.f64.round(raw)
+        }
+        let mark: f64 = grid[i + 1u64] + shift * step
+        slots[i] = slots[i + 1u64] + shift
+        if shift != 0.0 {
+            projected = mark
+            nearest = i
+        } else if std.f64.abs(times[i] - projected) < std.f64.abs(times[nearest] - projected) {
+            nearest = i
+            if slots[i] == slots[last] {
+                horizon = i
+            }
+        }
+        grid[i] = if nearest == i && std.f64.abs(times[i] - projected) <= 0.1 * step {
+            times[i]
+        } else {
+            mark
+        }
+        ii = ii - 1i64
+    }
+    if slots[0u64] == slots[last]
+        && std.f64.abs(times[0u64] - projected) < std.f64.abs(times[horizon] - projected)
+    {
+        horizon = 0u64
+    }
+    let k: u64 = 0u64
+    while k + 1u64 < slots.len() {
+        if !(slots[k] <= slots[k + 1u64]) {
+            return .None
+        }
+        k = k + 1u64
+    }
+    .Some(horizon)
+}
+
+priv fn ets_realign_across_gap(
+    times: [f64],
+    step: f64,
+    mut slots: [f64],
+    mut grid: [f64],
+) -> Option<u64> {
+    let first: u64 = 0u64
+    while first < slots.len() && slots[first] == slots[0u64] {
+        first = first + 1u64
+    }
+    if first >= slots.len() || slots[first] - slots[0u64] <= 1.0 {
+        return .None
+    }
+    let projected: Vec<f64> = Vec.with_capacity(slots.len())
+    let marks: Vec<f64> = Vec.with_capacity(grid.len())
+    let i: u64 = 0u64
+    while i < slots.len() {
+        projected.push(slots[i])
+        marks.push(grid[i])
+        i = i + 1u64
+    }
+    let horizon: u64 = match ets_place_tail(times, step, mut projected.view_of_mut(), mut marks.view_of_mut()) {
+        .Some(h) => h
+        .None => return .None
+    }
+    let back: f64 = marks[first] - (projected[first] - projected[0u64]) * step
+    if std.f64.abs(back - times[0u64]) > 0.1 * step {
+        return .None
+    }
+    i = 0u64
+    while i < slots.len() {
+        slots[i] = projected[i]
+        grid[i] = marks[i]
+        i = i + 1u64
+    }
+    .Some(horizon)
+}
+
+priv fn ets_place_calendar_prefix(
+    times: [f64],
+    step: f64,
+    months: i64,
+    end: u64,
+    mut slots: [f64],
+    mut grid: [f64],
+) -> Option<()> {
+    grid[end] = times[end]
+    let ii: i64 = end.to_i64() - 1i64
+    while ii >= 0i64 {
+        let i: u64 = ii.to_u64()
+        let mark: f64 = grid[i + 1u64]
+        let ch: f64 = match ets_calendar_horizon(mark, times[i], months) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let shift: f64 = std.f64.floor(ch + 0.5)
+        if shift == -1.0 && mark - times[i] <= 0.5 * step {
+            shift = 0.0
+        }
+        let anchor: EtsCalendarAnchor = ets_make_calendar_anchor(mark, months, true)
+        let at: f64 = anchor.at(shift.to_i64())
+        slots[i] = slots[i + 1u64] + shift
+        grid[i] = if shift != 0.0 && std.f64.abs(at - times[i]) <= 0.1 * step {
+            times[i]
+        } else {
+            at
+        }
+        ii = ii - 1i64
+    }
+    let k: u64 = 0u64
+    while k < end {
+        if !(slots[k] <= slots[k + 1u64]) {
+            return .None
+        }
+        k = k + 1u64
+    }
+    .Some(())
+}
+
+priv fn ets_anchored_positions(
+    times: [f64],
+    step: f64,
+    origin: u64,
+    end: u64,
+    mut positions: [u64],
+    months: Option<i64>,
+    slotting: EtsSlotting,
+) -> Option<EtsGridTimes> {
+    let n: u64 = times.len()
+    let slots: Vec<f64> = Vec.with_capacity(n)
+    let grid: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        slots.push(0.0)
+        grid.push(times[i])
+        i = i + 1u64
+    }
+    let last: u64 = origin
+    let back: u64 = if months is .None { end } else { origin }
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let reverse: bool = pass == 0u64
+        let start: u64 = if reverse { back } else { origin }
+        let anchor: u64 = start
+        let nearest: u64 = start
+        let best: f64 = 0.0
+        let count: u64 = if reverse { start } else { n - start - 1u64 }
+        let j: u64 = 1u64
+        while j <= count {
+            let idx: u64 = if reverse { start - j } else { start + j }
+            let prev: u64 = if reverse { start - j + 1u64 } else { start + j - 1u64 }
+            let raw: f64 = (times[idx] - times[anchor]) / step
+            let adjacent: bool = reverse
+                && ets_fract(raw) == -0.5
+                && slots[prev] - slots[anchor] - raw < 2.0
+            let shift: f64 = if adjacent { std.f64.trunc(raw) } else { std.f64.round(raw) }
+            slots[idx] = slots[anchor] + shift
+            let error: f64 = std.f64.abs(times[idx] - (times[anchor] + shift * step))
+            if shift != 0.0 && error <= 0.1 * step {
+                anchor = idx
+                nearest = idx
+                best = 0.0
+            } else {
+                if slots[idx] != slots[nearest] || (best != 0.0 && error <= best) {
+                    nearest = idx
+                    best = error
+                }
+                grid[idx] = grid[prev] + (slots[idx] - slots[prev]) * step
+            }
+            j = j + 1u64
+        }
+        last = nearest
+        pass = pass + 1u64
+    }
+    match months {
+        .Some(m) => {
+            if m < 12i64 {
+                let final_time: u64 = n - 1u64
+                if end < final_time && !(slotting is .BinStart { .. }) {
+                    let ch: f64 = match ets_calendar_horizon(times[end], times[final_time], m) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    let slot: f64 = slots[end] + std.f64.round(ch)
+                    if slot >= slots[final_time - 1u64] {
+                        slots[final_time] = slot
+                    }
+                }
+                if origin == 0u64 && end + 1u64 < n {
+                    let sub_slots: Vec<f64> = Vec.with_capacity(n - 1u64)
+                    let sub_grid: Vec<f64> = Vec.with_capacity(n - 1u64)
+                    let si: u64 = 1u64
+                    while si < n {
+                        sub_slots.push(slots[si])
+                        sub_grid.push(grid[si])
+                        si = si + 1u64
+                    }
+                    match ets_place_calendar_prefix(
+                        times[1u64..n],
+                        step,
+                        m,
+                        end - 1u64,
+                        mut sub_slots.view_of_mut(),
+                        mut sub_grid.view_of_mut(),
+                    ) {
+                        .Some(()) => {}
+                        .None => return .None
+                    }
+                    si = 1u64
+                    while si < n {
+                        slots[si] = sub_slots[si - 1u64]
+                        grid[si] = sub_grid[si - 1u64]
+                        si = si + 1u64
+                    }
+                    slots[0u64] = slots[1u64] - 1.0
+                } else if slots[origin] > slots[0u64] {
+                    match ets_place_calendar_prefix(
+                        times,
+                        step,
+                        m,
+                        end,
+                        mut slots.view_of_mut(),
+                        mut grid.view_of_mut(),
+                    ) {
+                        .Some(()) => {}
+                        .None => return .None
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let from_the_last: bool = false
+    if months is .None {
+        let tail_len: u64 = n - end
+        let off_grid: bool = if tail_len > 1u64 {
+            let gap: f64 = slots[end + 1u64] - slots[end]
+            gap <= 1.0 && std.f64.abs(times[end + 1u64] - times[end] - gap * step) > 0.1 * step
+        } else {
+            false
+        }
+        let has_gap: bool = false
+        let ti: u64 = end
+        while ti + 1u64 < n {
+            if slots[ti + 1u64] - slots[ti] > 1.0 {
+                has_gap = true
+                break
+            }
+            ti = ti + 1u64
+        }
+        let horizon_opt: Option<u64> = if off_grid || has_gap {
+            let sub_slots: Vec<f64> = Vec.with_capacity(tail_len)
+            let sub_grid: Vec<f64> = Vec.with_capacity(tail_len)
+            let si: u64 = end
+            while si < n {
+                sub_slots.push(slots[si])
+                sub_grid.push(grid[si])
+                si = si + 1u64
+            }
+            let h_res: Option<u64> = if off_grid {
+                match ets_place_tail(
+                    times[end..n],
+                    step,
+                    mut sub_slots.view_of_mut(),
+                    mut sub_grid.view_of_mut(),
+                ) {
+                    .Some(h) => .Some(h)
+                    .None => return .None
+                }
+            } else {
+                ets_realign_across_gap(
+                    times[end..n],
+                    step,
+                    mut sub_slots.view_of_mut(),
+                    mut sub_grid.view_of_mut(),
+                )
+            }
+            si = end
+            while si < n {
+                slots[si] = sub_slots[si - end]
+                grid[si] = sub_grid[si - end]
+                si = si + 1u64
+            }
+            h_res
+        } else {
+            .None
+        }
+        match horizon_opt {
+            .Some(h) => {
+                from_the_last = true
+                last = end + h
+            }
+            .None => {}
+        }
+    }
+    let before: u64 = 0u64
+    let occupied: u64 = 1u64
+    i = 1u64
+    while i < n {
+        positions[i] = (slots[i] - slots[0u64]).to_u64()
+        let gap: f64 = slots[i] - slots[before]
+        if gap == 0.0 {
+            i = i + 1u64
+            continue
+        }
+        if i > origin && gap > 1.0 && !from_the_last {
+            let error: f64 = (times[i] - times[before]) - gap * step
+            if grid[i] == times[i] && std.f64.abs(error) <= 0.1 * step {
+                grid[occupied - 1u64] = times[before]
+                grid[occupied] = times[i]
+            } else {
+                grid[occupied] = grid[occupied - 1u64] + gap * step
+            }
+        } else {
+            grid[occupied] = grid[i]
+        }
+        occupied = occupied + 1u64
+        before = i
+        i = i + 1u64
+    }
+    grid.truncate(occupied)
+    .Some(EtsGridTimes { times: grid, last })
+}
+
+priv fn ets_is_far(t0: f64, t1: f64, step: f64) -> bool {
+    (t1 - t0) / step >= ETS_TWO_POW_31
+}
+
+priv fn ets_walked_positions(times: [f64], step: f64) -> Result<Vec<u64>, Exit> {
+    let positions: Vec<u64> = Vec.with_capacity(times.len())
+    positions.push(0u64)
+    let anchor: f64 = times[0u64]
+    let i: u64 = 1u64
+    while i < times.len() {
+        let steps: f64 = (times[i] - anchor) / step
+        if ets_is_far(times[i - 1u64], times[i], step) {
+            positions.push(positions[i - 1u64] + 1u64)
+            anchor = times[i]
+            i = i + 1u64
+            continue
+        }
+        if steps > 1_000_000.0 {
+            return kit_fail<Vec<u64>>(.Num)
+        }
+        let gap_f: f64 = if steps == 0.5 || steps == 1.5 {
+            if i + 2u64 >= times.len() { std.f64.ceil(steps) } else { std.f64.floor(steps) }
+        } else {
+            std.f64.round(steps)
+        }
+        let gap: u64 = gap_f.to_u64()
+        let pos: u64 = positions[i - 1u64] + gap
+        if gap > 0u64 || pos == 0u64 {
+            anchor = times[i]
+        }
+        positions.push(pos)
+        i = i + 1u64
+    }
+    .Ok(positions)
+}
+
+priv fn ets_stored(value: f64) -> f64 {
+    if std.f64.is_finite(value) { value } else { 0.0 }
+}
+
+priv fn ets_rev_sum(group: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    let ii: i64 = group.len().to_i64() - 1i64
+    while ii >= 0i64 {
+        sum = sum + group[ii.to_u64()]
+        ii = ii - 1i64
+    }
+    ets_stored(sum)
+}
+
+priv fn ets_aggregate(mut group: [f64], aggregation: f64) -> f64 {
+    let code: u8 = aggregation.to_u8()
+    if code == 2u8 || code == 3u8 {
+        return group.len().to_f64()
+    }
+    if group.len() == 1u64 {
+        return group[0u64]
+    }
+    match code {
+        1u8 => ets_rev_sum(group) / group.len().to_f64()
+        4u8 => {
+            let best: f64 = std.f64.NEG_INFINITY
+            let i: u64 = 0u64
+            while i < group.len() {
+                best = std.f64.max(best, group[i])
+                i = i + 1u64
+            }
+            best
+        }
+        5u8 => {
+            std.slice.sort_by<f64>(mut group, { a, b => f64_total_cmp(a, b) })
+            let m: u64 = group.len() / 2u64
+            if group.len() % 2u64 == 0u64 {
+                ets_stored(group[m - 1u64] + group[m]) / 2.0
+            } else {
+                group[m]
+            }
+        }
+        6u8 => {
+            let best: f64 = std.f64.INFINITY
+            let i: u64 = 0u64
+            while i < group.len() {
+                best = std.f64.min(best, group[i])
+                i = i + 1u64
+            }
+            best
+        }
+        7u8 => ets_rev_sum(group)
+        _ => group[0u64]
+    }
+}
+
+priv fn ets_prepare(
+    y: Vec<f64>,
+    mut t: Vec<f64>,
+    completion: f64,
+    aggregation: f64,
+) -> Result<EtsSeries, Exit> needs { calc_soft87.Fpu } {
+    if y.len() != t.len() {
+        return kit_fail<EtsSeries>(.NA)
+    }
+    if y.len() < 2u64 {
+        return kit_fail<EtsSeries>(.Div0)
+    }
+    let nan_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < t.len() {
+        if std.f64.is_nan(t[i]) {
+            nan_pos = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match nan_pos {
+        .Some(at) => {
+            let j: u64 = at + 1u64
+            while j < t.len() {
+                if std.f64.is_nan(t[j]) {
+                    return kit_fail<EtsSeries>(.Num)
+                }
+                j = j + 1u64
+            }
+            if at + 1u64 >= t.len() {
+                return kit_fail<EtsSeries>(.Div0)
+            }
+            t[at] = t[at + 1u64]
+        }
+        .None => {}
+    }
+    let pairs: Vec<(f64, f64)> = Vec.with_capacity(y.len())
+    i = 0u64
+    while i < y.len() {
+        pairs.push((t[i], y[i]))
+        i = i + 1u64
+    }
+    ets_c_sort<(f64, f64)>(mut pairs.view_of_mut(), { a, b => a.0 > b.0 })
+    let times: Vec<f64> = []
+    i = 0u64
+    while i < pairs.len() {
+        let tv: f64 = pairs[i].0
+        if times.len() == 0u64 || times[times.len() - 1u64] != tv {
+            times.push(tv)
+        }
+        i = i + 1u64
+    }
+    if times.len() < 2u64 {
+        return kit_fail<EtsSeries>(.Num)
+    }
+    let intervals: Vec<f64> = Vec.with_capacity(times.len() - 1u64)
+    i = 0u64
+    while i + 1u64 < times.len() {
+        intervals.push(times[i + 1u64] - times[i])
+        i = i + 1u64
+    }
+    let (step, slotting_raw) = match ets_timeline_step(intervals.view_of()) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let far: u64 = 0u64
+    let far_lost: bool = false
+    i = 0u64
+    while i + 1u64 < times.len() {
+        if ets_is_far(times[i], times[i + 1u64], step) {
+            far = far + 1u64
+            if times[i + 1u64] - step == times[i + 1u64] {
+                far_lost = true
+            }
+        }
+        i = i + 1u64
+    }
+    let slotting: EtsSlotting = if far > 0u64 {
+        if 2u64 * far >= intervals.len() {
+            return kit_fail<EtsSeries>(.Num)
+        }
+        if far_lost {
+            return kit_fail<EtsSeries>(.Div0)
+        }
+        .Walk
+    } else {
+        slotting_raw
+    }
+    let calendar: Option<i64> = ets_calendar_months(
+        step,
+        times[0u64],
+        times[times.len() - 1u64],
+        intervals.view_of(),
+        slotting,
+    )
+    let positions: Vec<u64> = match ets_walked_positions(times.view_of(), step) {
+        .Ok(ps) => ps
+        .Err(e) => return .Err(e)
+    }
+    let grid: Option<EtsGridTimes> = if slotting == .Walk {
+        .None
+    } else {
+        let (run_start, run_end) = match ets_anchor_run(times.view_of(), step) {
+            .Some(r) => r
+            .None => return kit_fail<EtsSeries>(.Num)
+        }
+        ets_anchored_positions(
+            times.view_of(),
+            step,
+            run_start,
+            run_end,
+            mut positions.view_of_mut(),
+            calendar,
+            slotting,
+        )
+    }
+    let last_position: u64 = positions[positions.len() - 1u64]
+    let count: u64 = last_position + 1u64
+    let observed: u64 = 1u64
+    i = 0u64
+    while i + 1u64 < positions.len() {
+        if positions[i] != positions[i + 1u64] {
+            observed = observed + 1u64
+        }
+        i = i + 1u64
+    }
+    if observed < 2u64 || count - observed > (count * 3u64) / 10u64 {
+        return kit_fail<EtsSeries>(.Num)
+    }
+    let last: f64 = match grid {
+        .Some(g) => times[g.last]
+        .None => {
+            let pp: u64 = 0u64
+            while pp < positions.len() && positions[pp] < last_position {
+                pp = pp + 1u64
+            }
+            times[pp]
+        }
+    }
+    let slot_groups_pos: Vec<u64> = Vec.with_capacity(observed)
+    let slot_groups_vals: Vec<Vec<f64>> = Vec.with_capacity(observed)
+    let at: u64 = 0u64
+    i = 0u64
+    while i < pairs.len() {
+        let (time, val) = pairs[i]
+        while times[at] != time {
+            at = at + 1u64
+        }
+        let pos: u64 = positions[at]
+        if slot_groups_pos.len() > 0u64 && slot_groups_pos[slot_groups_pos.len() - 1u64] == pos {
+            let last_idx: u64 = slot_groups_vals.len() - 1u64
+            let grp: Vec<f64> = std.Vec.replace<Vec<f64>>(mut slot_groups_vals, last_idx, []) ?? []
+            grp.push(val)
+            let _ = std.Vec.replace<Vec<f64>>(mut slot_groups_vals, last_idx, move grp) ?? []
+        } else {
+            slot_groups_pos.push(pos)
+            slot_groups_vals.push([val])
+        }
+        i = i + 1u64
+    }
+    let slots: Vec<(u64, f64)> = Vec.with_capacity(slot_groups_pos.len())
+    i = 0u64
+    while i < slot_groups_pos.len() {
+        let grp: Vec<f64> = std.Vec.replace<Vec<f64>>(mut slot_groups_vals, i, []) ?? []
+        let agg_v: f64 = ets_aggregate(mut grp.view_of_mut(), aggregation)
+        slots.push((slot_groups_pos[i], agg_v))
+        i = i + 1u64
+    }
+    let completed: Vec<f64> = Vec.with_capacity(count)
+    completed.push(slots[0u64].1)
+    let si: u64 = 0u64
+    while si + 1u64 < slots.len() {
+        let (from, before) = slots[si]
+        let (to, after) = slots[si + 1u64]
+        let gap: u64 = to - from
+        let start_idx: u64 = completed.len()
+        let gi: u64 = 1u64
+        while gi < gap {
+            completed.push(0.0)
+            gi = gi + 1u64
+        }
+        if completion != 0.0 && gap > 1u64 {
+            let cal_ok1: bool = (calendar is .None) || !(slotting is .BinStart { .. })
+            let cal_ok2: bool = match calendar {
+                .None => true
+                .Some(m) => m >= 12i64
+            }
+            let span_triple: (f64, f64, f64) = match grid {
+                .Some(g) => {
+                    if cal_ok1 && cal_ok2 {
+                        (g.times[si], g.times[si + 1u64], step)
+                    } else {
+                        (0.0, gap.to_f64(), 1.0)
+                    }
+                }
+                .None => (0.0, gap.to_f64(), 1.0)
+            }
+            let previous: f64 = span_triple.0
+            let next: f64 = span_triple.1
+            let stride: f64 = span_triple.2
+            let change: f64 = ets_stored(calc_soft87.excel_x87_sub(after, before))
+            let time_cur: f64 = next
+            let ci: i64 = completed.len().to_i64() - 1i64
+            let start_i64: i64 = start_idx.to_i64()
+            while ci >= start_i64 {
+                time_cur = calc_soft87.excel_x87_sub(time_cur, stride)
+                let product: f64 = calc_soft87.excel_x87_mul(
+                    change,
+                    calc_soft87.excel_x87_sub(time_cur, previous),
+                )
+                let delta: f64 = calc_soft87.excel_x87_div(
+                    product,
+                    calc_soft87.excel_x87_sub(next, previous),
+                )
+                completed[ci.to_u64()] = ets_stored(calc_soft87.excel_x87_add(before, delta))
+                ci = ci - 1i64
+            }
+        }
+        completed.push(after)
+        si = si + 1u64
+    }
+    let first: f64 = if far > 0u64 { last - (count - 1u64).to_f64() * step } else { times[0u64] }
+    .Ok(EtsSeries { calendar, values: completed, first, last, step })
+}
+
+priv fn ets_regression_slope(y: [f64]) -> f64 {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < y.len() {
+        let x: f64 = (i + 1u64).to_f64()
+        let v: f64 = y[i]
+        sx = sx + x
+        sy = ets_stored(sy + v)
+        sxx = sxx + x * x
+        sxy = ets_stored(sxy + ets_stored(x * v))
+        i = i + 1u64
+    }
+    let n: f64 = y.len().to_f64()
+    calc_soft87.excel_underflow_to_zero(
+        ets_stored(ets_stored(n * sxy) - ets_stored(sx * sy)) / (n * sxx - sx * sx),
+    )
+}
+
+priv fn ets_extended_history(y: [f64]) -> Vec<f64> {
+    let trend: f64 = ets_regression_slope(y)
+    let extended: Vec<f64> = Vec.with_capacity(if y.len() > 7u64 { y.len() } else { 7u64 })
+    let i: u64 = 0u64
+    while i < y.len() {
+        extended.push(y[i])
+        i = i + 1u64
+    }
+    let j: u64 = y.len()
+    while j < 7u64 {
+        let rem: u64 = j % 2u64
+        extended.push(ets_stored(y[rem] + ets_stored((j - rem).to_f64() * trend)))
+        j = j + 1u64
+    }
+    extended
+}
+
+priv fn ets_initial_slope(y: [f64]) -> f64 {
+    let ext_opt: Vec<f64> = if y.len() < 7u64 { ets_extended_history(y) } else { [] }
+    let src: [f64] = if y.len() < 7u64 { ext_opt.view_of() } else { y }
+    let read: Vec<f64> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        read.push(ets_stored(src[i]))
+        i = i + 1u64
+    }
+    ets_regression_slope(read.view_of())
+}
+
+priv fn ets_search_window(searched: u64, period: u64) -> u64 {
+    if searched <= 10u64 {
+        searched
+    } else {
+        let a: u64 = (searched.to_f64() * 0.4).to_u64()
+        let b1: u64 = if 10u64 > 2u64 * period { 10u64 } else { 2u64 * period }
+        let b2: u64 = ets_div_ceil(searched, 5u64)
+        let b: u64 = if b1 > b2 { b1 } else { b2 }
+        if a < b { a } else { b }
+    }
+}
+
+priv struct EtsModel {
+    pub level: f64
+    pub trend: f64
+    pub seasons: Vec<f64>
+    pub period: u64
+    pub errors: Vec<f64>
+    pub predictions: Vec<f64>
+    pub trends: Vec<f64>
+}
+
+priv struct EtsInitial {
+    pub level: f64
+    pub trend: f64
+    pub seasons: Vec<f64>
+    pub period: u64
+    pub gamma: f64
+}
+
+priv fn ets_model_run_initialized(
+    y: [f64],
+    alpha: f64,
+    beta: f64,
+    validation: Option<u64>,
+    move initial: EtsInitial,
+) -> EtsModel needs { calc_soft87.Fpu } {
+    let level: f64 = ets_stored(calc_soft87.excel_x87_sub(initial.level, initial.trend))
+    let trend: f64 = initial.trend
+    let seasons: Vec<f64> = initial.seasons
+    let period: u64 = initial.period
+    let gamma: f64 = initial.gamma
+    let errors: Vec<f64> = Vec.with_capacity(y.len())
+    let predictions: Vec<f64> = Vec.with_capacity(y.len())
+    let trends: Vec<f64> = Vec.with_capacity(if y.len() > 0u64 { y.len() - 1u64 } else { 0u64 })
+    let j: u64 = 0u64
+    while j < y.len() {
+        let v: f64 = y[j]
+        let q: u64 = j % period
+        let pred: f64 = ets_stored(calc_soft87.excel_x87_add(
+            ets_stored(calc_soft87.excel_x87_add(level, trend)),
+            seasons[q],
+        ))
+        let err: f64 = ets_stored(calc_soft87.excel_x87_sub(v, pred))
+        errors.push(err)
+        predictions.push(pred)
+        let in_val: bool = match validation {
+            .Some(start) => j >= start
+            .None => false
+        }
+        if in_val {
+            level = ets_stored(calc_soft87.excel_x87_add(level, trend))
+        } else {
+            level = ets_stored(calc_soft87.excel_x87_add(
+                level,
+                ets_stored(calc_soft87.excel_x87_add(trend, calc_soft87.excel_stored_mul(alpha, err))),
+            ))
+            trend = ets_stored(calc_soft87.excel_x87_add(trend, calc_soft87.excel_stored_mul(beta, err)))
+            seasons[q] = ets_stored(calc_soft87.excel_x87_add(seasons[q], calc_soft87.excel_stored_mul(gamma, err)))
+        }
+        if j >= 1u64 {
+            trends.push(trend)
+        }
+        j = j + 1u64
+    }
+    EtsModel { level, trend, seasons, period, errors, predictions, trends }
+}
+
+priv fn ets_model_run(
+    y: [f64],
+    alpha: f64,
+    beta: f64,
+    validation: Option<u64>,
+) -> EtsModel needs { calc_soft87.Fpu } {
+    ets_model_run_initialized(
+        y,
+        alpha,
+        beta,
+        validation,
+        EtsInitial {
+            level: ets_stored(y[0u64]),
+            trend: ets_initial_slope(y),
+            seasons: [0.0, 0.0],
+            period: 2u64,
+            gamma: std.f64.EPSILON,
+        },
+    )
+}
+
+priv fn EtsModel.seasonal_score(m: EtsModel) -> f64 needs { calc_soft87.Fpu } {
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < m.errors.len() {
+        let v: f64 = m.errors[i]
+        sum = calc_soft87.excel_x87_add(sum, calc_soft87.excel_x87_mul(v, v))
+        i = i + 1u64
+    }
+    sum
+}
+
+priv fn EtsModel.squared_errors_until(m: EtsModel, start: u64, limit: f64) -> f64 needs { calc_soft87.Fpu } {
+    let sum: f64 = 0.0
+    let i: u64 = start
+    while i < m.errors.len() {
+        let e: f64 = m.errors[i]
+        sum = ets_stored(calc_soft87.excel_x87_add(sum, ets_stored(calc_soft87.excel_x87_mul(e, e))))
+        if sum > limit {
+            return std.f64.INFINITY
+        }
+        i = i + 1u64
+    }
+    sum
+}
+
+priv fn EtsModel.squared_errors(m: EtsModel, start: u64) -> f64 needs { calc_soft87.Fpu } {
+    m.squared_errors_until(start, std.f64.INFINITY)
+}
+
+priv fn EtsModel.trend_unstable(m: EtsModel, y: [f64]) -> bool needs { calc_soft87.Fpu } {
+    let n: u64 = y.len()
+    let window: u64 = if n <= 10u64 { n } else { ets_div_ceil(n, 2u64) }
+    let count: u64 = window - 1u64
+    let start: u64 = m.trends.len() - count
+    let divisor_window: u64 = if n <= 10u64 { n } else { n / 2u64 }
+    let divisor: f64 = (divisor_window - 1u64).to_f64()
+    let total: f64 = 0.0
+    let squares: f64 = 0.0
+    let i: u64 = start
+    while i < m.trends.len() {
+        let v: f64 = m.trends[i]
+        total = calc_soft87.excel_x87_add(total, v)
+        squares = ets_stored(calc_soft87.excel_x87_add(squares, ets_stored(calc_soft87.excel_x87_mul(v, v))))
+        i = i + 1u64
+    }
+    let mean: f64 = calc_soft87.excel_x87_div(total, divisor)
+    let variance: f64 = calc_soft87.excel_x87_sub(
+        calc_soft87.excel_x87_div(squares, divisor),
+        calc_soft87.excel_x87_div(ets_stored(calc_soft87.excel_x87_mul(total, total)), divisor * divisor),
+    )
+    std.f64.abs(mean) < calc_soft87.excel_x87_div(
+        calc_soft87.excel_x87_mul(std.f64.sqrt(std.f64.abs(variance)), divisor_window.to_f64()),
+        divisor,
+    )
+}
+
+priv fn EtsModel.finish(mut m: EtsModel, y: [f64], mut beta: f64) -> bool needs { calc_soft87.Fpu } {
+    let reset: bool = m.trend_unstable(y)
+    if reset {
+        m.level = y[y.len() - 1u64] - m.seasons[(y.len() - 1u64) % 2u64]
+        m.trend = ets_initial_slope(y)
+        beta = 0.001
+    }
+    let center: f64 = (m.seasons[0u64] + m.seasons[1u64]) / 2.0
+    m.level = calc_soft87.excel_x87_add(m.level, center)
+    let i: u64 = 0u64
+    while i < m.period {
+        m.seasons[i] = m.seasons[i] - center
+        i = i + 1u64
+    }
+    reset
+}
+
+priv fn EtsModel.statistics(m: EtsModel, y: [f64], period: u64) -> [f64; 4] needs { calc_soft87.Fpu } {
+    let n: u64 = y.len()
+    let count: u64 = ets_search_window(n, period)
+    let start: u64 = n - count
+    let mae_sum: f64 = 0.0
+    let j: u64 = start
+    while j < n {
+        mae_sum = ets_stored(mae_sum + std.f64.abs(m.errors[j]))
+        j = j + 1u64
+    }
+    let mae: f64 = calc_soft87.excel_underflow_to_zero(mae_sum / count.to_f64())
+    let variance: f64 = m.squared_errors(start) / count.to_f64()
+    let rmse: f64 = calc_soft87.excel_sqrt_staged(variance)
+    let smape_sum: f64 = 0.0
+    j = start
+    while j < n {
+        let denom: f64 = calc_soft87.excel_underflow_to_zero(
+            ets_stored(std.f64.abs(y[j]) + std.f64.abs(m.predictions[j])),
+        ) / 2.0
+        if denom != 0.0 {
+            smape_sum = smape_sum + std.f64.abs(m.errors[j]) / denom
+        }
+        j = j + 1u64
+    }
+    let smape: f64 = smape_sum / count.to_f64()
+    let prefix: u64 = if start == 0u64 { n } else { start }
+    let scale_sum: f64 = 0.0
+    j = 0u64
+    while j + 1u64 < prefix {
+        scale_sum = ets_stored(scale_sum + std.f64.abs(ets_stored(y[j + 1u64] - y[j])))
+        j = j + 1u64
+    }
+    let scale: f64 = scale_sum / (prefix - 1u64).to_f64()
+    let mase: f64 = if scale == 0.0 { 0.0 } else { calc_soft87.excel_x87_div(mae, scale) }
+    [mase, smape, mae, rmse]
+}
+
+priv fn ets_season_phase(n: u64, horizon: f64, period: u64) -> u64 {
+    let steps: i64 = std.f64.min(horizon, ETS_I32_MAX_F64).to_i64()
+    i64_rem_euclid((n.to_i64() - 1i64) + steps, period.to_i64()).to_u64()
+}
+
+priv fn ets_horizon_variance(
+    h: f64,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    period: u64,
+) -> f64 needs { calc_soft87.Fpu } {
+    let p: f64 = period.to_f64()
+    let k: f64 = std.f64.floor((h - 1.0) / p)
+    let twice_h_minus_one: f64 = ets_twice_h_minus_one(h)
+    let variance: f64 = 1.0
+        + (h - 1.0)
+            * ((h * alpha * beta + h * twice_h_minus_one * beta * beta / 6.0) + alpha * alpha)
+    let seasonal_variance: f64 = gamma * k * ((2.0 * alpha + gamma) + p * beta * (k + 1.0))
+    calc_soft87.excel_x87_add(variance, seasonal_variance)
+}
+
+priv fn ets_finite(site: Site, value: f64) -> Result<calc_value.CalcValue, Exit> {
+    if std.f64.is_finite(value) {
+        kit_out_with_subnormal(site, .Ok(value))
+    } else {
+        kit_fail<calc_value.CalcValue>(.Num)
+    }
+}
+
+priv fn ets_confidence_interval(
+    site: Site,
+    mse: f64,
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    period: u64,
+    horizon: f64,
+    confidence: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    let raw_var: f64 = if ets_fract(horizon) == 0.0 {
+        mse * ets_horizon_variance(horizon, alpha, beta, gamma, period)
+    } else {
+        let lower: f64 = std.f64.floor(horizon)
+        let fraction: f64 = horizon - lower
+        let high: f64 = mse * ets_horizon_variance(lower + 1.0, alpha, beta, gamma, period)
+        if lower == 0.0 {
+            high * fraction
+        } else {
+            let low: f64 = mse * ets_horizon_variance(lower, alpha, beta, gamma, period)
+            low + (high - low) * fraction
+        }
+    }
+    let forecast_variance: f64 = std.f64.max(raw_var, 0.0)
+    let probability: f64 = calc_soft87.excel_x87_sub(
+        1.0,
+        calc_soft87.excel_x87_sub(1.0, confidence) / 2.0,
+    )
+    let z: f64 = if probability == 1.0 {
+        1.0
+    } else {
+        match calc_soft87.norm_s_inv_kernel(probability) {
+            .Ok(v) => v
+            .Err(code) => return .Err(.Error { code })
+        }
+    }
+    ets_finite(
+        site,
+        calc_soft87.excel_x87_mul(z, calc_soft87.excel_sqrt_staged(ets_stored(forecast_variance))),
+    )
+}
+
+priv fn ets_nonseasonal_fit(
+    site: Site,
+    y: [f64],
+    output: EtsOutput,
+    statistic: f64,
+    horizon: f64,
+    confidence: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    if output == .Statistic && statistic == 3.0 {
+        return site.number(std.f64.EPSILON)
+    }
+    if output == .Seasonality {
+        return site.number(0.0)
+    }
+    let ext_vec: Vec<f64> = if y.len() < 7u64 { ets_extended_history(y) } else { [] }
+    let search_history: [f64] = if y.len() < 7u64 { ext_vec.view_of() } else { y }
+    let start: u64 = search_history.len() - ets_search_window(search_history.len(), 1u64)
+    let validation: Option<u64> = if start != 0u64 { .Some(start) } else { .None }
+    let best: f64 = std.f64.INFINITY
+    let chosen: (f64, f64) = ETS_PARAMETERS[0u64]
+    let ci: u64 = 0u64
+    while ci < 25u64 {
+        let (alpha, beta) = ETS_PARAMETERS[ci]
+        let limit: f64 = calc_soft87.excel_underflow_to_zero(
+            calc_soft87.excel_underflow_to_zero(best * 0.1) / 0.1,
+        )
+        let m: EtsModel = ets_model_run(search_history, alpha, beta, validation)
+        let score: f64 = m.squared_errors_until(0u64, limit)
+        if score < best {
+            best = score
+            chosen = (alpha, beta)
+        }
+        ci = ci + 1u64
+    }
+    let alpha: f64 = chosen.0
+    let beta: f64 = chosen.1
+    let model: EtsModel = ets_model_run(y, alpha, beta, .None)
+    let sq_errs: f64 = model.squared_errors(0u64)
+    let stats: [f64; 4] = model.statistics(y, 1u64)
+    let _ = model.finish(y, mut beta)
+    if model.trend == 0.0 && sq_errs == 0.0 {
+        model.level = y[y.len() - 1u64]
+    }
+    match output {
+        .Forecast => {
+            let phase: u64 = ets_season_phase(y.len(), horizon, 2u64)
+            let increment: f64 = ets_stored(calc_soft87.excel_x87_mul(horizon, model.trend))
+            let level: f64 = ets_stored(calc_soft87.excel_x87_add(model.level, increment))
+            let value: f64 = ets_stored(calc_soft87.excel_x87_add(level, model.seasons[phase]))
+            kit_out_with_subnormal(site, .Ok(value))
+        }
+        .Statistic => {
+            let v: f64 = match statistic.to_u8() {
+                1u8 => alpha
+                2u8 => beta
+                3u8 => std.f64.EPSILON
+                4u8 => stats[0u64]
+                5u8 => stats[1u64]
+                6u8 => stats[2u64]
+                _ => stats[3u64]
+            }
+            ets_finite(site, v)
+        }
+        .Confidence => ets_confidence_interval(
+            site,
+            sq_errs / y.len().to_f64(),
+            alpha,
+            beta,
+            std.f64.EPSILON,
+            2u64,
+            horizon,
+            confidence,
+        )
+        .Seasonality => site.number(0.0)
+    }
+}
+
+// --- Periodogram & Seasonality Detection ---
+
+priv fn ets_detrended(y: [f64]) -> Vec<f64> {
+    let n: f64 = y.len().to_f64()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < y.len() {
+        let x: f64 = (i + 1u64).to_f64()
+        let v: f64 = y[i]
+        sx = sx + x
+        sy = sy + v
+        sxx = sxx + x * x
+        sxy = sxy + x * v
+        i = i + 1u64
+    }
+    let denom: f64 = n * sxx - sx * sx
+    let slope: f64 = if denom == 0.0 { 0.0 } else { (n * sxy - sx * sy) / denom }
+    let intercept: f64 = sy / n - slope * (sx / n)
+    let out: Vec<f64> = Vec.with_capacity(y.len())
+    i = 0u64
+    while i < y.len() {
+        out.push(y[i] - (intercept + slope * (i + 1u64).to_f64()))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ets_spectral_store(value: f64) -> f64 {
+    if calc_soft87.f64_is_normal(value) { value } else { 0.0 }
+}
+
+priv fn ets_spectral_power(re: f64, im: f64) -> f64 {
+    ets_stored(ets_spectral_store(re * re) + ets_spectral_store(im * im))
+}
+
+priv fn ets_fundamental_amplitude(y: [f64], period: u64) -> f64 needs { calc_soft87.Fpu } {
+    let m: u64 = (y.len() / period) * period
+    let start: u64 = y.len() - m
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let t: u64 = 0u64
+    while t < m {
+        let v: f64 = y[start + t]
+        let angle: f64 = 2.0 * calc_soft87.F64_PI * t.to_f64() / period.to_f64()
+        re = re + calc_soft87.excel_x87_mul(v, calc_soft87.excel_cos(angle))
+        im = im + calc_soft87.excel_x87_mul(v, calc_soft87.excel_sin(angle))
+        t = t + 1u64
+    }
+    std.f64.sqrt(ets_spectral_power(re, im)) / m.to_f64()
+}
+
+priv fn ets_argmax_slice(u: [f64], lo: u64, hi: u64) -> u64 {
+    let best_i: u64 = lo
+    let best_v: f64 = u[lo]
+    let i: u64 = lo + 1u64
+    while i <= hi {
+        if u[i] > best_v {
+            best_v = u[i]
+            best_i = i
+        }
+        i = i + 1u64
+    }
+    best_i
+}
+
+priv fn ets_push_unique(mut cands: Vec<u64>, p: u64) {
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if cands[i] == p {
+            return
+        }
+        i = i + 1u64
+    }
+    cands.push(p)
+}
+
+priv fn ets_periodogram(residuals: [f64]) -> Vec<f64> needs { calc_soft87.Fpu } {
+    let n: u64 = residuals.len()
+    let ends: u64 = n / 10u64
+    let tapered: Vec<f64> = Vec.with_capacity(n)
+    let sum: f64 = 0.0
+    let t: u64 = 0u64
+    while t < n {
+        let rev_t: u64 = n - 1u64 - t
+        let from_end: u64 = if t < rev_t { t } else { rev_t }
+        let v: f64 = if from_end < ends {
+            residuals[t] * 0.5 * (1.0 - calc_soft87.excel_cos(calc_soft87.F64_PI * (from_end.to_f64() + 0.5) / ends.to_f64()))
+        } else {
+            residuals[t]
+        }
+        tapered.push(v)
+        sum = sum + v
+        t = t + 1u64
+    }
+    let mean: f64 = sum / n.to_f64()
+    t = 0u64
+    while t < n {
+        tapered[t] = tapered[t] - mean
+        t = t + 1u64
+    }
+    let bins: u64 = n / 2u64
+    let power: Vec<f64> = Vec.with_capacity(bins + 1u64)
+    power.push(0.0)
+    let cycles: u64 = 1u64
+    while cycles <= bins {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        t = 0u64
+        while t < n {
+            let v: f64 = tapered[t]
+            let angle: f64 = 2.0 * calc_soft87.F64_PI * ((cycles * t) % n).to_f64() / n.to_f64()
+            re = re + v * calc_soft87.excel_cos(angle)
+            im = im + v * calc_soft87.excel_sin(angle)
+            t = t + 1u64
+        }
+        power.push(re * re + im * im)
+        cycles = cycles + 1u64
+    }
+    power
+}
+
+priv fn ets_line_fit(places: [u64], values: [f64]) -> (f64, f64) {
+    let count: f64 = places.len().to_f64()
+    let p_sum: u64 = 0u64
+    let v_sum: f64 = 0.0
+    let k: u64 = 0u64
+    while k < places.len() {
+        p_sum = p_sum + places[k]
+        v_sum = v_sum + values[places[k]]
+        k = k + 1u64
+    }
+    let middle: f64 = p_sum.to_f64() / count
+    let mean: f64 = v_sum / count
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    k = 0u64
+    while k < places.len() {
+        let x: f64 = places[k].to_f64() - middle
+        sxx = sxx + x * x
+        sxy = sxy + x * (values[places[k]] - mean)
+        k = k + 1u64
+    }
+    let slope: f64 = sxy / sxx
+    let squares: f64 = 0.0
+    k = 0u64
+    while k < places.len() {
+        let d: f64 = values[places[k]] - mean - slope * (places[k].to_f64() - middle)
+        squares = squares + d * d
+        k = k + 1u64
+    }
+    (slope, squares / count)
+}
+
+@derive(Copy, Eq, Show)
+priv struct EtsWindow {
+    pub first: u64
+    pub core_end: u64
+    pub last: u64
+}
+
+priv fn ets_window_around(period: u64, n: u64) -> EtsWindow {
+    let core_end: u64 = (2u64 * n * period + (n - period)) / (2u64 * (n - period)) - 1u64
+    let raw_first: u64 = (2u64 * n * period + (n + period)) / (2u64 * (n + period)) - 1u64
+    let first: u64 = if raw_first > 1u64 { raw_first } else { 1u64 }
+    let last: u64 = if core_end + 2u64 < n - 1u64 { core_end + 2u64 } else { n - 1u64 }
+    EtsWindow { first, core_end, last }
+}
+
+priv fn EtsWindow.holds_two_lines(w: EtsWindow) -> bool {
+    w.last >= w.first + 4u64
+}
+
+priv fn EtsWindow.is_hill(w: EtsWindow, correlation: [f64]) -> bool {
+    if !w.holds_two_lines() {
+        return false
+    }
+    let len: u64 = w.last - w.first + 1u64
+    let lags: Vec<u64> = Vec.with_capacity(len)
+    let l: u64 = w.first
+    while l <= w.last {
+        lags.push(l)
+        l = l + 1u64
+    }
+    let best_err: f64 = std.f64.INFINITY
+    let best_rise: f64 = 0.0
+    let best_fall: f64 = 0.0
+    let turn: u64 = 2u64
+    while turn + 2u64 < lags.len() {
+        let (rise, before) = ets_line_fit(lags.view_of()[0u64..(turn + 1u64)], correlation)
+        let (fall, after) = ets_line_fit(lags.view_of()[turn..lags.len()], correlation)
+        if before + after < best_err {
+            best_err = before + after
+            best_rise = rise
+            best_fall = fall
+        }
+        turn = turn + 1u64
+    }
+    let start_raw: u64 = if w.first >= 3u64 { w.first - 3u64 } else { 0u64 }
+    let start: u64 = if start_raw > 2u64 { start_raw } else { 2u64 }
+    let outside: Vec<u64> = []
+    let x: u64 = start
+    while x < w.first {
+        outside.push(x)
+        x = x + 1u64
+    }
+    let taken: u64 = 0u64
+    x = w.core_end + 1u64
+    while x < correlation.len() && taken < 3u64 {
+        outside.push(x)
+        x = x + 1u64
+        taken = taken + 1u64
+    }
+    let level: f64 = if start < w.first && outside.len() > 1u64 {
+        ets_line_fit(outside.view_of(), correlation).0
+    } else {
+        0.0
+    }
+    best_rise > level && level > best_fall
+}
+
+priv fn ets_own_power(power: [f64], n: u64, bins: u64, lag: u64) -> f64 {
+    let below: u64 = n / lag
+    let target: f64 = 1.0 / lag.to_f64()
+    let d0: f64 = std.f64.abs(target - below.to_f64() / n.to_f64())
+    let idx: u64 = if below < bins && std.f64.abs(target - (below + 1u64).to_f64() / n.to_f64()) < d0 {
+        below + 1u64
+    } else {
+        below
+    }
+    power[idx]
+}
+
+priv fn ets_detect_period(y: [f64]) -> u64 needs { calc_soft87.Fpu } {
+    let n: u64 = y.len()
+    let last_lag: u64 = (2u64 * n) / 5u64
+    if last_lag < 2u64 {
+        return 0u64
+    }
+    let residuals: Vec<f64> = ets_detrended(y)
+    let r_sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        r_sum = r_sum + residuals[i]
+        i = i + 1u64
+    }
+    let mean: f64 = r_sum / n.to_f64()
+    let largest: f64 = 0.0
+    i = 0u64
+    while i < n {
+        largest = std.f64.max(largest, std.f64.abs(residuals[i] - mean))
+        i = i + 1u64
+    }
+    if !calc_soft87.f64_is_normal(largest) {
+        return 0u64
+    }
+    i = 0u64
+    while i < n {
+        residuals[i] = (residuals[i] - mean) / largest
+        i = i + 1u64
+    }
+    let power: Vec<f64> = ets_periodogram(residuals.view_of())
+    let bins: u64 = n / 2u64
+    let top: u64 = ets_argmax_slice(power.view_of(), 1u64, bins)
+    let top_period: u64 = ets_div_ceil(2u64 * n - top, 2u64 * top)
+    let second: f64 = 0.0
+    let k: u64 = 1u64
+    while k <= bins {
+        if k != top {
+            second = std.f64.max(second, power[k])
+        }
+        k = k + 1u64
+    }
+    let short_lim: u64 = if last_lag < ETS_SHORT { last_lag } else { ETS_SHORT }
+    let dominant: bool = second > 0.0
+        && top_period >= 2u64
+        && top_period <= short_lim
+        && power[top] * n.to_f64() >= second * (2u64 * n - 3u64).to_f64()
+    if n <= 10u64 {
+        return if dominant { top_period } else { 0u64 }
+    }
+    let p_sum: f64 = 0.0
+    let p_sq: f64 = 0.0
+    k = 1u64
+    while k <= bins {
+        p_sum = p_sum + power[k]
+        p_sq = p_sq + power[k] * power[k]
+        k = k + 1u64
+    }
+    let mean_power: f64 = p_sum / bins.to_f64()
+    let deviation: f64 = std.f64.sqrt(
+        std.f64.max(p_sq / (bins - 1u64).to_f64() - mean_power * mean_power, 0.0),
+    )
+    let outlier: bool = top_period > ETS_SHORT
+        && top_period <= last_lag
+        && power[top] - mean_power > 2.5 * deviation
+    let spectral_period: u64 = if dominant || outlier { top_period } else { 0u64 }
+
+    let energy: f64 = 0.0
+    i = 0u64
+    while i < n {
+        energy = energy + residuals[i] * residuals[i]
+        i = i + 1u64
+    }
+    let correlation: Vec<f64> = Vec.with_capacity(n)
+    let lag: u64 = 0u64
+    while lag < n {
+        let products: f64 = 0.0
+        let ti: u64 = 0u64
+        while ti + lag < n {
+            products = products + residuals[ti] * residuals[ti + lag]
+            ti = ti + 1u64
+        }
+        correlation.push(products / energy * n.to_f64() / (n - lag).to_f64())
+        lag = lag + 1u64
+    }
+    let suggested: Vec<(u64, u64)> = []
+    k = 2u64
+    while k <= bins {
+        if power[k] >= mean_power {
+            let per: u64 = (2u64 * n + k) / (2u64 * k)
+            if per >= 3u64 && per <= last_lag {
+                suggested.push((k, per))
+            }
+        }
+        k = k + 1u64
+    }
+    let ranked: Vec<f64> = []
+    i = 0u64
+    while i < suggested.len() {
+        if suggested[i].1 > 3u64 {
+            ranked.push(power[suggested[i].0])
+        }
+        i = i + 1u64
+    }
+    std.Vec.sort_by<f64>(mut ranked, { a, b => f64_total_cmp(b, a) })
+    let third: f64 = if ranked.len() > 2u64 { ranked[2u64] } else { 0.0 }
+
+    let seasons: Vec<u64> = []
+    let spans_three: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < suggested.len() {
+        let (sk, period) = suggested[si]
+        let next_pow: f64 = if sk + 1u64 < power.len() { power[sk + 1u64] } else { 0.0 }
+        let is_strong: bool = power[sk] >= third
+            || power[sk] > 4.0 * std.f64.max(power[sk - 1u64], next_pow)
+        let window: EtsWindow = ets_window_around(period, n)
+        let first: u64 = window.first
+        let core_end: u64 = window.core_end
+        let last: u64 = window.last
+        if period > 3u64 && first <= 3u64 {
+            spans_three = .Some(last)
+        }
+        let ce_max: u64 = if core_end > period { core_end } else { period }
+        let ce_clamped: u64 = if ce_max < n - 1u64 { ce_max } else { n - 1u64 }
+        let core_crest: u64 = ets_argmax_slice(correlation.view_of(), first, ce_clamped)
+        let crest: u64 = ets_argmax_slice(correlation.view_of(), first, last)
+        let hill: Option<u64> = if !window.holds_two_lines() {
+            let c2: u64 = if period == 3u64 { 3u64 } else { core_crest }
+            let f2: u64 = if c2 >= 2u64 { c2 - 2u64 } else { 0u64 }
+            let around: EtsWindow = EtsWindow { first: f2, core_end: c2 + 2u64, last: c2 + 2u64 }
+            if c2 <= ETS_SHORT && c2 + 2u64 < n && around.is_hill(correlation.view_of()) {
+                .Some(c2)
+            } else {
+                .None
+            }
+        } else if window.is_hill(correlation.view_of()) {
+            let past_core: bool = period == 4u64 && correlation[core_crest] <= ETS_LEAST_CORRELATION
+            .Some(if period <= 4u64 && !past_core { core_crest } else { crest })
+        } else {
+            let shorter: EtsWindow = EtsWindow {
+                first,
+                core_end: core_end - 1u64,
+                last: last - 1u64,
+            }
+            let core_w: EtsWindow = EtsWindow {
+                first,
+                core_end: core_end - 2u64,
+                last: core_end,
+            }
+            let crest_peak: bool = crest + 1u64 < n
+                && correlation[crest] > correlation[crest - 1u64]
+                && correlation[crest] > correlation[crest + 1u64]
+            if period <= ETS_SHORT
+                && (crest == 4u64 || crest == 5u64)
+                && crest < last
+                && crest_peak
+                && (!shorter.holds_two_lines()
+                    || shorter.is_hill(correlation.view_of())
+                    || core_w.is_hill(correlation.view_of()))
+            {
+                .Some(crest)
+            } else {
+                .None
+            }
+        }
+        match hill {
+            .Some(hlag) => {
+                if !(hlag >= 3u64 && hlag <= last_lag)
+                    || correlation[hlag] <= ETS_LEAST_CORRELATION
+                    || correlation[hlag] <= correlation[hlag - 1u64]
+                {
+                    si = si + 1u64
+                    continue
+                }
+                if hlag > ETS_SHORT {
+                    if !is_strong || hlag == last || hlag == first {
+                        si = si + 1u64
+                        continue
+                    }
+                } else {
+                    let falls: bool = if hlag == 4u64 {
+                        6u64 < n && correlation[5u64] > correlation[6u64]
+                    } else if hlag == 5u64 {
+                        let p5: bool = 6u64 < n && correlation[5u64] > correlation[4u64] && correlation[5u64] > correlation[6u64]
+                        let places5: [u64; 4] = [6u64, 7u64, 8u64, 9u64]
+                        p5 && ets_line_fit(places5, correlation.view_of()).0 < 0.0
+                    } else {
+                        false
+                    }
+                    let repeats: bool = if falls {
+                        false
+                    } else {
+                        let reach: u64 = if hlag == 3u64 {
+                            let s3: u64 = spans_three ?? last
+                            if s3 > last { s3 } else { last }
+                        } else {
+                            last
+                        }
+                        let from: u64 = if 2u64 * first > hlag + 2u64 { 2u64 * first } else { hlag + 2u64 }
+                        let to: u64 = if 2u64 * reach < n - 1u64 { 2u64 * reach } else { n - 1u64 }
+                        if first < 2u64 || 2u64 * last >= n || (hlag > 3u64 && hlag < period) || from > to {
+                            false
+                        } else {
+                            let sec: u64 = ets_argmax_slice(correlation.view_of(), from, to)
+                            sec / 2u64 == hlag && sec + 2u64 < n && correlation[sec + 1u64] > correlation[sec + 2u64]
+                        }
+                    }
+                    if !(falls || repeats) || (hlag == 3u64 && (spans_three is .None)) {
+                        si = si + 1u64
+                        continue
+                    }
+                }
+                ets_push_unique(mut seasons, hlag)
+            }
+            .None => {
+                if is_strong && 2u64 * last < n {
+                    let twice: EtsWindow = EtsWindow {
+                        first: 2u64 * first,
+                        core_end: 2u64 * last - 2u64,
+                        last: 2u64 * last,
+                    }
+                    if twice.is_hill(correlation.view_of()) {
+                        let cr: u64 = ets_argmax_slice(correlation.view_of(), twice.first, twice.last)
+                        let half: u64 = cr / 2u64
+                        let cr_peak: bool = cr + 1u64 < n
+                            && correlation[cr] > correlation[cr - 1u64]
+                            && correlation[cr] > correlation[cr + 1u64]
+                        let cr_falls: bool = cr + 2u64 < n && correlation[cr + 1u64] > correlation[cr + 2u64]
+                        if half >= 4u64
+                            && half <= last_lag
+                            && half != last
+                            && correlation[half] > ETS_LEAST_CORRELATION
+                            && cr_peak
+                            && correlation[cr] > correlation[cr - 2u64]
+                            && (half > ETS_SHORT || cr_falls)
+                        {
+                            ets_push_unique(mut seasons, half)
+                        }
+                    }
+                }
+            }
+        }
+        si = si + 1u64
+    }
+
+    let long_list: Vec<u64> = []
+    i = 0u64
+    while i < seasons.len() {
+        if seasons[i] > ETS_SHORT {
+            long_list.push(seasons[i])
+        }
+        i = i + 1u64
+    }
+    std.Vec.sort_by<u64>(mut long_list, { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let long_season: Option<u64> = if long_list.len() == 0u64 {
+        .None
+    } else {
+        let kept: u64 = long_list[0u64]
+        let li: u64 = 1u64
+        while li < long_list.len() {
+            let nxt: u64 = long_list[li]
+            let pk: f64 = ets_own_power(power.view_of(), n, bins, kept)
+            let pn: f64 = ets_own_power(power.view_of(), n, bins, nxt)
+            let stays: bool = if correlation[nxt] > correlation[kept] {
+                pk > 2.0 * pn
+            } else {
+                pn <= 2.0 * pk
+            }
+            if !stays {
+                kept = nxt
+            }
+            li = li + 1u64
+        }
+        .Some(kept)
+    }
+    match long_season {
+        .Some(season) => {
+            let h0: u64 = season / 2u64
+            let h1: u64 = ets_div_ceil(season, 2u64)
+            let is_double: bool = season % 2u64 == 1u64
+                && (h0 == top_period || h1 == top_period)
+                && correlation[h0] >= ETS_LEAST_CORRELATION
+                && correlation[h1] >= ETS_LEAST_CORRELATION
+            let spow: f64 = ets_own_power(power.view_of(), n, bins, season)
+            if dominant && (seasons.len() > 1u64 || is_double) && power[top] > 2.0 * spow {
+                return top_period
+            }
+            let loses: bool = false
+            i = 0u64
+            while i < seasons.len() {
+                let sh: u64 = seasons[i]
+                if sh <= ETS_SHORT {
+                    let sh_pow: f64 = ets_own_power(power.view_of(), n, bins, sh)
+                    if sh_pow > 2.0 * spow
+                        || (sh > 3u64 && correlation[sh] > correlation[season] && spow <= 2.0 * sh_pow)
+                    {
+                        loses = true
+                        break
+                    }
+                }
+                i = i + 1u64
+            }
+            if !loses {
+                return season
+            }
+        }
+        .None => {}
+    }
+    let short_seasons: Vec<u64> = []
+    i = 0u64
+    while i < seasons.len() {
+        if seasons[i] <= ETS_SHORT {
+            short_seasons.push(seasons[i])
+        }
+        i = i + 1u64
+    }
+    if spectral_period != 0u64 {
+        ets_push_unique(mut short_seasons, spectral_period)
+    }
+    if short_seasons.len() == 0u64 {
+        return 0u64
+    }
+    let best_s: u64 = short_seasons[0u64]
+    let best_amp: f64 = ets_fundamental_amplitude(y, best_s)
+    i = 1u64
+    while i < short_seasons.len() {
+        let s: u64 = short_seasons[i]
+        let amp: f64 = ets_fundamental_amplitude(y, s)
+        if amp > best_amp {
+            best_amp = amp
+            best_s = s
+        }
+        i = i + 1u64
+    }
+    best_s
+}
+
+priv fn ets_seasonal_center(seasons: [f64], observations: u64) -> f64 {
+    let p: u64 = seasons.len()
+    let next: u64 = observations % p
+    let sum: f64 = 0.0
+    let ii: i64 = next.to_i64() - 1i64
+    while ii >= 0i64 {
+        sum = sum + seasons[ii.to_u64()]
+        ii = ii - 1i64
+    }
+    let jj: i64 = p.to_i64() - 1i64
+    let next_i64: i64 = next.to_i64()
+    while jj >= next_i64 {
+        sum = sum + seasons[jj.to_u64()]
+        jj = jj - 1i64
+    }
+    sum / p.to_f64()
+}
+
+priv fn ets_seasonal_initial(y: [f64], period: u64) -> (EtsInitial, Vec<f64>) needs { calc_soft87.Fpu } {
+    let p: u64 = period
+    let start: u64 = ets_div_ceil(7u64 * p, 2u64)
+    let e: Vec<f64> = Vec.with_capacity(if y.len() > start { y.len() } else { start })
+    let i: u64 = 0u64
+    while i < y.len() {
+        e.push(y[i])
+        i = i + 1u64
+    }
+    if y.len() < start {
+        let n: u64 = y.len()
+        let tau: f64 = 0.0
+        let q: u64 = 0u64
+        while q < p {
+            let phase: Vec<f64> = []
+            let idx: u64 = q
+            while idx < n {
+                phase.push(y[idx])
+                idx = idx + p
+            }
+            if phase.len() > 1u64 {
+                tau = ets_stored(tau + ets_regression_slope(phase.view_of()))
+            }
+            q = q + 1u64
+        }
+        tau = tau / p.to_f64()
+        tau = tau / p.to_f64()
+        let j: u64 = n
+        while j < start {
+            let rem: u64 = j % p
+            e.push(ets_stored(y[rem] + ets_stored((j - rem).to_f64() * tau)))
+            j = j + 1u64
+        }
+    }
+    let m: u64 = if e.len() < 5u64 * p { e.len() } else { 5u64 * p }
+    let w: u64 = 2u64 * p
+    let len: u64 = m - w
+    let pivot: u64 = p / 2u64 - 1u64
+    let sum: f64 = 0.0
+    i = 0u64
+    while i < w {
+        sum = ets_stored(sum + e[i])
+        i = i + 1u64
+    }
+    let trend: Vec<f64> = Vec.with_capacity(len)
+    trend.push(sum / w.to_f64())
+    let t: u64 = 1u64
+    while t < len {
+        sum = ets_stored(ets_stored(sum - e[t - 1u64]) + e[t + w - 1u64])
+        trend.push(sum / w.to_f64())
+        t = t + 1u64
+    }
+    let phase_sum: Vec<f64> = Vec.with_capacity(p)
+    let phase_cnt: Vec<u64> = Vec.with_capacity(p)
+    let q: u64 = 0u64
+    while q < p {
+        phase_sum.push(0.0)
+        phase_cnt.push(0u64)
+        q = q + 1u64
+    }
+    t = 0u64
+    while t < trend.len() {
+        let pos: u64 = t + pivot
+        let pq: u64 = pos % p
+        phase_sum[pq] = ets_stored(calc_soft87.excel_x87_sub(
+            ets_stored(calc_soft87.excel_x87_add(phase_sum[pq], e[pos])),
+            trend[t],
+        ))
+        phase_cnt[pq] = phase_cnt[pq] + 1u64
+        t = t + 1u64
+    }
+    let raw: Vec<f64> = Vec.with_capacity(p)
+    q = 0u64
+    while q < p {
+        raw.push(phase_sum[q] / phase_cnt[q].to_f64())
+        q = q + 1u64
+    }
+    let center: f64 = ets_seasonal_center(raw.view_of(), 0u64)
+    let seasons: Vec<f64> = Vec.with_capacity(p)
+    q = 0u64
+    while q < p {
+        seasons.push(ets_stored(raw[q] - center))
+        q = q + 1u64
+    }
+    let adjusted: Vec<f64> = Vec.with_capacity(e.len())
+    let j: u64 = 0u64
+    while j < e.len() {
+        adjusted.push(ets_stored(e[j] - seasons[j % p]))
+        j = j + 1u64
+    }
+    let level: f64 = ets_stored(ets_stored(y[0u64] - raw[0u64]) + center)
+    let init_trend: f64 = ets_regression_slope(adjusted.view_of())
+    (EtsInitial { level, trend: init_trend, seasons, period, gamma: 0.0 }, e)
+}
+
+priv fn ets_seasonal_general(
+    site: Site,
+    y: [f64],
+    period: u64,
+    output: EtsOutput,
+    statistic: f64,
+    horizon: f64,
+    confidence: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    if output == .Seasonality {
+        return site.number(period.to_f64())
+    }
+    let short: bool = period == 2u64 && y.len() == 5u64
+    let (initial, search_history) = ets_seasonal_initial(y, period)
+    let searched: u64 = search_history.len()
+    let start: u64 = searched - ets_search_window(searched, period)
+    let validation: Option<u64> = if start != 0u64 { .Some(start) } else { .None }
+    let best: f64 = std.f64.INFINITY
+    let chosen: (f64, f64, f64) = if short { ETS_SHORT_TWO_PARAMETERS[0u64] } else { ETS_SEASONAL_PARAMETERS[0u64] }
+    let cand_len: u64 = if short { 5u64 } else { 38u64 }
+    let ci: u64 = 0u64
+    while ci < cand_len {
+        let cand: (f64, f64, f64) = if short {
+            ETS_SHORT_TWO_PARAMETERS[ci]
+        } else {
+            ETS_SEASONAL_PARAMETERS[ci]
+        }
+        let m: EtsModel = ets_model_run_initialized(
+            search_history.view_of(),
+            cand.0,
+            cand.1,
+            validation,
+            EtsInitial {
+                level: initial.level,
+                trend: initial.trend,
+                seasons: initial.seasons.clone(),
+                period: initial.period,
+                gamma: cand.2,
+            },
+        )
+        let score: f64 = m.seasonal_score()
+        if score < best {
+            best = score
+            chosen = cand
+        }
+        ci = ci + 1u64
+    }
+    let alpha: f64 = chosen.0
+    let beta: f64 = chosen.1
+    let gamma: f64 = chosen.2
+    let model: EtsModel = ets_model_run_initialized(
+        y,
+        alpha,
+        beta,
+        .None,
+        EtsInitial {
+            level: initial.level,
+            trend: initial.trend,
+            seasons: initial.seasons.clone(),
+            period: initial.period,
+            gamma,
+        },
+    )
+    if model.trend_unstable(y) {
+        model.level = y[y.len() - 1u64] - model.seasons[(y.len() - 1u64) % period]
+        model.trend = initial.trend
+        beta = 0.001
+    }
+    let center: f64 = ets_seasonal_center(model.seasons.view_of(), y.len())
+    model.level = model.level + center
+    let si: u64 = 0u64
+    while si < model.seasons.len() {
+        model.seasons[si] = model.seasons[si] - center
+        si = si + 1u64
+    }
+    match output {
+        .Statistic => {
+            let stats: [f64; 4] = model.statistics(y, period)
+            let v: f64 = match statistic.to_u8() {
+                1u8 => alpha
+                2u8 => beta
+                3u8 => gamma
+                4u8 => stats[0u64]
+                5u8 => stats[1u64]
+                6u8 => stats[2u64]
+                _ => stats[3u64]
+            }
+            ets_finite(site, v)
+        }
+        .Forecast => {
+            let phase: u64 = ets_season_phase(y.len(), horizon, period)
+            ets_finite(
+                site,
+                calc_soft87.excel_x87_add(
+                    calc_soft87.excel_x87_add(model.level, calc_soft87.excel_x87_mul(horizon, model.trend)),
+                    model.seasons[phase],
+                ),
+            )
+        }
+        .Confidence => ets_confidence_interval(
+            site,
+            model.squared_errors(0u64) / y.len().to_f64(),
+            alpha,
+            beta,
+            gamma,
+            period,
+            horizon,
+            confidence,
+        )
+        .Seasonality => site.number(period.to_f64())
+    }
+}
+
+priv fn ets_explicit_period_is_seasonal(n: u64, season: f64) -> bool {
+    7.0 * n.to_f64() >= 10.0 * (season + 1.0)
+}
+
+priv fn ets_general(
+    site: Site,
+    y: [f64],
+    season: f64,
+    output: EtsOutput,
+    statistic: f64,
+    horizon: f64,
+    confidence: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    let period: u64 = if season == 0.0 || y.len() <= 4u64 {
+        0u64
+    } else if season == 1.0 {
+        ets_detect_period(y)
+    } else if ets_explicit_period_is_seasonal(y.len(), season) {
+        season.to_u64()
+    } else {
+        0u64
+    }
+    if period >= 2u64 {
+        ets_seasonal_general(site, y, period, output, statistic, horizon, confidence)
+    } else {
+        ets_nonseasonal_fit(site, y, output, statistic, horizon, confidence)
+    }
+}
+
+priv fn ets_cancellation_zero(series: EtsSeries, v: f64) -> f64 {
+    let scale: f64 = 0.0
+    let i: u64 = 0u64
+    while i < series.values.len() {
+        scale = std.f64.max(scale, std.f64.abs(series.values[i]))
+        i = i + 1u64
+    }
+    if v != 0.0 && std.f64.abs(v) < 3e-7 && std.f64.abs(v) < scale * 1e-3 { 0.0 } else { v }
+}
+
+priv fn ets_evaluate_fitted_raw(
+    site: Site,
+    series: EtsSeries,
+    output: EtsOutput,
+    statistic: f64,
+    confidence: f64,
+    season: f64,
+    horizon: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    ets_general(site, series.values.view_of(), season, output, statistic, horizon, confidence)
+}
+
+priv fn ets_evaluate_fitted(
+    site: Site,
+    series: EtsSeries,
+    output: EtsOutput,
+    statistic: f64,
+    confidence: f64,
+    season: f64,
+    horizon: f64,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    let value: calc_value.CalcValue =
+        match ets_evaluate_fitted_raw(site, series, output, statistic, confidence, season, horizon) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    if output == .Forecast {
+        match value.core() {
+            .Number { value: v } => return ets_finite(site, ets_cancellation_zero(series, v))
+            _ => {}
+        }
+    }
+    .Ok(value)
+}
+
+priv fn ets_option_arg(
+    site: Site,
+    args: [calc_value.CalcValue],
+    index: u64,
+    default: f64,
+) -> Result<f64, Exit> needs { calc_soft87.Fpu } {
+    if kit_given(args, index) {
+        kit_num_as_stored(site, args, index)
+    } else {
+        .Ok(default)
+    }
+}
+
+priv fn ets_observed_grid(
+    site: Site,
+    args: [calc_value.CalcValue],
+    index: u64,
+) -> Result<Grid, Exit> needs { CellReader } {
+    if args[index].is_callable() {
+        return .Ok(Grid {
+            rows: 1u64,
+            cols: 1u64,
+            cells: [calc_value.CalcValue.logical(false)],
+            held: false,
+        })
+    }
+    kit_grid(site, args, index)
+}
+
+/// Evaluates `FORECAST.ETS`, `FORECAST.ETS.CONFINT`, `FORECAST.ETS.SEASONALITY`, or `FORECAST.ETS.STAT`.
+pub fn ets_evaluate(
+    site: Site,
+    args: [calc_value.CalcValue],
+    output: EtsOutput,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader } {
+    let offset: u64 = if output == .Forecast || output == .Confidence { 1u64 } else { 0u64 }
+    let target_opt: Option<f64> = if offset == 1u64 {
+        match kit_num_as_stored(site, args, 0u64) {
+            .Ok(v) => .Some(calc_soft87.beyond_every_number(v))
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        .None
+    }
+    let idx_pair: [u64; 2] = [offset, offset + 1u64]
+    let p_i: u64 = 0u64
+    while p_i < 2u64 {
+        let idx: u64 = idx_pair[p_i]
+        if args[idx].is_missing() {
+            return kit_fail<calc_value.CalcValue>(.Value)
+        }
+        if !args[idx].is_callable() {
+            match args[idx].core() {
+                .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+                _ => {}
+            }
+        }
+        p_i = p_i + 1u64
+    }
+    let statistic: f64 = if output == .Statistic {
+        match kit_num_as_stored(site, args, 2u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        8.0
+    }
+    let confidence: f64 = if output == .Confidence {
+        match ets_option_arg(site, args, 3u64, 0.95) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        0.0
+    }
+    let option_start: u64 = match output {
+        .Forecast | .Statistic => 3u64
+        .Confidence => 4u64
+        .Seasonality => 2u64
+    }
+    let season: f64 = if output == .Seasonality {
+        1.0
+    } else {
+        match ets_option_arg(site, args, option_start, 1.0) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let completion_at: u64 = option_start + if output != .Seasonality { 1u64 } else { 0u64 }
+    let completion: f64 = match ets_option_arg(site, args, completion_at, 1.0) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let aggregation: f64 = match ets_option_arg(site, args, completion_at + 1u64, 1.0) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let history: Grid = match ets_observed_grid(site, args, offset) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    let timeline: Grid = match ets_observed_grid(site, args, offset + 1u64) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    if history.cells.len() != timeline.cells.len() {
+        return kit_fail<calc_value.CalcValue>(.NA)
+    }
+    if ets_fract(statistic) != 0.0
+        || !(statistic >= 1.0 && statistic <= 8.0)
+        || !(confidence >= 0.0 && confidence < 1.0)
+        || season < 0.0
+        || season > 8_784.0
+        || ets_fract(season) != 0.0
+        || (completion != 0.0 && completion != 1.0)
+        || ets_fract(aggregation) != 0.0
+        || !(aggregation >= 1.0 && aggregation <= 7.0)
+    {
+        return kit_fail<calc_value.CalcValue>(.Num)
+    }
+    if history.cells.len() == 1u64 {
+        return kit_fail<calc_value.CalcValue>(.Div0)
+    }
+    let ci: u64 = 0u64
+    while ci < history.cells.len() {
+        match history.cells[ci].as_error() {
+            .Some(code) => return kit_fail<calc_value.CalcValue>(code)
+            .None => {}
+        }
+        match timeline.cells[ci].as_error() {
+            .Some(code) => return kit_fail<calc_value.CalcValue>(code)
+            .None => {}
+        }
+        ci = ci + 1u64
+    }
+    let hv: Vec<EtsPoint> = match ets_vector(history, aggregation == 3.0) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let tv: Vec<EtsPoint> = match ets_vector(timeline, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (y, t) = ets_numeric_pairs(hv.view_of(), tv.view_of(), completion)
+    let series: EtsSeries = match ets_prepare(y, mut t, completion, aggregation) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let target: f64 = target_opt ?? series.last
+    let distance_in_steps: f64 = (target - series.last) / series.step
+    let infinite_forecast: bool = output == .Forecast && std.f64.is_infinite(distance_in_steps)
+    let first_horizon: f64 = -((series.values.len() - 1u64).to_f64())
+    if target < series.first && !infinite_forecast {
+        if output != .Forecast {
+            return kit_fail<calc_value.CalcValue>(.Num)
+        }
+        let cal_opt: Option<f64> = match series.calendar {
+            .Some(k) => ets_calendar_horizon(series.last, target, k)
+            .None => .None
+        }
+        let along: f64 = (cal_opt ?? distance_in_steps) - first_horizon
+        if along <= -1.0 || ((cal_opt is .None) && along < -0.999) {
+            return kit_fail<calc_value.CalcValue>(.Num)
+        }
+        let first_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+            site, series, output, statistic, confidence, season, first_horizon,
+        ) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let first_n: f64 = match first_val.core() {
+            .Number { value: v } => v
+            _ => return .Err(ets_unfinished(site))
+        }
+        if (cal_opt is .None) && along > -0.001 {
+            return ets_finite(site, ets_cancellation_zero(series, first_n))
+        }
+        let second_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+            site, series, output, statistic, confidence, season, first_horizon + 1.0,
+        ) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let second_n: f64 = match second_val.core() {
+            .Number { value: v } => v
+            _ => return .Err(ets_unfinished(site))
+        }
+        let increment: f64 = calc_soft87.excel_x87_mul(second_n - first_n, along)
+        return ets_finite(site, ets_cancellation_zero(series, first_n + increment))
+    }
+    if output == .Confidence && target <= series.last {
+        let cal_opt: Option<f64> = match series.calendar {
+            .Some(k) => ets_calendar_horizon(series.last, target, k)
+            .None => .None
+        }
+        let along: f64 = cal_opt ?? ((target - series.last) / series.step)
+        let inside: bool = if series.calendar is .Some(_) {
+            along > -1.0 && along < 0.0
+        } else {
+            along >= -0.999 && along < -0.001
+        }
+        if inside {
+            return site.number(0.0)
+        }
+        return kit_fail<calc_value.CalcValue>(.Num)
+    }
+    let horizon: f64 = if offset == 1u64 {
+        let distance: f64 = target - series.last
+        let cal_opt: Option<f64> = match series.calendar {
+            .Some(k) => ets_calendar_horizon(series.last, target, k)
+            .None => .None
+        }
+        let h0: f64 = cal_opt ?? (distance / series.step)
+        if (cal_opt is .Some(_)) && h0 <= first_horizon - 1.0 {
+            return kit_fail<calc_value.CalcValue>(.Num)
+        }
+        let h: f64 = if infinite_forecast { 0.0 } else { h0 }
+        if h == std.f64.INFINITY {
+            return kit_fail<calc_value.CalcValue>(.Num)
+        }
+        let next: f64 = if output == .Confidence { std.f64.ceil(h) } else { std.f64.floor(h) }
+        if next > ETS_I32_MAX_F64 {
+            return kit_fail<calc_value.CalcValue>(.Num)
+        }
+        h
+    } else {
+        0.0
+    }
+    if output == .Statistic && statistic == 8.0 {
+        return ets_finite(site, series.step)
+    }
+    if (output == .Forecast || output == .Confidence) && ets_fract(horizon) != 0.0 {
+        let lower_horizon: f64 = std.f64.floor(horizon)
+        let fraction: f64 = horizon - lower_horizon
+        let snap: bool = series.calendar is .None
+        if snap && fraction <= 0.001 {
+            if output == .Confidence && lower_horizon == 0.0 {
+                return kit_fail<calc_value.CalcValue>(.Num)
+            }
+            return ets_evaluate_fitted(site, series, output, statistic, confidence, season, lower_horizon)
+        }
+        if snap && (lower_horizon + 1.0) - horizon <= 0.001 {
+            return ets_evaluate_fitted(site, series, output, statistic, confidence, season, lower_horizon + 1.0)
+        }
+        if output == .Confidence {
+            return ets_evaluate_fitted(site, series, output, statistic, confidence, season, horizon)
+        }
+        if horizon < 0.0 {
+            let anchor: f64 = lower_horizon + 1.0
+            let first_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+                site, series, output, statistic, confidence, season, anchor,
+            ) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let first_n: f64 = match first_val.core() {
+                .Number { value: v } => v
+                _ => return .Err(ets_unfinished(site))
+            }
+            let second_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+                site, series, output, statistic, confidence, season, anchor + 1.0,
+            ) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let second_n: f64 = match second_val.core() {
+                .Number { value: v } => v
+                _ => return .Err(ets_unfinished(site))
+            }
+            let increment: f64 = calc_soft87.excel_x87_mul(
+                calc_soft87.excel_x87_sub(second_n, first_n),
+                horizon - anchor,
+            )
+            return ets_finite(
+                site,
+                ets_cancellation_zero(series, calc_soft87.excel_x87_add(first_n, increment)),
+            )
+        }
+        let lower_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+            site, series, output, statistic, confidence, season, lower_horizon,
+        ) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let upper_val: calc_value.CalcValue = match ets_evaluate_fitted_raw(
+            site, series, output, statistic, confidence, season, lower_horizon + 1.0,
+        ) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let lower_n: f64 = match lower_val.core() {
+            .Number { value: v } => v
+            _ => return .Err(ets_unfinished(site))
+        }
+        let upper_n: f64 = match upper_val.core() {
+            .Number { value: v } => v
+            _ => return .Err(ets_unfinished(site))
+        }
+        let difference: f64 = calc_soft87.excel_x87_sub(upper_n, lower_n)
+        let increment: f64 = calc_soft87.excel_x87_mul(difference, fraction)
+        return ets_finite(
+            site,
+            ets_cancellation_zero(series, calc_soft87.excel_x87_add(lower_n, increment)),
+        )
+    }
+    ets_evaluate_fitted(site, series, output, statistic, confidence, season, horizon)
+}

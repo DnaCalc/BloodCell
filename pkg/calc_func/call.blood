@@ -1,0 +1,611 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Function Call Interface: invoke, invoke_slice, prepare_eager & Admission
+// Ported from crates/calc-func/src/call.rs
+// ---------------------------------------------------------------------------
+
+/// The arguments of one call. Lazy entries request only the arguments they select.
+pub trait PreparedArguments {
+    /// Number of arguments at the call site, omitted ones included.
+    fn count(p: Self) -> u64
+    /// Evaluates argument `index` (`< count`). An omitted argument is `CalcValue.missing()`.
+    fn argument(mut p: Self, index: u64) -> calc_value.CalcValue
+    /// Whether a re-entered lazy kernel already requested `index` earlier.
+    fn selected_before(_p: Self, _index: u64) -> bool {
+        false
+    }
+}
+
+/// Ready-to-use `PreparedArguments` backed by an owned `Vec<CalcValue>`.
+pub struct SliceArguments {
+    pub values: Vec<calc_value.CalcValue>
+}
+
+pub fn SliceArguments.new(move values: Vec<calc_value.CalcValue>) -> SliceArguments {
+    SliceArguments { values }
+}
+
+impl PreparedArguments for SliceArguments {
+    fn count(p: SliceArguments) -> u64 {
+        p.values.len()
+    }
+    fn argument(mut p: SliceArguments, index: u64) -> calc_value.CalcValue {
+        p.values[index].clone()
+    }
+}
+
+/// Evaluates argument `index` for a lazy kernel (`IF`, `CHOOSE`, `IFERROR`, `IFNA`),
+/// admitting it against `decl`'s parameter class.
+pub fn lazy_argument<P: PreparedArguments>(
+    decl: DeclarationRef,
+    mut source: P,
+    index: u64,
+) -> Result<calc_value.CalcValue, FunctionFault> {
+    let value: calc_value.CalcValue = P.argument(mut source, index)
+    match admit_argument(decl, index, value) {
+        .Ok(()) => .Ok(value)
+        .Err(fault) => .Err(fault)
+    }
+}
+
+/// Whether argument `index` was already requested on an earlier entry of a lazy kernel.
+pub fn lazy_selected_before<P: PreparedArguments>(source: P, index: u64) -> bool {
+    P.selected_before(source, index)
+}
+
+// --- FloatStatus Call Wrapper Helpers ---
+
+priv fn decl_repeating_from(decl: DeclarationRef) -> Option<u64> {
+    let named: u64 = decl.parameter_count()
+    if decl.arity().max > named && named > 0u64 {
+        .Some(named - 1u64)
+    } else {
+        .None
+    }
+}
+
+pub fn float_status_begin(
+    decl: DeclarationRef,
+    mut env: EvalEnv,
+    arguments: [calc_value.CalcValue],
+) -> calc_soft87.FloatStatusBegun {
+    match env.float_status {
+        .Some(st) => {
+            let s: calc_soft87.FloatStatus = st
+            let sp: str = decl.spelling()
+            let begun: calc_soft87.FloatStatusBegun = calc_soft87.FloatStatus.begin(
+                mut s,
+                sp,
+                is_toolpak(sp),
+                decl.arity().min,
+                decl_repeating_from(decl),
+                arguments,
+            )
+            env.float_status = .Some(s)
+            begun
+        }
+        .None => calc_soft87.FloatStatusBegun { handed_on: .None, raised: false }
+    }
+}
+
+pub fn float_status_end(
+    decl: DeclarationRef,
+    mut env: EvalEnv,
+    arguments: [calc_value.CalcValue],
+    begun: calc_soft87.FloatStatusBegun,
+    result: Result<calc_value.CalcValue, FunctionFault>,
+) -> Result<calc_value.CalcValue, FunctionFault> {
+    let value: calc_value.CalcValue = match result {
+        .Ok(v) => v.clone()
+        .Err(fault) => return .Err(fault.clone())
+    }
+    match env.float_status {
+        .Some(st) => {
+            let s: calc_soft87.FloatStatus = st
+            let sp: str = decl.spelling()
+            let ended: Option<calc_value.CalcValue> = calc_soft87.FloatStatus.end(
+                mut s,
+                sp,
+                is_toolpak(sp),
+                decl.arity().min,
+                decl_repeating_from(decl),
+                arguments,
+                begun,
+                move value,
+            )
+            env.float_status = .Some(s)
+            match ended {
+                .Some(out) => .Ok(out)
+                .None => .Err(.NotImplemented { id: decl.id(), argument: .None })
+            }
+        }
+        .None => .Ok(value)
+    }
+}
+
+// --- Eager Preparation & Admission Pipeline (call.rs:1108-1276) ---
+
+/// What an argument becomes before an eager kernel reads it.
+pub enum GivenArg {
+    Value { value: calc_value.CalcValue }
+    Skipped
+}
+
+/// Scans for the first reference-only parameter (or callable at a reference entry place)
+/// that did not receive a reference or an array holding a reference.
+pub fn not_a_reference(decl: DeclarationRef, values: [calc_value.CalcValue]) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        let value: view calc_value.CalcValue = values[i]
+        let is_callable: bool = value.is_callable()
+        let needs_ref: bool = decl.parameter_class_raw(i) == .Some(.Reference)
+            || (is_callable && decl.entry_class_raw(i) == .Some(.Reference))
+        if needs_ref && (is_callable || (value.as_reference() is .None)) {
+            let array_has_ref: bool = match value.as_array() {
+                .Some(arr) => {
+                    let cells: [calc_value.CalcValue] = arr.cells_view()
+                    let found_ref: bool = false
+                    let k: u64 = 0u64
+                    while k < cells.len() {
+                        if cells[k].as_reference() is .Some(_) {
+                            found_ref = true
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    found_ref
+                }
+                .None => false
+            }
+            if !array_has_ref {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Computes the result when parameter `refused` failed `not_a_reference`:
+/// reads earlier arguments left-to-right according to `ParameterReading`, then returns
+/// the first earlier error or the refused argument's own error / `#VALUE!`.
+priv fn refusal(
+    decl: DeclarationRef,
+    values: [calc_value.CalcValue],
+    refused: u64,
+    env: EvalEnv,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    let site: Site = Site.new(decl.id(), env)
+    let i: u64 = 0u64
+    while i < refused {
+        let class_opt: Option<ParameterClass> = decl.parameter_class_raw(i)
+        if class_opt == .Some(.Reference) {
+            i = i + 1u64
+            continue
+        }
+        let value: view calc_value.CalcValue = values[i]
+        let reading: ParameterReading = decl.parameter_reading_raw(i) ?? .Value
+        if reading != .Criterion {
+            if value.is_callable() {
+                if class_opt == .Some(.Value) && !takes_value_as_is(decl.spelling(), i) {
+                    return .Err(.Error { code: .Value })
+                }
+            } else {
+                match value.core() {
+                    .Error { code } => return .Err(.Error { code })
+                    _ => {
+                        if reading == .Number
+                            && (value.as_array() is .None)
+                            && (value.as_reference() is .None)
+                        {
+                            match site.number_as_stored(i, value.clone()) {
+                                .Ok(_) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let refused_val: view calc_value.CalcValue = values[refused]
+    let code: calc_value.WorksheetErrorCode = if !refused_val.is_callable() {
+        match refused_val.as_error() {
+            .Some(c) => c
+            .None => .Value
+        }
+    } else {
+        .Value
+    }
+    .Ok(calc_value.CalcValue.error(code))
+}
+
+/// Transforms a raw argument according to callable-as-value and Analysis ToolPak rules.
+pub fn given_as(
+    decl: DeclarationRef,
+    index: u64,
+    move value: calc_value.CalcValue,
+) -> GivenArg {
+    let sp: str = decl.spelling()
+    if value.is_callable() {
+        if decl.parameter_class_raw(index) == .Some(.Value) && !takes_value_as_is(sp, index) {
+            return .Value { value: calc_value.CalcValue.error(.Value) }
+        }
+        return .Value { value }
+    }
+    if !is_toolpak(sp) {
+        return .Value { value }
+    }
+    match value.as_reference() {
+        .Some(r) => {
+            if r.area_count() > 1u64 {
+                return .Value { value: calc_value.CalcValue.error(.Value) }
+            }
+        }
+        .None => {}
+    }
+    if value.is_missing() {
+        if index < decl.arity().min && !omitted_takes_default(sp, index) {
+            return .Value { value: calc_value.CalcValue.error(.NA) }
+        }
+        if decl.repeats(index) {
+            return .Skipped
+        }
+    }
+    .Value { value }
+}
+
+/// Enforces `ParameterClass` admission on argument `index`.
+pub fn admit_argument(
+    decl: DeclarationRef,
+    index: u64,
+    value: calc_value.CalcValue,
+) -> Result<(), FunctionFault> {
+    let is_ref: bool = value.as_reference() is .Some(_)
+    match decl.parameter_class_raw(index) {
+        .Some(.Value) => {
+            if is_ref {
+                .Err(.ReferenceArgument { id: decl.id(), index })
+            } else {
+                .Ok(())
+            }
+        }
+        .Some(.Reference) => {
+            if !is_ref {
+                .Err(.ReferenceRequired { id: decl.id(), index })
+            } else {
+                .Ok(())
+            }
+        }
+        _ => .Ok(())
+    }
+}
+
+/// Evaluates all eager arguments left-to-right, runs `not_a_reference`, `given_as`, and `admit_argument`.
+pub fn prepare_eager<P: PreparedArguments>(
+    decl: DeclarationRef,
+    mut arguments: P,
+    mut env: EvalEnv,
+    mut evaluated: Vec<calc_value.CalcValue>,
+) -> Result<Option<calc_value.CalcValue>, FunctionFault> needs { calc_soft87.Fpu } {
+    let start: u64 = evaluated.len()
+    let argc: u64 = P.count(arguments)
+    let i: u64 = 0u64
+    while i < argc {
+        evaluated.push(P.argument(mut arguments, i))
+        i = i + 1u64
+    }
+    let slice: [calc_value.CalcValue] = evaluated.view_of()[start..evaluated.len()]
+    match not_a_reference(decl, slice) {
+        .Some(refused) => {
+            let res: Result<calc_value.CalcValue, FunctionFault> =
+                Site.finish(refusal(decl, slice, refused, env), mut env)
+            evaluated.truncate(start)
+            return match res {
+                .Ok(v) => .Ok(.Some(v))
+                .Err(f) => .Err(f)
+            }
+        }
+        .None => {}
+    }
+    let kept: u64 = start
+    let total: u64 = evaluated.len()
+    let read: u64 = start
+    while read < total {
+        let raw_val: calc_value.CalcValue = try {
+            std.Vec.replace<calc_value.CalcValue>(mut evaluated, read, calc_value.CalcValue.empty())?
+        } catch {
+            std.NotFound => calc_value.CalcValue.empty()
+        }
+        let arg_idx: u64 = read - start
+        match given_as(decl, arg_idx, move raw_val) {
+            .Value { value } => {
+                match admit_argument(decl, arg_idx, value) {
+                    .Ok(()) => {}
+                    .Err(fault) => return .Err(fault)
+                }
+                evaluated[kept] = value
+                kept = kept + 1u64
+            }
+            .Skipped => {}
+        }
+        read = read + 1u64
+    }
+    evaluated.truncate(kept)
+    .Ok(.None)
+}
+
+// --- Public Entry Points: invoke, invoke_slice, invoke_values ---
+
+/// Runs the resolved catalogue entry `target` to completion.
+pub fn invoke<P: PreparedArguments>(
+    target: FunctionCallTarget,
+    mut arguments: P,
+    mut env: EvalEnv,
+    mut scratch: FunctionCallScratch,
+) -> Result<calc_value.CalcValue, FunctionFault> needs {
+    calc_soft87.Fpu,
+    CellReader,
+    HostFacts,
+    ReferenceText,
+    RandomSource,
+    WeekState,
+    CallableInvoker,
+    ConditionalObserver,
+    Collation,
+    CubeProvider,
+} {
+    let decl: DeclarationRef = target.decl
+    let id: FunctionId = decl.id()
+    match scratch.task_target {
+        .Some(expected) => {
+            if expected != id {
+                return .Err(.ContinuationTarget { expected, received: id })
+            }
+        }
+        .None => {}
+    }
+    if target.is_resumable() {
+        let res: Result<Option<calc_value.CalcValue>, FunctionFault> =
+            invoke_slice<P>(target, mut arguments, mut env, mut scratch, std.u64.MAX)
+        return match res {
+            .Ok(.Some(val)) => .Ok(val)
+            .Ok(.None) => .Err(.NotImplemented { id, argument: .None })
+            .Err(fault) => {
+                scratch.abandon()
+                .Err(fault)
+            }
+        }
+    }
+    match decl.implementation() {
+        .Binding => return .Err(.Binding { id })
+        .NotHeld { owner } => return .Err(.NotHeld { id, owner })
+        .Deferred { class } => {
+            if decl.availability() == .ListsInCellsBeta {
+                match env.environment {
+                    .Some(e) => {
+                        if e.compatibility_version < 3u32 {
+                            return .Ok(calc_value.CalcValue.error(.Name))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            return .Err(.Deferred { id, class })
+        }
+        .Held => {}
+    }
+    let supplied: u64 = P.count(arguments)
+    if !decl.arity().accepts(supplied) {
+        return .Err(.ArityMismatch { id, supplied })
+    }
+    match decl.kernel_kind() {
+        .Lazy => {
+            dispatch_lazy<P>(id, decl, mut arguments, supplied, mut env)
+        }
+        .Eager => {
+            scratch.arguments.clear()
+            let decided: Option<calc_value.CalcValue> =
+                match prepare_eager<P>(decl, mut arguments, mut env, mut scratch.arguments) {
+                    .Ok(d) => d
+                    .Err(fault) => {
+                        scratch.arguments.clear()
+                        return .Err(fault)
+                    }
+                }
+            let begun: calc_soft87.FloatStatusBegun =
+                float_status_begin(decl, mut env, scratch.arguments.view_of())
+            let raw_result: Result<calc_value.CalcValue, FunctionFault> = match decided {
+                .Some(val) => .Ok(val)
+                .None => dispatch_eager(id, scratch.arguments.view_of(), mut env)
+            }
+            let ended: Result<calc_value.CalcValue, FunctionFault> =
+                float_status_end(decl, mut env, scratch.arguments.view_of(), begun, raw_result)
+            scratch.arguments.clear()
+            ended
+        }
+        _ => .Err(.NotImplemented { id, argument: .None })
+    }
+}
+
+/// Advances a resumable kernel by up to `elements` steps, retaining arguments and state in `scratch`.
+/// Non-resumable entries execute to completion via `invoke`.
+pub fn invoke_slice<P: PreparedArguments>(
+    target: FunctionCallTarget,
+    mut arguments: P,
+    mut env: EvalEnv,
+    mut scratch: FunctionCallScratch,
+    elements: u64,
+) -> Result<Option<calc_value.CalcValue>, FunctionFault> needs {
+    calc_soft87.Fpu,
+    CellReader,
+    HostFacts,
+    ReferenceText,
+    RandomSource,
+    WeekState,
+    CallableInvoker,
+    ConditionalObserver,
+    Collation,
+    CubeProvider,
+} {
+    let decl: DeclarationRef = target.decl
+    let id: FunctionId = decl.id()
+    if !target.is_resumable() {
+        return match invoke<P>(target, mut arguments, mut env, mut scratch) {
+            .Ok(v) => .Ok(.Some(v))
+            .Err(f) => .Err(f)
+        }
+    }
+    match scratch.task_target {
+        .Some(expected) => {
+            if expected != id {
+                return .Err(.ContinuationTarget { expected, received: id })
+            }
+        }
+        .None => {}
+    }
+    if scratch.task is .None {
+        let supplied: u64 = P.count(arguments)
+        if !decl.arity().accepts(supplied) {
+            return .Err(.ArityMismatch { id, supplied })
+        }
+        scratch.arguments.clear()
+        let decided: Option<calc_value.CalcValue> =
+            match prepare_eager<P>(decl, mut arguments, mut env, mut scratch.arguments) {
+                .Ok(d) => d
+                .Err(fault) => {
+                    scratch.arguments.clear()
+                    return .Err(fault)
+                }
+            }
+        let begun: calc_soft87.FloatStatusBegun =
+            float_status_begin(decl, mut env, scratch.arguments.view_of())
+        match decided {
+            .Some(val) => {
+                let ended: Result<calc_value.CalcValue, FunctionFault> =
+                    float_status_end(decl, mut env, scratch.arguments.view_of(), begun, .Ok(val))
+                scratch.arguments.clear()
+                return match ended {
+                    .Ok(v) => .Ok(.Some(v))
+                    .Err(f) => .Err(f)
+                }
+            }
+            .None => {}
+        }
+        match dispatch_start(id, scratch.arguments.view_of(), mut env) {
+            .Ok(task) => {
+                scratch.task = .Some(move task)
+                scratch.task_target = .Some(id)
+                scratch.task_begun = .Some(begun)
+            }
+            .Err(fault) => {
+                scratch.arguments.clear()
+                return .Err(fault)
+            }
+        }
+    }
+    let active: ActiveTask = match std.mem.take<Option<ActiveTask>>(mut scratch.task) {
+        .Some(t) => t
+        .None => return .Err(.NotImplemented { id, argument: .None })
+    }
+    let step_res: Result<Option<calc_value.CalcValue>, FunctionFault> =
+        dispatch_advance(mut active, elements, mut env)
+    match step_res {
+        .Ok(.None) => {
+            scratch.task = .Some(move active)
+            return .Ok(.None)
+        }
+        .Ok(.Some(val)) => {
+            scratch.task = .None
+            scratch.task_target = .None
+            let begun: calc_soft87.FloatStatusBegun =
+                match std.mem.take<Option<calc_soft87.FloatStatusBegun>>(mut scratch.task_begun) {
+                    .Some(b) => b
+                    .None => calc_soft87.FloatStatusBegun { handed_on: .None, raised: false }
+                }
+            let ended: Result<calc_value.CalcValue, FunctionFault> =
+                float_status_end(decl, mut env, scratch.arguments.view_of(), begun, .Ok(val))
+            scratch.arguments.clear()
+            match ended {
+                .Ok(v) => .Ok(.Some(v))
+                .Err(f) => .Err(f)
+            }
+        }
+        .Err(fault) => {
+            if active.reads_again() {
+                scratch.task = .Some(move active)
+                return .Err(fault)
+            }
+            scratch.task = .None
+            scratch.task_target = .None
+            let begun: calc_soft87.FloatStatusBegun =
+                match std.mem.take<Option<calc_soft87.FloatStatusBegun>>(mut scratch.task_begun) {
+                    .Some(b) => b
+                    .None => calc_soft87.FloatStatusBegun { handed_on: .None, raised: false }
+                }
+            let ended: Result<calc_value.CalcValue, FunctionFault> =
+                float_status_end(decl, mut env, scratch.arguments.view_of(), begun, .Err(fault))
+            scratch.arguments.clear()
+            match ended {
+                .Ok(v) => .Ok(.Some(v))
+                .Err(f) => .Err(f)
+            }
+        }
+    }
+}
+
+/// Convenience wrapper invoking `target` with a `Vec<CalcValue>`.
+pub fn invoke_values(
+    target: FunctionCallTarget,
+    move values: Vec<calc_value.CalcValue>,
+    mut env: EvalEnv,
+    mut scratch: FunctionCallScratch,
+) -> Result<calc_value.CalcValue, FunctionFault> needs {
+    calc_soft87.Fpu,
+    CellReader,
+    HostFacts,
+    ReferenceText,
+    RandomSource,
+    WeekState,
+    CallableInvoker,
+    ConditionalObserver,
+    Collation,
+    CubeProvider,
+} {
+    let args: SliceArguments = SliceArguments.new(move values)
+    invoke<SliceArguments>(target, mut args, mut env, mut scratch)
+}
+
+/// All `CellKey`s of `area` in row-major order.
+pub fn area_cells(area: calc_value.GridArea) -> Vec<calc_value.CellKey> {
+    let first: calc_value.CellKey = area.first()
+    let sheet: calc_value.SheetId = area.sheet()
+    let top: u32 = first.row()
+    let left: u32 = first.column()
+    let rows: u32 = area.row_count()
+    let cols: u32 = area.column_count()
+    let out: Vec<calc_value.CellKey> = Vec.with_capacity(area.cell_count())
+    let r: u32 = 0u32
+    while r < rows {
+        let c: u32 = 0u32
+        while c < cols {
+            let cell_opt: Option<calc_value.CellKey> = try {
+                .Some(calc_value.CellKey.new(sheet, top + r, left + c)?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+            match cell_opt {
+                .Some(cell) => out.push(cell)
+                .None => {}
+            }
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    out
+}

@@ -1,0 +1,2632 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Regex Pattern Parser (PCRE2 10.45/10.46 with Excel UTF + UCP + ANYCRLF)
+// Ported from $DNACALC_ROOT/crates/calc-func/src/ported/regex/parse.rs
+// ---------------------------------------------------------------------------
+
+pub const RE_BEHIND_BRANCHES: u64 = 2001u64
+pub const RE_NEST_LIMIT: u64 = 250u64
+pub const RE_ROUND_LIMIT: u64 = 13u64
+pub const RE_JOIN_LIMIT: u64 = 1000u64
+pub const RE_NAME_LIMIT: u64 = 128u64
+
+// --- UTF-8 <-> [u32] Unicode scalar helpers (zero unsafe, zero str.push_byte >= 0x80) ---
+
+pub fn re_str_to_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let len: u64 = s.len()
+    let at: u64 = 0u64
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at = at + d.len
+    }
+    out
+}
+
+pub fn re_chars_to_str(cs: [u32]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < cs.len() {
+        let _w: u64 = b.push_scalar(cs[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn re_char_utf16_len(cp: u32) -> u64 {
+    if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+}
+
+pub fn re_str_utf16_len(s: str) -> u64 {
+    let total: u64 = 0u64
+    let len: u64 = s.len()
+    let at: u64 = 0u64
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        total = total + re_char_utf16_len(d.c)
+        at = at + d.len
+    }
+    total
+}
+
+pub fn re_is_valid_scalar(v: u32) -> bool {
+    v <= 0x10FFFFu32 && !(v >= 0xD800u32 && v <= 0xDFFFu32)
+}
+
+pub fn re_to_digit(cp: u32, radix: u32) -> Option<u32> {
+    let d: u32 = if cp >= 48u32 && cp <= 57u32 {
+        cp - 48u32
+    } else if cp >= 65u32 && cp <= 90u32 {
+        cp - 65u32 + 10u32
+    } else if cp >= 97u32 && cp <= 122u32 {
+        cp - 97u32 + 10u32
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}
+
+pub fn re_is_ascii_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+pub fn re_is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+pub fn re_is_ascii_alnum(cp: u32) -> bool {
+    re_is_ascii_alpha(cp) || re_is_ascii_digit(cp)
+}
+
+pub fn re_is_ascii_lower(cp: u32) -> bool {
+    cp >= 97u32 && cp <= 122u32
+}
+
+pub fn re_to_ascii_upper_byte(cp: u32) -> u8 {
+    let b: u8 = cp.to_u8()
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn re_is_name_start(cp: u32) -> bool {
+    if cp == 95u32 || re_is_ascii_alpha(cp) {
+        return true
+    }
+    if cp < 0x80u32 {
+        return false
+    }
+    let bs: [u8] = re_uni_category_name(cp)
+    bs[0u64] == 76u8 // 'L'
+}
+
+pub fn re_is_name_char(cp: u32) -> bool {
+    if re_is_name_start(cp) || re_is_ascii_digit(cp) {
+        return true
+    }
+    if cp < 0x80u32 {
+        return false
+    }
+    re_uni_category(cp) == RE_GC_ND
+}
+
+priv fn re_is_pattern_space(cp: u32) -> bool {
+    (cp >= 9u32 && cp <= 13u32) || cp == 32u32 || cp == 0x85u32
+        || cp == 0x200Eu32 || cp == 0x200Fu32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+// --- AST & Settings Types ---
+
+@derive(Copy, Eq, Show)
+pub enum ReNewline {
+    Cr
+    Lf
+    CrLf
+    Any
+    AnyCrLf
+    Nul
+}
+
+pub fn ReNewline.takes_cr_lf(nl: ReNewline) -> bool {
+    match nl {
+        .AnyCrLf | .CrLf | .Any => true
+        _ => false
+    }
+}
+
+pub fn ReNewline.at(nl: ReNewline, text: [u32], at: u64) -> Option<u64> {
+    if at >= text.len() {
+        return .None
+    }
+    let ch: u32 = text[at]
+    let crlf: bool = ch == 13u32 && (at + 1u64) < text.len() && text[at + 1u64] == 10u32
+    match nl {
+        .Cr => if ch == 13u32 { .Some(1u64) } else { .None }
+        .Lf => if ch == 10u32 { .Some(1u64) } else { .None }
+        .CrLf => if crlf { .Some(2u64) } else { .None }
+        .AnyCrLf => {
+            if ch == 13u32 {
+                .Some(if crlf { 2u64 } else { 1u64 })
+            } else if ch == 10u32 {
+                .Some(1u64)
+            } else {
+                .None
+            }
+        }
+        .Any => {
+            if ch == 13u32 {
+                .Some(if crlf { 2u64 } else { 1u64 })
+            } else if ch == 10u32 || ch == 11u32 || ch == 12u32 || ch == 0x85u32 || ch == 0x2028u32 || ch == 0x2029u32 {
+                .Some(1u64)
+            } else {
+                .None
+            }
+        }
+        .Nul => if ch == 0u32 { .Some(1u64) } else { .None }
+    }
+}
+
+pub fn ReNewline.before(nl: ReNewline, text: [u32], at: u64) -> bool {
+    if at == 0u64 || at > text.len() {
+        return false
+    }
+    let ch: u32 = text[at - 1u64]
+    match nl {
+        .Cr => ch == 13u32
+        .Lf => ch == 10u32
+        .CrLf => ch == 10u32 && at >= 2u64 && text[at - 2u64] == 13u32
+        .AnyCrLf => ch == 13u32 || ch == 10u32
+        .Any => ch == 13u32 || ch == 10u32 || ch == 11u32 || ch == 12u32 || ch == 0x85u32 || ch == 0x2028u32 || ch == 0x2029u32
+        .Nul => ch == 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReAssertion {
+    Start
+    StartLine
+    End
+    EndOrFinalNewline
+    EndLine
+    WordBoundary { ascii: bool }
+    NotWordBoundary { ascii: bool }
+    SearchStart
+    WordStart { ascii: bool }
+    WordEnd { ascii: bool }
+}
+
+pub enum ReVerb {
+    Accept { groups: Vec<u64> }
+    Fail
+    Commit
+    Prune
+    Skip
+    SkipTo { name: str }
+    Then
+    Mark { name: str }
+}
+
+pub enum ReTarget {
+    Number { n: u64 }
+    Name { name: str }
+    Groups { groups: Vec<u64> }
+}
+
+pub fn ReTarget.groups(t: ReTarget) -> Vec<u64> {
+    match t {
+        .Groups { groups } => groups.clone()
+        _ => []
+    }
+}
+
+pub enum ReCond {
+    Group { target: ReTarget }
+    Recursion { target: Option<ReTarget> }
+    Define
+    Version { holds: bool }
+    Assert { behind: bool, negate: bool, body: std.Box<ReNode> }
+}
+
+pub enum ReNode {
+    Empty
+    Char { ch: u32, caseless: ReCaseless }
+    Set { set: std.Box<ReSet> }
+    AnyChar
+    NotNewline
+    Linebreak { anycrlf: bool }
+    Grapheme
+    Assert { kind: ReAssertion }
+    Seq { items: Vec<ReNode> }
+    Alt { branches: Vec<ReNode> }
+    Capture { index: u64, body: std.Box<ReNode> }
+    Atomic { body: std.Box<ReNode> }
+    Repeat { body: std.Box<ReNode>, min: u32, max: Option<u32>, greedy: bool, possessive: bool }
+    Backref { target: ReTarget, caseless: ReCaseless }
+    Call { target: ReTarget }
+    Look { behind: bool, negate: bool, atomic: bool, body: std.Box<ReNode> }
+    Cond { cond: ReCond, yes: std.Box<ReNode>, no: std.Box<ReNode> }
+    Verb { verb: ReVerb, name: Option<str> }
+    Keep
+    ScriptRun { atomic: bool, body: std.Box<ReNode> }
+    Scan { groups: Vec<ReTarget>, body: std.Box<ReNode> }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReSettings {
+    pub newline: ReNewline
+    pub bsr_anycrlf: bool
+    pub not_empty: bool
+    pub not_empty_at_start: bool
+    pub no_start_optimize: bool
+    pub no_auto_possess: bool
+    pub restrict: bool
+    pub turkish: bool
+    pub heap_limit: Option<u32>
+    pub match_limit: Option<u32>
+    pub depth_limit: Option<u32>
+}
+
+@derive(Copy, Eq)
+priv struct ReOptions {
+    pub caseless: bool
+    pub multiline: bool
+    pub dotall: bool
+    pub extended: bool
+    pub extended_more: bool
+    pub no_auto_capture: bool
+    pub ungreedy: bool
+    pub dupnames: bool
+    pub restrict: bool
+    pub ascii_digit: bool
+    pub ascii_space: bool
+    pub ascii_word: bool
+    pub ascii_posix: bool
+    pub ascii_posix_digit: bool
+    pub turkish: bool
+}
+
+priv fn re_opts_default() -> ReOptions {
+    ReOptions {
+        caseless: false,
+        multiline: false,
+        dotall: false,
+        extended: false,
+        extended_more: false,
+        no_auto_capture: false,
+        ungreedy: false,
+        dupnames: false,
+        restrict: false,
+        ascii_digit: false,
+        ascii_space: false,
+        ascii_word: false,
+        ascii_posix: false,
+        ascii_posix_digit: false,
+        turkish: false,
+    }
+}
+
+priv fn re_opts_caseless(o: ReOptions) -> ReCaseless {
+    ReCaseless {
+        on: o.caseless,
+        restrict: o.caseless && o.restrict,
+        turkish: o.caseless && o.turkish,
+    }
+}
+
+pub struct ReParsed {
+    pub root: ReNode
+    pub groups: u64
+    pub group_names: Vec<Option<str>>
+    pub settings: ReSettings
+}
+
+priv enum ReAtom {
+    Node { node: ReNode }
+    Quoted { nodes: Vec<ReNode> }
+    Nothing
+    Option
+}
+
+priv enum ReEscape {
+    Char { ch: u32 }
+    Class { cls: ReClass, negated: bool }
+    Node { node: ReNode }
+    Quote
+    Nothing
+}
+
+priv struct ReParser {
+    pub p: Vec<u32>
+    pub i: u64
+    pub groups: u64
+    pub in_lookbehind: bool
+    pub behind_branches: u64
+    pub names: Vec<(str, u64)>
+    pub settings: ReSettings
+    pub open: Vec<Option<u64>>
+    pub depth: u64
+    pub joins: u64
+    pub rounds: u64
+}
+
+priv fn re_p_peek(ps: ReParser) -> Option<u32> {
+    if ps.i < ps.p.len() { .Some(ps.p[ps.i]) } else { .None }
+}
+
+priv fn re_p_peek_at(ps: ReParser, ahead: u64) -> Option<u32> {
+    let idx: u64 = ps.i + ahead
+    if idx < ps.p.len() { .Some(ps.p[idx]) } else { .None }
+}
+
+priv fn re_p_eat(mut ps: ReParser, ch: u32) -> bool {
+    if ps.i < ps.p.len() && ps.p[ps.i] == ch {
+        ps.i = ps.i + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn re_p_rest_starts(ps: ReParser, s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if ps.i + n > ps.p.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < n {
+        if ps.p[ps.i + k] != bs[k].to_u32() {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn re_p_eat_str(mut ps: ReParser, s: str) -> bool {
+    if re_p_rest_starts(ps, s) {
+        ps.i = ps.i + s.len()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn re_p_find_char_from(ps: ReParser, from: u64, target: u32) -> Option<u64> {
+    let k: u64 = from
+    while k < ps.p.len() {
+        if ps.p[k] == target {
+            return .Some(k - from)
+        }
+        k = k + 1u64
+    }
+    .None
+}
+
+priv fn re_p_start_settings(mut ps: ReParser) -> Result<(), PatternError> {
+    while re_p_rest_starts(ps, "(*") {
+        let close: u64 = match re_p_find_char_from(ps, ps.i, 41u32) {
+            .Some(c) => c
+            .None => return .Ok(())
+        }
+        let word: str = re_chars_to_str(ps.p.view_of()[ps.i + 2u64..ps.i + close])
+        let matched: bool = true
+        if word == "UTF" || word == "UTF16" || word == "UCP" || word == "NO_DOTSTAR_ANCHOR" || word == "NO_JIT" {
+            // no-op
+        } else if word == "NO_AUTO_POSSESS" {
+            ps.settings.no_auto_possess = true
+        } else if word == "CASELESS_RESTRICT" {
+            ps.settings.restrict = true
+        } else if word == "TURKISH_CASING" {
+            ps.settings.turkish = true
+        } else if word == "NO_START_OPT" {
+            ps.settings.no_start_optimize = true
+        } else if word == "NOTEMPTY" {
+            ps.settings.not_empty = true
+        } else if word == "NOTEMPTY_ATSTART" {
+            ps.settings.not_empty_at_start = true
+        } else if word == "CR" {
+            ps.settings.newline = .Cr
+        } else if word == "LF" {
+            ps.settings.newline = .Lf
+        } else if word == "CRLF" {
+            ps.settings.newline = .CrLf
+        } else if word == "ANY" {
+            ps.settings.newline = .Any
+        } else if word == "ANYCRLF" {
+            ps.settings.newline = .AnyCrLf
+        } else if word == "NUL" {
+            ps.settings.newline = .Nul
+        } else if word == "BSR_ANYCRLF" {
+            ps.settings.bsr_anycrlf = true
+        } else if word == "BSR_UNICODE" {
+            ps.settings.bsr_anycrlf = false
+        } else {
+            let lim_kind: u8 = 0u8
+            let prefix_len: u64 = 0u64
+            if std.text.starts_with(word, "LIMIT_HEAP=") {
+                lim_kind = 1u8
+                prefix_len = 11u64
+            } else if std.text.starts_with(word, "LIMIT_MATCH=") {
+                lim_kind = 2u8
+                prefix_len = 12u64
+            } else if std.text.starts_with(word, "LIMIT_DEPTH=") {
+                lim_kind = 3u8
+                prefix_len = 12u64
+            } else if std.text.starts_with(word, "LIMIT_RECURSION=") {
+                lim_kind = 3u8
+                prefix_len = 16u64
+            } else {
+                matched = false
+            }
+            if !matched {
+                return .Ok(())
+            }
+            let wbs: [u8] = word
+            if prefix_len >= wbs.len() {
+                return .Err(.Invalid)
+            }
+            let val: u32 = 0u32
+            let k: u64 = prefix_len
+            while k < wbs.len() {
+                let d: u8 = wbs[k]
+                if d < 48u8 || d > 57u8 {
+                    return .Err(.Invalid)
+                }
+                if val > (std.u32.MAX / 10u32) - 1u32 {
+                    return .Err(.Invalid)
+                }
+                val = val * 10u32 + (d - 48u8).to_u32()
+                k = k + 1u64
+            }
+            if lim_kind == 1u8 {
+                ps.settings.heap_limit = .Some(val)
+            } else if lim_kind == 2u8 {
+                ps.settings.match_limit = .Some(val)
+            } else {
+                ps.settings.depth_limit = .Some(val)
+            }
+        }
+        ps.i = ps.i + close + 1u64
+    }
+    .Ok(())
+}
+
+priv fn re_p_skip_extended(mut ps: ReParser, opts: ReOptions) {
+    if !opts.extended {
+        return
+    }
+    while ps.i < ps.p.len() {
+        let ch: u32 = ps.p[ps.i]
+        if re_is_pattern_space(ch) {
+            ps.i = ps.i + 1u64
+        } else if ch == 35u32 { // '#'
+            while ps.i < ps.p.len() && (ps.settings.newline.at(ps.p.view_of(), ps.i) is .None) {
+                ps.i = ps.i + 1u64
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn re_p_u16_slice(p: [u32], base: u64, s: u64, e: u64) -> Result<u32, PatternError> {
+    let v: u64 = 0u64
+    let k: u64 = s
+    while k < e {
+        v = v * 10u64 + (p[base + k] - 48u32).to_u64()
+        if v > 65535u64 {
+            return .Err(.Invalid)
+        }
+        k = k + 1u64
+    }
+    .Ok(v.to_u32())
+}
+
+priv fn re_p_counted_repeat(ps: ReParser) -> Result<Option<(u32, Option<u32>, u64)>, PatternError> {
+    let base: u64 = ps.i
+    let at: u64 = 1u64
+    let n: u64 = ps.p.len() - base
+    while at < n && (ps.p[base + at] == 32u32 || ps.p[base + at] == 9u32) {
+        at = at + 1u64
+    }
+    let low_start: u64 = at
+    while at < n && re_is_ascii_digit(ps.p[base + at]) {
+        at = at + 1u64
+    }
+    let has_low: bool = at > low_start
+    let low_end: u64 = at
+    while at < n && (ps.p[base + at] == 32u32 || ps.p[base + at] == 9u32) {
+        at = at + 1u64
+    }
+    if at >= n {
+        return .Ok(.None)
+    }
+    let sep: u32 = ps.p[base + at]
+    if sep == 125u32 { // '}'
+        if !has_low {
+            return .Ok(.None)
+        }
+        let low: u32 = match re_p_u16_slice(ps.p.view_of(), base, low_start, low_end) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(.Some((low, .Some(low), at + 1u64)))
+    }
+    if sep != 44u32 { // ','
+        return .Ok(.None)
+    }
+    at = at + 1u64
+    while at < n && (ps.p[base + at] == 32u32 || ps.p[base + at] == 9u32) {
+        at = at + 1u64
+    }
+    let high_start: u64 = at
+    while at < n && re_is_ascii_digit(ps.p[base + at]) {
+        at = at + 1u64
+    }
+    let has_high: bool = at > high_start
+    let high_end: u64 = at
+    while at < n && (ps.p[base + at] == 32u32 || ps.p[base + at] == 9u32) {
+        at = at + 1u64
+    }
+    if at >= n || ps.p[base + at] != 125u32 {
+        return .Ok(.None)
+    }
+    if !has_low && !has_high {
+        return .Ok(.None)
+    }
+    let min: u32 = if has_low {
+        match re_p_u16_slice(ps.p.view_of(), base, low_start, low_end) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        0u32
+    }
+    let max: Option<u32> = if has_high {
+        match re_p_u16_slice(ps.p.view_of(), base, high_start, high_end) {
+            .Ok(v) => .Some(v)
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        .None
+    }
+    match max {
+        .Some(hi) => if hi < min { return .Err(.Invalid) }
+        .None => {}
+    }
+    .Ok(.Some((min, max, at + 1u64)))
+}
+
+priv fn re_p_at_quantifier(ps: ReParser) -> Result<bool, PatternError> {
+    match re_p_peek(ps) {
+        .Some(42u32) | .Some(43u32) | .Some(63u32) => .Ok(true) // * + ?
+        .Some(123u32) => match re_p_counted_repeat(ps) {
+            .Ok(opt) => .Ok(opt is .Some(_))
+            .Err(e) => .Err(e)
+        }
+        _ => .Ok(false)
+    }
+}
+
+priv fn re_p_quantified(mut ps: ReParser, move node: ReNode, opts: ReOptions) -> Result<ReNode, PatternError> {
+    re_p_skip_extended(mut ps, opts)
+    let min: u32 = 0u32
+    let max: Option<u32> = .None
+    let length: u64 = 0u64
+    match re_p_peek(ps) {
+        .Some(42u32) => { min = 0u32; max = .None; length = 1u64 } // *
+        .Some(43u32) => { min = 1u32; max = .None; length = 1u64 } // +
+        .Some(63u32) => { min = 0u32; max = .Some(1u32); length = 1u64 } // ?
+        .Some(123u32) => {
+            match re_p_counted_repeat(ps) {
+                .Ok(.Some((lo, hi, l))) => { min = lo; max = hi; length = l }
+                .Ok(.None) => return .Ok(node)
+                .Err(e) => return .Err(e)
+            }
+        }
+        _ => return .Ok(node)
+    }
+    ps.i = ps.i + length
+    let greedy: bool = !opts.ungreedy
+    let possessive: bool = false
+    re_p_skip_extended(mut ps, opts)
+    match re_p_peek(ps) {
+        .Some(63u32) => {
+            ps.i = ps.i + 1u64
+            greedy = !greedy
+        }
+        .Some(43u32) => {
+            ps.i = ps.i + 1u64
+            possessive = true
+            greedy = true
+        }
+        _ => {}
+    }
+    let bad_target: bool = match node {
+        .Assert { .. } | .Keep | .Empty => true
+        .Verb { verb, .. } => match verb {
+            .Accept { .. } => false
+            _ => true
+        }
+        _ => false
+    }
+    if bad_target {
+        return .Err(.Invalid)
+    }
+    let wrapped: ReNode = .Repeat { body: std.Box.new(move node), min, max, greedy, possessive }
+    re_p_skip_extended(mut ps, opts)
+    match re_p_at_quantifier(ps) {
+        .Ok(true) => return .Err(.Invalid)
+        .Ok(false) => {}
+        .Err(e) => return .Err(e)
+    }
+    .Ok(wrapped)
+}
+
+priv fn re_kept_group(move body: ReNode) -> ReNode {
+    .Seq { items: [move body] }
+}
+
+priv fn re_p_alternation(mut ps: ReParser, outer: ReOptions, branch_reset: bool) -> Result<ReNode, PatternError> {
+    let opts: ReOptions = outer
+    let start_groups: u64 = ps.groups
+    let most_groups: u64 = ps.groups
+    let alternatives: Vec<ReNode> = []
+    while true {
+        let branch: ReNode = match re_p_sequence(mut ps, mut opts) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        alternatives.push(move branch)
+        if ps.groups > most_groups {
+            most_groups = ps.groups
+        }
+        if !re_p_eat(mut ps, 124u32) { // '|'
+            break
+        }
+        if branch_reset {
+            ps.groups = start_groups
+        }
+    }
+    if branch_reset {
+        ps.groups = most_groups
+    }
+    if ps.in_lookbehind {
+        ps.behind_branches = ps.behind_branches + alternatives.len()
+        if ps.behind_branches > RE_BEHIND_BRANCHES {
+            return .Err(.Invalid)
+        }
+    }
+    if alternatives.len() == 1u64 {
+        let one: ReNode = try { alternatives.pop()? } catch { std.NotFound => .Empty }
+        .Ok(one)
+    } else {
+        .Ok(.Alt { branches: move alternatives })
+    }
+}
+
+priv fn re_p_sequence(mut ps: ReParser, mut opts: ReOptions) -> Result<ReNode, PatternError> {
+    let items: Vec<ReNode> = []
+    let repeatable: bool = false
+    while true {
+        re_p_skip_extended(mut ps, opts)
+        match re_p_peek(ps) {
+            .None | .Some(124u32) | .Some(41u32) => break // EOF | '|' | ')'
+            _ => {}
+        }
+        let atom: ReAtom = match re_p_atom(mut ps, mut opts) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        match atom {
+            .Node { node } => {
+                let q: ReNode = match re_p_quantified(mut ps, move node, opts) {
+                    .Ok(n) => n
+                    .Err(e) => return .Err(e)
+                }
+                items.push(move q)
+                repeatable = true
+            }
+            .Quoted { nodes } => {
+                let last: ReNode = try { nodes.pop()? } catch { std.NotFound => .Empty }
+                let k: u64 = 0u64
+                while k < nodes.len() {
+                    items.push(nodes[k].clone())
+                    k = k + 1u64
+                }
+                let q: ReNode = match re_p_quantified(mut ps, move last, opts) {
+                    .Ok(n) => n
+                    .Err(e) => return .Err(e)
+                }
+                items.push(move q)
+                repeatable = true
+            }
+            .Nothing => {
+                re_p_skip_extended(mut ps, opts)
+                let at_q: bool = match re_p_at_quantifier(ps) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(e)
+                }
+                if repeatable && at_q {
+                    let last: ReNode = try { items.pop()? } catch { std.NotFound => return .Err(.Invalid) }
+                    match last {
+                        .Repeat { .. } => return .Err(.Invalid)
+                        _ => {}
+                    }
+                    let q: ReNode = match re_p_quantified(mut ps, move last, opts) {
+                        .Ok(n) => n
+                        .Err(e) => return .Err(e)
+                    }
+                    items.push(move q)
+                }
+            }
+            .Option => {
+                repeatable = false
+                match re_p_at_quantifier(ps) {
+                    .Ok(true) => return .Err(.Invalid)
+                    .Ok(false) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    if items.len() == 0u64 {
+        .Ok(.Empty)
+    } else if items.len() == 1u64 {
+        let one: ReNode = try { items.pop()? } catch { std.NotFound => .Empty }
+        .Ok(one)
+    } else {
+        .Ok(.Seq { items: move items })
+    }
+}
+
+priv fn re_p_atom(mut ps: ReParser, mut opts: ReOptions) -> Result<ReAtom, PatternError> {
+    let ch: u32 = match re_p_peek(ps) {
+        .Some(c) => c
+        .None => return .Err(.Invalid)
+    }
+    ps.i = ps.i + 1u64
+    if ch == 46u32 { // '.'
+        return .Ok(.Node { node: if opts.dotall { .AnyChar } else { .NotNewline } })
+    }
+    if ch == 94u32 { // '^'
+        return .Ok(.Node { node: .Assert { kind: if opts.multiline { .StartLine } else { .Start } } })
+    }
+    if ch == 36u32 { // '$'
+        return .Ok(.Node { node: .Assert { kind: if opts.multiline { .EndLine } else { .EndOrFinalNewline } } })
+    }
+    if ch == 91u32 { // '['
+        let node: ReNode = match re_p_class(mut ps, opts) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(.Node { node: move node })
+    }
+    if ch == 40u32 { // '('
+        return re_p_group(mut ps, mut opts)
+    }
+    if ch == 92u32 { // '\\'
+        let esc: ReEscape = match re_p_escape(mut ps, opts, false) {
+            .Ok(e) => e
+            .Err(err) => return .Err(err)
+        }
+        return match esc {
+            .Char { ch: c } => .Ok(.Node { node: .Char { ch: c, caseless: re_opts_caseless(opts) } })
+            .Class { cls, negated } => {
+                let s: ReSet = ReSet.of(cls, negated)
+                s.caseless = re_opts_caseless(opts)
+                .Ok(.Node { node: .Set { set: std.Box.new(move s) } })
+            }
+            .Node { node } => .Ok(.Node { node: move node })
+            .Quote => re_p_quoted(mut ps, opts)
+            .Nothing => .Ok(.Nothing)
+        }
+    }
+    if ch == 42u32 || ch == 43u32 || ch == 63u32 { // * + ?
+        return .Err(.Invalid)
+    }
+    if ch == 123u32 { // '{'
+        ps.i = ps.i - 1u64
+        let is_rep: bool = match re_p_counted_repeat(ps) {
+            .Ok(opt) => opt is .Some(_)
+            .Err(e) => return .Err(e)
+        }
+        ps.i = ps.i + 1u64
+        if is_rep {
+            return .Err(.Invalid)
+        }
+    }
+    .Ok(.Node { node: .Char { ch, caseless: re_opts_caseless(opts) } })
+}
+
+priv fn re_p_quoted(mut ps: ReParser, opts: ReOptions) -> Result<ReAtom, PatternError> {
+    let items: Vec<ReNode> = []
+    let cl: ReCaseless = re_opts_caseless(opts)
+    while ps.i < ps.p.len() {
+        let ch: u32 = ps.p[ps.i]
+        if ch == 92u32 && re_p_peek_at(ps, 1u64) == .Some(69u32) { // \E
+            ps.i = ps.i + 2u64
+            break
+        }
+        ps.i = ps.i + 1u64
+        items.push(.Char { ch, caseless: cl })
+    }
+    if items.len() == 0u64 {
+        .Ok(.Nothing)
+    } else if items.len() == 1u64 {
+        let one: ReNode = try { items.pop()? } catch { std.NotFound => .Empty }
+        .Ok(.Node { node: move one })
+    } else {
+        .Ok(.Quoted { nodes: move items })
+    }
+}
+
+priv fn re_p_name(mut ps: ReParser, end: u32) -> Result<str, PatternError> {
+    let start: u64 = ps.i
+    match re_p_peek(ps) {
+        .Some(c) => if !re_is_name_start(c) { return .Err(.Invalid) }
+        .None => return .Err(.Invalid)
+    }
+    while ps.i < ps.p.len() && re_is_name_char(ps.p[ps.i]) {
+        ps.i = ps.i + 1u64
+    }
+    let slice: [u32] = ps.p.view_of()[start..ps.i]
+    let u16_len: u64 = 0u64
+    let k: u64 = 0u64
+    while k < slice.len() {
+        u16_len = u16_len + re_char_utf16_len(slice[k])
+        k = k + 1u64
+    }
+    if u16_len > RE_NAME_LIMIT || !re_p_eat(mut ps, end) {
+        return .Err(.Invalid)
+    }
+    .Ok(re_chars_to_str(slice))
+}
+
+priv fn re_p_braced_name(mut ps: ReParser) -> Result<str, PatternError> {
+    while re_p_peek(ps) == .Some(32u32) {
+        ps.i = ps.i + 1u64
+    }
+    let start: u64 = ps.i
+    let close: u64 = match re_p_find_char_from(ps, start, 125u32) { // '}'
+        .Some(c) => c
+        .None => return .Err(.Invalid)
+    }
+    let end: u64 = start + close
+    while end > start && ps.p[end - 1u64] == 32u32 {
+        end = end - 1u64
+    }
+    let inner: [u32] = ps.p.view_of()[start..end]
+    if inner.len() == 0u64 || !re_is_name_start(inner[0u64]) {
+        return .Err(.Invalid)
+    }
+    let u16_len: u64 = 0u64
+    let k: u64 = 0u64
+    while k < inner.len() {
+        if !re_is_name_char(inner[k]) {
+            return .Err(.Invalid)
+        }
+        u16_len = u16_len + re_char_utf16_len(inner[k])
+        k = k + 1u64
+    }
+    if u16_len > RE_NAME_LIMIT {
+        return .Err(.Invalid)
+    }
+    ps.i = start + close + 1u64
+    .Ok(re_chars_to_str(inner))
+}
+
+priv fn re_p_group_number(mut ps: ReParser, allow_plus: bool) -> Result<Option<u64>, PatternError> {
+    let sign: i8 = match re_p_peek(ps) {
+        .Some(43u32) => if allow_plus { 1i8 } else { 0i8 } // '+'
+        .Some(45u32) => -1i8 // '-'
+        _ => 0i8
+    }
+    let start: u64 = ps.i + (if sign != 0i8 { 1u64 } else { 0u64 })
+    let end: u64 = start
+    while end < ps.p.len() && re_is_ascii_digit(ps.p[end]) {
+        end = end + 1u64
+    }
+    if end == start {
+        return .Ok(.None)
+    }
+    let n: u64 = 0u64
+    let k: u64 = start
+    while k < end {
+        let d: u64 = (ps.p[k] - 48u32).to_u64()
+        let mul_opt: Option<u64> = try {
+            let m: u64 = std.u64.checked_mul(n, 10u64)?
+            .Some(std.u64.checked_add(m, d)?)
+        } catch {
+            std.Overflow => .None
+        }
+        match mul_opt {
+            .Some(v) => n = v
+            .None => return .Err(.Invalid)
+        }
+        k = k + 1u64
+    }
+    ps.i = end
+    let group: u64 = if sign == 0i8 {
+        n
+    } else if n == 0u64 {
+        return .Err(.Invalid)
+    } else if sign > 0i8 {
+        std.u64.saturating_add(ps.groups, n)
+    } else {
+        if n > ps.groups {
+            return .Err(.Invalid)
+        }
+        ps.groups + 1u64 - n
+    }
+    if group > 65535u64 {
+        return .Err(.Invalid)
+    }
+    .Ok(.Some(group))
+}
+
+priv fn re_octal_triple(p: [u32], from: u64) -> Option<u32> {
+    if from + 3u64 > p.len() {
+        return .None
+    }
+    let d0: u32 = match re_to_digit(p[from], 8u32) { .Some(v) => v, .None => return .None }
+    let d1: u32 = match re_to_digit(p[from + 1u64], 8u32) { .Some(v) => v, .None => return .None }
+    let d2: u32 = match re_to_digit(p[from + 2u64], 8u32) { .Some(v) => v, .None => return .None }
+    .Some(((d0 * 8u32) + d1) * 8u32 + d2)
+}
+
+priv fn re_p_braced_code(mut ps: ReParser, radix: u32) -> Result<u32, PatternError> {
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    while re_p_peek(ps) == .Some(32u32) {
+        ps.i = ps.i + 1u64
+    }
+    while ps.i < ps.p.len() {
+        match re_to_digit(ps.p[ps.i], radix) {
+            .Some(d) => {
+                let next: u64 = value * radix.to_u64() + d.to_u64()
+                value = if next > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { next }
+                digits = digits + 1u64
+                ps.i = ps.i + 1u64
+            }
+            .None => break
+        }
+    }
+    while re_p_peek(ps) == .Some(32u32) {
+        ps.i = ps.i + 1u64
+    }
+    if digits == 0u64 || !re_p_eat(mut ps, 125u32) {
+        return .Err(.Invalid)
+    }
+    if value > 0x10FFFFu64 {
+        return .Err(.Invalid)
+    }
+    let cp: u32 = value.to_u32()
+    if !re_is_valid_scalar(cp) {
+        return .Err(.Invalid)
+    }
+    .Ok(cp)
+}
+
+priv fn re_p_escape(mut ps: ReParser, opts: ReOptions, in_class: bool) -> Result<ReEscape, PatternError> {
+    let ch: u32 = match re_p_peek(ps) {
+        .Some(c) => c
+        .None => return .Err(.Invalid)
+    }
+    ps.i = ps.i + 1u64
+    let caseless: ReCaseless = re_opts_caseless(opts)
+    match ch {
+        97u32 => .Ok(.Char { ch: 7u32 }) // \a
+        101u32 => .Ok(.Char { ch: 27u32 }) // \e
+        102u32 => .Ok(.Char { ch: 12u32 }) // \f
+        110u32 => .Ok(.Char { ch: 10u32 }) // \n
+        114u32 => .Ok(.Char { ch: 13u32 }) // \r
+        116u32 => .Ok(.Char { ch: 9u32 }) // \t
+        99u32 => { // \c
+            let next: u32 = match re_p_peek(ps) { .Some(c) => c, .None => return .Err(.Invalid) }
+            if next < 32u32 || next > 126u32 {
+                return .Err(.Invalid)
+            }
+            ps.i = ps.i + 1u64
+            let ctrl: u8 = re_to_ascii_upper_byte(next) ^ 0x40u8
+            .Ok(.Char { ch: ctrl.to_u32() })
+        }
+        48u32 => { // \0
+            let value: u32 = 0u32
+            let digits: u64 = 0u64
+            while digits < 2u64 && ps.i < ps.p.len() {
+                match re_to_digit(ps.p[ps.i], 8u32) {
+                    .Some(d) => {
+                        value = value * 8u32 + d
+                        digits = digits + 1u64
+                        ps.i = ps.i + 1u64
+                    }
+                    .None => break
+                }
+            }
+            if digits == 0u64 {
+                return .Err(.Invalid)
+            }
+            .Ok(.Char { ch: value })
+        }
+        49u32 | 50u32 | 51u32 | 52u32 | 53u32 | 54u32 | 55u32 | 56u32 | 57u32 => { // '1'..='9'
+            let start: u64 = ps.i - 1u64
+            match re_octal_triple(ps.p.view_of(), start) {
+                .Some(value) => {
+                    if value > 255u32 {
+                        return .Err(.Invalid)
+                    }
+                    ps.i = start + 3u64
+                    return .Ok(.Char { ch: value })
+                }
+                .None => {}
+            }
+            if in_class {
+                if ch == 56u32 || ch == 57u32 {
+                    return .Ok(.Char { ch })
+                }
+                let val: u32 = 0u32
+                let cnt: u64 = 0u64
+                while cnt < 3u64 && (start + cnt) < ps.p.len() {
+                    match re_to_digit(ps.p[start + cnt], 8u32) {
+                        .Some(d) => {
+                            val = val * 8u32 + d
+                            cnt = cnt + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                ps.i = start + cnt
+                return .Ok(.Char { ch: val })
+            }
+            let number: u64 = (ch - 48u32).to_u64()
+            while ps.i < ps.p.len() && re_is_ascii_digit(ps.p[ps.i]) {
+                let d: u64 = (ps.p[ps.i] - 48u32).to_u64()
+                number = std.u64.saturating_add(std.u64.saturating_mul(number, 10u64), d)
+                ps.i = ps.i + 1u64
+            }
+            .Ok(.Node { node: .Backref { target: .Number { n: number }, caseless } })
+        }
+        111u32 => { // \o{...}
+            if !re_p_eat(mut ps, 123u32) { return .Err(.Invalid) }
+            match re_p_braced_code(mut ps, 8u32) {
+                .Ok(c) => .Ok(.Char { ch: c })
+                .Err(e) => .Err(e)
+            }
+        }
+        120u32 => { // \x
+            if re_p_eat(mut ps, 123u32) {
+                match re_p_braced_code(mut ps, 16u32) {
+                    .Ok(c) => .Ok(.Char { ch: c })
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                let value: u32 = 0u32
+                let digits: u64 = 0u64
+                while digits < 2u64 && ps.i < ps.p.len() {
+                    match re_to_digit(ps.p[ps.i], 16u32) {
+                        .Some(d) => {
+                            value = value * 16u32 + d
+                            digits = digits + 1u64
+                            ps.i = ps.i + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                if digits == 0u64 { return .Err(.Invalid) }
+                .Ok(.Char { ch: value })
+            }
+        }
+        78u32 => { // \N
+            if re_p_peek(ps) == .Some(123u32) {
+                let k: u64 = ps.i + 1u64
+                while k < ps.p.len() && ps.p[k] == 32u32 {
+                    k = k + 1u64
+                }
+                if k + 1u64 < ps.p.len() && ps.p[k] == 85u32 && ps.p[k + 1u64] == 43u32 { // U+
+                    ps.i = k + 2u64
+                    if re_p_peek(ps) == .Some(32u32) {
+                        return .Err(.Invalid)
+                    }
+                    return match re_p_braced_code(mut ps, 16u32) {
+                        .Ok(c) => .Ok(.Char { ch: c })
+                        .Err(e) => .Err(e)
+                    }
+                }
+                match re_p_counted_repeat(ps) {
+                    .Ok(.Some(_)) => return .Ok(.Node { node: .NotNewline })
+                    .Ok(.None) => return .Err(.Invalid)
+                    .Err(e) => return .Err(e)
+                }
+            }
+            if in_class { return .Err(.Invalid) }
+            .Ok(.Node { node: .NotNewline })
+        }
+        100u32 | 68u32 => .Ok(.Class { cls: .Digit { ascii: opts.ascii_digit }, negated: ch == 68u32 })
+        115u32 | 83u32 => .Ok(.Class { cls: .Space { ascii: opts.ascii_space }, negated: ch == 83u32 })
+        119u32 | 87u32 => .Ok(.Class { cls: .Word { ascii: opts.ascii_word }, negated: ch == 87u32 })
+        104u32 | 72u32 => .Ok(.Class { cls: .HorizontalSpace, negated: ch == 72u32 })
+        118u32 | 86u32 => .Ok(.Class { cls: .VerticalSpace, negated: ch == 86u32 })
+        112u32 | 80u32 => { // \p \P
+            match re_p_property(mut ps, opts) {
+                .Ok((cls, neg)) => .Ok(.Class { cls, negated: neg != (ch == 80u32) })
+                .Err(e) => .Err(e)
+            }
+        }
+        81u32 => .Ok(.Quote) // \Q
+        69u32 => .Ok(.Nothing) // \E
+        98u32 => {
+            if in_class {
+                .Ok(.Char { ch: 8u32 })
+            } else {
+                .Ok(.Node { node: .Assert { kind: .WordBoundary { ascii: opts.ascii_word } } })
+            }
+        }
+        _ => {
+            if in_class {
+                if re_is_ascii_alnum(ch) { return .Err(.Invalid) }
+                return .Ok(.Char { ch })
+            }
+            match ch {
+                66u32 => .Ok(.Node { node: .Assert { kind: .NotWordBoundary { ascii: opts.ascii_word } } })
+                65u32 => .Ok(.Node { node: .Assert { kind: .Start } })
+                90u32 => .Ok(.Node { node: .Assert { kind: .EndOrFinalNewline } })
+                122u32 => .Ok(.Node { node: .Assert { kind: .End } })
+                71u32 => .Ok(.Node { node: .Assert { kind: .SearchStart } })
+                75u32 => { // \K
+                    let k: u64 = 0u64
+                    while k < ps.open.len() {
+                        if ps.open[k] is .None { return .Err(.Invalid) }
+                        k = k + 1u64
+                    }
+                    .Ok(.Node { node: .Keep })
+                }
+                82u32 => .Ok(.Node { node: .Linebreak { anycrlf: ps.settings.bsr_anycrlf } })
+                88u32 => .Ok(.Node { node: .Grapheme })
+                67u32 => .Err(.Invalid) // \C refused
+                103u32 => match re_p_g_reference(mut ps, caseless) {
+                    .Ok(node) => .Ok(.Node { node: move node })
+                    .Err(e) => .Err(e)
+                }
+                107u32 => { // \k
+                    let end: u32 = match re_p_peek(ps) {
+                        .Some(60u32) => 62u32 // < >
+                        .Some(39u32) => 39u32 // ' '
+                        .Some(123u32) => 125u32 // { }
+                        _ => return .Err(.Invalid)
+                    }
+                    ps.i = ps.i + 1u64
+                    let name: str = if end == 125u32 {
+                        match re_p_braced_name(mut ps) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    } else {
+                        match re_p_name(mut ps, end) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    }
+                    .Ok(.Node { node: .Backref { target: .Name { name }, caseless } })
+                }
+                _ => {
+                    if re_is_ascii_alnum(ch) { return .Err(.Invalid) }
+                    .Ok(.Char { ch })
+                }
+            }
+        }
+    }
+}
+
+priv fn re_p_g_reference(mut ps: ReParser, caseless: ReCaseless) -> Result<ReNode, PatternError> {
+    match re_p_peek(ps) {
+        .Some(60u32) | .Some(39u32) => {
+            let open: u32 = ps.p[ps.i]
+            ps.i = ps.i + 1u64
+            let end: u32 = if open == 60u32 { 62u32 } else { 39u32 }
+            match re_p_group_number(mut ps, true) {
+                .Ok(.Some(group)) => {
+                    if !re_p_eat(mut ps, end) { return .Err(.Invalid) }
+                    .Ok(.Call { target: .Number { n: group } })
+                }
+                .Ok(.None) => {
+                    let name: str = match re_p_name(mut ps, end) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    .Ok(.Call { target: .Name { name } })
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        .Some(123u32) => {
+            ps.i = ps.i + 1u64
+            let start: u64 = ps.i
+            while re_p_peek(ps) == .Some(32u32) {
+                ps.i = ps.i + 1u64
+            }
+            let num_opt: Option<u64> = match re_p_group_number(mut ps, true) {
+                .Ok(o) => o
+                .Err(e) => return .Err(e)
+            }
+            match num_opt {
+                .Some(group) => {
+                    while re_p_peek(ps) == .Some(32u32) {
+                        ps.i = ps.i + 1u64
+                    }
+                    if group == 0u64 || !re_p_eat(mut ps, 125u32) {
+                        return .Err(.Invalid)
+                    }
+                    .Ok(.Backref { target: .Number { n: group }, caseless })
+                }
+                .None => {
+                    ps.i = start
+                    let name: str = match re_p_braced_name(mut ps) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    .Ok(.Backref { target: .Name { name }, caseless })
+                }
+            }
+        }
+        _ => match re_p_group_number(mut ps, false) {
+            .Ok(.Some(group)) => {
+                if group == 0u64 { return .Err(.Invalid) }
+                .Ok(.Backref { target: .Number { n: group }, caseless })
+            }
+            _ => .Err(.Invalid)
+        }
+    }
+}
+
+priv fn re_short_category(loose: str) -> Option<u32> {
+    let bs: [u8] = loose
+    if bs.len() == 0u64 || bs.len() > 2u64 {
+        return .None
+    }
+    let first: u8 = bs[0u64]
+    let up: u8 = if first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(up)
+    if bs.len() == 2u64 {
+        b.push_byte(bs[1u64])
+    }
+    let name: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed => return .None }
+    let known: bool = false
+    let i: u64 = 0u64
+    while i < RE_GC_NAMES.len() {
+        let gc: str = RE_GC_NAMES[i]
+        if gc == name || (name.len() == 1u64 && std.text.starts_with(gc, name)) {
+            known = true
+            break
+        }
+        i = i + 1u64
+    }
+    if known { .Some(re_uni_category_mask(name)) } else { .None }
+}
+
+priv fn re_short_bidi(loose: str) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < RE_BIDI_NAMES.len() {
+        if re_uni_loose(RE_BIDI_NAMES[i]) == loose {
+            return .Some(i.to_u8())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn re_property_class(text: str, caseless: bool) -> Result<ReClass, PatternError> {
+    let bs: [u8] = text
+    let sep_at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 58u8 || bs[i] == 61u8 { // ':' | '='
+            sep_at = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match sep_at {
+        .Some(at) => {
+            let k_str: str = try { std.text.from_utf8_slice(bs[0u64..at])? } catch { std.Malformed => return .Err(.Invalid) }
+            let v_str: str = try { std.text.from_utf8_slice(bs[at + 1u64..bs.len()])? } catch { std.Malformed => return .Err(.Invalid) }
+            let key: str = re_uni_loose(k_str)
+            let value: str = re_uni_loose(v_str)
+            return match re_uni_property_name(key) {
+                .Some(pname) => {
+                    if pname == "Script" {
+                        match re_uni_script_index(value) { .Some(idx) => .Ok(.Script { index: idx }), .None => .Err(.Invalid) }
+                    } else if pname == "Script_Extensions" {
+                        match re_uni_script_index(value) { .Some(idx) => .Ok(.ScriptExtension { index: idx }), .None => .Err(.Invalid) }
+                    } else if pname == "Bidi_Class" {
+                        match re_short_bidi(value) { .Some(bc) => .Ok(.Bidi { class: bc }), .None => .Err(.Invalid) }
+                    } else {
+                        .Err(.Invalid)
+                    }
+                }
+                .None => .Err(.Invalid)
+            }
+        }
+        .None => {}
+    }
+    let value: str = re_uni_loose(text)
+    if value == "any" { return .Ok(.Any) }
+    let cased_mask: u32 = re_uni_category_mask("Lu") | re_uni_category_mask("Ll") | re_uni_category_mask("Lt")
+    if value == "l&" || value == "lc" { return .Ok(.Categories { mask: cased_mask }) }
+    if caseless && (value == "lu" || value == "ll" || value == "lt") { return .Ok(.Categories { mask: cased_mask }) }
+    if value == "xan" { return .Ok(.Alnum) }
+    if value == "xps" || value == "xsp" { return .Ok(.Space { ascii: false }) }
+    if value == "xwd" { return .Ok(.Word { ascii: false }) }
+    if value == "xuc" { return .Ok(.UniversalName) }
+    match re_short_category(value) {
+        .Some(mask) => return .Ok(.Categories { mask })
+        .None => {}
+    }
+    match re_uni_script_index(value) {
+        .Some(sc) => return .Ok(.ScriptExtension { index: sc })
+        .None => {}
+    }
+    match re_uni_property_name(value) {
+        .Some(pname) => match re_uni_binary_index(pname) {
+            .Some(idx) => return .Ok(.Binary { index: idx })
+            .None => {}
+        }
+        .None => {}
+    }
+    if value == "ascii" {
+        return .Ok(.Ascii { class: .Ascii })
+    }
+    .Err(.Invalid)
+}
+
+priv fn re_p_property(mut ps: ReParser, opts: ReOptions) -> Result<(ReClass, bool), PatternError> {
+    let text: str = if re_p_eat(mut ps, 123u32) {
+        let close: u64 = match re_p_find_char_from(ps, ps.i, 125u32) {
+            .Some(c) => c
+            .None => return .Err(.Invalid)
+        }
+        let s: str = re_chars_to_str(ps.p.view_of()[ps.i..ps.i + close])
+        ps.i = ps.i + close + 1u64
+        s
+    } else {
+        let c: u32 = match re_p_peek(ps) { .Some(v) => v, .None => return .Err(.Invalid) }
+        ps.i = ps.i + 1u64
+        re_chars_to_str([c])
+    }
+    let bs: [u8] = text
+    let start: u64 = 0u64
+    while start < bs.len() && (bs[start] == 32u8 || bs[start] == 45u8 || bs[start] == 95u8) {
+        start = start + 1u64
+    }
+    let negated: bool = false
+    if start < bs.len() && bs[start] == 94u8 { // '^'
+        negated = true
+        start = start + 1u64
+    }
+    let trimmed: str = try { std.text.from_utf8_slice(bs[start..bs.len()])? } catch { std.Malformed => return .Err(.Invalid) }
+    match re_property_class(trimmed, opts.caseless) {
+        .Ok(cls) => .Ok((cls, negated))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn re_p_posix_closes(ps: ReParser) -> bool {
+    if ps.i + 2u64 >= ps.p.len() {
+        return false
+    }
+    let kind: u32 = ps.p[ps.i + 1u64]
+    let at: u64 = ps.i + 2u64
+    while at < ps.p.len() {
+        let ch: u32 = ps.p[at]
+        if ch == 93u32 && at > ps.i + 2u64 && ps.p[at - 1u64] == kind {
+            return true
+        }
+        if ch == 92u32 || ch == 91u32 || (ch == 93u32 && ps.p[at - 1u64] != kind) {
+            return false
+        }
+        at = at + 1u64
+    }
+    false
+}
+
+priv fn re_p_set_operator(ps: ReParser) -> Option<ReSetOp> {
+    let a: u32 = match re_p_peek(ps) { .Some(v) => v, .None => return .None }
+    let b: u32 = match re_p_peek_at(ps, 1u64) { .Some(v) => v, .None => return .None }
+    if a == 38u32 && b == 38u32 { return .Some(.Intersection) }
+    if a == 45u32 && b == 45u32 { return .Some(.Difference) }
+    if a == 126u32 && b == 126u32 { return .Some(.SymmetricDifference) }
+    if a == 124u32 && b == 124u32 { return .Some(.Union) }
+    .None
+}
+
+priv fn re_one_character(set: ReSet) -> Option<ReNode> {
+    if set.negated || set.op != .Union || set.operands.len() != 1u64 {
+        return .None
+    }
+    let items: [ReClassItem] = set.operands[0u64].view_of()
+    let chars: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        match items[i] {
+            .Char { ch } => chars.push(ch)
+            _ => return .None
+        }
+        i = i + 1u64
+    }
+    if chars.len() == 1u64 {
+        return .Some(.Char { ch: chars[0u64], caseless: set.caseless })
+    }
+    if chars.len() == 2u64 && !set.caseless.on && chars[0u64] != chars[1u64] {
+        let a: u32 = chars[0u64]
+        let b: u32 = chars[1u64]
+        let forms: Vec<u32> = re_uni_caseless_set(a, false)
+        if forms.len() == 2u64 {
+            let f0: u32 = forms[0u64]
+            let f1: u32 = forms[1u64]
+            if (f0 == a && f1 == b) || (f0 == b && f1 == a) {
+                return .Some(.Char {
+                    ch: a,
+                    caseless: ReCaseless { on: true, restrict: false, turkish: false },
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn re_p_class(mut ps: ReParser, opts: ReOptions) -> Result<ReNode, PatternError> {
+    if re_p_eat_str(mut ps, "[:<:]]") {
+        return .Ok(.Assert { kind: .WordStart { ascii: opts.ascii_word } })
+    }
+    if re_p_eat_str(mut ps, "[:>:]]") {
+        return .Ok(.Assert { kind: .WordEnd { ascii: opts.ascii_word } })
+    }
+    match re_p_peek(ps) {
+        .Some(58u32) | .Some(46u32) | .Some(61u32) => {
+            ps.i = ps.i - 1u64
+            let posix_like: bool = re_p_posix_closes(ps)
+            ps.i = ps.i + 1u64
+            if posix_like {
+                return .Err(.Invalid)
+            }
+        }
+        _ => {}
+    }
+    let set: ReSet = match re_p_class_body(mut ps, opts, true) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match re_one_character(set) {
+        .Some(node) => .Ok(node)
+        .None => .Ok(.Set { set: std.Box.new(move set) })
+    }
+}
+
+priv fn re_p_posix(mut ps: ReParser, opts: ReOptions) -> Result<ReClassItem, PatternError> {
+    ps.i = ps.i + 2u64
+    let negated: bool = re_p_eat(mut ps, 94u32)
+    let start: u64 = ps.i
+    while ps.i < ps.p.len() && re_is_ascii_lower(ps.p[ps.i]) {
+        ps.i = ps.i + 1u64
+    }
+    let raw_name: str = re_chars_to_str(ps.p.view_of()[start..ps.i])
+    if !re_p_eat_str(mut ps, ":]") {
+        return .Err(.Invalid)
+    }
+    let ascii: bool = opts.ascii_posix
+    let ascii_digit: bool = ascii || opts.ascii_posix_digit
+    let name: str = if ascii && opts.caseless && (raw_name == "upper" || raw_name == "lower") {
+        "alpha"
+    } else {
+        raw_name
+    }
+    let cls: ReClass = if !ascii && name == "alnum" { .Alnum }
+        else if !ascii && name == "alpha" { .Categories { mask: re_uni_category_mask("L") } }
+        else if !ascii && name == "blank" { .HorizontalSpace }
+        else if !ascii && name == "cntrl" { .Categories { mask: re_uni_category_mask("Cc") } }
+        else if !ascii_digit && name == "digit" { .Categories { mask: re_uni_category_mask("Nd") } }
+        else if !ascii && name == "graph" { .Graph }
+        else if !ascii && name == "lower" { .Categories { mask: re_uni_category_mask("Ll") } }
+        else if !ascii && name == "print" { .Print }
+        else if !ascii && name == "punct" { .Punct }
+        else if !ascii && name == "space" { .Space { ascii: false } }
+        else if !ascii && name == "upper" { .Categories { mask: re_uni_category_mask("Lu") } }
+        else if !ascii && name == "word" { .Word { ascii: false } }
+        else if name == "xdigit" { .HexDigit { fullwidth: !ascii_digit } }
+        else if name == "alnum" { .Ascii { class: .Alnum } }
+        else if name == "alpha" { .Ascii { class: .Alpha } }
+        else if name == "ascii" { .Ascii { class: .Ascii } }
+        else if name == "blank" { .Ascii { class: .Blank } }
+        else if name == "cntrl" { .Ascii { class: .Cntrl } }
+        else if name == "digit" { .Ascii { class: .Digit } }
+        else if name == "graph" { .Ascii { class: .Graph } }
+        else if name == "lower" { .Ascii { class: .Lower } }
+        else if name == "print" { .Ascii { class: .Print } }
+        else if name == "punct" { .Ascii { class: .Punct } }
+        else if name == "space" { .Ascii { class: .Space } }
+        else if name == "upper" { .Ascii { class: .Upper } }
+        else if name == "word" { .Ascii { class: .Word } }
+        else { return .Err(.Invalid) }
+    .Ok(.Class { cls, negated })
+}
+
+priv fn re_p_range_end(mut ps: ReParser, opts: ReOptions) -> Result<(u32, bool), PatternError> {
+    if opts.extended_more {
+        while re_p_peek(ps) == .Some(32u32) || re_p_peek(ps) == .Some(9u32) {
+            ps.i = ps.i + 1u64
+        }
+    }
+    let ch: u32 = match re_p_peek(ps) { .Some(c) => c, .None => return .Err(.Invalid) }
+    if ch == 91u32 {
+        match re_p_peek_at(ps, 1u64) {
+            .Some(58u32) | .Some(46u32) | .Some(61u32) => {
+                if re_p_posix_closes(ps) { return .Err(.Invalid) }
+            }
+            _ => {}
+        }
+    }
+    ps.i = ps.i + 1u64
+    if ch == 92u32 {
+        return match re_p_escape(mut ps, opts, true) {
+            .Ok(.Char { ch: c }) => .Ok((c, false))
+            .Ok(.Quote) => {
+                let q: u32 = match re_p_peek(ps) { .Some(c) => c, .None => return .Err(.Invalid) }
+                ps.i = ps.i + 1u64
+                .Ok((q, true))
+            }
+            _ => .Err(.Invalid)
+        }
+    }
+    .Ok((ch, false))
+}
+
+priv fn re_p_class_char(
+    mut ps: ReParser,
+    ch: u32,
+    mut items: Vec<ReClassItem>,
+    mut last_char: Option<u32>,
+    opts: ReOptions,
+    literal: bool,
+    uts18: bool,
+) -> Result<bool, PatternError> {
+    if ch == 45u32 && !literal { // '-'
+        match last_char {
+            .Some(start) => {
+                while re_p_rest_starts(ps, "\\Q\\E") {
+                    ps.i = ps.i + 4u64
+                }
+                let next: u64 = ps.i
+                while opts.extended_more && next < ps.p.len() && (ps.p[next] == 32u32 || ps.p[next] == 9u32) {
+                    next = next + 1u64
+                }
+                let is_posix: bool = match re_p_peek_at(ps, 1u64) {
+                    .Some(58u32) | .Some(46u32) | .Some(61u32) => re_p_posix_closes(ps)
+                    _ => false
+                }
+                let nested: bool = re_p_peek(ps) == .Some(91u32) && !is_posix
+                let next_ch: Option<u32> = if next < ps.p.len() { .Some(ps.p[next]) } else { .None }
+                if next_ch != .Some(93u32) && !(uts18 && (nested || next_ch == .Some(45u32))) {
+                    let (end, quoted): (u32, bool) = match re_p_range_end(mut ps, opts) {
+                        .Ok(r) => r
+                        .Err(e) => return .Err(e)
+                    }
+                    if end < start {
+                        return .Err(.Invalid)
+                    }
+                    let _dropped: Option<ReClassItem> = try { .Some(items.pop()?) } catch { std.NotFound => .None }
+                    items.push(.Range { low: start, high: end })
+                    last_char = .None
+                    return .Ok(quoted)
+                }
+            }
+            .None => {}
+        }
+    }
+    items.push(.Char { ch })
+    last_char = .Some(ch)
+    .Ok(false)
+}
+
+priv fn re_p_class_body(mut ps: ReParser, opts: ReOptions, uts18: bool) -> Result<ReSet, PatternError> {
+    let negated: bool = re_p_eat(mut ps, 94u32) // '^'
+    let operands: Vec<Vec<ReClassItem>> = []
+    let op: Option<ReSetOp> = .None
+    let items: Vec<ReClassItem> = []
+    let last_char: Option<u32> = .None
+    let first: bool = true
+    let quoting: bool = false
+    while true {
+        let ch: u32 = match re_p_peek(ps) {
+            .Some(c) => c
+            .None => return .Err(.Invalid)
+        }
+        if quoting {
+            if ch == 92u32 && re_p_peek_at(ps, 1u64) == .Some(69u32) {
+                ps.i = ps.i + 2u64
+                quoting = false
+                continue
+            }
+            ps.i = ps.i + 1u64
+            let _q: bool = match re_p_class_char(mut ps, ch, mut items, mut last_char, opts, true, uts18) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            first = false
+            continue
+        }
+        if ch == 93u32 && !first {
+            ps.i = ps.i + 1u64
+            break
+        }
+        if opts.extended_more && (ch == 32u32 || ch == 9u32) {
+            ps.i = ps.i + 1u64
+            continue
+        }
+        first = false
+        if uts18 {
+            match re_p_set_operator(ps) {
+                .Some(found) => {
+                    if items.len() == 0u64 { return .Err(.Invalid) }
+                    match op {
+                        .Some(known) => if known != found { return .Err(.Invalid) }
+                        .None => {}
+                    }
+                    op = .Some(found)
+                    operands.push(std.mem.take<Vec<ReClassItem>>(mut items))
+                    last_char = .None
+                    ps.i = ps.i + 2u64
+                    continue
+                }
+                .None => {}
+            }
+        }
+        let is_posix_tag: bool = match re_p_peek_at(ps, 1u64) {
+            .Some(58u32) | .Some(46u32) | .Some(61u32) => true
+            _ => false
+        }
+        if ch == 91u32 && (uts18 || (is_posix_tag && re_p_posix_closes(ps))) {
+            if is_posix_tag && re_p_posix_closes(ps) {
+                if re_p_peek_at(ps, 1u64) != .Some(58u32) {
+                    return .Err(.Invalid)
+                }
+                let item: ReClassItem = match re_p_posix(mut ps, opts) {
+                    .Ok(it) => it
+                    .Err(e) => return .Err(e)
+                }
+                if re_p_peek(ps) == .Some(45u32) && re_p_peek_at(ps, 1u64) != .Some(93u32) && (re_p_set_operator(ps) is .None) {
+                    return .Err(.Invalid)
+                }
+                items.push(move item)
+            } else {
+                ps.depth = ps.depth + 1u64
+                if ps.depth > RE_NEST_LIMIT {
+                    return .Err(.Invalid)
+                }
+                ps.i = ps.i + 1u64
+                let nested: ReSet = match re_p_class_body(mut ps, opts, true) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                ps.depth = ps.depth - 1u64
+                items.push(.Nested { set: std.Box.new(move nested) })
+            }
+            last_char = .None
+            continue
+        }
+        if ch == 92u32 {
+            ps.i = ps.i + 1u64
+            match re_p_escape(mut ps, opts, true) {
+                .Ok(.Char { ch: c }) => {
+                    quoting = match re_p_class_char(mut ps, c, mut items, mut last_char, opts, true, uts18) {
+                        .Ok(b) => b
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                .Ok(.Class { cls, negated: cn }) => {
+                    let next1: Option<u32> = re_p_peek_at(ps, 1u64)
+                    if re_p_peek(ps) == .Some(45u32) && next1 != .Some(93u32) && (next1 is .Some(_)) && (re_p_set_operator(ps) is .None) {
+                        return .Err(.Invalid)
+                    }
+                    items.push(.Class { cls, negated: cn })
+                    last_char = .None
+                }
+                .Ok(.Quote) => quoting = true
+                .Ok(.Nothing) => {}
+                .Ok(.Node { .. }) => return .Err(.Invalid)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        ps.i = ps.i + 1u64
+        quoting = match re_p_class_char(mut ps, ch, mut items, mut last_char, opts, false, uts18) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+    }
+    if (op is .Some(_)) && items.len() == 0u64 {
+        return .Err(.Invalid)
+    }
+    operands.push(move items)
+    .Ok(ReSet {
+        bracketed: true,
+        negated,
+        operands,
+        op: op ?? .Union,
+        caseless: re_opts_caseless(opts),
+        extended: false,
+    })
+}
+
+priv fn re_p_skip_perl_space(mut ps: ReParser) {
+    while ps.i < ps.p.len() && re_is_pattern_space(ps.p[ps.i]) {
+        ps.i = ps.i + 1u64
+    }
+}
+
+priv fn re_p_perl_class(mut ps: ReParser, opts: ReOptions) -> Result<ReSet, PatternError> {
+    let inner: ReOptions = opts
+    inner.extended_more = true
+    re_p_skip_perl_space(mut ps)
+    let lone_escape: bool = re_p_peek(ps) == .Some(92u32)
+        || (re_p_peek(ps) == .Some(91u32) && re_p_peek_at(ps, 1u64) == .Some(58u32) && re_p_posix_closes(ps))
+    ps.joins = 0u64
+    ps.rounds = 0u64
+    let set: ReSet = match re_p_perl_union(mut ps, inner) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    re_p_skip_perl_space(mut ps)
+    if !re_p_eat_str(mut ps, "])") {
+        return .Err(.Invalid)
+    }
+    if lone_escape && !set.extended {
+        return .Ok(set)
+    }
+    .Ok(ReSet {
+        bracketed: true,
+        negated: false,
+        operands: [[.Nested { set: std.Box.new(move set) }]],
+        op: .Union,
+        caseless: re_opts_caseless(opts),
+        extended: true,
+    })
+}
+
+priv fn re_p_perl_union(mut ps: ReParser, opts: ReOptions) -> Result<ReSet, PatternError> {
+    let left: ReSet = match re_p_perl_intersection(mut ps, opts) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    while true {
+        re_p_skip_perl_space(mut ps)
+        let op: ReSetOp = match re_p_peek(ps) {
+            .Some(43u32) | .Some(124u32) => .Union // + |
+            .Some(45u32) => .Difference // -
+            .Some(94u32) => .SymmetricDifference // ^
+            _ => return .Ok(left)
+        }
+        ps.i = ps.i + 1u64
+        ps.joins = ps.joins + 1u64
+        if ps.joins > RE_JOIN_LIMIT {
+            return .Err(.Unsupported)
+        }
+        let right: ReSet = match re_p_perl_intersection(mut ps, opts) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        left = ReSet.combine(op, move left, move right, re_opts_caseless(opts))
+    }
+    .Ok(left)
+}
+
+priv fn re_p_perl_intersection(mut ps: ReParser, opts: ReOptions) -> Result<ReSet, PatternError> {
+    let left: ReSet = match re_p_perl_factor(mut ps, opts) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    while true {
+        re_p_skip_perl_space(mut ps)
+        if re_p_peek(ps) != .Some(38u32) { // '&'
+            return .Ok(left)
+        }
+        ps.i = ps.i + 1u64
+        ps.joins = ps.joins + 1u64
+        if ps.joins > RE_JOIN_LIMIT {
+            return .Err(.Unsupported)
+        }
+        let right: ReSet = match re_p_perl_factor(mut ps, opts) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        left = ReSet.combine(.Intersection, move left, move right, re_opts_caseless(opts))
+    }
+    .Ok(left)
+}
+
+priv fn re_p_perl_factor(mut ps: ReParser, opts: ReOptions) -> Result<ReSet, PatternError> {
+    re_p_skip_perl_space(mut ps)
+    match re_p_peek(ps) {
+        .Some(33u32) => { // '!'
+            ps.i = ps.i + 1u64
+            ps.depth = ps.depth + 1u64
+            if ps.depth > RE_NEST_LIMIT {
+                return .Err(.Unsupported)
+            }
+            let inner: ReSet = match re_p_perl_factor(mut ps, opts) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            ps.depth = ps.depth - 1u64
+            .Ok(ReSet {
+                bracketed: true,
+                negated: true,
+                operands: [[.Nested { set: std.Box.new(move inner) }]],
+                op: .Union,
+                caseless: re_opts_caseless(opts),
+                extended: true,
+            })
+        }
+        .Some(40u32) => { // '('
+            ps.i = ps.i + 1u64
+            ps.rounds = ps.rounds + 1u64
+            if ps.rounds > RE_ROUND_LIMIT {
+                return .Err(.Invalid)
+            }
+            let inner: ReSet = match re_p_perl_union(mut ps, opts) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            ps.rounds = ps.rounds - 1u64
+            re_p_skip_perl_space(mut ps)
+            if !re_p_eat(mut ps, 41u32) {
+                return .Err(.Invalid)
+            }
+            .Ok(inner)
+        }
+        .Some(91u32) => { // '['
+            if re_p_peek_at(ps, 1u64) == .Some(58u32) && re_p_posix_closes(ps) {
+                let item: ReClassItem = match re_p_posix(mut ps, opts) {
+                    .Ok(it) => it
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(ReSet {
+                    bracketed: true,
+                    negated: false,
+                    operands: [[move item]],
+                    op: .Union,
+                    caseless: re_opts_caseless(opts),
+                    extended: false,
+                })
+            }
+            ps.i = ps.i + 1u64
+            re_p_class_body(mut ps, opts, false)
+        }
+        .Some(92u32) => { // '\\'
+            ps.i = ps.i + 1u64
+            match re_p_escape(mut ps, opts, true) {
+                .Ok(.Class { cls, negated }) => .Ok(ReSet {
+                    bracketed: true,
+                    negated: false,
+                    operands: [[.Class { cls, negated }]],
+                    op: .Union,
+                    caseless: re_opts_caseless(opts),
+                    extended: false,
+                })
+                _ => .Err(.Invalid)
+            }
+        }
+        _ => .Err(.Invalid)
+    }
+}
+
+priv fn re_p_group(mut ps: ReParser, mut opts: ReOptions) -> Result<ReAtom, PatternError> {
+    ps.depth = ps.depth + 1u64
+    if ps.depth > RE_NEST_LIMIT {
+        return .Err(.Invalid)
+    }
+    let res: Result<ReAtom, PatternError> = re_p_group_body(mut ps, mut opts)
+    ps.depth = ps.depth - 1u64
+    res
+}
+
+priv fn re_p_closed(mut ps: ReParser, opts: ReOptions, branch_reset: bool) -> Result<ReNode, PatternError> {
+    let body: ReNode = match re_p_alternation(mut ps, opts, branch_reset) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if !re_p_eat(mut ps, 41u32) {
+        return .Err(.Invalid)
+    }
+    .Ok(body)
+}
+
+priv fn re_p_capture(mut ps: ReParser, opts: ReOptions, name_opt: Option<str>) -> Result<ReNode, PatternError> {
+    ps.groups = ps.groups + 1u64
+    let index: u64 = ps.groups
+    match name_opt {
+        .Some(name) => {
+            let same_number: bool = false
+            let other_number: bool = false
+            let renamed: bool = false
+            let k: u64 = 0u64
+            while k < ps.names.len() {
+                let kn: str = ps.names[k].0
+                let num: u64 = ps.names[k].1
+                if kn == name && num == index { same_number = true }
+                if kn == name && num != index { other_number = true }
+                if kn != name && num == index { renamed = true }
+                k = k + 1u64
+            }
+            if (other_number && !opts.dupnames) || renamed {
+                return .Err(.Invalid)
+            }
+            if !same_number {
+                ps.names.push((name.clone(), index))
+            }
+        }
+        .None => {}
+    }
+    ps.open.push(.Some(index))
+    let body_res: Result<ReNode, PatternError> = re_p_closed(mut ps, opts, false)
+    let _p: Option<Option<u64>> = try { .Some(ps.open.pop()?) } catch { std.NotFound => .None }
+    match body_res {
+        .Ok(body) => .Ok(.Capture { index, body: std.Box.new(move body) })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn re_p_assertion(mut ps: ReParser, opts: ReOptions, behind: bool, negate: bool, atomic: bool) -> Result<ReNode, PatternError> {
+    ps.open.push(.None)
+    let outer: bool = ps.in_lookbehind
+    ps.in_lookbehind = behind
+    let body_res: Result<ReNode, PatternError> = re_p_closed(mut ps, opts, false)
+    ps.in_lookbehind = outer
+    let _p: Option<Option<u64>> = try { .Some(ps.open.pop()?) } catch { std.NotFound => .None }
+    match body_res {
+        .Ok(body) => .Ok(.Look { behind, negate, atomic, body: std.Box.new(move body) })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn re_p_group_body(mut ps: ReParser, mut opts: ReOptions) -> Result<ReAtom, PatternError> {
+    let inner: ReOptions = opts
+    if re_p_eat(mut ps, 42u32) { // '*'
+        return re_p_starred(mut ps, inner)
+    }
+    if !re_p_eat(mut ps, 63u32) { // '?'
+        if opts.no_auto_capture {
+            let b: ReNode = match re_p_closed(mut ps, inner, false) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            return .Ok(.Node { node: re_kept_group(move b) })
+        }
+        let c: ReNode = match re_p_capture(mut ps, inner, .None) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move c })
+    }
+    let ch: u32 = match re_p_peek(ps) { .Some(c) => c, .None => return .Err(.Invalid) }
+    if ch == 35u32 { // '#' comment
+        let close: u64 = match re_p_find_char_from(ps, ps.i, 41u32) { .Some(c) => c, .None => return .Err(.Invalid) }
+        ps.i = ps.i + close + 1u64
+        return .Ok(.Nothing)
+    }
+    if ch == 91u32 { // '[' perl class
+        ps.i = ps.i + 1u64
+        let s: ReSet = match re_p_perl_class(mut ps, opts) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .Set { set: std.Box.new(move s) } })
+    }
+    if ch == 58u32 { // ':'
+        ps.i = ps.i + 1u64
+        let b: ReNode = match re_p_closed(mut ps, inner, false) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: re_kept_group(move b) })
+    }
+    if ch == 124u32 { // '|'
+        ps.i = ps.i + 1u64
+        let b: ReNode = match re_p_closed(mut ps, inner, true) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: re_kept_group(move b) })
+    }
+    if ch == 62u32 { // '>'
+        ps.i = ps.i + 1u64
+        let b: ReNode = match re_p_closed(mut ps, inner, false) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .Atomic { body: std.Box.new(move b) } })
+    }
+    if ch == 61u32 || ch == 33u32 { // '=' '!'
+        ps.i = ps.i + 1u64
+        let n: ReNode = match re_p_assertion(mut ps, inner, false, ch == 33u32, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move n })
+    }
+    if ch == 42u32 { // '*'
+        ps.i = ps.i + 1u64
+        let n: ReNode = match re_p_assertion(mut ps, inner, false, false, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move n })
+    }
+    if ch == 60u32 { // '<'
+        match re_p_peek_at(ps, 1u64) {
+            .Some(61u32) | .Some(33u32) | .Some(42u32) => {
+                let kind: u32 = ps.p[ps.i + 1u64]
+                ps.i = ps.i + 2u64
+                let n: ReNode = match re_p_assertion(mut ps, inner, true, kind == 33u32, kind != 42u32) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(.Node { node: move n })
+            }
+            _ => {
+                ps.i = ps.i + 1u64
+                let name: str = match re_p_name(mut ps, 62u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                let n: ReNode = match re_p_capture(mut ps, inner, .Some(name)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                return .Ok(.Node { node: move n })
+            }
+        }
+    }
+    if ch == 39u32 { // '\''
+        ps.i = ps.i + 1u64
+        let name: str = match re_p_name(mut ps, 39u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let n: ReNode = match re_p_capture(mut ps, inner, .Some(name)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move n })
+    }
+    if ch == 80u32 { // 'P'
+        ps.i = ps.i + 1u64
+        return match re_p_peek(ps) {
+            .Some(60u32) => {
+                ps.i = ps.i + 1u64
+                let name: str = match re_p_name(mut ps, 62u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                let n: ReNode = match re_p_capture(mut ps, inner, .Some(name)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                .Ok(.Node { node: move n })
+            }
+            .Some(61u32) => {
+                ps.i = ps.i + 1u64
+                let name: str = match re_p_name(mut ps, 41u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                .Ok(.Node { node: .Backref { target: .Name { name }, caseless: re_opts_caseless(opts) } })
+            }
+            .Some(62u32) => {
+                ps.i = ps.i + 1u64
+                let name: str = match re_p_name(mut ps, 41u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                .Ok(.Node { node: .Call { target: .Name { name } } })
+            }
+            _ => .Err(.Invalid)
+        }
+    }
+    if ch == 82u32 && re_p_peek_at(ps, 1u64) == .Some(41u32) { // R)
+        ps.i = ps.i + 2u64
+        return .Ok(.Node { node: .Call { target: .Number { n: 0u64 } } })
+    }
+    if re_is_ascii_digit(ch) || ch == 43u32 {
+        let group: u64 = match re_p_group_number(mut ps, true) {
+            .Ok(.Some(g)) => g
+            _ => return .Err(.Invalid)
+        }
+        if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+        return .Ok(.Node { node: .Call { target: .Number { n: group } } })
+    }
+    if ch == 45u32 {
+        match re_p_peek_at(ps, 1u64) {
+            .Some(d) => if re_is_ascii_digit(d) {
+                let group: u64 = match re_p_group_number(mut ps, false) {
+                    .Ok(.Some(g)) => g
+                    _ => return .Err(.Invalid)
+                }
+                if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+                return .Ok(.Node { node: .Call { target: .Number { n: group } } })
+            }
+            .None => {}
+        }
+    }
+    if ch == 38u32 { // '&'
+        ps.i = ps.i + 1u64
+        let name: str = match re_p_name(mut ps, 41u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .Call { target: .Name { name } } })
+    }
+    if ch == 40u32 { // '(' conditional
+        ps.i = ps.i + 1u64
+        let n: ReNode = match re_p_conditional_node(mut ps, inner) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move n })
+    }
+    if ch == 67u32 { // 'C' callout refused
+        return .Err(.Invalid)
+    }
+    re_p_option_setting(mut ps, mut opts)
+}
+
+priv fn re_p_option_setting(mut ps: ReParser, mut opts: ReOptions) -> Result<ReAtom, PatternError> {
+    let new: ReOptions = opts
+    let unset: bool = false
+    let more: bool = false
+    let caret: bool = re_p_eat(mut ps, 94u32) // '^'
+    if caret {
+        new.caseless = false
+        new.multiline = false
+        new.no_auto_capture = false
+        new.restrict = false
+        new.dotall = false
+        new.extended = false
+        new.extended_more = false
+    }
+    while true {
+        let ch: u32 = match re_p_peek(ps) { .Some(c) => c, .None => return .Err(.Invalid) }
+        ps.i = ps.i + 1u64
+        let on: bool = !unset
+        if ch == 105u32 { new.caseless = on } // 'i'
+        else if ch == 109u32 { new.multiline = on } // 'm'
+        else if ch == 110u32 { new.no_auto_capture = on } // 'n'
+        else if ch == 114u32 { new.restrict = on } // 'r'
+        else if ch == 115u32 { new.dotall = on } // 's'
+        else if ch == 120u32 { // 'x'
+            if on && re_p_eat(mut ps, 120u32) {
+                more = true
+            }
+            new.extended_more = on && more
+            new.extended = on
+        }
+        else if ch == 85u32 { new.ungreedy = on } // 'U'
+        else if ch == 74u32 { new.dupnames = on } // 'J'
+        else if ch == 97u32 { // 'a'
+            let any: bool = false
+            while ps.i < ps.p.len() {
+                let kind: u32 = ps.p[ps.i]
+                if kind == 68u32 { new.ascii_digit = on }
+                else if kind == 83u32 { new.ascii_space = on }
+                else if kind == 87u32 { new.ascii_word = on }
+                else if kind == 80u32 { new.ascii_posix = on }
+                else if kind == 84u32 { new.ascii_posix_digit = on }
+                else { break }
+                any = true
+                ps.i = ps.i + 1u64
+            }
+            if !any {
+                new.ascii_digit = on
+                new.ascii_space = on
+                new.ascii_word = on
+                new.ascii_posix = on
+                new.ascii_posix_digit = on
+            }
+        }
+        else if ch == 45u32 && !unset && !caret { unset = true } // '-'
+        else if ch == 41u32 { // ')'
+            opts = new
+            return .Ok(.Option)
+        }
+        else if ch == 58u32 { // ':'
+            let body: ReNode = match re_p_closed(mut ps, new, false) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            return .Ok(.Node { node: re_kept_group(move body) })
+        }
+        else { return .Err(.Invalid) }
+    }
+    .Err(.Invalid)
+}
+
+priv fn re_p_group_list(mut ps: ReParser) -> Result<Vec<ReTarget>, PatternError> {
+    if !re_p_eat(mut ps, 40u32) { return .Err(.Invalid) }
+    let groups: Vec<ReTarget> = []
+    while true {
+        let num_opt: Option<u64> = match re_p_group_number(mut ps, true) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        let target: ReTarget = match num_opt {
+            .Some(g) => {
+                if g == 0u64 { return .Err(.Invalid) }
+                .Number { n: g }
+            }
+            .None => {
+                if re_p_eat(mut ps, 60u32) {
+                    let name: str = match re_p_name(mut ps, 62u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    .Name { name }
+                } else if re_p_eat(mut ps, 39u32) {
+                    let name: str = match re_p_name(mut ps, 39u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                    .Name { name }
+                } else {
+                    return .Err(.Invalid)
+                }
+            }
+        }
+        groups.push(move target)
+        if re_p_eat(mut ps, 41u32) {
+            return .Ok(groups)
+        }
+        if !re_p_eat(mut ps, 44u32) {
+            return .Err(.Invalid)
+        }
+    }
+    .Err(.Invalid)
+}
+
+priv fn re_p_starred(mut ps: ReParser, opts: ReOptions) -> Result<ReAtom, PatternError> {
+    let start: u64 = ps.i
+    while ps.i < ps.p.len() && (re_is_ascii_alpha(ps.p[ps.i]) || ps.p[ps.i] == 95u32) {
+        ps.i = ps.i + 1u64
+    }
+    let word: str = re_chars_to_str(ps.p.view_of()[start..ps.i])
+    let is_assert: bool = false
+    let behind: bool = false
+    let negate: bool = false
+    let atomic: bool = true
+    if word == "pla" || word == "positive_lookahead" { is_assert = true }
+    else if word == "nla" || word == "negative_lookahead" { is_assert = true; negate = true }
+    else if word == "plb" || word == "positive_lookbehind" { is_assert = true; behind = true }
+    else if word == "nlb" || word == "negative_lookbehind" { is_assert = true; behind = true; negate = true }
+    else if word == "napla" || word == "non_atomic_positive_lookahead" { is_assert = true; atomic = false }
+    else if word == "naplb" || word == "non_atomic_positive_lookbehind" { is_assert = true; behind = true; atomic = false }
+    if is_assert {
+        if !re_p_eat(mut ps, 58u32) { return .Err(.Invalid) }
+        let n: ReNode = match re_p_assertion(mut ps, opts, behind, negate, atomic) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: move n })
+    }
+    if word == "atomic" {
+        if !re_p_eat(mut ps, 58u32) { return .Err(.Invalid) }
+        let b: ReNode = match re_p_closed(mut ps, opts, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .Atomic { body: std.Box.new(move b) } })
+    }
+    if word == "sr" || word == "script_run" || word == "asr" || word == "atomic_script_run" {
+        if !re_p_eat(mut ps, 58u32) { return .Err(.Invalid) }
+        let is_at: bool = std.text.starts_with(word, "a")
+        let b: ReNode = match re_p_closed(mut ps, opts, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .ScriptRun { atomic: is_at, body: std.Box.new(move b) } })
+    }
+    if word == "scs" || word == "scan_substring" {
+        if !re_p_eat(mut ps, 58u32) { return .Err(.Invalid) }
+        let groups: Vec<ReTarget> = match re_p_group_list(mut ps) { .Ok(g) => g, .Err(e) => return .Err(e) }
+        ps.open.push(.None)
+        let b_res: Result<ReNode, PatternError> = re_p_closed(mut ps, opts, false)
+        let _p: Option<Option<u64>> = try { .Some(ps.open.pop()?) } catch { std.NotFound => .None }
+        let b: ReNode = match b_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Node { node: .Scan { groups, body: std.Box.new(move b) } })
+    }
+    let name: Option<str> = if re_p_eat(mut ps, 58u32) {
+        let close: u64 = match re_p_find_char_from(ps, ps.i, 41u32) { .Some(c) => c, .None => return .Err(.Invalid) }
+        let nm: str = re_chars_to_str(ps.p.view_of()[ps.i..ps.i + close])
+        ps.i = ps.i + close
+        .Some(nm)
+    } else {
+        .None
+    }
+    if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+    match name {
+        .Some(s) => if s == "" { return .Err(.Invalid) }
+        .None => {}
+    }
+    if word == "ACCEPT" {
+        let open_groups: Vec<u64> = []
+        let k: u64 = ps.open.len()
+        while k > 0u64 {
+            k = k - 1u64
+            match ps.open[k] {
+                .Some(g) => open_groups.push(g)
+                .None => break
+            }
+        }
+        return .Ok(.Node { node: .Verb { verb: .Accept { groups: move open_groups }, name } })
+    }
+    if word == "FAIL" || word == "F" { return .Ok(.Node { node: .Verb { verb: .Fail, name } }) }
+    if word == "COMMIT" { return .Ok(.Node { node: .Verb { verb: .Commit, name } }) }
+    if word == "PRUNE" { return .Ok(.Node { node: .Verb { verb: .Prune, name } }) }
+    if word == "SKIP" {
+        return match name {
+            .None => .Ok(.Node { node: .Verb { verb: .Skip, name: .None } })
+            .Some(nm) => .Ok(.Node { node: .Verb { verb: .SkipTo { name: nm }, name: .None } })
+        }
+    }
+    if word == "THEN" { return .Ok(.Node { node: .Verb { verb: .Then, name } }) }
+    if word == "MARK" || word == "" {
+        return match name {
+            .Some(nm) => .Ok(.Node { node: .Verb { verb: .Mark { name: nm }, name: .None } })
+            .None => .Err(.Invalid)
+        }
+    }
+    .Err(.Invalid)
+}
+
+priv fn re_p_version_num(mut ps: ReParser, most: u64) -> Result<u32, PatternError> {
+    let start: u64 = ps.i
+    while ps.i < ps.p.len() && re_is_ascii_digit(ps.p[ps.i]) && (ps.i - start) < most {
+        ps.i = ps.i + 1u64
+    }
+    if ps.i == start { return .Err(.Invalid) }
+    let v: u32 = 0u32
+    let k: u64 = start
+    while k < ps.i {
+        v = v * 10u32 + (ps.p[k] - 48u32)
+        k = k + 1u64
+    }
+    .Ok(v)
+}
+
+priv fn re_p_version(mut ps: ReParser) -> Result<bool, PatternError> {
+    let at_least: bool = re_p_eat(mut ps, 62u32) // '>'
+    if !re_p_eat(mut ps, 61u32) { return .Err(.Invalid) } // '='
+    let major: u32 = match re_p_version_num(mut ps, 9u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let minor: u32 = if re_p_eat(mut ps, 46u32) {
+        let start: u64 = ps.i
+        let m: u32 = match re_p_version_num(mut ps, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ps.i - start == 1u64 { m * 10u32 } else { m }
+    } else {
+        0u32
+    }
+    if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+    if at_least {
+        .Ok(10u32 > major || (10u32 == major && 46u32 >= minor))
+    } else {
+        .Ok(10u32 == major && 46u32 == minor)
+    }
+}
+
+priv fn re_p_conditional(mut ps: ReParser, opts: ReOptions) -> Result<ReCond, PatternError> {
+    // Helper parsing just the condition; caller builds the Cond node
+    if re_p_rest_starts(ps, "?=") || re_p_rest_starts(ps, "?!") || re_p_rest_starts(ps, "?<=") || re_p_rest_starts(ps, "?<!") {
+        ps.i = ps.i + 1u64
+        let behind: bool = re_p_eat(mut ps, 60u32)
+        let negate: bool = re_p_peek(ps) == .Some(33u32)
+        ps.i = ps.i + 1u64
+        let look: ReNode = match re_p_assertion(mut ps, opts, behind, negate, true) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        return match look {
+            .Look { body, .. } => .Ok(.Assert { behind, negate, body })
+            _ => .Err(.Invalid)
+        }
+    }
+    if re_p_rest_starts(ps, "*") {
+        ps.i = ps.i + 1u64
+        return match re_p_starred(mut ps, opts) {
+            .Ok(.Node { node: .Look { behind, negate, atomic: true, body } }) => .Ok(.Assert { behind, negate, body })
+            _ => .Err(.Invalid)
+        }
+    }
+    if re_p_rest_starts(ps, "?C") {
+        return .Err(.Invalid)
+    }
+    let num_opt: Option<u64> = match re_p_group_number(mut ps, true) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    match num_opt {
+        .Some(g) => {
+            if g == 0u64 || !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+            return .Ok(.Group { target: .Number { n: g } })
+        }
+        .None => {}
+    }
+    if re_p_eat(mut ps, 60u32) {
+        let name: str = match re_p_name(mut ps, 62u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+        return .Ok(.Group { target: .Name { name } })
+    }
+    if re_p_eat(mut ps, 39u32) {
+        let name: str = match re_p_name(mut ps, 39u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+        return .Ok(.Group { target: .Name { name } })
+    }
+    if re_p_eat_str(mut ps, "R)") {
+        return .Ok(.Recursion { target: .None })
+    }
+    if re_p_eat_str(mut ps, "R&") {
+        let name: str = match re_p_name(mut ps, 41u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        return .Ok(.Recursion { target: .Some(.Name { name }) })
+    }
+    if re_p_peek(ps) == .Some(82u32) {
+        match re_p_peek_at(ps, 1u64) {
+            .Some(d) => if re_is_ascii_digit(d) {
+                ps.i = ps.i + 1u64
+                let g: u64 = match re_p_group_number(mut ps, false) {
+                    .Ok(.Some(v)) => v
+                    _ => return .Err(.Invalid)
+                }
+                if !re_p_eat(mut ps, 41u32) { return .Err(.Invalid) }
+                return .Ok(.Recursion { target: .Some(.Number { n: g }) })
+            }
+            .None => {}
+        }
+    }
+    if re_p_eat_str(mut ps, "DEFINE)") {
+        return .Ok(.Define)
+    }
+    if re_p_eat_str(mut ps, "VERSION") {
+        let holds: bool = match re_p_version(mut ps) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        return .Ok(.Version { holds })
+    }
+    let name: str = match re_p_name(mut ps, 41u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    .Ok(.Group { target: .Name { name } })
+}
+
+priv fn re_p_conditional_node(mut ps: ReParser, opts: ReOptions) -> Result<ReNode, PatternError> {
+    let cond: ReCond = match re_p_conditional(mut ps, opts) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let is_define: bool = match cond {
+        .Define => true
+        _ => false
+    }
+    let body: ReNode = match re_p_closed(mut ps, opts, false) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    match body {
+        .Alt { branches } => {
+            if branches.len() > 2u64 || is_define {
+                return .Err(.Invalid)
+            }
+            let no: ReNode = try { branches.pop()? } catch { std.NotFound => .Empty }
+            let yes: ReNode = try { branches.pop()? } catch { std.NotFound => .Empty }
+            .Ok(.Cond { cond: move cond, yes: std.Box.new(move yes), no: std.Box.new(move no) })
+        }
+        other => .Ok(.Cond { cond: move cond, yes: std.Box.new(move other), no: std.Box.new(.Empty) })
+    }
+}
+
+// Wait: wire `re_p_conditional_node` into `re_p_group_body` cleanly! Let's fix the call above via a clean helper.
+
+priv fn re_resolve_target(target: ReTarget, names: [(str, u64)], groups: u64, allow_zero: bool) -> Result<ReTarget, PatternError> {
+    match target {
+        .Number { n } => {
+            if n > groups || (n == 0u64 && !allow_zero) {
+                return .Err(.Invalid)
+            }
+            .Ok(.Groups { groups: [n] })
+        }
+        .Name { name } => {
+            let found: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < names.len() {
+                if names[i].0 == name {
+                    found.push(names[i].1)
+                }
+                i = i + 1u64
+            }
+            if found.len() == 0u64 {
+                return .Err(.Invalid)
+            }
+            .Ok(.Groups { groups: move found })
+        }
+        .Groups { groups: gs } => .Ok(.Groups { groups: gs.clone() })
+    }
+}
+
+priv fn re_resolve_node(move node: ReNode, names: [(str, u64)], groups: u64) -> Result<ReNode, PatternError> {
+    match node {
+        .Backref { target, caseless } => {
+            let t: ReTarget = match re_resolve_target(target, names, groups, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Backref { target: move t, caseless })
+        }
+        .Call { target } => {
+            let t: ReTarget = match re_resolve_target(target, names, groups, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Call { target: move t })
+        }
+        .Seq { items } => {
+            let out: Vec<ReNode> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let it: ReNode = match re_resolve_node(items[i].clone(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                out.push(move it)
+                i = i + 1u64
+            }
+            .Ok(.Seq { items: move out })
+        }
+        .Alt { branches } => {
+            let out: Vec<ReNode> = Vec.with_capacity(branches.len())
+            let i: u64 = 0u64
+            while i < branches.len() {
+                let b: ReNode = match re_resolve_node(branches[i].clone(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                out.push(move b)
+                i = i + 1u64
+            }
+            .Ok(.Alt { branches: move out })
+        }
+        .Capture { index, body } => {
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Capture { index, body: std.Box.new(move b) })
+        }
+        .Atomic { body } => {
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Atomic { body: std.Box.new(move b) })
+        }
+        .Repeat { body, min, max, greedy, possessive } => {
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Repeat { body: std.Box.new(move b), min, max, greedy, possessive })
+        }
+        .Look { behind, negate, atomic, body } => {
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Look { behind, negate, atomic, body: std.Box.new(move b) })
+        }
+        .ScriptRun { atomic, body } => {
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.ScriptRun { atomic, body: std.Box.new(move b) })
+        }
+        .Scan { groups: targets, body } => {
+            let out_t: Vec<ReTarget> = Vec.with_capacity(targets.len())
+            let i: u64 = 0u64
+            while i < targets.len() {
+                let t: ReTarget = match re_resolve_target(targets[i].clone(), names, groups, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                out_t.push(move t)
+                i = i + 1u64
+            }
+            let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Scan { groups: move out_t, body: std.Box.new(move b) })
+        }
+        .Cond { cond, yes, no } => {
+            let rcond: ReCond = match cond {
+                .Group { target } => {
+                    let t: ReTarget = match re_resolve_target(target, names, groups, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    .Group { target: move t }
+                }
+                .Recursion { target } => match target {
+                    .Some(t0) => {
+                        let t: ReTarget = match re_resolve_target(t0, names, groups, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                        .Recursion { target: .Some(move t) }
+                    }
+                    .None => .Recursion { target: .None }
+                }
+                .Assert { behind, negate, body } => {
+                    let b: ReNode = match re_resolve_node(body.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    .Assert { behind, negate, body: std.Box.new(move b) }
+                }
+                .Define => .Define
+                .Version { holds } => .Version { holds }
+            }
+            let ryes: ReNode = match re_resolve_node(yes.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let rno: ReNode = match re_resolve_node(no.take(), names, groups) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(.Cond { cond: move rcond, yes: std.Box.new(move ryes), no: std.Box.new(move rno) })
+        }
+        other => .Ok(other)
+    }
+}
+
+pub fn re_parse(pattern: [u32], caseless: bool) -> Result<ReParsed, PatternError> {
+    let pvec: Vec<u32> = Vec.with_capacity(pattern.len())
+    let pi: u64 = 0u64
+    while pi < pattern.len() {
+        pvec.push(pattern[pi])
+        pi = pi + 1u64
+    }
+    let ps: ReParser = ReParser {
+        p: move pvec,
+        i: 0u64,
+        groups: 0u64,
+        in_lookbehind: false,
+        behind_branches: 0u64,
+        names: [],
+        settings: ReSettings {
+            newline: .AnyCrLf,
+            bsr_anycrlf: false,
+            not_empty: false,
+            not_empty_at_start: false,
+            no_start_optimize: false,
+            no_auto_possess: false,
+            restrict: false,
+            turkish: false,
+            heap_limit: .None,
+            match_limit: .None,
+            depth_limit: .None,
+        },
+        open: [],
+        depth: 0u64,
+        joins: 0u64,
+        rounds: 0u64,
+    }
+    match re_p_start_settings(mut ps) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let opts: ReOptions = re_opts_default()
+    opts.caseless = caseless
+    opts.restrict = ps.settings.restrict
+    opts.turkish = ps.settings.turkish
+    let root_raw: ReNode = match re_p_alternation(mut ps, opts, false) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if ps.i < ps.p.len() {
+        return .Err(.Invalid)
+    }
+    let groups: u64 = ps.groups
+    let root: ReNode = match re_resolve_node(move root_raw, ps.names.view_of(), groups) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let group_names: Vec<Option<str>> = Vec.with_capacity(groups)
+    let gi: u64 = 0u64
+    while gi < groups {
+        group_names.push(.None)
+        gi = gi + 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < ps.names.len() {
+        let num: u64 = ps.names[ni].1
+        if num > 0u64 && num <= groups {
+            if group_names[num - 1u64] is .None {
+                group_names[num - 1u64] = .Some(ps.names[ni].0.clone())
+            }
+        }
+        ni = ni + 1u64
+    }
+    .Ok(ReParsed { root: move root, groups, group_names, settings: ps.settings })
+}

@@ -1,0 +1,1388 @@
+namespace parity_driver
+
+// ---------------------------------------------------------------------------
+// BloodCell Chunk 2 Capture Runner (`eval-captures`)
+// Consumes canonical ModelRoot JSONL exported by `parity-driver-rust export-model`,
+// evaluates every workbook freshly via `func_eval.blood` under SoftAmdFpu +
+// Collation.Cached, compares every target cell 0-ULP bit-for-bit, and emits
+// canonical EvalRow JSONL + `--summary-json`.
+// ---------------------------------------------------------------------------
+
+// --- Target & Summary Types ---
+
+pub enum TargetExpected {
+    ExcelRaw { value: WireVal }
+    ExcelSavedCache { value: WireVal }
+    UnknownFreshnessCache { value: WireVal }
+    EntryRejected { form: str }
+}
+
+pub struct CaptureTarget {
+    pub sheet: str
+    pub row: u32
+    pub col: u32
+    pub formula_kind: str
+    pub dynamic_array: bool
+    pub formula_text: Option<str>
+    pub missing_fixture: bool
+    pub expected: Option<TargetExpected>
+}
+
+pub struct ParsedModelFile {
+    pub wb: WbStatic
+    pub targets: Vec<CaptureTarget>
+}
+
+@derive(Default, Eq, Show)
+pub struct CaptureEvalCounts {
+    pub files: u64
+    pub denominator: u64
+    pub matched: u64
+    pub mismatched: u64
+    pub agreed_rejection: u64
+    pub entry_accepted: u64
+    pub entry_rejected_wrongly: u64
+    pub not_modeled: u64
+    pub xlsx_not_modeled: u64
+    pub missing_fixture: u64
+    pub unobserved: u64
+    pub failed: u64
+}
+
+pub fn CaptureEvalCounts.add(mut c: CaptureEvalCounts, other: CaptureEvalCounts) {
+    c.files = c.files + other.files
+    c.denominator = c.denominator + other.denominator
+    c.matched = c.matched + other.matched
+    c.mismatched = c.mismatched + other.mismatched
+    c.agreed_rejection = c.agreed_rejection + other.agreed_rejection
+    c.entry_accepted = c.entry_accepted + other.entry_accepted
+    c.entry_rejected_wrongly = c.entry_rejected_wrongly + other.entry_rejected_wrongly
+    c.not_modeled = c.not_modeled + other.not_modeled
+    c.xlsx_not_modeled = c.xlsx_not_modeled + other.xlsx_not_modeled
+    c.missing_fixture = c.missing_fixture + other.missing_fixture
+    c.unobserved = c.unobserved + other.unobserved
+    c.failed = c.failed + other.failed
+}
+
+pub fn CaptureEvalCounts.is_ok(c: CaptureEvalCounts) -> bool {
+    c.mismatched == 0u64
+        && c.failed == 0u64
+        && c.entry_accepted == 0u64
+        && c.entry_rejected_wrongly == 0u64
+        && c.xlsx_not_modeled == 0u64
+}
+
+pub struct CaptureDiffEntry {
+    pub id: str
+    pub kind: str
+    pub expected: str
+    pub actual: str
+    pub detail: str
+}
+
+pub struct CaptureFileEvalResult {
+    pub capture_rel: str
+    pub crate_name: str
+    pub topology: str
+    pub counts: CaptureEvalCounts
+    pub eval_rows: Vec<EvalRow>
+    pub diffs: Vec<CaptureDiffEntry>
+}
+
+// --- CalcValue -> Canonical WireVal Conversion ---
+
+/// Converts a `calc_value.CalcValue` into canonical 0-ULP `WireVal` (exact 16-hex f64 bits,
+/// lossless UTF-16 `u16_units` when lone surrogates exist, canonical Excel error spellings).
+pub fn fc_calc_value_to_wire(v: calc_value.CalcValue) -> WireVal {
+    match v.core() {
+        .Number { value } => .Num { bits: std.f64.to_bits(value) }
+        .Logical { value } => .Bool { v: value }
+        .Text { value } => {
+            let units: [u16] = value.utf16_code_units()
+            try {
+                let s: str = std.utf16.utf16_to_utf8_strict(units)?
+                .Text { v: s, u16_units: .None }
+            } catch {
+                std.Malformed => {
+                    let uvec: Vec<u16> = Vec.with_capacity(units.len())
+                    let i: u64 = 0u64
+                    while i < units.len() {
+                        uvec.push(units[i])
+                        i = i + 1u64
+                    }
+                    .Text { v: value.to_string_lossy(), u16_units: .Some(move uvec) }
+                }
+            }
+        }
+        .Empty | .Missing => .Empty
+        .Error { code } => .Err { code: code.excel_spelling() }
+        .Array { value: arr } => {
+            let sh: calc_value.ArrayShape = arr.shape()
+            let cs: [calc_value.CalcValue] = arr.cells_view()
+            let out: Vec<WireVal> = Vec.with_capacity(cs.len())
+            let i: u64 = 0u64
+            while i < cs.len() {
+                out.push(fc_calc_value_to_wire(cs[i]))
+                i = i + 1u64
+            }
+            .Arr { rows: sh.rows, cols: sh.cols, cells: move out }
+        }
+        .Reference { .. } => .Fault { kind: "UnexpectedReference" }
+    }
+}
+
+priv fn format_a1_addr(row: u32, col: u32) -> str {
+    let col_str: str = calc_syntax.column_to_a1(col) ?? "?"
+    "$col_str$row"
+}
+
+// --- JSONL ModelRoot Parser ---
+
+priv fn json_opt_str_field(c: std.json.Cursor, key: str) -> Option<str> fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        b => fail WireError { msg: "invalid optional field \"$key\": ${b.format()}" }
+    }
+    match f_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "bad kind for \"$key\": ${b.format()}" } }
+            if k is .Null {
+                .None
+            } else {
+                try { .Some(fc.as_str()?) } catch { b => fail WireError { msg: "expected string for \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn json_req_str_field(c: std.json.Cursor, key: str) -> str fails { WireError } {
+    let fc: std.json.Cursor = try { c.field(key)? } catch { b => fail WireError { msg: "missing field \"$key\": ${b.format()}" } }
+    try { fc.as_str()? } catch { b => fail WireError { msg: "field \"$key\" must be string: ${b.format()}" } }
+}
+
+priv fn json_req_u64_field(c: std.json.Cursor, key: str) -> u64 fails { WireError } {
+    let fc: std.json.Cursor = try { c.field(key)? } catch { b => fail WireError { msg: "missing field \"$key\": ${b.format()}" } }
+    try { fc.as_u64()? } catch { b => fail WireError { msg: "field \"$key\" must be u64: ${b.format()}" } }
+}
+
+priv fn json_req_bool_field(c: std.json.Cursor, key: str) -> bool fails { WireError } {
+    let fc: std.json.Cursor = try { c.field(key)? } catch { b => fail WireError { msg: "missing field \"$key\": ${b.format()}" } }
+    try { fc.as_bool()? } catch { b => fail WireError { msg: "field \"$key\" must be bool: ${b.format()}" } }
+}
+
+priv fn json_opt_bool_field(c: std.json.Cursor, key: str, default_val: bool) -> bool fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "bad opt bool \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => default_val
+        .Some(fc) => try { fc.as_bool()? } catch { b => fail WireError { msg: "field \"$key\" must be bool: ${b.format()}" } }
+    }
+}
+
+priv fn json_opt_u16_vec(c: std.json.Cursor, key: str) -> Option<Vec<u16>> fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "bad opt field \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "bad kind for \"$key\": ${b.format()}" } }
+            if k is .Null {
+                return .None
+            }
+            let out: Vec<u16> = []
+            let iter: std.json.Cursor = fc
+            while true {
+                let next_opt: Option<std.json.Cursor> = try { iter.next_elem()? } catch { b => fail WireError { msg: "bad u16 elem in \"$key\": ${b.format()}" } }
+                match next_opt {
+                    .None => break
+                    .Some(ec) => {
+                        let v: u64 = try { ec.as_u64()? } catch { b => fail WireError { msg: "u16 elem must be u64: ${b.format()}" } }
+                        out.push(v.to_u16())
+                    }
+                }
+            }
+            .Some(move out)
+        }
+    }
+}
+
+priv fn json_opt_u64_field(c: std.json.Cursor, key: str) -> Option<u64> fails { WireError } {
+    try { c.opt_u64(key)? } catch { b => fail WireError { msg: "invalid optional u64 \"$key\": ${b.format()}" } }
+}
+
+priv fn json_cursor_kind(c: std.json.Cursor, key: str) -> std.json.Kind fails { WireError } {
+    try { c.kind()? } catch { b => fail WireError { msg: "invalid json kind for \"$key\": ${b.format()}" } }
+}
+
+priv fn parse_workbook_meta(c: std.json.Cursor) -> WbMeta fails { WireError } {
+    let case_name: str = json_req_str_field(c, "case")?
+    let source: str = json_opt_str_field(c, "source")? ?? ""
+    let crate_name: str = json_opt_str_field(c, "crate_name")? ?? "calc-func"
+    let capture_rel: str = json_opt_str_field(c, "capture_rel")? ?? case_name.clone()
+    let topology: str = json_opt_str_field(c, "topology")? ?? "whole_workbook"
+    let excel_version: u32 = (json_opt_u64_field(c, "excel_version")? ?? 2612u64).to_u32()
+    let excel_build: u32 = (json_opt_u64_field(c, "excel_build")? ?? 20729u64).to_u32()
+    let compatibility_version: u32 = (json_opt_u64_field(c, "compatibility_version")? ?? 1u64).to_u32()
+
+    let rc_opt: Option<std.json.Cursor> = try { c.opt_field("recalc_context")? } catch { b => fail WireError { msg: "bad recalc_context: ${b.format()}" } }
+    let rc: WbRecalcContext = match rc_opt {
+        .Some(rcc) => {
+            let mcb_str: str = json_opt_str_field(rcc, "max_change_bits")? ?? "3f50624dd2f1a9fc"
+            let mcb: u64 = parse_hex16(mcb_str)?
+            WbRecalcContext {
+                date1904: json_opt_bool_field(rcc, "date1904", false)?,
+                iteration: json_opt_bool_field(rcc, "iteration", false)?,
+                max_iterations: (json_opt_u64_field(rcc, "max_iterations")? ?? 100u64).to_u32(),
+                max_change_bits: mcb,
+                precision_as_displayed: json_opt_bool_field(rcc, "precision_as_displayed", false)?,
+            }
+        }
+        .None => WbRecalcContext {
+            date1904: false,
+            iteration: false,
+            max_iterations: 100u32,
+            max_change_bits: 0x3f50624dd2f1a9fcu64,
+            precision_as_displayed: false,
+        }
+    }
+
+    let loc_opt: Option<std.json.Cursor> = try { c.opt_field("locale")? } catch { b => fail WireError { msg: "bad locale: ${b.format()}" } }
+    let locale: Option<WbLocale> = match loc_opt {
+        .None => .None
+        .Some(lc) => {
+            let k: std.json.Kind = json_cursor_kind(lc, "locale")?
+            if k is .Object {
+                .Some(WbLocale {
+                    culture: json_req_str_field(lc, "culture")?,
+                    decimal_separator: json_req_str_field(lc, "decimal_separator")?,
+                    thousands_separator: json_req_str_field(lc, "thousands_separator")?,
+                })
+            } else {
+                .None
+            }
+        }
+    }
+
+    let clock_bits: Option<u64> = match json_opt_str_field(c, "clock_bits")? {
+        .Some(h) => .Some(parse_hex16(h)?)
+        .None => .None
+    }
+
+    let wf_opt: Option<std.json.Cursor> = try { c.opt_field("workbook_file")? } catch { b => fail WireError { msg: "bad workbook_file: ${b.format()}" } }
+    let workbook_file: Option<WbFileMeta> = match wf_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = json_cursor_kind(fc, "workbook_file")?
+            if k is .Object {
+                .Some(WbFileMeta {
+                    folder: json_opt_str_field(fc, "folder")?,
+                    name: json_req_str_field(fc, "name")?,
+                })
+            } else {
+                .None
+            }
+        }
+    }
+
+    let app_opt: Option<std.json.Cursor> = try { c.opt_field("application")? } catch { b => fail WireError { msg: "bad application: ${b.format()}" } }
+    let application: Option<WbAppMeta> = match app_opt {
+        .None => .None
+        .Some(ac) => {
+            let k: std.json.Kind = json_cursor_kind(ac, "application")?
+            if k is .Object {
+                .Some(WbAppMeta {
+                    release: json_opt_str_field(ac, "release")?,
+                    os_version: json_opt_str_field(ac, "os_version")?,
+                    system: json_opt_str_field(ac, "system")?,
+                })
+            } else {
+                .None
+            }
+        }
+    }
+
+    let workbook_name: Option<str> = json_opt_str_field(c, "workbook_name")?
+    let macro_enabled: bool = json_opt_bool_field(c, "macro_enabled", false)?
+
+    WbMeta {
+        case_name,
+        source,
+        crate_name,
+        capture_rel,
+        topology,
+        excel_version,
+        excel_build,
+        compatibility_version,
+        recalc_context: rc,
+        locale: move locale,
+        clock_bits,
+        workbook_file: move workbook_file,
+        application: move application,
+        workbook_name: move workbook_name,
+        macro_enabled,
+    }
+}
+
+priv fn parse_cell_input(c: std.json.Cursor) -> WbCellInput fails { WireError } {
+    let tag: str = json_req_str_field(c, "t")?
+    if tag == "n" {
+        let bits: u64 = parse_hex16(json_req_str_field(c, "bits")?)?
+        .Value { value: calc_value.CalcValue.number(std.f64.from_bits(bits)) }
+    } else if tag == "b" {
+        let v: bool = json_req_bool_field(c, "v")?
+        .Value { value: calc_value.CalcValue.logical(v) }
+    } else if tag == "s" {
+        let u16_opt: Option<Vec<u16>> = json_opt_u16_vec(c, "u16")?
+        let et: calc_value.ExcelText = match u16_opt {
+            .Some(us) => calc_value.ExcelText.from_utf16_code_units(move us)
+            .None => {
+                let s: str = json_req_str_field(c, "v")?
+                calc_value.ExcelText.from_interop_assignment(s)
+            }
+        }
+        .Value { value: calc_value.CalcValue.text(move et) }
+    } else if tag == "err" {
+        let code_str: str = json_req_str_field(c, "code")?
+        let code: calc_value.WorksheetErrorCode = calc_value.WorksheetErrorCode.from_excel_spelling(code_str) ?? .Value
+        .Value { value: calc_value.CalcValue.error(code) }
+    } else if tag == "f" {
+        let text: str = match json_opt_u16_vec(c, "text_u16")? {
+            .Some(us) => std.utf16.utf16_to_utf8_lossy(us.view_of())
+            .None => json_req_str_field(c, "text")?
+        }
+        let form_str: str = json_opt_str_field(c, "form")? ?? "Legacy"
+        let form: calc_syntax.FormulaForm = if form_str == "Dynamic" { .Dynamic } else { .Legacy }
+        let explicit_form: bool = json_opt_bool_field(c, "explicit_form", false)?
+        let is_sub: bool = formula_contains_subtotal_call(text)
+        .Formula { text, form, explicit_form, is_subtotal: is_sub }
+    } else {
+        fail WireError { msg: "unknown cell input tag \"$tag\"" }
+    }
+}
+
+priv fn parse_expected_json(c: std.json.Cursor) -> TargetExpected fails { WireError } {
+    let origin: str = json_req_str_field(c, "origin")?
+    if origin == "entry_rejected" {
+        let form: str = json_opt_str_field(c, "form")? ?? "dynamic"
+        return .EntryRejected { form }
+    }
+    let val_c: std.json.Cursor = try { c.field("value")? } catch { b => fail WireError { msg: "expected missing \"value\": ${b.format()}" } }
+    let wv: WireVal = parse_wire_val_cursor(val_c, 0u64)?
+    if origin == "excel_raw" {
+        .ExcelRaw { value: move wv }
+    } else if origin == "excel_saved_cache" {
+        .ExcelSavedCache { value: move wv }
+    } else if origin == "unknown_freshness_cache" {
+        .UnknownFreshnessCache { value: move wv }
+    } else {
+        fail WireError { msg: "unknown expected origin \"$origin\"" }
+    }
+}
+
+/// Parses an exported `ModelRoot` JSONL byte slice into `(WbStatic, Vec<CaptureTarget>)`.
+pub fn parse_model_jsonl(bytes: [u8]) -> ParsedModelFile fails { WireError } {
+    let meta: WbMeta = WbMeta {
+        case_name: "",
+        source: "",
+        crate_name: "calc-func",
+        capture_rel: "",
+        topology: "whole_workbook",
+        excel_version: 2612u32,
+        excel_build: 20729u32,
+        compatibility_version: 1u32,
+        recalc_context: WbRecalcContext {
+            date1904: false,
+            iteration: false,
+            max_iterations: 100u32,
+            max_change_bits: 0x3f50624dd2f1a9fcu64,
+            precision_as_displayed: false,
+        },
+        locale: .None,
+        clock_bits: .None,
+        workbook_file: .None,
+        application: .None,
+        workbook_name: .None,
+        macro_enabled: false,
+    }
+    let sheets: Vec<WbSheet> = []
+    let sheet_by_folded_name: Map<str, u32> = Map.new<str, u32>()
+    let cells: Map<u64, WbCellInput> = Map.new<u64, WbCellInput>()
+    let cell_formats: Map<u64, calc_func.CellFormatFacts> = Map.new<u64, calc_func.CellFormatFacts>()
+    let active_cell_raw: Option<(str, u32, u32)> = .None
+    let legacy_arrays_by_anchor: Map<u64, calc_value.GridArea> = Map.new<u64, calc_value.GridArea>()
+    let legacy_array_owner: Map<u64, u64> = Map.new<u64, u64>()
+    let dynamic_array_anchors: Map<u64, bool> = Map.new<u64, bool>()
+    let defined_names: Vec<WbDefinedName> = []
+    let rejected_cells: Map<u64, str> = Map.new<u64, str>()
+    let targets: Vec<CaptureTarget> = []
+    let saw_workbook: bool = false
+
+    let at: u64 = 0u64
+    let n: u64 = bytes.len()
+    while at < n {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        let line: [u8] = bytes[start..end]
+        if is_blank_line(line) {
+            continue
+        }
+        let c: std.json.Cursor = std.json.Cursor.new(line)
+        let kind: str = json_req_str_field(c, "kind")?
+        if kind == "workbook" {
+            meta = parse_workbook_meta(c)?
+            saw_workbook = true
+            let ac_opt: Option<std.json.Cursor> = try { c.opt_field("active_cell")? } catch { b => fail WireError { msg: "bad active_cell: ${b.format()}" } }
+            match ac_opt {
+                .Some(acc) => {
+                    let k: std.json.Kind = json_cursor_kind(acc, "active_cell")?
+                    if k is .Object {
+                        let ac_sh: str = json_req_str_field(acc, "sheet")?
+                        let ac_r: u32 = json_req_u64_field(acc, "row")?.to_u32()
+                        let ac_c: u32 = json_req_u64_field(acc, "col")?.to_u32()
+                        active_cell_raw = .Some((move ac_sh, ac_r, ac_c))
+                    }
+                }
+                .None => {}
+            }
+        } else if kind == "sheet" {
+            let idx: u32 = json_req_u64_field(c, "index")?.to_u32()
+            let name: str = json_req_str_field(c, "name")?
+            let lotus: bool = json_opt_bool_field(c, "lotus_evaluation", false)?
+            let tl_opt: Option<std.json.Cursor> = try { c.opt_field("top_left_cell")? } catch { b => fail WireError { msg: "bad top_left_cell: ${b.format()}" } }
+            let top_left: Option<(u32, u32)> = match tl_opt {
+                .Some(tlc) => {
+                    let k: std.json.Kind = json_cursor_kind(tlc, "top_left_cell")?
+                    if k is .Object {
+                        .Some((json_req_u64_field(tlc, "row")?.to_u32(), json_req_u64_field(tlc, "col")?.to_u32()))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let sid: calc_value.SheetId = wb_sheet_id(idx)
+            let folded: str = calc_value.fold_workbook_name(name)
+            sheet_by_folded_name.insert(move folded, idx)
+            sheets.push(WbSheet {
+                index: idx,
+                id: sid,
+                name,
+                lotus_evaluation: lotus,
+                occupied: [],
+                dynamic_anchors: [],
+                subtotal_cells: [],
+                hidden_manual: Map.new<u32, bool>(),
+                hidden_filtered: Map.new<u32, bool>(),
+                column_widths: Map.new<u32, calc_func.ColumnWidth>(),
+                top_left_cell: top_left,
+                max_row: 0u32,
+            })
+        } else if kind == "cell" {
+            let sh_idx: u32 = json_req_u64_field(c, "sheet_index")?.to_u32()
+            let row: u32 = json_req_u64_field(c, "row")?.to_u32()
+            let col: u32 = json_req_u64_field(c, "col")?.to_u32()
+            let inp_c: std.json.Cursor = try { c.field("input")? } catch { b => fail WireError { msg: "cell missing \"input\": ${b.format()}" } }
+            let inp: WbCellInput = parse_cell_input(inp_c)?
+            let pk: u64 = pack_cell(sh_idx, row, col)
+            let is_dyn_f: bool = match inp {
+                .Formula { form, .. } => form == .Dynamic
+                .Value { .. } => false
+            }
+            let is_sub_f: bool = match inp {
+                .Formula { is_subtotal, .. } => is_subtotal
+                .Value { .. } => false
+            }
+            cells.insert(pk, move inp)
+            if sh_idx >= 1u32 && sh_idx.to_u64() <= sheets.len() {
+                let si: u64 = (sh_idx - 1u32).to_u64()
+                sheets[si].occupied.push((row, col))
+                if row > sheets[si].max_row {
+                    sheets[si].max_row = row
+                }
+                if is_dyn_f {
+                    sheets[si].dynamic_anchors.push((row, col))
+                }
+                if is_sub_f {
+                    try {
+                        let ck: calc_value.CellKey = calc_value.CellKey.new(sheets[si].id, row, col)?
+                        sheets[si].subtotal_cells.push(ck)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => {
+                            fail WireError { msg: "subtotal cell coordinates out of Excel bounds: R${row}C${col}" }
+                        }
+                    }
+                }
+            }
+        } else if kind == "array" {
+            let area_c: std.json.Cursor = try { c.field("area")? } catch { b => fail WireError { msg: "array missing \"area\": ${b.format()}" } }
+            let sname: str = json_req_str_field(area_c, "sheet")?
+            let top: u32 = json_req_u64_field(area_c, "top")?.to_u32()
+            let lft: u32 = json_req_u64_field(area_c, "left")?.to_u32()
+            let bot: u32 = json_req_u64_field(area_c, "bottom")?.to_u32()
+            let rgt: u32 = json_req_u64_field(area_c, "right")?.to_u32()
+            let akind: str = json_req_str_field(c, "array_kind")?
+            let folded: str = calc_value.fold_workbook_name(sname)
+            match sheet_by_folded_name.get_view(folded) {
+                .Some(sh_idx) => {
+                    let sid: calc_value.SheetId = wb_sheet_id(sh_idx)
+                    try {
+                        let k1: calc_value.CellKey = calc_value.CellKey.new(sid, top, lft)?
+                        let k2: calc_value.CellKey = calc_value.CellKey.new(sid, bot, rgt)?
+                        let ar: calc_value.GridArea = calc_value.GridArea.new(k1, k2)?
+                        let anchor_pk: u64 = pack_cell(sh_idx, top, lft)
+                        if akind == "Legacy" {
+                            legacy_arrays_by_anchor.insert(anchor_pk, ar)
+                            let r: u32 = top
+                            while r <= bot {
+                                let cc: u32 = lft
+                                while cc <= rgt {
+                                    legacy_array_owner.insert(pack_cell(sh_idx, r, cc), anchor_pk)
+                                    cc = cc + 1u32
+                                }
+                                r = r + 1u32
+                            }
+                        } else {
+                            dynamic_array_anchors.insert(anchor_pk, true)
+                        }
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => {
+                            fail WireError { msg: "array area coordinates out of Excel bounds: R${top}C${lft}:R${bot}C${rgt}" }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if kind == "defined_name" {
+            let name: str = json_req_str_field(c, "name")?
+            let scope: str = json_req_str_field(c, "scope")?
+            let formula: str = json_req_str_field(c, "formula")?
+            let scope_sheet: Option<u32> = if std.text.starts_with(scope, "Sheet:") {
+                let sn: str = scope[6u64..].clone()
+                let fk: str = calc_value.fold_workbook_name(sn)
+                match sheet_by_folded_name.get_view(fk) {
+                    .Some(idx) => .Some(idx.to_owned())
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            defined_names.push(WbDefinedName {
+                folded_key: calc_value.fold_defined_name(name),
+                name,
+                scope_sheet,
+                formula,
+            })
+        } else if kind == "hidden_row" {
+            let sname: str = json_req_str_field(c, "sheet")?
+            let row: u32 = json_req_u64_field(c, "row")?.to_u32()
+            let reason: str = json_req_str_field(c, "reason")?
+            let fk: str = calc_value.fold_workbook_name(sname)
+            match sheet_by_folded_name.get_view(fk) {
+                .Some(sh_idx) => {
+                    if sh_idx >= 1u32 && sh_idx.to_u64() <= sheets.len() {
+                        let si: u64 = (sh_idx - 1u32).to_u64()
+                        if reason == "Filtered" {
+                            sheets[si].hidden_filtered.insert(row, true)
+                        } else {
+                            sheets[si].hidden_manual.insert(row, true)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if kind == "unloaded_cell" {
+            let sname: str = json_req_str_field(c, "sheet")?
+            let row: u32 = json_req_u64_field(c, "row")?.to_u32()
+            let col: u32 = json_req_u64_field(c, "col")?.to_u32()
+            let reason: str = json_req_str_field(c, "reason")?
+            if std.text.starts_with(reason, "RejectedFormula:") {
+                let fk: str = calc_value.fold_workbook_name(sname)
+                match sheet_by_folded_name.get_view(fk) {
+                    .Some(sh_idx) => {
+                        rejected_cells.insert(pack_cell(sh_idx, row, col), reason)
+                    }
+                    .None => {}
+                }
+            }
+        } else if kind == "cell_format" {
+            let sname: str = json_req_str_field(c, "sheet")?
+            let row: u32 = json_req_u64_field(c, "row")?.to_u32()
+            let col: u32 = json_req_u64_field(c, "col")?.to_u32()
+            let nf: str = json_opt_str_field(c, "number_format")? ?? "General"
+            let bi: Option<u32> = match json_opt_u64_field(c, "builtin")? {
+                .Some(v) => .Some(v.to_u32())
+                .None => .None
+            }
+            let hstr: str = json_opt_str_field(c, "horizontal")? ?? "General"
+            let horiz: calc_func.HorizontalAlignment = if hstr == "Left" {
+                .Left
+            } else if hstr == "Right" {
+                .Right
+            } else if hstr == "Center" {
+                .Center
+            } else if hstr == "Fill" {
+                .Fill
+            } else if hstr == "Justify" {
+                .Justify
+            } else if hstr == "CenterContinuous" {
+                .CenterContinuous
+            } else if hstr == "Distributed" {
+                .Distributed
+            } else {
+                .General
+            }
+            let locked: bool = json_opt_bool_field(c, "locked", true)?
+            let fk: str = calc_value.fold_workbook_name(sname)
+            match sheet_by_folded_name.get_view(fk) {
+                .Some(sh_idx) => {
+                    cell_formats.insert(pack_cell(sh_idx, row, col), calc_func.CellFormatFacts {
+                        number_format: move nf,
+                        builtin: bi,
+                        horizontal: horiz,
+                        locked,
+                    })
+                }
+                .None => {}
+            }
+        } else if kind == "column_width" {
+            let sname: str = json_req_str_field(c, "sheet")?
+            let col: u32 = json_req_u64_field(c, "col")?.to_u32()
+            let chars_bits_opt: Option<str> = json_opt_str_field(c, "characters_bits")?
+            let chars: f64 = match chars_bits_opt {
+                .Some(h) => std.f64.from_bits(parse_hex16(h)?)
+                .None => try { c.field("characters")?.as_f64()? } catch { b => fail WireError { msg: "bad column_width characters: ${b.format()}" } }
+            }
+            let is_def: bool = json_opt_bool_field(c, "is_default", true)?
+            let fk: str = calc_value.fold_workbook_name(sname)
+            match sheet_by_folded_name.get_view(fk) {
+                .Some(sh_idx) => {
+                    if sh_idx >= 1u32 && sh_idx.to_u64() <= sheets.len() {
+                        sheets[(sh_idx - 1u32).to_u64()].column_widths.insert(col, calc_func.ColumnWidth {
+                            characters: chars,
+                            is_default: is_def,
+                        })
+                    }
+                }
+                .None => {}
+            }
+        } else if kind == "target" {
+            let sheet: str = json_req_str_field(c, "sheet")?
+            let row: u32 = json_req_u64_field(c, "row")?.to_u32()
+            let col: u32 = json_req_u64_field(c, "col")?.to_u32()
+            let formula_kind: str = json_opt_str_field(c, "formula_kind")? ?? "ordinary"
+            let dynamic_array: bool = json_opt_bool_field(c, "dynamic_array", false)?
+            let formula_text: Option<str> = json_opt_str_field(c, "formula_text")?
+            let missing_fixture: bool = json_opt_bool_field(c, "missing_fixture", false)?
+            let exp_opt: Option<std.json.Cursor> = try { c.opt_field("expected")? } catch { b => fail WireError { msg: "bad target expected: ${b.format()}" } }
+            let expected: Option<TargetExpected> = match exp_opt {
+                .None => .None
+                .Some(ec) => {
+                    let k: std.json.Kind = json_cursor_kind(ec, "expected")?
+                    if k is .Object {
+                        .Some(parse_expected_json(ec)?)
+                    } else {
+                        .None
+                    }
+                }
+            }
+            targets.push(CaptureTarget {
+                sheet,
+                row,
+                col,
+                formula_kind,
+                dynamic_array,
+                formula_text: move formula_text,
+                missing_fixture,
+                expected: move expected,
+            })
+        }
+    }
+
+    if !saw_workbook {
+        fail WireError { msg: "model JSONL missing required \"workbook\" record" }
+    }
+    let active_cell: Option<calc_value.CellKey> = match active_cell_raw {
+        .Some((ac_sh, ac_r, ac_c)) => {
+            let fk: str = calc_value.fold_workbook_name(ac_sh)
+            match sheet_by_folded_name.get_view(fk) {
+                .Some(sh_idx) => try {
+                    .Some(calc_value.CellKey.new(wb_sheet_id(sh_idx), ac_r, ac_c)?)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let base_env: calc_func.EvalEnv = wb_build_env(meta)
+    let wb: WbStatic = WbStatic {
+        meta: move meta,
+        sheets: move sheets,
+        sheet_by_folded_name: move sheet_by_folded_name,
+        cells: move cells,
+        cell_formats: move cell_formats,
+        active_cell,
+        legacy_arrays_by_anchor: move legacy_arrays_by_anchor,
+        legacy_array_owner: move legacy_array_owner,
+        dynamic_array_anchors: move dynamic_array_anchors,
+        defined_names: move defined_names,
+        rejected_cells: move rejected_cells,
+        base_env: move base_env,
+    }
+    ParsedModelFile { wb: move wb, targets: move targets }
+}
+
+// --- Workbook Evaluation & 0-ULP Comparison ---
+
+/// Evaluates one parsed `ModelRoot` file completely freshly via `func_eval.blood` and compares
+/// every target cell 0-ULP bit-for-bit against its expected observation.
+pub fn eval_model_jsonl_bytes(
+    bytes: [u8],
+    max_diffs: u64,
+    collect_rows: bool,
+) -> CaptureFileEvalResult needs { calc_soft87.Fpu, calc_func.Collation } fails { WireError } {
+    let parsed: ParsedModelFile = parse_model_jsonl(bytes)?
+    let wb: WbStatic = move parsed.wb
+    let targets: Vec<CaptureTarget> = move parsed.targets
+    let is_synthetic_fn4: bool = wb.meta.topology == "synthetic_fn4"
+    let rel: str = wb.meta.capture_rel.clone()
+    let crate_name: str = wb.meta.crate_name.clone()
+    let topology: str = wb.meta.topology.clone()
+
+    let dyn_mtx: std.sync.Mutex<WbDyn> = std.sync.Mutex.new(WbDyn.new())
+    defer drop_wb_dyn_mtx(move dyn_mtx)
+    let counts: CaptureEvalCounts = CaptureEvalCounts {
+        files: 1u64,
+        denominator: targets.len(),
+        matched: 0u64,
+        mismatched: 0u64,
+        agreed_rejection: 0u64,
+        entry_accepted: 0u64,
+        entry_rejected_wrongly: 0u64,
+        not_modeled: 0u64,
+        xlsx_not_modeled: 0u64,
+        missing_fixture: 0u64,
+        unobserved: 0u64,
+        failed: 0u64,
+    }
+    let eval_rows: Vec<EvalRow> = if collect_rows { Vec.with_capacity(targets.len()) } else { [] }
+    let diffs: Vec<CaptureDiffEntry> = []
+
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let tgt: view CaptureTarget = targets[ti]
+        let a1: str = format_a1_addr(tgt.row, tgt.col)
+        let row_id: str = "$rel:${tgt.sheet}!$a1"
+
+        if tgt.missing_fixture {
+            counts.missing_fixture = counts.missing_fixture + 1u64
+            if collect_rows {
+                eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "MissingFixture" }, trace: .None })
+            }
+            ti = ti + 1u64
+            continue
+        }
+
+        let eval_res: EvalCellResult = eval_target_cell(
+            wb,
+            dyn_mtx,
+            tgt.sheet,
+            tgt.row,
+            tgt.col,
+            tgt.formula_kind,
+            match tgt.formula_text { .Some(s) => .Some(s.clone()), .None => .None },
+        )
+
+        match tgt.expected {
+            .None => {
+                counts.unobserved = counts.unobserved + 1u64
+                if collect_rows {
+                    let wv: WireVal = match eval_res {
+                        .Calculated { value } => fc_calc_value_to_wire(value)
+                        .Rejected { rule } => .Fault { kind: "Rejected:$rule" }
+                        .NotModeled { detail } => .Fault { kind: "NotModeled:$detail" }
+                        .Failed { detail } => .Fault { kind: "Failed:$detail" }
+                        .EmptyCell => .Empty
+                    }
+                    eval_rows.push(EvalRow { id: row_id, value: move wv, trace: .None })
+                }
+            }
+            .Some(.EntryRejected { form }) => {
+                match eval_res {
+                    .Rejected { rule } => {
+                        counts.agreed_rejection = counts.agreed_rejection + 1u64
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Rejected:$rule" }, trace: .None })
+                        }
+                    }
+                    .EmptyCell => {
+                        // In `fn2_questions` (7) and `dcztvv_r23` (1), Excel refused entry and left
+                        // the cell empty in the `.xlsx` with no `formula_text` exported.
+                        if tgt.formula_text is .None {
+                            counts.agreed_rejection = counts.agreed_rejection + 1u64
+                            if collect_rows {
+                                eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Rejected:entry_absent($form)" }, trace: .None })
+                            }
+                        } else {
+                            counts.entry_accepted = counts.entry_accepted + 1u64
+                            if diffs.len() < max_diffs {
+                                diffs.push(CaptureDiffEntry {
+                                    id: row_id.clone(),
+                                    kind: "entry_accepted",
+                                    expected: "EntryRejected($form)",
+                                    actual: "EmptyCell",
+                                    detail: "target formula_text was present but not rejected",
+                                })
+                            }
+                            if collect_rows {
+                                eval_rows.push(EvalRow { id: row_id, value: .Empty, trace: .None })
+                            }
+                        }
+                    }
+                    .Calculated { value } => {
+                        let wv: WireVal = fc_calc_value_to_wire(value)
+                        counts.entry_accepted = counts.entry_accepted + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "entry_accepted",
+                                expected: "EntryRejected($form)",
+                                actual: wire_val_summary(wv),
+                                detail: "formula should have been rejected at entry",
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: move wv, trace: .None })
+                        }
+                    }
+                    .NotModeled { detail } => {
+                        counts.not_modeled = counts.not_modeled + 1u64
+                        if !is_synthetic_fn4 {
+                            counts.xlsx_not_modeled = counts.xlsx_not_modeled + 1u64
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "NotModeled:$detail" }, trace: .None })
+                        }
+                    }
+                    .Failed { detail } => {
+                        counts.failed = counts.failed + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "failed",
+                                expected: "EntryRejected($form)",
+                                actual: "Failed",
+                                detail: detail.clone(),
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:$detail" }, trace: .None })
+                        }
+                    }
+                }
+            }
+            .Some(.ExcelRaw { value: exp_val })
+            | .Some(.ExcelSavedCache { value: exp_val })
+            | .Some(.UnknownFreshnessCache { value: exp_val }) => {
+                match eval_res {
+                    .Calculated { value } => {
+                        let act_val: WireVal = fc_calc_value_to_wire(value)
+                        if wire_val_eq(exp_val, act_val) {
+                            counts.matched = counts.matched + 1u64
+                        } else {
+                            counts.mismatched = counts.mismatched + 1u64
+                            if diffs.len() < max_diffs {
+                                diffs.push(CaptureDiffEntry {
+                                    id: row_id.clone(),
+                                    kind: "mismatched",
+                                    expected: wire_val_summary(exp_val),
+                                    actual: wire_val_summary(act_val),
+                                    detail: match tgt.formula_text { .Some(f) => f.clone(), .None => "" },
+                                })
+                            }
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: move act_val, trace: .None })
+                        }
+                    }
+                    .Rejected { rule } => {
+                        counts.entry_rejected_wrongly = counts.entry_rejected_wrongly + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "entry_rejected_wrongly",
+                                expected: wire_val_summary(exp_val),
+                                actual: "Rejected:$rule",
+                                detail: match tgt.formula_text { .Some(f) => f.clone(), .None => "" },
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Rejected:$rule" }, trace: .None })
+                        }
+                    }
+                    .NotModeled { detail } => {
+                        counts.not_modeled = counts.not_modeled + 1u64
+                        if !is_synthetic_fn4 {
+                            counts.xlsx_not_modeled = counts.xlsx_not_modeled + 1u64
+                            if diffs.len() < max_diffs {
+                                diffs.push(CaptureDiffEntry {
+                                    id: row_id.clone(),
+                                    kind: "not_modeled",
+                                    expected: wire_val_summary(exp_val),
+                                    actual: "NotModeled",
+                                    detail: detail.clone(),
+                                })
+                            }
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "NotModeled:$detail" }, trace: .None })
+                        }
+                    }
+                    .Failed { detail } => {
+                        counts.failed = counts.failed + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "failed",
+                                expected: wire_val_summary(exp_val),
+                                actual: "Failed",
+                                detail: detail.clone(),
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:$detail" }, trace: .None })
+                        }
+                    }
+                    .EmptyCell => {
+                        counts.failed = counts.failed + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "missing",
+                                expected: wire_val_summary(exp_val),
+                                actual: "EmptyCell",
+                                detail: "cell not present in workbook",
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Missing" }, trace: .None })
+                        }
+                    }
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    CaptureFileEvalResult {
+        capture_rel: rel,
+        crate_name,
+        topology,
+        counts,
+        eval_rows: move eval_rows,
+        diffs: move diffs,
+    }
+}
+
+// --- Recursive Discovery & Sorting of `.model.jsonl` Files ---
+
+priv fn sort_str_vec(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let key: str = xs[i].clone()
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64].clone()
+            j = j - 1u64
+        }
+        xs[j] = move key
+        i = i + 1u64
+    }
+}
+
+priv fn discover_model_files(
+    root: str,
+    filter_opt: Option<str>,
+    mut out: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let cur: str = try { pending.pop()? } catch { NotFound { .. } => break }
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(cur)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("stat \"$path\" failed: $kind")
+        }
+        match st.kind {
+            .File => {
+                let keep: bool = match filter_opt {
+                    .None => true
+                    .Some(sub) => std.text.contains(cur, sub)
+                }
+                if keep {
+                    out.push(move cur)
+                }
+            }
+            .Dir => {
+                let entries: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => return .Err("list \"$path\" failed: $kind")
+                }
+                let names: Vec<str> = Vec.with_capacity(entries.len())
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    names.push(entries[i].name.clone())
+                    i = i + 1u64
+                }
+                sort_str_vec(mut names)
+                let subdirs: Vec<str> = []
+                let j: u64 = 0u64
+                while j < names.len() {
+                    let child: str = std.path.join(cur, names[j])
+                    let cst: std.sys.Stat = try {
+                        std.sys.Fs.stat(child)?
+                    } catch {
+                        std.sys.IoError { .. } => { j = j + 1u64; continue }
+                    }
+                    match cst.kind {
+                        .Dir => subdirs.push(move child)
+                        .File => {
+                            if std.text.ends_with(names[j], ".jsonl") {
+                                let keep: bool = match filter_opt {
+                                    .None => true
+                                    .Some(sub) => std.text.contains(child, sub)
+                                }
+                                if keep {
+                                    out.push(move child)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    j = j + 1u64
+                }
+                // Push subdirs in reverse so alphabetical order is visited first
+                let si: u64 = subdirs.len()
+                while si > 0u64 {
+                    si = si - 1u64
+                    pending.push(subdirs[si].clone())
+                }
+            }
+            _ => return .Err("path \"$cur\" is neither a regular file nor a directory")
+        }
+    }
+    sort_str_vec(mut out)
+    .Ok(())
+}
+
+// --- JSON Summary Encoder ---
+
+priv fn encode_captures_summary_json(
+    total: CaptureEvalCounts,
+    file_results: [CaptureFileEvalResult],
+    all_diffs: [CaptureDiffEntry],
+    elapsed_ms: u64,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("suite", "calc-func-captures")
+    w.field_str("processor", "Amd")
+    w.field_bool("ok", total.is_ok())
+    w.field_u64("files", total.files)
+    w.field_u64("denominator", total.denominator)
+    w.field_u64("matched", total.matched)
+    w.field_u64("mismatched", total.mismatched)
+    w.field_u64("agreed_rejection", total.agreed_rejection)
+    w.field_u64("entry_accepted", total.entry_accepted)
+    w.field_u64("entry_rejected_wrongly", total.entry_rejected_wrongly)
+    w.field_u64("not_modeled", total.not_modeled)
+    w.field_u64("xlsx_not_modeled", total.xlsx_not_modeled)
+    w.field_u64("missing_fixture", total.missing_fixture)
+    w.field_u64("unobserved", total.unobserved)
+    w.field_u64("failed", total.failed)
+    w.field_u64("elapsed_ms", elapsed_ms)
+
+    w.key("per_file")
+    w.begin_array()
+    let fi: u64 = 0u64
+    while fi < file_results.len() {
+        let fr: view CaptureFileEvalResult = file_results[fi]
+        w.begin_object()
+        w.field_str("capture_rel", fr.capture_rel)
+        w.field_str("topology", fr.topology)
+        w.field_u64("denominator", fr.counts.denominator)
+        w.field_u64("matched", fr.counts.matched)
+        w.field_u64("mismatched", fr.counts.mismatched)
+        w.field_u64("agreed_rejection", fr.counts.agreed_rejection)
+        w.field_u64("not_modeled", fr.counts.not_modeled)
+        w.field_u64("missing_fixture", fr.counts.missing_fixture)
+        w.field_u64("failed", fr.counts.failed)
+        w.end_object()
+        fi = fi + 1u64
+    }
+    w.end_array()
+
+    w.key("diffs")
+    w.begin_array()
+    let di: u64 = 0u64
+    while di < all_diffs.len() {
+        let d: view CaptureDiffEntry = all_diffs[di]
+        w.begin_object()
+        w.field_str("id", d.id)
+        w.field_str("kind", d.kind)
+        w.field_str("expected", d.expected)
+        w.field_str("actual", d.actual)
+        w.field_str("detail", d.detail)
+        w.end_object()
+        di = di + 1u64
+    }
+    w.end_array()
+
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn write_text_file_safe(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bs: [u8] = content
+    let vec: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        vec.push(bs[i])
+        i = i + 1u64
+    }
+    try {
+        std.sys.Fs.write(path, vec)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            std.sys.Stdio.eprintln("parity_driver eval-captures: failed to write \"$ep\" ($kind)")
+            false
+        }
+    }
+}
+
+// --- Public CLI Entrypoint ---
+
+/// Exported Wave B3 entrypoint:
+/// `eval-captures --models <file_or_dir> [--filter <substr>] [--out <path|->] [--summary-json <path>] [--max-diffs N]`
+pub fn run_eval_captures(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let models_path: Option<str> = .None
+    let filter_opt: Option<str> = .None
+    let out_path: Option<str> = .None
+    let summary_path: Option<str> = .None
+    let max_diffs: u64 = 20u64
+
+    // Accept args starting either at index 0 (flag/path directly) or index 1 (after subcommand name)
+    let start_idx: u64 = if args.len() > 0u64
+        && (args[0u64] == "eval-captures" || args[0u64] == "captures")
+    {
+        1u64
+    } else {
+        0u64
+    }
+
+    let i: u64 = start_idx
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--models" || a == "--input" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: missing value for $a")
+                return 1u8
+            }
+            models_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--filter" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: missing value for --filter")
+                return 1u8
+            }
+            filter_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--out" || a == "--emit-jsonl" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: missing value for $a")
+                return 1u8
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: missing value for --summary-json")
+                return 1u8
+            }
+            summary_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--max-diffs" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: missing value for --max-diffs")
+                return 1u8
+            }
+            match parse_u64_flag("--max-diffs", args[i + 1u64]) {
+                .Some(n) => max_diffs = n
+                .None => return 1u8
+            }
+            i = i + 2u64
+        } else if std.text.starts_with(a, "-") {
+            std.sys.Stdio.eprintln("parity_driver eval-captures: unknown flag \"$a\"")
+            return 1u8
+        } else {
+            models_path = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let root: str = match models_path {
+        .Some(p) => p
+        .None => match std.sys.Env.var("BLOODCELL_MODELS_DIR") {
+            .Some(env_p) => env_p
+            .None => {
+                std.sys.Stdio.eprintln("parity_driver eval-captures: --models <file_or_dir> is required (or set BLOODCELL_MODELS_DIR)")
+                return 1u8
+            }
+        }
+    }
+
+    let files: Vec<str> = []
+    match discover_model_files(root, filter_opt, mut files) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("parity_driver eval-captures: $msg")
+            return 1u8
+        }
+    }
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("parity_driver eval-captures: no .jsonl model files found under \"$root\"")
+        return 1u8
+    }
+
+    let emit_rows: bool = out_path is .Some(_)
+    let out_is_stdout: bool = match out_path { .Some(p) => p == "-", .None => false }
+    let jsonl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let total: CaptureEvalCounts = CaptureEvalCounts {
+        files: 0u64,
+        denominator: 0u64,
+        matched: 0u64,
+        mismatched: 0u64,
+        agreed_rejection: 0u64,
+        entry_accepted: 0u64,
+        entry_rejected_wrongly: 0u64,
+        not_modeled: 0u64,
+        xlsx_not_modeled: 0u64,
+        missing_fixture: 0u64,
+        unobserved: 0u64,
+        failed: 0u64,
+    }
+    let file_results: Vec<CaptureFileEvalResult> = []
+    let all_diffs: Vec<CaptureDiffEntry> = []
+
+    provide { calc_soft87.SoftAmdFpu, calc_func.Collation.Cached } {
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let fpath: str = files[fi]
+            let fbytes: Vec<u8> = match read_file_bytes(fpath) {
+                .Some(b) => move b
+                .None => return 1u8
+            }
+            let remaining_diffs: u64 = if max_diffs > all_diffs.len() { max_diffs - all_diffs.len() } else { 0u64 }
+            let fres: CaptureFileEvalResult = try {
+                eval_model_jsonl_bytes(fbytes.view_of(), remaining_diffs, emit_rows)?
+            } catch {
+                WireError { msg } => {
+                    std.sys.Stdio.eprintln("parity_driver eval-captures: parse error in \"$fpath\": $msg")
+                    return 1u8
+                }
+            }
+            total.add(fres.counts)
+            if emit_rows {
+                let ri: u64 = 0u64
+                while ri < fres.eval_rows.len() {
+                    jsonl_buf.push_str(encode_eval_row(fres.eval_rows[ri]))
+                    jsonl_buf.push_byte(10u8)
+                    ri = ri + 1u64
+                }
+            }
+            let di: u64 = 0u64
+            while di < fres.diffs.len() && all_diffs.len() < max_diffs {
+                all_diffs.push(CaptureDiffEntry {
+                    id: fres.diffs[di].id.clone(),
+                    kind: fres.diffs[di].kind.clone(),
+                    expected: fres.diffs[di].expected.clone(),
+                    actual: fres.diffs[di].actual.clone(),
+                    detail: fres.diffs[di].detail.clone(),
+                })
+                di = di + 1u64
+            }
+            // Drop eval_rows from summary list to keep memory bounded across all 90 files
+            file_results.push(CaptureFileEvalResult {
+                capture_rel: fres.capture_rel,
+                crate_name: fres.crate_name,
+                topology: fres.topology,
+                counts: fres.counts,
+                eval_rows: [],
+                diffs: [],
+            })
+            fi = fi + 1u64
+        }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+
+    // Write EvalRow JSONL if requested
+    match out_path {
+        .Some(p) => {
+            let jsonl_str: str = std.bytes.Bytes.into_str_lossy(move jsonl_buf)
+            if p == "-" {
+                if !write_stdout(jsonl_str) {
+                    return 1u8
+                }
+            } else {
+                if !write_text_file_safe(p, jsonl_str) {
+                    return 1u8
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Write --summary-json if requested
+    let summary_json: str = encode_captures_summary_json(total, file_results.view_of(), all_diffs.view_of(), elapsed_ms)
+    match summary_path {
+        .Some(sp) => {
+            if !write_text_file_safe(sp, summary_json) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    // Print concise human summary
+    let msg: str = "eval-captures TOTAL (${total.files} files): denom=${total.denominator} matched=${total.matched} mismatched=${total.mismatched} agreed_rej=${total.agreed_rejection} entry_acc=${total.entry_accepted} entry_rej_wrong=${total.entry_rejected_wrongly} not_modeled=${total.not_modeled} (xlsx=${total.xlsx_not_modeled}) missing_fixture=${total.missing_fixture} failed=${total.failed} [${elapsed_ms} ms]\n"
+    if out_is_stdout {
+        std.sys.Stdio.eprintln(msg)
+    } else {
+        let _ok: bool = write_stdout(msg)
+    }
+    let di: u64 = 0u64
+    while di < all_diffs.len() {
+        let d: view CaptureDiffEntry = all_diffs[di]
+        std.sys.Stdio.eprintln("  DIFF [${d.kind}] ${d.id}: expected=${d.expected} actual=${d.actual} (${d.detail})")
+        di = di + 1u64
+    }
+
+    if total.is_ok() { 0u8 } else { 1u8 }
+}

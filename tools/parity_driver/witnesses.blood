@@ -1,0 +1,2772 @@
+namespace parity_driver
+
+// ---------------------------------------------------------------------------
+// `parity_driver witnesses` — Live 41,030-Row Witness Evaluation Driver
+//
+// Reads all 288 `$DNACALC_ROOT/crates/calc-func/tests/witnesses/*.json` files
+// directly from `$DNACALC_ROOT` (deterministic sorted filename order, exact
+// `#<k>` occurrence disambiguation for duplicate upstream witness IDs so all
+// 41,030 rows have unique IDs), and evaluates every row genuinely through
+// BloodCell `calc_func` under `provide { calc_soft87.SoftAmdFpu,
+// calc_func.Collation.Cached, WitnessCtxStore.Live, ... }`.
+//
+// Faithfully reproduces `$DNACALC_ROOT/crates/calc-func/tests/witnesses/call.rs`
+// and `tools/parity-driver-rust/src/witnesses.rs`:
+//   - Synthetic S/A/Q sheets (`touchstone/1-bulk` layout & `Q!$A$1` ranges)
+//   - Value2 subnormal & `-0.0` flushing on non-literals
+//   - Database-field cell error -> `#VALUE!` coercion
+//   - `InputCells` (`CellReader`), `BulkSheet` (`HostFacts`), `AttestedWeek` (`WeekState`)
+//   - `CalcEnvironment` (`compatibility_version`, `date_system`, `locale`,
+//     separators, `calculation_clock` / `capture_date`, `addins_open`)
+//   - `result_index` slicing, `finalize_value`, `representable`
+//   - `OFFSET(0)` / `CELL(1)` `WitnessReferencePosition` remapping
+// ---------------------------------------------------------------------------
+
+// --- Constants & Sheet IDs ---
+
+priv fn sheet_s() -> calc_value.SheetId { calc_value.SheetId.from_parts(1u32, 0u32) }
+priv fn sheet_a() -> calc_value.SheetId { calc_value.SheetId.from_parts(2u32, 0u32) }
+priv fn sheet_q() -> calc_value.SheetId { calc_value.SheetId.from_parts(3u32, 0u32) }
+
+priv fn witness_pack_cell_key(sheet_num: u32, row: u32, col: u32) -> u64 {
+    (sheet_num.to_u64() << 40u64) | (row.to_u64() << 16u64) | col.to_u64()
+}
+
+// --- Witness Input / Outcome / Invocation Context Types ---
+
+priv enum WitnessInput {
+    Value { value: calc_value.CalcValue }
+    Literal { value: calc_value.CalcValue }
+    Range { array: calc_value.CalcArray }
+}
+
+priv enum WitnessOutcome {
+    Value { value: calc_value.CalcValue }
+    Fault { kind: str }
+}
+
+priv struct WitnessInvocation {
+    pub input_transport: Option<str>
+    pub input_sheet_state: Option<str>
+    pub locale: Option<str>
+    pub decimal_separator: Option<str>
+    pub thousands_separator: Option<str>
+    pub date_system: Option<str>
+    pub compatibility_version: Option<str>
+    pub calculation_clock: Option<str>
+    pub capture_date: Option<str>
+    pub addins_open: Option<str>
+    pub defined_names: Option<str>
+    pub cell_layout: Option<str>
+    pub week_start: Option<str>
+}
+
+priv fn empty_invocation() -> WitnessInvocation {
+    WitnessInvocation {
+        input_transport: .None,
+        input_sheet_state: .None,
+        locale: .None,
+        decimal_separator: .None,
+        thousands_separator: .None,
+        date_system: .None,
+        compatibility_version: .None,
+        calculation_clock: .None,
+        capture_date: .None,
+        addins_open: .None,
+        defined_names: .None,
+        cell_layout: .None,
+        week_start: .None,
+    }
+}
+
+priv fn invocation_is_empty(inv: WitnessInvocation) -> bool {
+    (inv.input_transport is .None)
+        && (inv.input_sheet_state is .None)
+        && (inv.locale is .None)
+        && (inv.decimal_separator is .None)
+        && (inv.thousands_separator is .None)
+        && (inv.date_system is .None)
+        && (inv.compatibility_version is .None)
+        && (inv.calculation_clock is .None)
+        && (inv.capture_date is .None)
+        && (inv.addins_open is .None)
+        && (inv.defined_names is .None)
+        && (inv.cell_layout is .None)
+        && (inv.week_start is .None)
+}
+
+/// Pre-computed per-reading evaluation state (amortizes target lookup & CalcEnvironment build).
+priv struct ReadingPrepared {
+    pub early_outcome: Option<WitnessOutcome>
+    pub target: Option<calc_func.FunctionCallTarget>
+    pub env: calc_func.CalcEnvironment
+    pub separators: Option<(str, str)>
+    pub value2_transport: bool
+    pub cell_transport_requested: bool
+    pub bulk_layout_requested: bool
+    pub visible_constants_base: bool
+    pub week_present: bool
+    pub week_start: Option<Option<u8>>
+    pub row_free_spelling: bool
+}
+
+// --- Unified Witness Context Service Layer (CellReader + HostFacts + WeekState) ---
+
+priv struct WitnessCtx {
+    pub cells_present: bool
+    pub host_present: bool
+    pub week_present: bool
+    pub week_start: Option<Option<u8>>
+    pub visible_constants: bool
+    pub row_free: bool
+    pub bulk_layout: bool
+    pub has_range: bool
+    pub blank_past_arguments: bool
+    pub last_arg_col: Option<u32>
+    pub grid: Map<u64, calc_value.CalcValue>
+    pub bulk_errors: Map<u32, calc_value.WorksheetErrorCode>
+}
+
+priv fn empty_witness_ctx() -> WitnessCtx {
+    WitnessCtx {
+        cells_present: false,
+        host_present: false,
+        week_present: false,
+        week_start: .None,
+        visible_constants: false,
+        row_free: false,
+        bulk_layout: false,
+        has_range: false,
+        blank_past_arguments: false,
+        last_arg_col: .None,
+        grid: Map.new<u64, calc_value.CalcValue>(),
+        bulk_errors: Map.new<u32, calc_value.WorksheetErrorCode>(),
+    }
+}
+
+priv fn ctx_read_one_cell(
+    ctx: WitnessCtx,
+    sheet_num: u32,
+    row: u32,
+    col: u32,
+) -> Option<calc_value.CalcValue> {
+    let pk: u64 = witness_pack_cell_key(sheet_num, row, col)
+    match ctx.grid.get_view(pk) {
+        .Some(v) => .Some(v.to_owned())
+        .None => {
+            if sheet_num == 3u32 {
+                .Some(calc_value.CalcValue.empty())
+            } else if ctx.blank_past_arguments && sheet_num == 1u32 && row == 1u32 {
+                match ctx.last_arg_col {
+                    .Some(last) => {
+                        if col > last {
+                            .Some(calc_value.CalcValue.empty())
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn ctx_bulk_argument_cell(cell: calc_value.CellKey) -> bool {
+    cell.sheet() == sheet_s() && cell.row() == 1u32 && cell.column() >= 2u32
+}
+
+priv fn ctx_bulk_is_formula(ctx: WitnessCtx, cell: calc_value.CellKey) -> Option<bool> {
+    if !ctx.host_present || !ctx_bulk_argument_cell(cell) {
+        return .None
+    }
+    .Some(ctx.bulk_errors.contains(cell.column()))
+}
+
+priv fn ctx_bulk_formula_text(ctx: WitnessCtx, cell: calc_value.CellKey) -> Option<Option<str>> {
+    if !ctx.host_present || !ctx_bulk_argument_cell(cell) {
+        return .None
+    }
+    match ctx.bulk_errors.lookup(cell.column()) {
+        .Some(code) => {
+            let sp: str = calc_value.WorksheetErrorCode.excel_spelling(code)
+            .Some(.Some("=$sp"))
+        }
+        .None => .Some(.None)
+    }
+}
+
+priv service WitnessCtxStore {
+    fn reset_fast(week_present: bool, week_start: Option<Option<u8>>)
+    fn set_active(
+        cells_present: bool,
+        host_present: bool,
+        week_present: bool,
+        week_start: Option<Option<u8>>,
+        visible_constants: bool,
+        row_free: bool,
+        bulk_layout: bool,
+        has_range: bool,
+        blank_past_arguments: bool,
+        last_arg_col: Option<u32>,
+        move grid: Map<u64, calc_value.CalcValue>,
+        move bulk_errors: Map<u32, calc_value.WorksheetErrorCode>,
+    )
+    fn dereference_value(move value: calc_value.CalcValue) -> Option<calc_value.CalcValue>
+    fn cells_is_present() -> bool
+    fn cells_positions_known() -> bool
+    fn cells_columns_known() -> bool
+    fn cells_read_area(area: calc_value.GridArea) -> Result<Vec<calc_func.CellEntry>, calc_func.Unreadable>
+    fn cells_read_cell(key: calc_value.CellKey) -> Result<calc_value.CalcValue, calc_func.Unreadable>
+    fn cells_subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions>
+    fn host_is_present() -> bool
+    fn host_is_formula(cell: calc_value.CellKey) -> Option<bool>
+    fn host_formula_text(cell: calc_value.CellKey) -> Option<Option<str>>
+    fn host_formula_kinds(area: calc_value.GridArea) -> Option<Vec<bool>>
+    fn host_formula_texts(area: calc_value.GridArea) -> Option<Vec<Option<str>>>
+    fn host_sheet_index(sheet: calc_value.SheetId) -> Option<u32>
+    fn host_sheet_named(name: str) -> Option<calc_value.SheetId>
+    fn host_sheet_name(sheet: calc_value.SheetId) -> Option<str>
+    fn host_sheet_count() -> Option<u32>
+    fn week_is_present() -> bool
+    fn week_get() -> Option<Option<u8>>
+    fn week_set(start: Option<Option<u8>>)
+}
+
+priv layer WitnessCtxStore.Live: WitnessCtxStore {
+    let state: std.sync.Mutex<WitnessCtx> = std.sync.Mutex.new<WitnessCtx>(empty_witness_ctx())
+
+    fn reset_fast(week_present: bool, week_start: Option<Option<u8>>) {
+        state.with { mut ctx =>
+            ctx.cells_present = false
+            ctx.host_present = false
+            ctx.week_present = week_present
+            ctx.week_start = week_start
+            ctx.visible_constants = false
+            ctx.row_free = false
+            ctx.bulk_layout = false
+            ctx.has_range = false
+            ctx.blank_past_arguments = false
+            ctx.last_arg_col = .None
+            if ctx.grid.len() > 0u64 {
+                ctx.grid.clear()
+            }
+            if ctx.bulk_errors.len() > 0u64 {
+                ctx.bulk_errors.clear()
+            }
+        }
+    }
+
+    fn set_active(
+        cells_present: bool,
+        host_present: bool,
+        week_present: bool,
+        week_start: Option<Option<u8>>,
+        visible_constants: bool,
+        row_free: bool,
+        bulk_layout: bool,
+        has_range: bool,
+        blank_past_arguments: bool,
+        last_arg_col: Option<u32>,
+        move grid: Map<u64, calc_value.CalcValue>,
+        move bulk_errors: Map<u32, calc_value.WorksheetErrorCode>,
+    ) {
+        state.with { mut ctx =>
+            ctx.cells_present = cells_present
+            ctx.host_present = host_present
+            ctx.week_present = week_present
+            ctx.week_start = week_start
+            ctx.visible_constants = visible_constants
+            ctx.row_free = row_free
+            ctx.bulk_layout = bulk_layout
+            ctx.has_range = has_range
+            ctx.blank_past_arguments = blank_past_arguments
+            ctx.last_arg_col = last_arg_col
+            ctx.grid = move grid
+            ctx.bulk_errors = move bulk_errors
+        }
+    }
+
+    fn dereference_value(move value: calc_value.CalcValue) -> Option<calc_value.CalcValue> {
+        let ref_view_opt: Option<view calc_value.ReferenceLike> = value.as_reference()
+        match ref_view_opt {
+            .None => return .Some(move value)
+            .Some(r) => {
+                if r.area_count() != 1u64 {
+                    return .None
+                }
+                let area: calc_value.GridArea = match r.area_at(0u64) {
+                    .Some(a) => a
+                    .None => return .None
+                }
+                state.with { mut ctx =>
+                    let sheet_num: u32 = if area.sheet() == sheet_s() {
+                        1u32
+                    } else if area.sheet() == sheet_q() && ctx.has_range {
+                        3u32
+                    } else {
+                        return .None
+                    }
+                    let r0: u32 = area.first().row()
+                    let r1: u32 = area.last().row()
+                    let c0: u32 = area.first().column()
+                    let c1: u32 = area.last().column()
+                    let nrows: u64 = (r1 - r0 + 1u32).to_u64()
+                    let ncols: u64 = (c1 - c0 + 1u32).to_u64()
+                    if nrows == 1u64 && ncols == 1u64 {
+                        let pk: u64 = witness_pack_cell_key(sheet_num, r0, c0)
+                        return match ctx.grid.get_view(pk) {
+                            .Some(v) => .Some(v.to_owned())
+                            .None => {
+                                if sheet_num == 3u32 {
+                                    .Some(calc_value.CalcValue.empty())
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(nrows * ncols)
+                    let row: u32 = r0
+                    while row <= r1 {
+                        let col: u32 = c0
+                        while col <= c1 {
+                            let pk: u64 = witness_pack_cell_key(sheet_num, row, col)
+                            match ctx.grid.get_view(pk) {
+                                .Some(v) => cells.push(v.to_owned())
+                                .None => {
+                                    if sheet_num == 3u32 {
+                                        cells.push(calc_value.CalcValue.empty())
+                                    } else {
+                                        return .None
+                                    }
+                                }
+                            }
+                            col = col + 1u32
+                        }
+                        row = row + 1u32
+                    }
+                    match calc_value.CalcArray.new(calc_value.ArrayShape { rows: nrows, cols: ncols }, move cells) {
+                        .Some(arr) => .Some(calc_value.CalcValue.array(move arr))
+                        .None => .None
+                    }
+                }
+            }
+        }
+    }
+
+    fn cells_is_present() -> bool {
+        state.with { mut ctx => ctx.cells_present }
+    }
+
+    fn cells_positions_known() -> bool {
+        state.with { mut ctx => if ctx.cells_present { ctx.row_free } else { true } }
+    }
+
+    fn cells_columns_known() -> bool {
+        state.with { mut ctx => if ctx.cells_present { ctx.bulk_layout } else { true } }
+    }
+
+    fn cells_read_area(area: calc_value.GridArea) -> Result<Vec<calc_func.CellEntry>, calc_func.Unreadable> {
+        state.with { mut ctx =>
+            if !ctx.cells_present {
+                return .Err(calc_func.Unreadable {})
+            }
+            let sheet_num: u32 = if area.sheet() == sheet_s() {
+                1u32
+            } else if area.sheet() == sheet_q() && ctx.has_range {
+                3u32
+            } else {
+                return .Err(calc_func.Unreadable {})
+            }
+            let r0: u32 = area.first().row()
+            let r1: u32 = area.last().row()
+            let c0: u32 = area.first().column()
+            let c1: u32 = area.last().column()
+            let total: u64 = (r1 - r0 + 1u32).to_u64() * (c1 - c0 + 1u32).to_u64()
+            let out: Vec<calc_func.CellEntry> = Vec.with_capacity<calc_func.CellEntry>(total)
+            let row: u32 = r0
+            while row <= r1 {
+                let col: u32 = c0
+                while col <= c1 {
+                    let val: calc_value.CalcValue = match ctx_read_one_cell(ctx, sheet_num, row, col) {
+                        .Some(v) => move v
+                        .None => return .Err(calc_func.Unreadable {})
+                    }
+                    let key_opt: Option<calc_value.CellKey> = try {
+                        .Some(calc_value.CellKey.new(area.sheet(), row, col)?)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => .None
+                    }
+                    match key_opt {
+                        .Some(k) => out.push(calc_func.CellEntry { key: k, value: move val })
+                        .None => return .Err(calc_func.Unreadable {})
+                    }
+                    col = col + 1u32
+                }
+                row = row + 1u32
+            }
+            .Ok(move out)
+        }
+    }
+
+    fn cells_read_cell(key: calc_value.CellKey) -> Result<calc_value.CalcValue, calc_func.Unreadable> {
+        state.with { mut ctx =>
+            if !ctx.cells_present {
+                return .Err(calc_func.Unreadable {})
+            }
+            let sheet_num: u32 = if key.sheet() == sheet_s() {
+                1u32
+            } else if key.sheet() == sheet_q() && ctx.has_range {
+                3u32
+            } else {
+                return .Err(calc_func.Unreadable {})
+            }
+            match ctx_read_one_cell(ctx, sheet_num, key.row(), key.column()) {
+                .Some(v) => .Ok(move v)
+                .None => .Err(calc_func.Unreadable {})
+            }
+        }
+    }
+
+    fn cells_subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        state.with { mut ctx =>
+            if !ctx.cells_present || !ctx.visible_constants {
+                return .None
+            }
+            if area.sheet() == sheet_s() {
+                let r0: u32 = area.first().row()
+                let r1: u32 = area.last().row()
+                let c0: u32 = area.first().column()
+                let c1: u32 = area.last().column()
+                let row: u32 = r0
+                while row <= r1 {
+                    let col: u32 = c0
+                    while col <= c1 {
+                        if !ctx.grid.contains(witness_pack_cell_key(1u32, row, col)) {
+                            return .None
+                        }
+                        col = col + 1u32
+                    }
+                    row = row + 1u32
+                }
+                .Some(calc_func.SubtotalExclusions { nested_subtotals: [], hidden_rows: [], filtered_rows: [] })
+            } else if area.sheet() == sheet_q() && ctx.has_range {
+                .Some(calc_func.SubtotalExclusions { nested_subtotals: [], hidden_rows: [], filtered_rows: [] })
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn host_is_present() -> bool {
+        state.with { mut ctx => ctx.host_present }
+    }
+
+    fn host_is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        state.with { mut ctx => ctx_bulk_is_formula(ctx, cell) }
+    }
+
+    fn host_formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        state.with { mut ctx => ctx_bulk_formula_text(ctx, cell) }
+    }
+
+    fn host_formula_kinds(area: calc_value.GridArea) -> Option<Vec<bool>> {
+        state.with { mut ctx =>
+            if !ctx.host_present {
+                return .None
+            }
+            let r0: u32 = area.first().row()
+            let r1: u32 = area.last().row()
+            let c0: u32 = area.first().column()
+            let c1: u32 = area.last().column()
+            let out: Vec<bool> = Vec.with_capacity<bool>(area.cell_count())
+            let row: u32 = r0
+            while row <= r1 {
+                let col: u32 = c0
+                while col <= c1 {
+                    let key_opt: Option<calc_value.CellKey> = try {
+                        .Some(calc_value.CellKey.new(area.sheet(), row, col)?)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => .None
+                    }
+                    let k: calc_value.CellKey = match key_opt {
+                        .Some(cell) => cell
+                        .None => return .None
+                    }
+                    match ctx_bulk_is_formula(ctx, k) {
+                        .Some(b) => out.push(b)
+                        .None => return .None
+                    }
+                    col = col + 1u32
+                }
+                row = row + 1u32
+            }
+            .Some(move out)
+        }
+    }
+
+    fn host_formula_texts(area: calc_value.GridArea) -> Option<Vec<Option<str>>> {
+        state.with { mut ctx =>
+            if !ctx.host_present {
+                return .None
+            }
+            let r0: u32 = area.first().row()
+            let r1: u32 = area.last().row()
+            let c0: u32 = area.first().column()
+            let c1: u32 = area.last().column()
+            let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(area.cell_count())
+            let row: u32 = r0
+            while row <= r1 {
+                let col: u32 = c0
+                while col <= c1 {
+                    let key_opt: Option<calc_value.CellKey> = try {
+                        .Some(calc_value.CellKey.new(area.sheet(), row, col)?)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => .None
+                    }
+                    let k: calc_value.CellKey = match key_opt {
+                        .Some(cell) => cell
+                        .None => return .None
+                    }
+                    match ctx_bulk_formula_text(ctx, k) {
+                        .Some(t) => out.push(move t)
+                        .None => return .None
+                    }
+                    col = col + 1u32
+                }
+                row = row + 1u32
+            }
+            .Some(move out)
+        }
+    }
+
+    fn host_sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        state.with { mut ctx =>
+            if !ctx.host_present {
+                return .None
+            }
+            if sheet == sheet_s() {
+                .Some(1u32)
+            } else if sheet == sheet_a() {
+                .Some(2u32)
+            } else if sheet == sheet_q() {
+                .Some(3u32)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn host_sheet_named(name: str) -> Option<calc_value.SheetId> {
+        state.with { mut ctx =>
+            if !ctx.host_present {
+                return .None
+            }
+            if calc_func.ascii_eq_ignore_case(name, "S") {
+                .Some(sheet_s())
+            } else if calc_func.ascii_eq_ignore_case(name, "A") {
+                .Some(sheet_a())
+            } else if calc_func.ascii_eq_ignore_case(name, "Q") {
+                .Some(sheet_q())
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn host_sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        state.with { mut ctx =>
+            if !ctx.host_present {
+                return .None
+            }
+            if sheet == sheet_s() {
+                .Some("S")
+            } else if sheet == sheet_a() {
+                .Some("A")
+            } else if sheet == sheet_q() {
+                .Some("Q")
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn host_sheet_count() -> Option<u32> {
+        state.with { mut ctx => if ctx.host_present { .Some(3u32) } else { .None } }
+    }
+
+    fn week_is_present() -> bool {
+        state.with { mut ctx => ctx.week_present }
+    }
+
+    fn week_get() -> Option<Option<u8>> {
+        state.with { mut ctx => if ctx.week_present { ctx.week_start } else { .None } }
+    }
+
+    fn week_set(start: Option<Option<u8>>) {
+        state.with { mut ctx =>
+            if ctx.week_present {
+                ctx.week_start = start
+            }
+        }
+    }
+}
+
+priv layer WitnessCellReader: calc_func.CellReader needs { WitnessCtxStore } {
+    fn is_present() -> bool { WitnessCtxStore.cells_is_present() }
+    fn reference_positions_known() -> bool { WitnessCtxStore.cells_positions_known() }
+    fn reference_columns_known() -> bool { WitnessCtxStore.cells_columns_known() }
+    fn read_area(area: calc_value.GridArea) -> Result<Vec<calc_func.CellEntry>, calc_func.Unreadable> {
+        WitnessCtxStore.cells_read_area(area)
+    }
+    fn read_cell(key: calc_value.CellKey) -> Result<calc_value.CalcValue, calc_func.Unreadable> {
+        WitnessCtxStore.cells_read_cell(key)
+    }
+    fn search_line_exact(
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<Option<u64>> {
+        .None
+    }
+    fn shared_sum(_area: calc_value.GridArea) -> Option<calc_func.RunningSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: calc_func.RunningSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        WitnessCtxStore.cells_subtotal_exclusions(area)
+    }
+}
+
+priv layer WitnessHostFacts: calc_func.HostFacts needs { WitnessCtxStore } {
+    fn is_present() -> bool { WitnessCtxStore.host_is_present() }
+    fn pivot_data_cell(
+        _data_field: str,
+        _pivot_table: [calc_value.GridArea],
+        _fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup {
+        .NotModelled
+    }
+    fn pivot_table_at(_areas: [calc_value.GridArea]) -> Option<bool> { .None }
+    fn pivot_legacy_cell(_name: str, _pivot_table: [calc_value.GridArea]) -> calc_func.PivotLookup { .NotModelled }
+    fn is_external_sheet(_sheet: calc_value.SheetId) -> bool { false }
+    fn caller() -> Option<calc_value.CellKey> { .None }
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> { WitnessCtxStore.host_is_formula(cell) }
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> { WitnessCtxStore.host_formula_text(cell) }
+    fn formula_kinds(area: calc_value.GridArea) -> Option<Vec<bool>> { WitnessCtxStore.host_formula_kinds(area) }
+    fn formula_texts(area: calc_value.GridArea) -> Option<Vec<Option<str>>> { WitnessCtxStore.host_formula_texts(area) }
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> { WitnessCtxStore.host_sheet_index(sheet) }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> { WitnessCtxStore.host_sheet_named(name) }
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> { WitnessCtxStore.host_sheet_name(sheet) }
+    fn workbook_name() -> Option<str> { .None }
+    fn sheet_count() -> Option<u32> { WitnessCtxStore.host_sheet_count() }
+    fn last_used_row(_sheet: calc_value.SheetId) -> Option<u32> { .None }
+    fn has_workbook_facts() -> bool { false }
+    fn cell_format(_cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> { .None }
+    fn column_width(_sheet: calc_value.SheetId, _column: u32) -> Option<calc_func.ColumnWidth> { .None }
+    fn workbook_file() -> Option<calc_func.WorkbookFile> { .None }
+    fn active_cell() -> Option<calc_value.CellKey> { .None }
+    fn top_left_cell(_sheet: calc_value.SheetId) -> Option<calc_value.CellKey> { .None }
+    fn last_formatted_row(_sheet: calc_value.SheetId) -> Option<u32> { .None }
+    fn merged_areas(_sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> { [] }
+    fn array_area(_cell: calc_value.CellKey) -> Option<calc_value.GridArea> { .None }
+    fn calculation_mode() -> Option<calc_func.CalculationMode> { .None }
+    fn application_facts() -> Option<calc_func.ApplicationFacts> { .None }
+    fn open_worksheets() -> Option<u32> { .None }
+    fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind { .NoConnection }
+}
+
+priv layer WitnessWeekState: calc_func.WeekState needs { WitnessCtxStore } {
+    fn is_present() -> bool { WitnessCtxStore.week_is_present() }
+    fn week_start() -> Option<Option<u8>> { WitnessCtxStore.week_get() }
+    fn set_week_start(start: Option<Option<u8>>) { WitnessCtxStore.week_set(start) }
+}
+
+// --- Error / Hex / Date / Argument Decoding Helpers ---
+
+priv fn parse_error_variant(name: str) -> Option<calc_value.WorksheetErrorCode> {
+    if calc_func.ascii_eq_ignore_case(name, "Null") || name == "#NULL!" {
+        return .Some(.Null)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Div0") || name == "#DIV/0!" {
+        return .Some(.Div0)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Value") || name == "#VALUE!" {
+        return .Some(.Value)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Ref") || name == "#REF!" {
+        return .Some(.Ref)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Name") || name == "#NAME?" {
+        return .Some(.Name)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Num") || name == "#NUM!" {
+        return .Some(.Num)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "NA") || name == "#N/A" {
+        return .Some(.NA)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Busy") || name == "#BUSY!" {
+        return .Some(.Busy)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "GettingData")
+        || calc_func.ascii_eq_ignore_case(name, "getting_data")
+        || name == "#GETTING_DATA"
+    {
+        return .Some(.GettingData)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Spill") || name == "#SPILL!" {
+        return .Some(.Spill)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Calc") || name == "#CALC!" {
+        return .Some(.Calc)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Field") || name == "#FIELD!" {
+        return .Some(.Field)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Blocked") || name == "#BLOCKED!" {
+        return .Some(.Blocked)
+    }
+    if calc_func.ascii_eq_ignore_case(name, "Connect") || name == "#CONNECT!" {
+        return .Some(.Connect)
+    }
+    .None
+}
+
+priv fn parse_hex_u64_16_anycase(s: str) -> Option<u64> {
+    if s.len() != 16u64 {
+        return .None
+    }
+    let bs: [u8] = s
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u8 = bs[i]
+        let nib: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_0x_bits(s: str) -> Option<u64> {
+    if s.len() != 18u64 {
+        return .None
+    }
+    if !std.text.starts_with(s, "0x") {
+        return .None
+    }
+    parse_hex_u64_16_anycase(s[2u64..18u64])
+}
+
+priv fn parse_hex_utf16_units(s: str) -> Option<Vec<u16>> {
+    if (s.len() % 4u64) != 0u64 {
+        return .None
+    }
+    let bs: [u8] = s
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let u: u16 = 0u16
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let b: u8 = bs[i + j]
+            let nib: u16 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u16()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u16()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u16()
+            } else {
+                return .None
+            }
+            u = (u << 4u16) | nib
+            j = j + 1u64
+        }
+        out.push(u)
+        i = i + 4u64
+    }
+    .Some(move out)
+}
+
+/// Converts a strict ISO calendar date `YYYY-MM-DD` (1900..=9999) to its Excel 1900 serial date.
+/// Matches `tools/calc-verdict/src/witness.rs::parse_capture_date_serial_1900`.
+priv fn parse_capture_date_serial_1900(date: str) -> Option<f64> {
+    let bs: [u8] = date
+    if bs.len() != 10u64 || bs[4u64] != 45u8 || bs[7u64] != 45u8 {
+        return .None
+    }
+    let year: i64 = try {
+        std.text.parse_i64(date[0u64..4u64])?
+    } catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    let month: i64 = try {
+        std.text.parse_i64(date[5u64..7u64])?
+    } catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    let day: i64 = try {
+        std.text.parse_i64(date[8u64..10u64])?
+    } catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    if year < 1900i64 || year > 9999i64 || month < 1i64 || month > 12i64 || day < 1i64 {
+        return .None
+    }
+    let leap: bool = ((year % 4i64) == 0i64 && (year % 100i64) != 0i64) || ((year % 400i64) == 0i64)
+    let max_day: i64 = if month == 1i64 || month == 3i64 || month == 5i64 || month == 7i64 || month == 8i64 || month == 10i64 || month == 12i64 {
+        31i64
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else if month == 2i64 {
+        if leap || year == 1900i64 { 29i64 } else { 28i64 }
+    } else {
+        return .None
+    }
+    if day > max_day {
+        return .None
+    }
+    if year == 1900i64 && month <= 2i64 {
+        let s: i64 = if month == 1i64 { day } else { 31i64 + day }
+        return .Some(s.to_f64())
+    }
+    let d_target: i64 = days_from_civil(year, month, day)
+    let d_epoch: i64 = days_from_civil(1899i64, 12i64, 30i64)
+    .Some((d_target - d_epoch).to_f64())
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = year - (if month <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let m_adj: i64 = month + (if month > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Decodes a canonical typed JSON value (`calc-verdict/src/typed.rs`).
+priv fn decode_typed_value(c: std.json.Cursor, allow_array: bool) -> Option<calc_value.CalcValue> {
+    let kind: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let cur: std.json.Cursor = c
+    let f0: std.json.Field = match (try { cur.next_field()? } catch { std.json.Bad { .. } => return .None }) {
+        .Some(f) => f
+        .None => return .None
+    }
+    // Must be a 1-member object
+    match (try { cur.next_field()? } catch { std.json.Bad { .. } => return .None }) {
+        .Some(_) => return .None
+        .None => {}
+    }
+    let key: str = try { f0.key_str()? } catch { std.json.Bad { .. } => return .None }
+    if key == "number" {
+        let digits: str = try { f0.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let bits: u64 = match parse_hex_u64_16_anycase(digits) {
+            .Some(b) => b
+            .None => return .None
+        }
+        return .Some(calc_value.CalcValue.number(std.f64.from_bits(bits)))
+    }
+    if key == "text" {
+        let digits: str = try { f0.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let units: Vec<u16> = match parse_hex_utf16_units(digits) {
+            .Some(u) => move u
+            .None => return .None
+        }
+        return .Some(calc_value.CalcValue.text(calc_value.ExcelText.from_utf16_code_units(move units)))
+    }
+    if key == "logical" {
+        let b: bool = try { f0.value.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        return .Some(calc_value.CalcValue.logical(b))
+    }
+    if key == "error" {
+        let ename: str = try { f0.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+        return match parse_error_variant(ename) {
+            .Some(code) => .Some(calc_value.CalcValue.error(code))
+            .None => .None
+        }
+    }
+    if key == "empty" {
+        let b: bool = try { f0.value.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        return if b { .Some(calc_value.CalcValue.empty()) } else { .None }
+    }
+    if key == "missing" {
+        let b: bool = try { f0.value.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        return if b { .Some(calc_value.CalcValue.missing()) } else { .None }
+    }
+    if key == "array" && allow_array {
+        let rows: u64 = try { f0.value.field("rows")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let cols: u64 = try { f0.value.field("columns")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        let cells_c: std.json.Cursor = try { f0.value.field("cells")? } catch { std.json.Bad { .. } => return .None }
+        let cells: Vec<calc_value.CalcValue> = []
+        let it: std.json.Cursor = cells_c
+        while true {
+            match (try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }) {
+                .None => break
+                .Some(ec) => {
+                    match decode_typed_value(ec, false) {
+                        .Some(cv) => cells.push(move cv)
+                        .None => return .None
+                    }
+                }
+            }
+        }
+        return match calc_value.CalcArray.new(calc_value.ArrayShape { rows, cols }, move cells) {
+            .Some(arr) => .Some(calc_value.CalcValue.array(move arr))
+            .None => .None
+        }
+    }
+    .None
+}
+
+/// Decodes a single cell / scalar JSON witness argument node (`calc-verdict/src/witness.rs::cell`).
+priv fn decode_witness_cell(c: std.json.Cursor) -> Option<calc_value.CalcValue> {
+    let kind: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
+            match parse_0x_bits(s) {
+                .Some(bits) => .Some(calc_value.CalcValue.number(std.f64.from_bits(bits)))
+                .None => .Some(calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment(s)))
+            }
+        }
+        .Bool => {
+            let b: bool = try { c.as_bool()? } catch { std.json.Bad { .. } => return .None }
+            .Some(calc_value.CalcValue.logical(b))
+        }
+        .Null => .Some(calc_value.CalcValue.empty())
+        .Object => decode_typed_value(c, true)
+        _ => .None
+    }
+}
+
+/// Decodes a witness argument node (scalar, `array:...`, 1D array, or 2D array).
+priv fn decode_witness_argument(c: std.json.Cursor) -> Option<calc_value.CalcValue> {
+    let kind: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind is .Array {
+        let items: Vec<std.json.Cursor> = []
+        let all_arrays: bool = true
+        let it: std.json.Cursor = c
+        while true {
+            match (try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }) {
+                .None => break
+                .Some(ec) => {
+                    let ek: std.json.Kind = try { ec.kind()? } catch { std.json.Bad { .. } => return .None }
+                    if !(ek is .Array) {
+                        all_arrays = false
+                    }
+                    items.push(ec)
+                }
+            }
+        }
+        if items.len() == 0u64 {
+            return .None
+        }
+        if all_arrays {
+            let rows: Vec<Vec<calc_value.CalcValue>> = Vec.with_capacity<Vec<calc_value.CalcValue>>(items.len())
+            let ri: u64 = 0u64
+            while ri < items.len() {
+                let row_vec: Vec<calc_value.CalcValue> = []
+                let rit: std.json.Cursor = items[ri]
+                while true {
+                    match (try { rit.next_elem()? } catch { std.json.Bad { .. } => return .None }) {
+                        .None => break
+                        .Some(cell_c) => {
+                            match decode_witness_cell(cell_c) {
+                                .Some(cv) => row_vec.push(move cv)
+                                .None => return .None
+                            }
+                        }
+                    }
+                }
+                rows.push(move row_vec)
+                ri = ri + 1u64
+            }
+            return match calc_value.CalcArray.from_rows(move rows) {
+                .Some(arr) => .Some(calc_value.CalcValue.array(move arr))
+                .None => .None
+            }
+        } else {
+            let row_vec: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(items.len())
+            let ci: u64 = 0u64
+            while ci < items.len() {
+                match decode_witness_cell(items[ci]) {
+                    .Some(cv) => row_vec.push(move cv)
+                    .None => return .None
+                }
+                ci = ci + 1u64
+            }
+            let rows: Vec<Vec<calc_value.CalcValue>> = [move row_vec]
+            return match calc_value.CalcArray.from_rows(move rows) {
+                .Some(arr) => .Some(calc_value.CalcValue.array(move arr))
+                .None => .None
+            }
+        }
+    }
+    if kind is .Str {
+        let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if std.text.starts_with(s, "array:") {
+            let body: str = s[6u64..]
+            let body_bytes: [u8] = body
+            let sub_c: std.json.Cursor = std.json.Cursor.new(body_bytes)
+            let sk_opt: Option<std.json.Kind> = try { .Some(sub_c.kind()?) } catch { std.json.Bad { .. } => .None }
+            match sk_opt {
+                .Some(.Array) => return decode_witness_argument(sub_c)
+                _ => {}
+            }
+        }
+    }
+    decode_witness_cell(c)
+}
+
+/// Decodes one element of `"args"` into a `WitnessInput` (`Literal`, `Range`, or `Value`).
+priv fn decode_witness_input_node(a: std.json.Cursor) -> Option<WitnessInput> {
+    let kind: std.json.Kind = try { a.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind is .Object {
+        let cur: std.json.Cursor = a
+        let f0_opt: Option<std.json.Field> = try { cur.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match f0_opt {
+            .Some(f0) => {
+                let f1_opt: Option<std.json.Field> = try { cur.next_field()? } catch { std.json.Bad { .. } => return .None }
+                let k0: str = try { f0.key_str()? } catch { std.json.Bad { .. } => return .None }
+                if f1_opt is .None && k0 == "literal" {
+                    let decoded: calc_value.CalcValue = match decode_witness_argument(f0.value) {
+                        .Some(v) => move v
+                        .None => return .None
+                    }
+                    if decoded.as_array() is .Some(_) {
+                        return .Some(.Value { value: move decoded })
+                    } else {
+                        return .Some(.Literal { value: move decoded })
+                    }
+                }
+                if k0 == "range" {
+                    let decoded: calc_value.CalcValue = match decode_witness_argument(f0.value) {
+                        .Some(v) => move v
+                        .None => return .None
+                    }
+                    return match decoded.as_array() {
+                        .Some(arr) => .Some(.Range { array: arr.to_owned() })
+                        .None => .None
+                    }
+                }
+                // Check if `"range"` appears as a later field
+                let rng_opt: Option<std.json.Cursor> = try { a.get_field("range")? } catch { std.json.Bad { .. } => return .None }
+                match rng_opt {
+                    .Some(rc) => {
+                        let decoded: calc_value.CalcValue = match decode_witness_argument(rc) {
+                            .Some(v) => move v
+                            .None => return .None
+                        }
+                        return match decoded.as_array() {
+                            .Some(arr) => .Some(.Range { array: arr.to_owned() })
+                            .None => .None
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    match decode_witness_argument(a) {
+        .Some(v) => .Some(.Value { value: move v })
+        .None => .None
+    }
+}
+
+// --- Value2 Flushing & Target / Environment Resolution ---
+
+priv fn is_subnormal_or_neg_zero(n: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(n)
+    let abs_bits: u64 = bits & 0x7FFF_FFFF_FFFF_FFFFu64
+    let subnormal: bool = abs_bits > 0u64 && abs_bits < 0x0010_0000_0000_0000u64
+    let neg_zero: bool = bits == 0x8000_0000_0000_0000u64
+    subnormal || neg_zero
+}
+
+priv fn flush_value2_array(arr: calc_value.CalcArray) -> Option<calc_value.CalcArray> {
+    let cells: [calc_value.CalcValue] = arr.cells_view()
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < cells.len() {
+        match cells[i].as_number() {
+            .Some(n) => {
+                if is_subnormal_or_neg_zero(n) {
+                    changed = true
+                    break
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    if !changed {
+        return .None
+    }
+    let out: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(cells.len())
+    let j: u64 = 0u64
+    while j < cells.len() {
+        match cells[j].as_number() {
+            .Some(n) => {
+                if is_subnormal_or_neg_zero(n) {
+                    out.push(calc_value.CalcValue.number(0.0))
+                } else {
+                    out.push(cells[j].clone())
+                }
+            }
+            .None => out.push(cells[j].clone())
+        }
+        j = j + 1u64
+    }
+    calc_value.CalcArray.new(arr.shape(), move out)
+}
+
+priv fn flush_value2(move value: calc_value.CalcValue) -> calc_value.CalcValue {
+    match value.as_number() {
+        .Some(n) => {
+            if is_subnormal_or_neg_zero(n) {
+                return calc_value.CalcValue.number(0.0)
+            }
+            return move value
+        }
+        .None => {}
+    }
+    match value.as_array() {
+        .Some(arr) => {
+            match flush_value2_array(arr) {
+                .Some(flushed) => calc_value.CalcValue.array(move flushed)
+                .None => move value
+            }
+        }
+        .None => move value
+    }
+}
+
+priv fn value2_written(context: Option<WitnessInvocation>) -> bool {
+    match context {
+        .None => true
+        .Some(c) => match c.input_transport {
+            .None => true
+            .Some(t) => t == "cell_value2_bulk" || t == "cell_value2"
+        }
+    }
+}
+
+priv fn addin_is_open(addins_open: Option<str>, library: str) -> Option<bool> {
+    match addins_open {
+        .None => .None
+        .Some(list) => {
+            let parts: Vec<str> = std.text.split(list, ",")
+            let i: u64 = 0u64
+            while i < parts.len() {
+                if parts[i].len() > 0u64 && calc_func.ascii_eq_ignore_case(parts[i], library) {
+                    return .Some(true)
+                }
+                i = i + 1u64
+            }
+            .Some(false)
+        }
+    }
+}
+
+priv fn resolve_witness_target(
+    function: str,
+    context: Option<WitnessInvocation>,
+) -> Result<calc_func.FunctionCallTarget, WitnessOutcome> {
+    match calc_func.catalogue_resolve_surface(.Call, function) {
+        .Ok(t) => return .Ok(t)
+        .Err(_) => {}
+    }
+    let addins_opt: Option<str> = match context {
+        .Some(c) => match c.addins_open {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let addin_pair: Option<(str, str)> = match calc_func.catalogue_addin_surface(function) {
+        .Some(p) => .Some(p)
+        .None => match calc_func.catalogue_addin_library_of_export(function) {
+            .Some(lib) => .Some((lib, function.clone()))
+            .None => .None
+        }
+    }
+    match addin_pair {
+        .Some((lib, exp)) => {
+            if addin_is_open(addins_opt, lib) == .Some(true) {
+                match calc_func.catalogue_resolve_addin(lib, exp) {
+                    .Some(t) => return .Ok(t)
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if calc_func.catalogue_is_unloaded_addin_export(function) {
+        return .Err(.Value { value: calc_value.CalcValue.error(.Name) })
+    }
+    match calc_func.catalogue_addin_surface(function) {
+        .Some((lib, _)) => {
+            if addin_is_open(addins_opt, lib) == .Some(false) {
+                return .Err(.Value { value: calc_value.CalcValue.error(.Name) })
+            }
+        }
+        .None => {}
+    }
+    let all_decls: Vec<calc_func.DeclarationRef> = calc_func.all_declarations()
+    let i: u64 = 0u64
+    while i < all_decls.len() {
+        let d: calc_func.DeclarationRef = all_decls[i]
+        if d.notation() == .Call
+            && d.availability() == .AbsentOnWindows
+            && calc_func.ascii_eq_ignore_case(d.spelling(), function)
+        {
+            return .Err(.Value { value: calc_value.CalcValue.error(.Name) })
+        }
+        i = i + 1u64
+    }
+    .Err(.Fault { kind: "NotCatalogued" })
+}
+
+priv fn build_witness_environment(
+    context: Option<WitnessInvocation>,
+) -> Result<calc_func.CalcEnvironment, str> {
+    let env: calc_func.CalcEnvironment = calc_func.CalcEnvironment.dates(.System1900)
+    let c: WitnessInvocation = match context {
+        .None => return .Ok(move env)
+        .Some(inv) => inv
+    }
+    env.compatibility_version = match c.compatibility_version {
+        .None => 1u32
+        .Some(v) => try {
+            let parsed: u64 = std.text.parse_u64(v)?
+            if parsed > 4294967295u64 {
+                return .Err("WitnessCompatibilityVersion")
+            }
+            parsed.to_u32()
+        } catch {
+            std.Malformed | std.Overflow => return .Err("WitnessCompatibilityVersion")
+        }
+    }
+    env.date_system = match c.date_system {
+        .None => .System1900
+        .Some(ds) => {
+            if ds == "1900" {
+                .System1900
+            } else if ds == "1904" {
+                .System1904
+            } else {
+                return .Err("WitnessDateSystem")
+            }
+        }
+    }
+    match c.locale {
+        .Some(tag) => {
+            let dashed: str = std.text.replace(tag, "_", "-")
+            let loc_opt: Option<calc_func.LocaleId> = match calc_func.LocaleId.from_bcp47_language_tag(tag) {
+                .Some(id) => {
+                    if calc_func.ascii_eq_ignore_case(id.stable_name(), dashed) {
+                        .Some(id)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let locale: calc_func.LocaleId = match loc_opt {
+                .Some(id) => id
+                .None => return .Err("WitnessLocale")
+            }
+            let profile: calc_func.FormatProfile = calc_func.format_profile(locale)
+            if (c.decimal_separator is .Some(_)) || (c.thousands_separator is .Some(_)) {
+                let dec: str = match c.decimal_separator {
+                    .Some(s) => s
+                    .None => profile.decimal_separator
+                }
+                let thou: str = match c.thousands_separator {
+                    .Some(s) => s
+                    .None => profile.thousands_separator
+                }
+                match profile.with_separators(dec, thou) {
+                    .Some(p2) => profile = move p2
+                    .None => return .Err("WitnessLocale")
+                }
+            }
+            env.profile = .Some(move profile)
+        }
+        .None => {}
+    }
+    env.now = match c.calculation_clock {
+        .Some(hex) => {
+            let bits: u64 = try {
+                std.num.parse_u64_radix(hex, 16u8)?
+            } catch {
+                std.Malformed | std.Overflow => return .Err("WitnessClock")
+            }
+            let now_f: f64 = std.f64.from_bits(bits)
+            if !now_f.is_finite() {
+                return .Err("WitnessClock")
+            }
+            .Some(now_f)
+        }
+        .None => match c.capture_date {
+            .Some(date_s) => match parse_capture_date_serial_1900(date_s) {
+                .Some(ser) => .Some(ser)
+                .None => return .Err("WitnessClock")
+            }
+            .None => .None
+        }
+    }
+    .Ok(move env)
+}
+
+priv fn prepare_reading(function: str, context: Option<WitnessInvocation>) -> ReadingPrepared {
+    let default_env: calc_func.CalcEnvironment = calc_func.CalcEnvironment.dates(.System1900)
+    let target: calc_func.FunctionCallTarget = match resolve_witness_target(function, context) {
+        .Ok(t) => t
+        .Err(early) => {
+            return ReadingPrepared {
+                early_outcome: .Some(move early),
+                target: .None,
+                env: move default_env,
+                separators: .None,
+                value2_transport: true,
+                cell_transport_requested: false,
+                bulk_layout_requested: false,
+                visible_constants_base: false,
+                week_present: false,
+                week_start: .None,
+                row_free_spelling: false,
+            }
+        }
+    }
+    let env: calc_func.CalcEnvironment = match build_witness_environment(context) {
+        .Ok(e) => move e
+        .Err(fault) => {
+            return ReadingPrepared {
+                early_outcome: .Some(.Fault { kind: fault }),
+                target: .None,
+                env: move default_env,
+                separators: .None,
+                value2_transport: true,
+                cell_transport_requested: false,
+                bulk_layout_requested: false,
+                visible_constants_base: false,
+                week_present: false,
+                week_start: .None,
+                row_free_spelling: false,
+            }
+        }
+    }
+    let separators: Option<(str, str)> = match context {
+        .Some(c) => match (c.decimal_separator, c.thousands_separator) {
+            (.Some(d), .Some(g)) => .Some((d.clone(), g.clone()))
+            _ => .None
+        }
+        .None => .None
+    }
+    let cell_transport_requested: bool = match context {
+        .Some(c) => c.input_transport == .Some("cell_value2_bulk")
+        .None => false
+    }
+    let bulk_layout_requested: bool = match context {
+        .Some(c) => c.cell_layout == .Some("touchstone/1-bulk")
+        .None => false
+    }
+    let visible_constants_base: bool = match context {
+        .Some(c) => c.input_sheet_state == .Some("visible-constant-inputs")
+        .None => false
+    }
+    let (week_present, week_start): (bool, Option<Option<u8>>) = match context {
+        .Some(c) => match c.week_start {
+            .Some(ws) => if ws == "none" { (true, .Some(.None)) } else { (false, .None) }
+            .None => (false, .None)
+        }
+        .None => (false, .None)
+    }
+    let sp: str = target.spelling()
+    let row_free_spelling: bool = sp == "SHEET" || sp == "ISFORMULA" || sp == "FORMULATEXT" || sp == "COLUMN"
+    ReadingPrepared {
+        early_outcome: .None,
+        target: .Some(target),
+        env: move env,
+        separators: move separators,
+        value2_transport: value2_written(context),
+        cell_transport_requested,
+        bulk_layout_requested,
+        visible_constants_base,
+        week_present,
+        week_start,
+        row_free_spelling,
+    }
+}
+
+priv fn clone_calc_env(e: calc_func.CalcEnvironment) -> calc_func.CalcEnvironment {
+    let prof: Option<calc_func.FormatProfile> = match e.profile {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    calc_func.CalcEnvironment {
+        date_system: e.date_system,
+        compatibility_version: e.compatibility_version,
+        excel_version: e.excel_version,
+        profile: move prof,
+        now: e.now,
+    }
+}
+
+// --- Fault Mapping, Finalize, Select Result, Representable, Wire Conversion ---
+
+priv fn fault_to_witness_outcome(
+    fault: calc_func.FunctionFault,
+    has_reference: bool,
+    spelling: str,
+) -> WitnessOutcome {
+    match fault {
+        .NotImplemented { argument: .Some(0u64), .. } => {
+            if has_reference && spelling == "OFFSET" {
+                .Fault { kind: "WitnessReferencePosition" }
+            } else {
+                .Fault { kind: "NotImplemented" }
+            }
+        }
+        .NotImplemented { argument: .Some(1u64), .. } => {
+            if has_reference && spelling == "CELL" {
+                .Fault { kind: "WitnessReferencePosition" }
+            } else {
+                .Fault { kind: "NotImplemented" }
+            }
+        }
+        .NotImplemented { .. } => .Fault { kind: "NotImplemented" }
+        .NotHeld { .. } => .Fault { kind: "NotHeld" }
+        .Deferred { .. } => .Fault { kind: "Deferred" }
+        .Binding { .. } => .Fault { kind: "Binding" }
+        .ContinuationTarget { .. } => .Fault { kind: "ContinuationTarget" }
+        .ArityMismatch { .. } => .Fault { kind: "ArityMismatch" }
+        .ReferenceArgument { .. } => .Fault { kind: "ReferenceArgument" }
+        .ReferenceRequired { .. } => .Fault { kind: "ReferenceRequired" }
+        .ReferenceUnreadable { .. } => .Fault { kind: "ReferenceUnreadable" }
+        .ExactUnavailable { .. } => .Fault { kind: "ExactUnavailable" }
+        .UnreadElement { .. } => .Fault { kind: "UnreadElement" }
+    }
+}
+
+priv fn is_representable(v: calc_value.CalcValue) -> bool {
+    match v.core() {
+        .Missing | .Reference { .. } => false
+        .Array { value: array } => {
+            let cells: [calc_value.CalcValue] = array.cells_view()
+            let i: u64 = 0u64
+            while i < cells.len() {
+                match cells[i].core() {
+                    .Missing | .Reference { .. } | .Array { .. } => return false
+                    _ => {}
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn select_witness_result(
+    move value: calc_value.CalcValue,
+    index: Option<(u64, u64)>,
+) -> Option<calc_value.CalcValue> {
+    if value.as_error() is .Some(_) {
+        return .Some(move value)
+    }
+    match value.as_array() {
+        .Some(arr) => match index {
+            .Some((r, c)) => {
+                let r0: u64 = if r > 0u64 { r - 1u64 } else { 0u64 }
+                let c0: u64 = if c > 0u64 { c - 1u64 } else { 0u64 }
+                match arr.get(r0, c0) {
+                    .Some(cell) => .Some(cell.to_owned())
+                    .None => .None
+                }
+            }
+            .None => {
+                if arr.cell_count() == 1u64 || arr.is_boxed() {
+                    match arr.get(0u64, 0u64) {
+                        .Some(cell) => .Some(calc_value.CalcValue.shown_as_spill_cell(cell))
+                        .None => .None
+                    }
+                } else {
+                    .Some(calc_value.CalcValue.array(arr.shown_as_spill()))
+                }
+            }
+        }
+        .None => match index {
+            .Some((r, c)) => {
+                if r <= 1u64 && c <= 1u64 {
+                    .Some(move value)
+                } else {
+                    .None
+                }
+            }
+            .None => .Some(move value)
+        }
+    }
+}
+
+priv fn finalize_witness_value(
+    move value: calc_value.CalcValue,
+    use_cells: bool,
+    index: Option<(u64, u64)>,
+) -> WitnessOutcome needs { WitnessCtxStore } {
+    let deref_opt: Option<calc_value.CalcValue> = if use_cells {
+        WitnessCtxStore.dereference_value(move value)
+    } else if value.as_reference() is .Some(_) {
+        .None
+    } else {
+        .Some(move value)
+    }
+    let deref: calc_value.CalcValue = match deref_opt {
+        .Some(v) => move v
+        .None => return .Fault { kind: "ResultShape" }
+    }
+    let selected: calc_value.CalcValue = match select_witness_result(move deref, index) {
+        .Some(v) => move v
+        .None => return .Fault { kind: "ResultShape" }
+    }
+    let shown: calc_value.CalcValue = if selected.is_empty() {
+        calc_value.CalcValue.number(0.0)
+    } else {
+        move selected
+    }
+    if !is_representable(shown) {
+        return .Fault { kind: "ResultShape" }
+    }
+    .Value { value: move shown }
+}
+
+/// Converts a `calc_value.CalcValue` to canonical `WireVal` matching `parity-driver-rust/src/wire.rs`.
+pub fn calc_value_to_wire(v: calc_value.CalcValue) -> WireVal {
+    match v.core() {
+        .Number { value } => .Num { bits: std.f64.to_bits(value) }
+        .Logical { value } => .Bool { v: value }
+        .Text { value } => {
+            let units: [u16] = value.utf16_code_units()
+            try {
+                let s: str = std.utf16.utf16_to_utf8_strict(units)?
+                .Text { v: s, u16_units: .None }
+            } catch {
+                std.Malformed => {
+                    let uvec: Vec<u16> = Vec.with_capacity<u16>(units.len())
+                    let i: u64 = 0u64
+                    while i < units.len() {
+                        uvec.push(units[i])
+                        i = i + 1u64
+                    }
+                    .Text { v: value.to_string_lossy(), u16_units: .Some(move uvec) }
+                }
+            }
+        }
+        .Error { code } => .Err { code: calc_value.WorksheetErrorCode.excel_spelling(code) }
+        .Empty => .Empty
+        .Missing => .Fault { kind: "Missing" }
+        .Reference { .. } => .Fault { kind: "Reference" }
+        .Array { value: array } => {
+            let shape: calc_value.ArrayShape = array.shape()
+            let src: [calc_value.CalcValue] = array.cells_view()
+            let cells: Vec<WireVal> = Vec.with_capacity<WireVal>(src.len())
+            let i: u64 = 0u64
+            while i < src.len() {
+                cells.push(calc_value_to_wire(src[i]))
+                i = i + 1u64
+            }
+            .Arr { rows: shape.rows, cols: shape.cols, cells: move cells }
+        }
+    }
+}
+
+priv fn outcome_to_wire(outcome: WitnessOutcome) -> WireVal {
+    match outcome {
+        .Value { value } => calc_value_to_wire(value)
+        .Fault { kind } => .Fault { kind: kind.clone() }
+    }
+}
+
+/// Converts a witness expected/pinned string (including `array:<canonical_typed_json>`) into `WireVal`.
+pub fn witness_expected_to_wire(token: str) -> WireVal {
+    if std.text.starts_with(token, "array:") {
+        let body: str = token[6u64..]
+        let body_bytes: [u8] = body
+        let c: std.json.Cursor = std.json.Cursor.new(body_bytes)
+        match decode_typed_value(c, true) {
+            .Some(cv) => return calc_value_to_wire(cv)
+            .None => return .Fault { kind: "UnparsedToken:$token" }
+        }
+    }
+    if std.text.starts_with(token, "{") {
+        let body_bytes: [u8] = token
+        let c: std.json.Cursor = std.json.Cursor.new(body_bytes)
+        match decode_typed_value(c, true) {
+            .Some(cv) => return calc_value_to_wire(cv)
+            .None => {}
+        }
+    }
+    witness_token_to_wire(token)
+}
+
+priv fn replace_prepared_arg(
+    mut v: Vec<calc_value.CalcValue>,
+    idx: u64,
+    move val: calc_value.CalcValue,
+) -> bool {
+    try {
+        let _old: calc_value.CalcValue = std.Vec.replace(mut v, idx, move val)?
+        true
+    } catch {
+        NotFound => false
+    }
+}
+
+// --- Core Single-Row Evaluation ---
+
+priv fn eval_witness_row(
+    reading: ReadingPrepared,
+    args_cursor: std.json.Cursor,
+    index: Option<(u64, u64)>,
+    mut scratch: calc_func.FunctionCallScratch,
+) -> WitnessOutcome needs {
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.CallableInvoker,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+    WitnessCtxStore,
+} {
+    match reading.early_outcome {
+        .Some(early) => {
+            return match early {
+                .Value { value } => .Value { value: value.clone() }
+                .Fault { kind } => .Fault { kind: kind.clone() }
+            }
+        }
+        .None => {}
+    }
+    let target: calc_func.FunctionCallTarget = match reading.target {
+        .Some(t) => t
+        .None => return .Fault { kind: "NotCatalogued" }
+    }
+
+    // Decode all JSON argument nodes
+    let inputs: Vec<WitnessInput> = []
+    let it: std.json.Cursor = args_cursor
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Fault { kind: "Unreadable" }
+        }
+        match elem_opt {
+            .None => break
+            .Some(ec) => {
+                match decode_witness_input_node(ec) {
+                    .Some(inp) => inputs.push(move inp)
+                    .None => return .Fault { kind: "Unreadable" }
+                }
+            }
+        }
+    }
+
+    // Check fast-path eligibility (matches DirectCaller::call in call.rs:825-879)
+    let fast_eligible: bool = !reading.row_free_spelling
+    if fast_eligible {
+        let pos: u64 = 0u64
+        while pos < inputs.len() {
+            match inputs[pos] {
+                .Range { .. } | .Literal { .. } => {
+                    fast_eligible = false
+                    break
+                }
+                .Value { value } => {
+                    let is_arr: bool = value.as_array() is .Some(_)
+                    let ref_class: bool = match target.parameter_class(pos) {
+                        .Some(.Reference) | .Some(.ValueOrReference) => true
+                        _ => false
+                    }
+                    let db_field: bool = reading.cell_transport_requested && target.id().is_database_field(pos)
+                    if is_arr || ref_class || db_field {
+                        fast_eligible = false
+                        break
+                    }
+                }
+            }
+            pos = pos + 1u64
+        }
+    }
+
+    if fast_eligible {
+        let prepared: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(inputs.len())
+        let i: u64 = 0u64
+        while i < inputs.len() {
+            match inputs[i] {
+                .Value { value } => {
+                    let v: calc_value.CalcValue = if reading.value2_transport {
+                        flush_value2(value.clone())
+                    } else {
+                        value.clone()
+                    }
+                    prepared.push(move v)
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        WitnessCtxStore.reset_fast(reading.week_present, reading.week_start)
+        let env: calc_func.EvalEnv = calc_func.EvalEnv.fast().with_environment(clone_calc_env(reading.env))
+        match reading.separators {
+            .Some((dec, grp)) => env = env.with_number_separators(dec, grp)
+            .None => {}
+        }
+        let res: Result<calc_value.CalcValue, calc_func.FunctionFault> =
+            calc_func.invoke_values(target, move prepared, mut env, mut scratch)
+        return match res {
+            .Err(fault) => fault_to_witness_outcome(fault, false, target.spelling())
+            .Ok(val) => finalize_witness_value(move val, false, index)
+        }
+    }
+
+    // General path (matches invoke_resolved_general in call.rs:489-712)
+    let values: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(inputs.len())
+    let is_range: Vec<bool> = Vec.with_capacity<bool>(inputs.len())
+    let is_literal: Vec<bool> = Vec.with_capacity<bool>(inputs.len())
+    let any_range: bool = false
+    let any_array: bool = false
+
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        match inputs[i] {
+            .Value { value } => {
+                let v: calc_value.CalcValue = if reading.value2_transport {
+                    flush_value2(value.clone())
+                } else {
+                    value.clone()
+                }
+                if v.as_array() is .Some(_) {
+                    any_array = true
+                }
+                values.push(move v)
+                is_range.push(false)
+                is_literal.push(false)
+            }
+            .Literal { value } => {
+                let v: calc_value.CalcValue = value.clone()
+                if v.as_array() is .Some(_) {
+                    any_array = true
+                }
+                values.push(move v)
+                is_range.push(false)
+                is_literal.push(true)
+            }
+            .Range { array } => {
+                let v0: calc_value.CalcValue = calc_value.CalcValue.array(array.clone())
+                let v: calc_value.CalcValue = if reading.value2_transport {
+                    flush_value2(move v0)
+                } else {
+                    move v0
+                }
+                values.push(move v)
+                is_range.push(true)
+                is_literal.push(false)
+                any_range = true
+            }
+        }
+        i = i + 1u64
+    }
+
+    let cell_transport: bool = reading.cell_transport_requested && !any_range && !any_array
+
+    let prepared: Vec<calc_value.CalcValue> = Vec.with_capacity<calc_value.CalcValue>(values.len())
+    let pi: u64 = 0u64
+    while pi < values.len() {
+        prepared.push(values[pi].clone())
+        pi = pi + 1u64
+    }
+
+    let grid: Map<u64, calc_value.CalcValue> = Map.new<u64, calc_value.CalcValue>()
+    let bulk_errors: Map<u32, calc_value.WorksheetErrorCode> = Map.new<u32, calc_value.WorksheetErrorCode>()
+    let range_column: u32 = 1u32
+    let has_reference: bool = false
+    let has_range: bool = false
+    let last_arg_col: Option<u32> = .None
+
+    // Place explicit Range arguments on sheet Q starting at column 1
+    let pos: u64 = 0u64
+    while pos < is_range.len() {
+        if is_range[pos] {
+            let arr: calc_value.CalcArray = match values[pos].as_array() {
+                .Some(a) => a.to_owned()
+                .None => return .Fault { kind: "Unreadable" }
+            }
+            let shape: calc_value.ArrayShape = arr.shape()
+            let r: u64 = 0u64
+            while r < shape.rows {
+                let c: u64 = 0u64
+                while c < shape.cols {
+                    match arr.get(r, c) {
+                        .Some(cell_v) => {
+                            let pk: u64 = witness_pack_cell_key(3u32, r.to_u32() + 1u32, range_column + c.to_u32())
+                            let _s: u64 = grid.put(pk, cell_v.to_owned())
+                        }
+                        .None => {}
+                    }
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            let area_opt: Option<calc_value.GridArea> = try {
+                let first: calc_value.CellKey = calc_value.CellKey.new(sheet_q(), 1u32, range_column)?
+                let last: calc_value.CellKey = calc_value.CellKey.new(
+                    sheet_q(),
+                    shape.rows.to_u32(),
+                    range_column + shape.cols.to_u32() - 1u32,
+                )?
+                .Some(calc_value.GridArea.new(first, last)?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+            let area: calc_value.GridArea = match area_opt {
+                .Some(a) => a
+                .None => return .Fault { kind: "Unreadable" }
+            }
+            if !replace_prepared_arg(
+                mut prepared,
+                pos,
+                calc_value.CalcValue.reference(calc_value.ReferenceLike.area(area)),
+            ) {
+                return .Fault { kind: "Unreadable" }
+            }
+            range_column = range_column + shape.cols.to_u32()
+            has_reference = true
+            has_range = true
+        }
+        pos = pos + 1u64
+    }
+
+    let bulk_layout: bool = cell_transport && !has_range && reading.bulk_layout_requested
+    let first_column: u32 = if bulk_layout { 2u32 } else { 1u32 }
+
+    if cell_transport {
+        let p: u64 = 0u64
+        while p < values.len() {
+            if !is_literal[p] {
+                let col: u32 = p.to_u32() + first_column
+                let _s: u64 = grid.put(witness_pack_cell_key(1u32, 1u32, col), values[p].clone())
+                last_arg_col = match last_arg_col {
+                    .None => .Some(col)
+                    .Some(prev) => .Some(if col > prev { col } else { prev })
+                }
+                match values[p].as_error() {
+                    .Some(code) => {
+                        let _es: u64 = bulk_errors.put(col, code)
+                    }
+                    .None => {}
+                }
+            }
+            p = p + 1u64
+        }
+        let q: u64 = 0u64
+        while q < prepared.len() {
+            let ref_class: bool = match target.parameter_class(q) {
+                .Some(.Reference) | .Some(.ValueOrReference) => true
+                _ => false
+            }
+            if !prepared[q].is_missing() && !is_literal[q] && ref_class {
+                let col: u32 = q.to_u32() + first_column
+                let cell_opt: Option<calc_value.CellKey> = try {
+                    .Some(calc_value.CellKey.new(sheet_s(), 1u32, col)?)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+                match cell_opt {
+                    .Some(ck) => {
+                        has_reference = true
+                        if !replace_prepared_arg(
+                            mut prepared,
+                            q,
+                            calc_value.CalcValue.reference(calc_value.ReferenceLike.area(calc_value.GridArea.cell(ck))),
+                        ) {
+                            return .Fault { kind: "Unreadable" }
+                        }
+                    }
+                    .None => return .Fault { kind: "Unreadable" }
+                }
+            }
+            q = q + 1u64
+        }
+    }
+
+    let mixed_bulk_scalar_cells: bool = !cell_transport
+        && (has_range || any_array)
+        && reading.cell_transport_requested
+        && reading.bulk_layout_requested
+
+    if cell_transport || mixed_bulk_scalar_cells {
+        let p: u64 = 0u64
+        while p < prepared.len() {
+            if target.id().is_database_field(p)
+                && !is_range[p]
+                && !is_literal[p]
+                && (values[p].as_error() is .Some(_))
+            {
+                if !replace_prepared_arg(
+                    mut prepared,
+                    p,
+                    calc_value.CalcValue.error(.Value),
+                ) {
+                    return .Fault { kind: "Unreadable" }
+                }
+            }
+            p = p + 1u64
+        }
+    }
+
+    if mixed_bulk_scalar_cells {
+        let p: u64 = 0u64
+        while p < prepared.len() {
+            let ref_class: bool = match target.parameter_class(p) {
+                .Some(.Reference) | .Some(.ValueOrReference) => true
+                _ => false
+            }
+            if !is_range[p]
+                && !is_literal[p]
+                && !values[p].is_missing()
+                && (values[p].as_array() is .None)
+                && ref_class
+            {
+                let col: u32 = p.to_u32() + 1u32
+                let _s: u64 = grid.put(witness_pack_cell_key(1u32, 1u32, col), values[p].clone())
+                last_arg_col = match last_arg_col {
+                    .None => .Some(col)
+                    .Some(prev) => .Some(if col > prev { col } else { prev })
+                }
+                let cell_opt: Option<calc_value.CellKey> = try {
+                    .Some(calc_value.CellKey.new(sheet_s(), 1u32, col)?)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+                match cell_opt {
+                    .Some(ck) => {
+                        if !replace_prepared_arg(
+                            mut prepared,
+                            p,
+                            calc_value.CalcValue.reference(calc_value.ReferenceLike.area(calc_value.GridArea.cell(ck))),
+                        ) {
+                            return .Fault { kind: "Unreadable" }
+                        }
+                        has_reference = true
+                    }
+                    .None => return .Fault { kind: "Unreadable" }
+                }
+            }
+            p = p + 1u64
+        }
+    }
+
+    let spelling: str = target.spelling()
+    if has_reference && !has_range && (spelling == "ROW" || (spelling == "COLUMN" && !bulk_layout)) {
+        return .Fault { kind: "WitnessReferencePosition" }
+    }
+
+    let visible_constants: bool = reading.visible_constants_base || has_range
+    let row_free: bool = bulk_layout && reading.row_free_spelling
+    let blank_past_arguments: bool = bulk_layout || mixed_bulk_scalar_cells
+
+    WitnessCtxStore.set_active(
+        has_reference,
+        row_free,
+        reading.week_present,
+        reading.week_start,
+        visible_constants,
+        row_free,
+        bulk_layout,
+        has_range,
+        blank_past_arguments,
+        last_arg_col,
+        move grid,
+        move bulk_errors,
+    )
+
+    let env: calc_func.EvalEnv = calc_func.EvalEnv.fast().with_environment(clone_calc_env(reading.env))
+    match reading.separators {
+        .Some((dec, grp)) => env = env.with_number_separators(dec, grp)
+        .None => {}
+    }
+
+    let res: Result<calc_value.CalcValue, calc_func.FunctionFault> =
+        calc_func.invoke_values(target, move prepared, mut env, mut scratch)
+    match res {
+        .Err(fault) => fault_to_witness_outcome(fault, has_reference, spelling)
+        .Ok(val) => finalize_witness_value(move val, true, index)
+    }
+}
+
+// --- JSON Parsing for WitnessInvocation & Readings ---
+
+priv fn decode_witness_invocation(c: std.json.Cursor) -> Result<Option<WitnessInvocation>, str> {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        b => return .Err("invocation kind: ${b.format()}")
+    }
+    if kind is .Null {
+        return .Ok(.None)
+    }
+    if !(kind is .Object) {
+        return .Err("invocation must be an object or null")
+    }
+    let inv: WitnessInvocation = empty_invocation()
+    let cur: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            b => return .Err("invocation field: ${b.format()}")
+        }
+        match f_opt {
+            .None => break
+            .Some(f) => {
+                let k: str = try { f.key_str()? } catch { b => return .Err("invocation key: ${b.format()}") }
+                let vk: std.json.Kind = try { f.value.kind()? } catch { b => return .Err("invocation value: ${b.format()}") }
+                let val_opt: Option<str> = if vk is .Null {
+                    .None
+                } else {
+                    let s: str = try { f.value.as_str()? } catch { b => return .Err("invocation.$k must be string: ${b.format()}") }
+                    .Some(s)
+                }
+                if k == "input_transport" {
+                    inv.input_transport = move val_opt
+                } else if k == "input_sheet_state" {
+                    inv.input_sheet_state = move val_opt
+                } else if k == "locale" {
+                    inv.locale = move val_opt
+                } else if k == "decimal_separator" {
+                    inv.decimal_separator = move val_opt
+                } else if k == "thousands_separator" {
+                    inv.thousands_separator = move val_opt
+                } else if k == "date_system" {
+                    inv.date_system = move val_opt
+                } else if k == "compatibility_version" {
+                    inv.compatibility_version = move val_opt
+                } else if k == "calculation_clock" {
+                    inv.calculation_clock = move val_opt
+                } else if k == "capture_date" {
+                    inv.capture_date = move val_opt
+                } else if k == "addins_open" {
+                    inv.addins_open = move val_opt
+                } else if k == "defined_names" {
+                    inv.defined_names = move val_opt
+                } else if k == "cell_layout" {
+                    inv.cell_layout = move val_opt
+                } else if k == "week_start" {
+                    inv.week_start = move val_opt
+                } else {
+                    return .Err("unknown invocation field \"$k\"")
+                }
+            }
+        }
+    }
+    if invocation_is_empty(inv) {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(move inv))
+    }
+}
+
+priv fn parse_result_index_opt(row_c: std.json.Cursor) -> Result<Option<(u64, u64)>, str> {
+    let f_opt: Option<std.json.Cursor> = try {
+        row_c.opt_field("result_index")?
+    } catch {
+        b => return .Err("result_index: ${b.format()}")
+    }
+    match f_opt {
+        .None => .Ok(.None)
+        .Some(ic) => {
+            let it: std.json.Cursor = ic
+            let r_c: std.json.Cursor = match (try { it.next_elem()? } catch { b => return .Err("result_index[0]: ${b.format()}") }) {
+                .Some(x) => x
+                .None => return .Ok(.None)
+            }
+            let c_c: std.json.Cursor = match (try { it.next_elem()? } catch { b => return .Err("result_index[1]: ${b.format()}") }) {
+                .Some(x) => x
+                .None => return .Ok(.None)
+            }
+            let r: u64 = try { r_c.as_u64()? } catch { b => return .Err("result_index row: ${b.format()}") }
+            let col: u64 = try { c_c.as_u64()? } catch { b => return .Err("result_index col: ${b.format()}") }
+            .Ok(.Some((r, col)))
+        }
+    }
+}
+
+// --- JSONL Output Helpers ---
+
+priv fn write_witness_jsonl_row(
+    mut w: std.json.Writer,
+    eval_only: bool,
+    id: str,
+    expected: WireVal,
+    actual: WireVal,
+    pinned: Option<WireVal>,
+    status: str,
+    detail: str,
+) {
+    if eval_only {
+        w.begin_object()
+        w.field_str("id", id)
+        w.key("value")
+        write_wire_val(mut w, actual)
+        w.end_object()
+        w.newline()
+    } else {
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("suite", "witnesses")
+        w.key("expected")
+        write_wire_val(mut w, expected)
+        w.key("actual")
+        write_wire_val(mut w, actual)
+        w.field_str("status", status)
+        w.field_str("detail", detail)
+        match pinned {
+            .Some(pv) => {
+                w.key("pinned")
+                write_wire_val(mut w, pv)
+            }
+            .None => {}
+        }
+        w.end_object()
+        w.newline()
+    }
+}
+
+// --- CLI Options & Main Runner ---
+
+pub struct WitnessCliOpts {
+    pub dnacalc_root: Option<str>
+    pub file_filter: Option<str>
+    pub limit: Option<u64>
+    pub out_path: Option<str>
+    pub summary_json: Option<str>
+    pub eval_only: bool
+}
+
+priv fn parse_witness_cli_opts(args: Vec<str>) -> Option<WitnessCliOpts> needs { std.sys.Stdio } {
+    let dnacalc_root: Option<str> = .None
+    let file_filter: Option<str> = .None
+    let limit: Option<u64> = .None
+    let out_path: Option<str> = .None
+    let summary_json: Option<str> = .None
+    let eval_only: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--dnacalc-root" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver witnesses: missing value for --dnacalc-root")
+                return .None
+            }
+            dnacalc_root = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--file" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver witnesses: missing value for --file")
+                return .None
+            }
+            file_filter = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--limit" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver witnesses: missing value for --limit")
+                return .None
+            }
+            match parse_u64_flag("--limit", args[i + 1u64]) {
+                .Some(n) => limit = .Some(n)
+                .None => return .None
+            }
+            i = i + 2u64
+        } else if a == "--out" || a == "--emit-jsonl" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver witnesses: missing value for $a")
+                return .None
+            }
+            out_path = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver witnesses: missing value for --summary-json")
+                return .None
+            }
+            summary_json = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--eval-only" {
+            eval_only = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("parity_driver witnesses: unknown argument \"$a\"")
+            return .None
+        }
+    }
+
+    .Some(WitnessCliOpts {
+        dnacalc_root,
+        file_filter,
+        limit,
+        out_path,
+        summary_json,
+        eval_only,
+    })
+}
+
+priv struct WitnessRunStats {
+    pub files_evaluated: u64
+    pub total: u64
+    pub excel_matched: u64
+    pub pinned_diff: u64
+    pub unexpected_fail: u64
+    pub pinned_by_fn: Map<str, u64>
+    pub failed_by_fn: Map<str, u64>
+    pub sample_failures: Vec<str>
+    pub parse_error: Option<str>
+    pub jsonl_bytes: std.bytes.Bytes
+}
+
+priv fn run_witnesses_inner(
+    witness_dir: str,
+    file_names: Vec<str>,
+    limit: Option<u64>,
+    emit_jsonl: bool,
+    eval_only: bool,
+) -> WitnessRunStats needs {
+    std.sys.Fs,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.CallableInvoker,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+    WitnessCtxStore,
+} {
+    let w: std.json.Writer = std.json.Writer.new()
+    let scratch: calc_func.FunctionCallScratch = calc_func.FunctionCallScratch.new()
+
+    let files_evaluated: u64 = 0u64
+    let total: u64 = 0u64
+    let excel_matched: u64 = 0u64
+    let pinned_diff: u64 = 0u64
+    let unexpected_fail: u64 = 0u64
+    let pinned_by_fn: Map<str, u64> = Map.new<str, u64>()
+    let failed_by_fn: Map<str, u64> = Map.new<str, u64>()
+    let sample_failures: Vec<str> = []
+    let seen_ids: Map<str, u64> = Map.with_capacity<str, u64>(42_000u64)
+    let parse_error: Option<str> = .None
+    let stopped: bool = false
+
+    let fi: u64 = 0u64
+    while fi < file_names.len() && !stopped {
+        let fname: str = file_names[fi]
+        let full_path: str = std.path.join(witness_dir, fname)
+        let stem: str = fname[0u64..(fname.len() - 5u64)]
+
+        let raw_bytes: Vec<u8> = try {
+            std.sys.Fs.read(full_path)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                parse_error = .Some("failed to read $path ($kind)")
+                break
+            }
+        }
+
+        let root_c: std.json.Cursor = std.json.Cursor.new(raw_bytes)
+        let fmt_str: str = try {
+            root_c.field("format")?.as_str()?
+        } catch {
+            b => {
+                parse_error = .Some("$fname: missing/invalid format: ${b.format()}")
+                break
+            }
+        }
+        if fmt_str != "dnacalc-witness-set/1" {
+            parse_error = .Some("$fname: unsupported format \"$fmt_str\"")
+            break
+        }
+        let fn_name: str = try {
+            root_c.field("function")?.as_str()?
+        } catch {
+            b => {
+                parse_error = .Some("$fname: missing/invalid function: ${b.format()}")
+                break
+            }
+        }
+        if stem != fn_name {
+            parse_error = .Some("$fname: stem \"$stem\" != function \"$fn_name\"")
+            break
+        }
+
+        // Parse & pre-prepare readings map for this file
+        let readings_c: std.json.Cursor = try {
+            root_c.field("readings")?
+        } catch {
+            b => {
+                parse_error = .Some("$fname: missing readings: ${b.format()}")
+                break
+            }
+        }
+        let readings: Vec<ReadingPrepared> = []
+        let reading_idx: Map<str, u64> = Map.new<str, u64>()
+        let r_it: std.json.Cursor = readings_c
+        let r_err: Option<str> = .None
+        while true {
+            let rc_opt: Option<std.json.Cursor> = try {
+                r_it.next_elem()?
+            } catch {
+                b => {
+                    r_err = .Some("$fname: readings elem: ${b.format()}")
+                    break
+                }
+            }
+            match rc_opt {
+                .None => break
+                .Some(rc) => {
+                    let rid: str = try {
+                        rc.field("id")?.as_str()?
+                    } catch {
+                        b => {
+                            r_err = .Some("$fname: reading.id: ${b.format()}")
+                            break
+                        }
+                    }
+                    let inv_c_opt: Option<std.json.Cursor> = try {
+                        rc.get_field("invocation")?
+                    } catch {
+                        b => {
+                            r_err = .Some("$fname: reading.invocation: ${b.format()}")
+                            break
+                        }
+                    }
+                    let inv_opt: Option<WitnessInvocation> = match inv_c_opt {
+                        .None => .None
+                        .Some(ic) => match decode_witness_invocation(ic) {
+                            .Ok(v) => move v
+                            .Err(msg) => {
+                                r_err = .Some("$fname ($rid): $msg")
+                                break
+                            }
+                        }
+                    }
+                    let idx: u64 = readings.len()
+                    readings.push(prepare_reading(fn_name, inv_opt))
+                    let _s: u64 = reading_idx.put(move rid, idx)
+                }
+            }
+        }
+        match r_err {
+            .Some(e) => {
+                parse_error = .Some(e)
+                break
+            }
+            .None => {}
+        }
+
+        let witnesses_c: std.json.Cursor = try {
+            root_c.field("witnesses")?
+        } catch {
+            b => {
+                parse_error = .Some("$fname: missing witnesses: ${b.format()}")
+                break
+            }
+        }
+
+        files_evaluated = files_evaluated + 1u64
+
+        let w_it: std.json.Cursor = witnesses_c
+        let w_err: Option<str> = .None
+        while true {
+            let row_opt: Option<std.json.Cursor> = try {
+                w_it.next_elem()?
+            } catch {
+                b => {
+                    w_err = .Some("$fname: witnesses elem: ${b.format()}")
+                    break
+                }
+            }
+            match row_opt {
+                .None => break
+                .Some(row_c) => {
+                    match limit {
+                        .Some(lim) => {
+                            if total >= lim {
+                                stopped = true
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    total = total + 1u64
+
+                    let row_id: str = try {
+                        row_c.field("id")?.as_str()?
+                    } catch {
+                        b => {
+                            w_err = .Some("$fname row $total: missing id: ${b.format()}")
+                            break
+                        }
+                    }
+                    let reading_id: str = try {
+                        row_c.field("reading")?.as_str()?
+                    } catch {
+                        b => {
+                            w_err = .Some("$fname ($row_id): missing reading: ${b.format()}")
+                            break
+                        }
+                    }
+                    let expected_str: str = try {
+                        row_c.field("expected_bits")?.as_str()?
+                    } catch {
+                        b => {
+                            w_err = .Some("$fname ($row_id): missing expected_bits: ${b.format()}")
+                            break
+                        }
+                    }
+                    let pinned_str_opt: Option<str> = try {
+                        row_c.opt_str("calc_func")?
+                    } catch {
+                        b => {
+                            w_err = .Some("$fname ($row_id): invalid calc_func: ${b.format()}")
+                            break
+                        }
+                    }
+                    let args_c: std.json.Cursor = try {
+                        row_c.field("args")?
+                    } catch {
+                        b => {
+                            w_err = .Some("$fname ($row_id): missing args: ${b.format()}")
+                            break
+                        }
+                    }
+                    let res_idx: Option<(u64, u64)> = match parse_result_index_opt(row_c) {
+                        .Ok(v) => v
+                        .Err(msg) => {
+                            w_err = .Some("$fname ($row_id): $msg")
+                            break
+                        }
+                    }
+
+                    let r_slot: u64 = match reading_idx.lookup_str(reading_id) {
+                        .Some(idx) => idx
+                        .None => {
+                            w_err = .Some("$fname ($row_id): reading \"$reading_id\" not listed")
+                            break
+                        }
+                    }
+
+                    // Deterministic duplicate-ID occurrence disambiguation matching tools/parity-gate
+                    let base_id: str = "$fn_name:$row_id"
+                    let occ: u64 = seen_ids.lookup_str(base_id) ?? 0u64
+                    let _s: u64 = seen_ids.put(base_id.clone(), occ + 1u64)
+                    let unique_id: str = if occ == 0u64 { base_id } else { "$base_id#$occ" }
+
+                    let outcome: WitnessOutcome = eval_witness_row(
+                        readings[r_slot],
+                        args_c,
+                        res_idx,
+                        mut scratch,
+                    )
+                    let actual_wire: WireVal = outcome_to_wire(outcome)
+                    let expected_wire: WireVal = witness_expected_to_wire(expected_str)
+                    let pinned_wire_opt: Option<WireVal> = match pinned_str_opt {
+                        .Some(ps) => .Some(witness_expected_to_wire(ps))
+                        .None => .None
+                    }
+
+                    let status: str = "fail"
+                    let detail: str = ""
+                    if !wire_val_has_fault(expected_wire)
+                        && !wire_val_has_fault(actual_wire)
+                        && wire_val_eq(expected_wire, actual_wire)
+                    {
+                        excel_matched = excel_matched + 1u64
+                        status = "pass"
+                    } else {
+                        match pinned_wire_opt {
+                            .Some(pw) => {
+                                if wire_val_eq(actual_wire, pw) {
+                                    pinned_diff = pinned_diff + 1u64
+                                    let prev_p: u64 = pinned_by_fn.lookup_str(fn_name) ?? 0u64
+                                    let _ps: u64 = pinned_by_fn.put(fn_name.clone(), prev_p + 1u64)
+                                    status = "pinned_diff"
+                                    let pin_s: str = pinned_str_opt ?? ""
+                                    detail = "pinned calc_func=$pin_s, excel_expected=$expected_str"
+                                } else {
+                                    unexpected_fail = unexpected_fail + 1u64
+                                    let prev_f: u64 = failed_by_fn.lookup_str(fn_name) ?? 0u64
+                                    let _fs: u64 = failed_by_fn.put(fn_name.clone(), prev_f + 1u64)
+                                    let pin_s: str = pinned_str_opt ?? ""
+                                    let act_s: str = wire_val_summary(actual_wire)
+                                    detail = "$fn_name $row_id: excel=$expected_str, pinned=$pin_s, got=$act_s"
+                                    if sample_failures.len() < 40u64 {
+                                        sample_failures.push(detail.clone())
+                                    }
+                                }
+                            }
+                            .None => {
+                                unexpected_fail = unexpected_fail + 1u64
+                                let prev_f: u64 = failed_by_fn.lookup_str(fn_name) ?? 0u64
+                                let _fs: u64 = failed_by_fn.put(fn_name.clone(), prev_f + 1u64)
+                                let exp_s: str = wire_val_summary(expected_wire)
+                                let act_s: str = wire_val_summary(actual_wire)
+                                detail = "$fn_name $row_id: excel=$exp_s, got=$act_s"
+                                if sample_failures.len() < 40u64 {
+                                    sample_failures.push(detail.clone())
+                                }
+                            }
+                        }
+                    }
+
+                    if emit_jsonl {
+                        write_witness_jsonl_row(
+                            mut w,
+                            eval_only,
+                            unique_id,
+                            expected_wire,
+                            actual_wire,
+                            pinned_wire_opt,
+                            status,
+                            detail,
+                        )
+                    }
+                }
+            }
+        }
+
+        match w_err {
+            .Some(e) => {
+                parse_error = .Some(e)
+                break
+            }
+            .None => {}
+        }
+
+        fi = fi + 1u64
+    }
+
+    WitnessRunStats {
+        files_evaluated,
+        total,
+        excel_matched,
+        pinned_diff,
+        unexpected_fail,
+        pinned_by_fn: move pinned_by_fn,
+        failed_by_fn: move failed_by_fn,
+        sample_failures: move sample_failures,
+        parse_error,
+        jsonl_bytes: w.finish_bytes(),
+    }
+}
+
+/// CLI entrypoint for `parity_driver witnesses [--dnacalc-root <PATH>] [--file <FN>] [--limit N] [--out <PATH>] [--eval-only] [--summary-json <PATH>]`.
+pub fn cmd_witnesses(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let opts: WitnessCliOpts = match parse_witness_cli_opts(args) {
+        .Some(o) => move o
+        .None => return 1u8
+    }
+
+    let root: str = resolve_dnacalc_root(opts.dnacalc_root)
+    let witness_dir: str = std.path.join(root, "crates/calc-func/tests/witnesses")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(witness_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("parity_driver witnesses: failed to list \"$path\" ($kind)")
+            return 1u8
+        }
+    }
+
+    let file_names: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let e: view std.sys.DirEntry = entries[ei]
+        if (e.kind is .File) && std.text.ends_with(e.name, ".json") {
+            file_names.push(e.name.clone())
+        }
+        ei = ei + 1u64
+    }
+    file_names.sort()
+
+    match opts.file_filter {
+        .Some(flt) => {
+            let want: str = if std.text.ends_with(flt, ".json") {
+                flt[0u64..(flt.len() - 5u64)]
+            } else {
+                flt
+            }
+            let kept: Vec<str> = []
+            let ki: u64 = 0u64
+            while ki < file_names.len() {
+                let name: str = file_names[ki]
+                let stem: str = name[0u64..(name.len() - 5u64)]
+                if calc_func.ascii_eq_ignore_case(stem, want) {
+                    kept.push(name.clone())
+                }
+                ki = ki + 1u64
+            }
+            if kept.len() == 0u64 {
+                std.sys.Stdio.eprintln("parity_driver witnesses: no file matching \"$flt\" in \"$witness_dir\"")
+                return 1u8
+            }
+            file_names = move kept
+        }
+        .None => {}
+    }
+
+    let emit_jsonl: bool = opts.out_path is .Some(_)
+    let stats: WitnessRunStats = provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        calc_func.ReferenceText.Null,
+        calc_func.RandomSource.Null,
+        calc_func.CallableInvoker.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+        WitnessCtxStore.Live,
+        WitnessCellReader,
+        WitnessHostFacts,
+        WitnessWeekState,
+    } {
+        run_witnesses_inner(witness_dir, file_names, opts.limit, emit_jsonl, opts.eval_only)
+    }
+
+    match stats.parse_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("parity_driver witnesses: $err")
+            return 1u8
+        }
+        .None => {}
+    }
+
+    let jsonl_to_stdout: bool = match opts.out_path {
+        .Some(p) => {
+            let is_stdout: bool = p == "-"
+            if !write_bytes_to_target(p, move stats.jsonl_bytes) {
+                return 1u8
+            }
+            is_stdout
+        }
+        .None => false
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let matched_with_pins: u64 = stats.excel_matched + stats.pinned_diff
+
+    match opts.summary_json {
+        .Some(sp) => {
+            let sw: std.json.Writer = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("suite", "witnesses")
+            sw.field_str("processor", "Amd")
+            sw.field_u64("files_evaluated", stats.files_evaluated)
+            sw.field_u64("total", stats.total)
+            sw.field_u64("excel_matched", stats.excel_matched)
+            sw.field_u64("pinned_diff", stats.pinned_diff)
+            sw.field_u64("matched_with_pins", matched_with_pins)
+            sw.field_u64("unexpected_fail", stats.unexpected_fail)
+
+            sw.key("pinned_diff_by_function")
+            sw.begin_object()
+            let pkeys: Vec<str> = stats.pinned_by_fn.keys()
+            pkeys.sort()
+            let pi: u64 = 0u64
+            while pi < pkeys.len() {
+                let k: str = pkeys[pi]
+                let v: u64 = stats.pinned_by_fn.lookup_str(k) ?? 0u64
+                sw.field_u64(k, v)
+                pi = pi + 1u64
+            }
+            sw.end_object()
+
+            sw.key("failed_by_function")
+            sw.begin_object()
+            let fkeys: Vec<str> = stats.failed_by_fn.keys()
+            fkeys.sort()
+            let fi2: u64 = 0u64
+            while fi2 < fkeys.len() {
+                let k: str = fkeys[fi2]
+                let v: u64 = stats.failed_by_fn.lookup_str(k) ?? 0u64
+                sw.field_u64(k, v)
+                fi2 = fi2 + 1u64
+            }
+            sw.end_object()
+
+            sw.key("sample_failures")
+            sw.begin_array()
+            let si: u64 = 0u64
+            while si < stats.sample_failures.len() {
+                sw.str(stats.sample_failures[si])
+                si = si + 1u64
+            }
+            sw.end_array()
+
+            sw.field_u64("elapsed_ms", elapsed_ms)
+            sw.end_object()
+            sw.newline()
+            if !write_bytes_to_target(sp, sw.finish_bytes()) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    let msg: str = "witnesses (bloodcell Amd, ${stats.files_evaluated} files): excel_matched=${stats.excel_matched}/${stats.total} pinned_diff=${stats.pinned_diff} matched_with_pins=$matched_with_pins/${stats.total} unexpected_fail=${stats.unexpected_fail} [${elapsed_ms} ms]\n"
+    if jsonl_to_stdout {
+        std.sys.Stdio.eprintln(std.text.trim_end(msg))
+    } else {
+        if !write_stdout(msg) {
+            return 1u8
+        }
+    }
+
+    if stats.total > 0u64 && stats.unexpected_fail == 0u64 { 0u8 } else { 1u8 }
+}

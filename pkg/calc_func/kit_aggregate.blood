@@ -1,0 +1,700 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Shared Aggregate Argument Readers & Held-Reference/Array Helpers
+// Ported from crates/calc-func/src/catalogue/aggregate.rs:158-186, 861-1284
+// ---------------------------------------------------------------------------
+
+/// Where a value an aggregate reads comes from.
+@derive(Copy, Eq, Hash, Show)
+pub enum Origin {
+    /// A direct argument.
+    Direct
+    /// A cell of a reference argument.
+    Held
+    /// An element of an array argument.
+    Element
+}
+
+/// How an aggregate reads the values that a reference or an array holds.
+@derive(Copy, Eq, Hash, Show)
+pub enum Held {
+    /// Numbers only: text, logicals, and blank cells are skipped.
+    Numbers
+    /// `Numbers`, except a logical in a reference is `1.0` or `0.0` (Lotus `SUM`).
+    NumbersAndLogicals
+    /// `MODE`: skips text/logicals, direct blank/missing or 1-cell blank ref -> `#VALUE!`.
+    ModeNumbers
+    /// A-suffixed (`MINA`, `MAXA`, `STDEVA`, `VARA`): ref text=0, ref bool=1/0, array text/bool skipped.
+    Values
+    /// `AVERAGEA`: like `Values`, except array text=0 (array logicals still skipped).
+    AverageValues
+}
+
+/// How an aggregate reads a reference held inside an array argument (`OFFSET`/`INDIRECT` lifted).
+@derive(Copy, Eq, Hash, Show)
+pub enum HeldReferenceKind {
+    FirstCell
+    NoNumber
+    Counted
+}
+
+/// `a * b` at an arithmetic site; subnormal products flush to `0.0`.
+pub fn agg_times(site: Site, a: f64, b: f64) -> Result<f64, Exit> needs { calc_soft87.Fpu } {
+    let product: f64 = match site.multiply(a, b) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if calc_soft87.f64_is_subnormal(product) {
+        .Ok(0.0)
+    } else {
+        .Ok(product)
+    }
+}
+
+priv fn is_direct_arg(argument: calc_value.CalcValue) -> bool {
+    if argument.is_callable() {
+        return false
+    }
+    match argument.core() {
+        .Reference { .. } | .Array { .. } => false
+        _ => true
+    }
+}
+
+/// Validates direct scalar arguments in order before reading any range/array cells.
+pub fn direct_first(site: Site, arguments: [calc_value.CalcValue]) -> Result<(), Exit> needs { calc_soft87.Fpu } {
+    direct_from(site, arguments, 0u64)
+}
+
+/// `direct_first` starting from argument index `from`.
+pub fn direct_from(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    from: u64,
+) -> Result<(), Exit> needs { calc_soft87.Fpu } {
+    let i: u64 = from
+    let n: u64 = arguments.len()
+    while i < n {
+        if is_direct_arg(arguments[i]) {
+            match number_of(site, .Numbers, i, .Direct, arguments[i]) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn holds_held_arrays(arguments: [calc_value.CalcValue]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = arguments.len()
+    while i < n {
+        if !arguments[i].is_callable() {
+            match arguments[i].as_array() {
+                .Some(arr) => {
+                    if arr.holds_arrays() {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn flatten_held_array(array: calc_value.CalcArray, mut out: Vec<calc_value.CalcValue>) {
+    let cells: [calc_value.CalcValue] = array.cells_view()
+    let i: u64 = 0u64
+    let n: u64 = cells.len()
+    while i < n {
+        let elem: view calc_value.CalcValue = cells[i]
+        if !elem.is_callable() {
+            match elem.as_array() {
+                .Some(nested) => {
+                    flatten_held_array(nested.clone(), mut out)
+                    i = i + 1u64
+                    continue
+                }
+                .None => {}
+            }
+        }
+        out.push(elem.to_owned())
+        i = i + 1u64
+    }
+}
+
+/// Flattens any array arguments that hold nested arrays (`GROUPBY`) into 1×N arrays.
+/// Returns `.None` without allocating when no argument holds nested arrays.
+pub fn read_through_held_arrays(
+    arguments: [calc_value.CalcValue],
+) -> Option<Vec<calc_value.CalcValue>> {
+    if !holds_held_arrays(arguments) {
+        return .None
+    }
+    let n: u64 = arguments.len()
+    let out: Vec<calc_value.CalcValue> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let arg: view calc_value.CalcValue = arguments[i]
+        let flattened: Option<calc_value.CalcValue> = if !arg.is_callable() {
+            match arg.as_array() {
+                .Some(arr) => {
+                    if arr.holds_arrays() {
+                        let flat: Vec<calc_value.CalcValue> = []
+                        flatten_held_array(arr.clone(), mut flat)
+                        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+                            rows: 1u64,
+                            cols: flat.len(),
+                        }
+                        match calc_value.CalcArray.new(shape, move flat) {
+                            .Some(a) => .Some(calc_value.CalcValue.array(move a))
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        match flattened {
+            .Some(v) => out.push(move v)
+            .None => out.push(arg.to_owned())
+        }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn arg_holds_references(argument: calc_value.CalcValue) -> bool {
+    if argument.is_callable() {
+        return false
+    }
+    match argument.as_array() {
+        .Some(arr) => {
+            let cells: [calc_value.CalcValue] = arr.cells_view()
+            let i: u64 = 0u64
+            while i < cells.len() {
+                if cells[i].as_reference() is .Some(_) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Replaces references held inside array arguments according to `how`.
+/// Returns `.Ok(.None)` without allocating when no array holds references.
+pub fn read_held_references(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    how: HeldReferenceKind,
+) -> Result<Option<Vec<calc_value.CalcValue>>, Exit> needs { CellReader } {
+    let any_held: bool = false
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        if arg_holds_references(arguments[i]) {
+            any_held = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !any_held {
+        return .Ok(.None)
+    }
+    let out: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    let idx: u64 = 0u64
+    while idx < arguments.len() {
+        let arg: view calc_value.CalcValue = arguments[idx]
+        if !arg_holds_references(arg.to_owned()) {
+            out.push(arg.to_owned())
+            idx = idx + 1u64
+            continue
+        }
+        let arr: calc_value.CalcArray = match arg.as_array() {
+            .Some(a) => a.to_owned()
+            .None => {
+                out.push(arg.to_owned())
+                idx = idx + 1u64
+                continue
+            }
+        }
+        let src_cells: [calc_value.CalcValue] = arr.cells_view()
+        let dst_cells: Vec<calc_value.CalcValue> = Vec.with_capacity(src_cells.len())
+        let c: u64 = 0u64
+        while c < src_cells.len() {
+            match src_cells[c].as_reference() {
+                .Some(ref_val) => {
+                    match how {
+                        .NoNumber => {
+                            dst_cells.push(calc_value.CalcValue.text(
+                                calc_value.ExcelText.from_utf16_code_units([]),
+                            ))
+                        }
+                        .Counted => {
+                            dst_cells.push(calc_value.CalcValue.logical(true))
+                        }
+                        .FirstCell => {
+                            let first: calc_value.CellKey = ref_val.areas()[0u64].first()
+                            match ensure_cell_reader(site, idx) {
+                                .Ok(()) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                            match CellReader.read_cell(first) {
+                                .Ok(v) => dst_cells.push(move v)
+                                .Err(_) => {
+                                    return .Err(.Fault {
+                                        fault: .ReferenceUnreadable { id: site.id(), index: idx },
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => dst_cells.push(src_cells[c].clone())
+            }
+            c = c + 1u64
+        }
+        match calc_value.CalcArray.new(arr.shape(), move dst_cells) {
+            .Some(new_arr) => out.push(calc_value.CalcValue.array(move new_arr))
+            .None => return .Err(site.not_modelled(.Some(idx)))
+        }
+        idx = idx + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+/// Ensures `CellReader` is present, else returns `ReferenceUnreadable`.
+pub fn ensure_cell_reader(site: Site, index: u64) -> Result<(), Exit> needs { CellReader } {
+    if !CellReader.is_present() {
+        return .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+    }
+    .Ok(())
+}
+
+/// Reads all populated cells of every area of `reference` in area/row-major order,
+/// validating `CellReader.is_present()` and `area.contains(key)` on every visited cell.
+pub fn read_reference_entries(
+    site: Site,
+    reference: calc_value.ReferenceLike,
+    index: u64,
+) -> Result<Vec<(calc_value.GridArea, CellEntry)>, Exit> needs { CellReader } {
+    match ensure_cell_reader(site, index) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let areas: [calc_value.GridArea] = reference.areas()
+    let out: Vec<(calc_value.GridArea, CellEntry)> = []
+    let a: u64 = 0u64
+    while a < areas.len() {
+        let area: calc_value.GridArea = areas[a]
+        let entries: Vec<CellEntry> = match CellReader.read_area(area) {
+            .Ok(es) => es
+            .Err(_) => {
+                return .Err(.Fault {
+                    fault: .ReferenceUnreadable { id: site.id(), index },
+                })
+            }
+        }
+        let k: u64 = 0u64
+        while k < entries.len() {
+            if !area.contains(entries[k].key) {
+                return .Err(.Fault {
+                    fault: .ReferenceUnreadable { id: site.id(), index },
+                })
+            }
+            out.push((area, CellEntry { key: entries[k].key, value: entries[k].value.clone() }))
+            k = k + 1u64
+        }
+        a = a + 1u64
+    }
+    .Ok(out)
+}
+
+/// Visits the held cells of every area of `reference` in order.
+pub fn read_reference(
+    site: Site,
+    reference: calc_value.ReferenceLike,
+    index: u64,
+    visit: (calc_value.GridArea, calc_value.CellKey, calc_value.CalcValue) -> Result<(), Exit>,
+) -> Result<(), Exit> needs { CellReader } {
+    match ensure_cell_reader(site, index) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let areas: [calc_value.GridArea] = reference.areas()
+    let a: u64 = 0u64
+    while a < areas.len() {
+        let area: calc_value.GridArea = areas[a]
+        let entries: Vec<CellEntry> = match CellReader.read_area(area) {
+            .Ok(es) => es
+            .Err(_) => {
+                return .Err(.Fault {
+                    fault: .ReferenceUnreadable { id: site.id(), index },
+                })
+            }
+        }
+        let k: u64 = 0u64
+        while k < entries.len() {
+            let key: calc_value.CellKey = entries[k].key
+            if !area.contains(key) {
+                return .Err(.Fault {
+                    fault: .ReferenceUnreadable { id: site.id(), index },
+                })
+            }
+            match visit(area, key, entries[k].value.clone()) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            k = k + 1u64
+        }
+        a = a + 1u64
+    }
+    .Ok(())
+}
+
+/// Reads a single-cell reference, returning `.Ok(.None)` for multi-cell or multi-area references.
+pub fn single_cell_reference(
+    site: Site,
+    index: u64,
+    reference: calc_value.ReferenceLike,
+) -> Result<Option<calc_value.CalcValue>, Exit> needs { CellReader } {
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 {
+        return .Ok(.None)
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    if area.row_count() != 1u32 || area.column_count() != 1u32 {
+        return .Ok(.None)
+    }
+    match ensure_cell_reader(site, index) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    match CellReader.read_cell(area.first()) {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(_) => .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+    }
+}
+
+/// The number `value` supplies to an aggregate under `held` and `origin`, or `.None` if skipped.
+/// Excel overflow numbers pass through as NaN for the caller to judge.
+pub fn number_of(
+    site: Site,
+    held: Held,
+    index: u64,
+    origin: Origin,
+    value: calc_value.CalcValue,
+) -> Result<Option<f64>, Exit> needs { calc_soft87.Fpu } {
+    if value.is_excel_overflow() {
+        return .Ok(value.as_number())
+    }
+    if held == .ModeNumbers {
+        match value.core() {
+            .Text { .. } | .Logical { .. } => return .Ok(.None)
+            _ => {}
+        }
+    }
+    if origin == .Direct {
+        if held == .ModeNumbers && (value.is_empty() || value.is_missing()) {
+            return .Err(.Error { code: .Value })
+        }
+        return match site.number_argument(index, value) {
+            .Ok(n) => .Ok(.Some(n))
+            .Err(e) => .Err(e)
+        }
+    }
+    match value.core() {
+        .Number { value: n } => {
+            let op: Result<f64, CoerceStop> = coerce_operand(n)
+            match site.argument<f64>(index, move op) {
+                .Ok(v) => .Ok(.Some(v))
+                .Err(e) => .Err(e)
+            }
+        }
+        .Error { code } => .Err(.Error { code })
+        .Text { .. } => {
+            if held == .AverageValues {
+                .Ok(.Some(0.0))
+            } else if held == .Values && origin == .Held {
+                .Ok(.Some(0.0))
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Logical { value: b } => {
+            if (held == .Values || held == .AverageValues || held == .NumbersAndLogicals)
+                && origin == .Held
+            {
+                .Ok(.Some(if b { 1.0 } else { 0.0 }))
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Empty | .Missing => .Ok(.None)
+        .Array { .. } => .Err(.Error { code: .NA })
+        .Reference { .. } => .Err(site.not_modelled(.Some(index)))
+    }
+}
+
+priv fn is_held_array(origin: Origin, value: calc_value.CalcValue) -> bool {
+    origin != .Direct && (value.as_array() is .Some(_)) && !value.is_callable()
+}
+
+/// Deferred `#N/A` when an array argument held a nested array (after reading all other errors).
+pub fn held_arrays_last(held_array: bool) -> Result<(), Exit> {
+    if held_array {
+        .Err(.Error { code: .NA })
+    } else {
+        .Ok(())
+    }
+}
+
+/// Visits every value of `arguments` in reading order (direct, held reference cells, array elements).
+pub fn each_value(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    visit: (u64, Origin, calc_value.CalcValue) -> Result<(), Exit>,
+) -> Result<(), Exit> needs { CellReader } {
+    read_values_with(site, arguments, false, visit)
+}
+
+priv fn read_values_with(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    scalar_references: bool,
+    visit: (u64, Origin, calc_value.CalcValue) -> Result<(), Exit>,
+) -> Result<(), Exit> needs { CellReader } {
+    let i: u64 = 0u64
+    let n: u64 = arguments.len()
+    while i < n {
+        let arg: view calc_value.CalcValue = arguments[i]
+        if arg.is_callable() {
+            match visit(i, .Element, calc_value.CalcValue.error(.Value)) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            i = i + 1u64
+            continue
+        }
+        match arg.core() {
+            .Reference { value: ref_val } => {
+                let did_single: bool = false
+                if scalar_references {
+                    match single_cell_reference(site, i, ref_val) {
+                        .Ok(.Some(val)) => {
+                            match visit(i, .Direct, val) {
+                                .Ok(()) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                            did_single = true
+                        }
+                        .Ok(.None) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                if !did_single {
+                    match read_reference(site, ref_val, i, { _a, _k, v => visit(i, .Held, v) }) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            .Array { value: arr } => {
+                let cells: [calc_value.CalcValue] = arr.cells_view()
+                let c: u64 = 0u64
+                while c < cells.len() {
+                    let v: calc_value.CalcValue = if cells[c].is_callable() {
+                        calc_value.CalcValue.error(.Value)
+                    } else {
+                        cells[c].clone()
+                    }
+                    match visit(i, .Element, v) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    c = c + 1u64
+                }
+            }
+            _ => {
+                match visit(i, .Direct, arg.to_owned()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Collects every number from `arguments` in reading order under `held`, applying `held_arrays_last`.
+pub fn each_number_collect(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    held: Held,
+    mut out: Vec<f64>,
+) -> Result<(), Exit> needs { calc_soft87.Fpu, CellReader } {
+    let held_array: bool = false
+    let scalar_refs: bool = held == .ModeNumbers
+    let i: u64 = 0u64
+    let n: u64 = arguments.len()
+    while i < n {
+        let arg: view calc_value.CalcValue = arguments[i]
+        if arg.is_callable() {
+            match number_of(site, held, i, .Element, calc_value.CalcValue.error(.Value)) {
+                .Ok(.Some(x)) => out.push(x)
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e.clone())
+            }
+            i = i + 1u64
+            continue
+        }
+        match arg.core() {
+            .Reference { value: ref_val } => {
+                let did_single: bool = false
+                if scalar_refs {
+                    match single_cell_reference(site, i, ref_val) {
+                        .Ok(.Some(val)) => {
+                            if is_held_array(.Direct, val) {
+                                held_array = true
+                            } else {
+                                match number_of(site, held, i, .Direct, val) {
+                                    .Ok(.Some(x)) => out.push(x)
+                                    .Ok(.None) => {}
+                                    .Err(e) => return .Err(e.clone())
+                                }
+                            }
+                            did_single = true
+                        }
+                        .Ok(.None) => {}
+                        .Err(e) => return .Err(e.clone())
+                    }
+                }
+                if !did_single {
+                    let entries: Vec<(calc_value.GridArea, CellEntry)> =
+                        match read_reference_entries(site, ref_val, i) {
+                            .Ok(es) => es
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    let k: u64 = 0u64
+                    while k < entries.len() {
+                        let cell_val: calc_value.CalcValue = entries[k].1.value.clone()
+                        if is_held_array(.Held, cell_val) {
+                            held_array = true
+                        } else {
+                            match number_of(site, held, i, .Held, cell_val) {
+                                .Ok(.Some(x)) => out.push(x)
+                                .Ok(.None) => {}
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                        k = k + 1u64
+                    }
+                }
+            }
+            .Array { value: arr } => {
+                let cells: [calc_value.CalcValue] = arr.cells_view()
+                let c: u64 = 0u64
+                while c < cells.len() {
+                    let cell_val: calc_value.CalcValue = if cells[c].is_callable() {
+                        calc_value.CalcValue.error(.Value)
+                    } else {
+                        cells[c].clone()
+                    }
+                    if is_held_array(.Element, cell_val) {
+                        held_array = true
+                    } else {
+                        match number_of(site, held, i, .Element, cell_val) {
+                            .Ok(.Some(x)) => out.push(x)
+                            .Ok(.None) => {}
+                            .Err(e) => return .Err(e.clone())
+                        }
+                    }
+                    c = c + 1u64
+                }
+            }
+            _ => {
+                match number_of(site, held, i, .Direct, arg.to_owned()) {
+                    .Ok(.Some(x)) => out.push(x)
+                    .Ok(.None) => {}
+                    .Err(e) => return .Err(e.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    held_arrays_last(held_array)
+}
+
+/// Calls `take` with every number from `arguments` in reading order under `held`.
+pub fn each_number(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    held: Held,
+    take: f64 -> Result<(), Exit>,
+) -> Result<(), Exit> needs { calc_soft87.Fpu, CellReader } {
+    let nums: Vec<f64> = []
+    match each_number_collect(site, arguments, held, mut nums) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let i: u64 = 0u64
+    while i < nums.len() {
+        match take(nums[i]) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// MODE's direct arguments + single-cell blank refs + multi-area refs validated before ranges.
+pub fn mode_direct_first(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+) -> Result<(), Exit> needs { calc_soft87.Fpu, CellReader } {
+    let i: u64 = 0u64
+    let n: u64 = arguments.len()
+    while i < n {
+        let arg: view calc_value.CalcValue = arguments[i]
+        if !arg.is_callable() {
+            match arg.core() {
+                .Array { .. } => {}
+                .Reference { value: ref_val } => {
+                    if ref_val.area_count() > 1u64 {
+                        return .Err(.Error { code: .Value })
+                    }
+                    match single_cell_reference(site, i, ref_val) {
+                        .Ok(.Some(val)) => {
+                            match number_of(site, .ModeNumbers, i, .Direct, val) {
+                                .Ok(_) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                        }
+                        .Ok(.None) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                _ => {
+                    match number_of(site, .ModeNumbers, i, .Direct, arg.clone()) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}

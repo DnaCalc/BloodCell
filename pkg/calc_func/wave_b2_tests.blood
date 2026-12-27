@@ -1,0 +1,1104 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Wave B2 Integration & Full 549-Function Dispatch Coverage Tests
+// Verifies:
+//   1. All 549 catalogue declarations across all 36 families have explicit
+//      dispatch paths (534 Held incl. 15 ops + RTD + JIS, 2 NotHeld, 4 Binding,
+//      5 External/Python Deferred, 4 ListsInCellsBeta Deferred/#NAME?).
+//   2. Lazy evaluation short-circuiting for IF, IFERROR, IFNA, CHOOSE.
+//   3. All 9 resumable tasks via invoke_slice & invoke_values (SEQUENCE, MAP,
+//      REDUCE, SCAN, BYROW, BYCOL, MAKEARRAY, GROUPBY, PIVOTBY).
+//   4. All 8 wired cross-worker contracts end-to-end through invoke:
+//      - DB / AMORDEGRC -> round_in_kernel (A -> C)
+//      - DVAR / DVARP / DSTDEV / DSTDEVP -> variance/stdev_from_values (B -> D)
+//      - XMATCH / XLOOKUP mode 3 -> PCRE2 parse_regex_pattern / regex_matches_first (D -> C)
+//      - DSUM / DAVERAGE / DCOUNT -> cond_database_criterion / cond_criterion_verdict (C -> D)
+//      - CUBEMEMBER / CUBEVALUE (array-lifted) -> cond_lift + live CubeProvider (C -> D)
+//   5. Representative end-to-end invoke checks across all 4 Workers (A/B/C/D).
+// ---------------------------------------------------------------------------
+
+priv fn wb2_num(x: f64) -> calc_value.CalcValue {
+    calc_value.CalcValue.number(x)
+}
+
+priv fn wb2_txt(s: str) -> calc_value.CalcValue {
+    calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment(s))
+}
+
+priv fn wb2_arr(rows: u64, cols: u64, move cells: Vec<calc_value.CalcValue>) -> calc_value.CalcValue {
+    match calc_value.CalcArray.new(calc_value.ArrayShape { rows, cols }, move cells) {
+        .Some(a) => calc_value.CalcValue.array(move a)
+        .None => calc_value.CalcValue.error(.Value)
+    }
+}
+
+priv fn wb2_cell_key(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet).first()
+        }
+    }
+}
+
+priv fn wb2_area_ref(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.CalcValue {
+    let k1: calc_value.CellKey = wb2_cell_key(sheet, r1, c1)
+    let k2: calc_value.CellKey = wb2_cell_key(sheet, r2, c2)
+    let area: calc_value.GridArea = try {
+        calc_value.GridArea.new(k1, k2)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => calc_value.GridArea.cell(k1)
+    }
+    calc_value.CalcValue.reference(calc_value.ReferenceLike.area(area))
+}
+
+priv fn wb2_target(spelling: str) -> FunctionCallTarget {
+    match catalogue_resolve_surface(.Call, spelling) {
+        .Ok(t) => t
+        .Err(_) => {
+            // Fallback for add-ins / AbsentOnWindows / operators
+            let decls: Vec<DeclarationRef> = all_declarations()
+            let i: u64 = 0u64
+            while i < decls.len() {
+                if decls[i].spelling() == spelling {
+                    return FunctionCallTarget { decl: decls[i] }
+                }
+                i = i + 1u64
+            }
+            FunctionCallTarget { decl: decls[0u64] }
+        }
+    }
+}
+
+priv fn wb2_target_op(notation: Notation, spelling: str) -> FunctionCallTarget {
+    match catalogue_resolve_surface(notation, spelling) {
+        .Ok(t) => t
+        .Err(_) => FunctionCallTarget { decl: all_declarations()[0u64] }
+    }
+}
+
+priv fn wb2_assert_num_close(res: Result<calc_value.CalcValue, FunctionFault>, expected: f64, tol: f64) {
+    let ok: bool = match res {
+        .Ok(v) => match v.as_number() {
+            .Some(n) => std.f64.abs(n - expected) <= tol
+            .None => false
+        }
+        .Err(_) => false
+    }
+    assert(ok)
+}
+
+priv fn wb2_assert_num_bits(res: Result<calc_value.CalcValue, FunctionFault>, expected_bits: u64) {
+    let ok: bool = match res {
+        .Ok(v) => match v.as_number() {
+            .Some(n) => std.f64.to_bits(n) == expected_bits
+            .None => false
+        }
+        .Err(_) => false
+    }
+    assert(ok)
+}
+
+priv fn wb2_assert_err(res: Result<calc_value.CalcValue, FunctionFault>, code: calc_value.WorksheetErrorCode) {
+    assert(res == .Ok(calc_value.CalcValue.error(code)))
+}
+
+priv fn wb2_assert_txt(res: Result<calc_value.CalcValue, FunctionFault>, expected: str) {
+    let ok: bool = match res {
+        .Ok(v) => match v.as_text() {
+            .Some(t) => t.to_string_lossy() == expected
+            .None => false
+        }
+        .Err(_) => false
+    }
+    assert(ok)
+}
+
+// --- Recording PreparedArguments for Lazy Short-Circuit Verification ---
+
+priv struct Wb2AskedArgs {
+    pub values: Vec<calc_value.CalcValue>
+    pub asked: Vec<u64>
+}
+
+impl PreparedArguments for Wb2AskedArgs {
+    fn count(p: Wb2AskedArgs) -> u64 {
+        p.values.len()
+    }
+    fn argument(mut p: Wb2AskedArgs, index: u64) -> calc_value.CalcValue {
+        p.asked.push(index)
+        p.values[index].clone()
+    }
+}
+
+// --- Live Services for End-to-End Cross-Worker & Resumable Tests ---
+
+/// In-memory database sheet (A1:B5 = Fruit/Qty table; D1:D2 = Fruit/"App"; E1:E2 = Qty/">10"):
+///   Row 1: A1="Fruit",  B1="Qty", D1="Fruit", E1="Qty"
+///   Row 2: A2="Apple",  B2=10,    D2="App",   E2=">10"
+///   Row 3: A3="Apricot",B3=20
+///   Row 4: A4="Banana", B4=30
+///   Row 5: A5="Apple",  B5=40
+priv fn wb2_db_cell(key: calc_value.CellKey) -> calc_value.CalcValue {
+    let r: u32 = key.row()
+    let c: u32 = key.column()
+    if r == 1u32 && c == 1u32 { return wb2_txt("Fruit") }
+    if r == 1u32 && c == 2u32 { return wb2_txt("Qty") }
+    if r == 2u32 && c == 1u32 { return wb2_txt("Apple") }
+    if r == 2u32 && c == 2u32 { return wb2_num(10.0) }
+    if r == 3u32 && c == 1u32 { return wb2_txt("Apricot") }
+    if r == 3u32 && c == 2u32 { return wb2_num(20.0) }
+    if r == 4u32 && c == 1u32 { return wb2_txt("Banana") }
+    if r == 4u32 && c == 2u32 { return wb2_num(30.0) }
+    if r == 5u32 && c == 1u32 { return wb2_txt("Apple") }
+    if r == 5u32 && c == 2u32 { return wb2_num(40.0) }
+    if r == 1u32 && c == 4u32 { return wb2_txt("Fruit") }
+    if r == 2u32 && c == 4u32 { return wb2_txt("App") }
+    if r == 1u32 && c == 5u32 { return wb2_txt("Qty") }
+    if r == 2u32 && c == 5u32 { return wb2_txt(">10") }
+    calc_value.CalcValue.empty()
+}
+
+priv layer Wb2DbSheet: CellReader {
+    fn is_present() -> bool { true }
+    fn reference_positions_known() -> bool { true }
+    fn reference_columns_known() -> bool { true }
+    fn read_area(area: calc_value.GridArea) -> Result<Vec<CellEntry>, Unreadable> {
+        let out: Vec<CellEntry> = []
+        let sheet: calc_value.SheetId = area.sheet()
+        let r: u32 = area.first().row()
+        while r <= area.last().row() {
+            let c: u32 = area.first().column()
+            while c <= area.last().column() {
+                let k: calc_value.CellKey = wb2_cell_key(sheet, r, c)
+                let v: calc_value.CalcValue = wb2_db_cell(k)
+                if !v.is_empty() {
+                    out.push(CellEntry { key: k, value: move v })
+                }
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        .Ok(out)
+    }
+    fn read_cell(key: calc_value.CellKey) -> Result<calc_value.CalcValue, Unreadable> {
+        .Ok(wb2_db_cell(key))
+    }
+    fn search_line_exact(
+        _area: calc_value.GridArea,
+        _key: ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<Option<u64>> {
+        .None
+    }
+    fn shared_sum(_area: calc_value.GridArea) -> Option<RunningSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: RunningSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> {
+        .None
+    }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<SubtotalExclusions> { .None }
+}
+
+/// Live CubeProvider serving the ww35 scaled-sum Data Model (`0.1 + 0.2 = 0.3` with `1e-7` in col).
+priv layer Wb2LiveCube: CubeProvider {
+    fn lookup(connection: str) -> CubeLookup {
+        if calc_value.fold_workbook_name(connection) == calc_value.fold_workbook_name("ThisWorkbookDataModel") {
+            let model: CubeModel = CubeModel {
+                connection: "ThisWorkbookDataModel",
+                tables: [CubeTable {
+                    name: "Table1",
+                    columns: [
+                        CubeColumn { name: "Region", cells: [wb2_txt("East"), wb2_txt("West"), wb2_txt("East")] },
+                        CubeColumn { name: "Amount", cells: [wb2_num(0.1), wb2_num(1.0e-7), wb2_num(0.2)] },
+                    ],
+                }],
+                measures: [CubeMeasure { name: "Total", expression: "SUM(Table1[Amount])" }],
+                relationships: .None,
+            }
+            .Model { model: move model }
+        } else {
+            .NoConnection
+        }
+    }
+}
+
+/// Live ReferenceText resolver for INDIRECT test.
+priv layer Wb2LiveRefText: ReferenceText {
+    fn is_present() -> bool { true }
+    fn resolve(text: [u16], a1: bool) -> TextReference {
+        if a1 && text.len() == 2u64 && text[0u64] == 65u16 && text[1u64] == 50u16 {
+            let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+            .Area { area: calc_value.GridArea.cell(wb2_cell_key(sheet, 2u32, 1u32)) }
+        } else {
+            .Invalid
+        }
+    }
+}
+
+/// Live CallableInvoker for MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY/GROUPBY/PIVOTBY.
+priv fn wb2_eval_callable(
+    callable: calc_value.CalcValue,
+    arguments: [calc_value.CalcValue],
+) -> calc_value.CalcValue {
+    let summary: str = match callable.callable_value() {
+        .Some(c) => c.summary()
+        .None => ""
+    }
+    if summary == "DOUBLE" && arguments.len() == 1u64 {
+        let x: f64 = arguments[0u64].as_number() ?? 0.0
+        return wb2_num(x * 2.0)
+    }
+    if summary == "ADD" && arguments.len() == 2u64 {
+        let a: f64 = arguments[0u64].as_number() ?? 0.0
+        let b: f64 = arguments[1u64].as_number() ?? 0.0
+        return wb2_num(a + b)
+    }
+    if summary == "SUM" && arguments.len() >= 1u64 {
+        let total: f64 = 0.0
+        let i: u64 = 0u64
+        while i < arguments.len() {
+            match arguments[i].as_array() {
+                .Some(arr) => {
+                    let cs: [calc_value.CalcValue] = arr.cells_view()
+                    let k: u64 = 0u64
+                    while k < cs.len() {
+                        total = total + (cs[k].as_number() ?? 0.0)
+                        k = k + 1u64
+                    }
+                }
+                .None => {
+                    total = total + (arguments[i].as_number() ?? 0.0)
+                }
+            }
+            i = i + 1u64
+        }
+        return wb2_num(total)
+    }
+    if summary == "PAIR" && arguments.len() == 2u64 {
+        let r: f64 = arguments[0u64].as_number() ?? 0.0
+        let c: f64 = arguments[1u64].as_number() ?? 0.0
+        return wb2_num(r * 10.0 + c)
+    }
+    calc_value.CalcValue.error(.Calc)
+}
+
+priv layer Wb2CallableInvoker: CallableInvoker {
+    fn is_present() -> bool { true }
+    fn call(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, CallAbandoned> {
+        .Ok(wb2_eval_callable(callable, arguments))
+    }
+    fn call_slice(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<Option<calc_value.CalcValue>, CallAbandoned> {
+        .Ok(.Some(wb2_eval_callable(callable, arguments)))
+    }
+    fn call_slice_keeping_reference(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<Option<calc_value.CalcValue>, CallAbandoned> {
+        .Ok(.Some(wb2_eval_callable(callable, arguments)))
+    }
+    fn criterion(
+        _cell: calc_value.CellKey,
+        _records: calc_value.GridArea,
+        _record: u32,
+        _labels: [Vec<u16>],
+        mut _status: calc_soft87.FloatStatus,
+    ) -> Result<Option<calc_value.CalcValue>, CallAbandoned> {
+        .Ok(.None)
+    }
+}
+
+priv fn wb2_callable(summary: str, min_arity: u64, max_arity: u64) -> calc_value.CalcValue {
+    let shape: calc_value.CallableArityShape = calc_value.CallableArityShape { min: min_arity, max: max_arity }
+    calc_value.CalcValue.callable(calc_value.CallableValue.new(shape, summary, calc_value.CallableHandle { id: 1u64 }))
+}
+
+priv fn wb2_full_env() -> EvalEnv {
+    let ce: CalcEnvironment = CalcEnvironment {
+        date_system: .System1900,
+        compatibility_version: 1u32,
+        excel_version: EXCEL_VERSION_NEWEST,
+        profile: .Some(format_profile(.EnUs)),
+        now: .Some(45000.5),
+    }
+    EvalEnv.fast().with_environment(move ce)
+}
+
+/// Functions whose execution legitimately returns NotImplemented when invoked with
+/// minimal dummy arguments under Null services (host-dependent, random, cube,
+/// or callable-requiring kernels).
+priv fn wb2_may_refuse_under_null_services(id: FunctionId) -> bool {
+    let fam: u16 = id.family()
+    let mem: u16 = id.member()
+    if fam == 9u16 && (mem == 9u16 || mem == 10u16) { return true } // ROW(), COLUMN() 0-arg (needs HostFacts.caller)
+    if fam == 11u16 { return true } // INDIRECT (needs ReferenceText)
+    if fam == 106u16 { return true } // RAND, RANDBETWEEN, RANDARRAY (needs RandomSource)
+    if fam == 204u16 && (mem == 1u16 || mem == 2u16 || mem == 3u16 || mem == 4u16 || mem == 5u16 || mem == 7u16) {
+        return true // CELL, INFO, SHEET, SHEETS, FORMULATEXT, GETPIVOTDATA (needs HostFacts)
+    }
+    if fam == 311u16 { return true } // MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY (needs CallableInvoker)
+    if fam == 321u16 { return true } // GROUPBY/PIVOTBY (needs CallableInvoker)
+    if fam == 324u16 { return true } // CUBE* (needs CubeProvider / HostFacts)
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Exhaustive 549-Declaration / 36-Family Dispatch Coverage
+// ---------------------------------------------------------------------------
+
+test "wave b2: all 549 declarations across all 36 families have explicit dispatch paths" {
+    provide { calc_soft87.SoftAmdFpu, NullServices } {
+        let decls: Vec<DeclarationRef> = all_declarations()
+        assert(decls.len() == 549u64)
+
+        let families: Set<u16> = Set.new()
+        let count_a: u64 = 0u64
+        let count_b: u64 = 0u64
+        let count_c: u64 = 0u64
+        let count_d: u64 = 0u64
+        let count_held_eager: u64 = 0u64
+        let count_held_lazy: u64 = 0u64
+        let count_held_resumable: u64 = 0u64
+        let count_not_held: u64 = 0u64
+        let count_binding: u64 = 0u64
+        let count_deferred_ext: u64 = 0u64
+        let count_deferred_py: u64 = 0u64
+        let count_deferred_lists: u64 = 0u64
+        let count_absent_win: u64 = 0u64
+
+        let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+        let dummy_ref: calc_value.CalcValue = wb2_area_ref(sheet, 1u32, 1u32, 1u32, 1u32)
+
+        let i: u64 = 0u64
+        while i < decls.len() {
+            let d: DeclarationRef = decls[i]
+            let id: FunctionId = d.id()
+            let fam: u16 = id.family()
+            families.insert(fam)
+
+            if fam == 1u16 || fam == 6u16 || fam == 100u16 || fam == 101u16
+                || fam == 105u16 || fam == 106u16 || fam == 322u16
+            {
+                count_a = count_a + 1u64
+            } else if fam == 4u16 || fam == 102u16 || fam == 103u16 || fam == 104u16 {
+                count_b = count_b + 1u64
+            } else if fam == 7u16 || fam == 9u16 || fam == 40u16 || fam == 203u16
+                || fam == 300u16 || fam == 301u16 || fam == 310u16 || fam == 311u16
+                || fam == 320u16 || fam == 321u16
+            {
+                count_c = count_c + 1u64
+            } else {
+                count_d = count_d + 1u64
+            }
+
+            if d.availability() == .AbsentOnWindows {
+                count_absent_win = count_absent_win + 1u64
+            }
+
+            let target: FunctionCallTarget = FunctionCallTarget { decl: d }
+            let env: EvalEnv = EvalEnv.fast()
+            let scratch: FunctionCallScratch = FunctionCallScratch.new()
+
+            match d.implementation() {
+                .Binding => {
+                    count_binding = count_binding + 1u64
+                    let r: Result<calc_value.CalcValue, FunctionFault> =
+                        invoke_values(target, [], mut env, mut scratch)
+                    assert(r == .Err(.Binding { id }))
+                }
+                .NotHeld { owner } => {
+                    count_not_held = count_not_held + 1u64
+                    assert(d.availability() == .MacroSheetOnly)
+                    let r: Result<calc_value.CalcValue, FunctionFault> =
+                        invoke_values(target, [], mut env, mut scratch)
+                    assert(r == .Err(.NotHeld { id, owner: owner.clone() }))
+                }
+                .Deferred { class } => {
+                    match class {
+                        .ExternalService => {
+                            count_deferred_ext = count_deferred_ext + 1u64
+                            let r: Result<calc_value.CalcValue, FunctionFault> =
+                                invoke_values(target, [], mut env, mut scratch)
+                            assert(r == .Err(.Deferred { id, class: .ExternalService }))
+                        }
+                        .Python => {
+                            count_deferred_py = count_deferred_py + 1u64
+                            let r: Result<calc_value.CalcValue, FunctionFault> =
+                                invoke_values(target, [], mut env, mut scratch)
+                            assert(r == .Err(.Deferred { id, class: .Python }))
+                        }
+                        .ListsInCells => {
+                            count_deferred_lists = count_deferred_lists + 1u64
+                            assert(d.availability() == .ListsInCellsBeta)
+                            // Default / v3 stays Deferred
+                            let r3: Result<calc_value.CalcValue, FunctionFault> =
+                                invoke_values(target, [], mut env, mut scratch)
+                            assert(r3 == .Err(.Deferred { id, class: .ListsInCells }))
+                            // Workbook compatibility_version < 3 answers #NAME?
+                            let ce: CalcEnvironment = CalcEnvironment.dates(.System1900)
+                            let env2: EvalEnv = EvalEnv.fast().with_environment(move ce)
+                            let r2: Result<calc_value.CalcValue, FunctionFault> =
+                                invoke_values(target, [], mut env2, mut scratch)
+                            assert(r2 == .Ok(calc_value.CalcValue.error(.Name)))
+                        }
+                    }
+                }
+                .Held => {
+                    match d.kernel_kind() {
+                        .Eager => count_held_eager = count_held_eager + 1u64
+                        .Lazy => count_held_lazy = count_held_lazy + 1u64
+                        .Resumable => count_held_resumable = count_held_resumable + 1u64
+                        _ => assert(false)
+                    }
+                    // Build arity.min arguments matching parameter classes
+                    let argc: u64 = d.arity().min
+                    let args: Vec<calc_value.CalcValue> = Vec.with_capacity(argc)
+                    let k: u64 = 0u64
+                    while k < argc {
+                        if d.parameter_class_raw(k) == .Some(.Reference) {
+                            args.push(dummy_ref.clone())
+                        } else {
+                            args.push(wb2_num(1.0))
+                        }
+                        k = k + 1u64
+                    }
+                    let env_held: EvalEnv = wb2_full_env()
+                    let res: Result<calc_value.CalcValue, FunctionFault> =
+                        invoke_values(target, move args, mut env_held, mut scratch)
+                    if d.availability() == .AbsentOnWindows {
+                        // JIS (202.100) returns #NAME?
+                        assert(d.spelling() == "JIS")
+                        assert(res == .Ok(calc_value.CalcValue.error(.Name)))
+                    } else if id == RTD_ID {
+                        // RTD without connector validates args and returns #N/A or #VALUE!
+                        let ok_rtd: bool = match res {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                        assert(ok_rtd)
+                    } else if !wb2_may_refuse_under_null_services(id) {
+                        // Every implemented non-host-only entry MUST dispatch (never NotImplemented { argument: .None })
+                        let is_unwired: bool = match res {
+                            .Err(.NotImplemented { argument: .None, .. }) => true
+                            _ => false
+                        }
+                        assert(!is_unwired)
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+
+        // Exact accounting checks matching calc_func-map.md §1
+        assert(families.len() == 36u64)
+        assert(count_a == 134u64)
+        assert(count_b == 151u64)
+        assert(count_c == 129u64)
+        assert(count_d == 135u64)
+        assert(count_a + count_b + count_c + count_d == 549u64)
+        assert(count_held_lazy == 4u64)
+        assert(count_held_resumable == 9u64)
+        assert(count_held_eager == 521u64)
+        assert(count_held_eager + count_held_lazy + count_held_resumable == 534u64)
+        assert(count_not_held == 2u64)
+        assert(count_binding == 4u64)
+        assert(count_deferred_ext == 4u64)
+        assert(count_deferred_py == 1u64)
+        assert(count_deferred_lists == 4u64)
+        assert(count_absent_win == 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Lazy Short-Circuiting (IF, IFERROR, IFNA, CHOOSE) via invoke
+// ---------------------------------------------------------------------------
+
+test "wave b2: lazy short-circuiting for IF, IFERROR, IFNA, and CHOOSE" {
+    provide { calc_soft87.SoftAmdFpu, NullServices } {
+        let env: EvalEnv = EvalEnv.fast()
+        let scratch: FunctionCallScratch = FunctionCallScratch.new()
+
+        // IF(TRUE, 10, 20) -> asks [0, 1] only
+        let if_t: FunctionCallTarget = wb2_target("IF")
+        let a1: Wb2AskedArgs = Wb2AskedArgs {
+            values: [calc_value.CalcValue.logical(true), wb2_num(10.0), wb2_num(20.0)],
+            asked: [],
+        }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(if_t, mut a1, mut env, mut scratch), 10.0, 0.0)
+        assert(a1.asked.len() == 2u64 && a1.asked[0u64] == 0u64 && a1.asked[1u64] == 1u64)
+
+        // IF(FALSE, 10, 20) -> asks [0, 2] only
+        let a2: Wb2AskedArgs = Wb2AskedArgs {
+            values: [calc_value.CalcValue.logical(false), wb2_num(10.0), wb2_num(20.0)],
+            asked: [],
+        }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(if_t, mut a2, mut env, mut scratch), 20.0, 0.0)
+        assert(a2.asked.len() == 2u64 && a2.asked[0u64] == 0u64 && a2.asked[1u64] == 2u64)
+
+        // IFERROR(5, 99) -> asks [0] only; IFERROR(#DIV/0!, 99) -> asks [0, 1]
+        let iferr_t: FunctionCallTarget = wb2_target("IFERROR")
+        let e1: Wb2AskedArgs = Wb2AskedArgs { values: [wb2_num(5.0), wb2_num(99.0)], asked: [] }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(iferr_t, mut e1, mut env, mut scratch), 5.0, 0.0)
+        assert(e1.asked.len() == 1u64 && e1.asked[0u64] == 0u64)
+
+        let e2: Wb2AskedArgs = Wb2AskedArgs {
+            values: [calc_value.CalcValue.error(.Div0), wb2_num(99.0)],
+            asked: [],
+        }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(iferr_t, mut e2, mut env, mut scratch), 99.0, 0.0)
+        assert(e2.asked.len() == 2u64 && e2.asked[0u64] == 0u64 && e2.asked[1u64] == 1u64)
+
+        // IFNA(#DIV/0!, 99) -> asks [0] only and passes #DIV/0!; IFNA(#N/A, 99) -> asks [0, 1]
+        let ifna_t: FunctionCallTarget = wb2_target("IFNA")
+        let n1: Wb2AskedArgs = Wb2AskedArgs {
+            values: [calc_value.CalcValue.error(.Div0), wb2_num(99.0)],
+            asked: [],
+        }
+        wb2_assert_err(invoke<Wb2AskedArgs>(ifna_t, mut n1, mut env, mut scratch), .Div0)
+        assert(n1.asked.len() == 1u64 && n1.asked[0u64] == 0u64)
+
+        let n2: Wb2AskedArgs = Wb2AskedArgs {
+            values: [calc_value.CalcValue.error(.NA), wb2_num(99.0)],
+            asked: [],
+        }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(ifna_t, mut n2, mut env, mut scratch), 99.0, 0.0)
+        assert(n2.asked.len() == 2u64 && n2.asked[0u64] == 0u64 && n2.asked[1u64] == 1u64)
+
+        // CHOOSE(2, 10, 20, 30) -> asks [0, 2] only
+        let choose_t: FunctionCallTarget = wb2_target("CHOOSE")
+        let c1: Wb2AskedArgs = Wb2AskedArgs {
+            values: [wb2_num(2.0), wb2_num(10.0), wb2_num(20.0), wb2_num(30.0)],
+            asked: [],
+        }
+        wb2_assert_num_close(invoke<Wb2AskedArgs>(choose_t, mut c1, mut env, mut scratch), 20.0, 0.0)
+        assert(c1.asked.len() == 2u64 && c1.asked[0u64] == 0u64 && c1.asked[1u64] == 2u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: All 9 Resumable Tasks via invoke_slice & invoke_values
+// ---------------------------------------------------------------------------
+
+test "wave b2: all 9 resumable tasks via invoke_slice and invoke_values" {
+    provide {
+        calc_soft87.SoftAmdFpu,
+        CellReader.Null,
+        HostFacts.Null,
+        ReferenceText.Null,
+        RandomSource.Null,
+        WeekState.Null,
+        Wb2CallableInvoker,
+        ConditionalObserver.Null,
+        Collation.Cached,
+        CubeProvider.Null,
+    } {
+        let env: EvalEnv = EvalEnv.fast()
+        let scratch: FunctionCallScratch = FunctionCallScratch.new()
+
+        // 1. SEQUENCE(2, 3, 1, 2) stepped 2 elements per slice -> 3 slices total
+        let seq_t: FunctionCallTarget = wb2_target("SEQUENCE")
+        let seq_args: SliceArguments = SliceArguments.new([wb2_num(2.0), wb2_num(3.0), wb2_num(1.0), wb2_num(2.0)])
+        assert(invoke_slice<SliceArguments>(seq_t, mut seq_args, mut env, mut scratch, 2u64) == .Ok(.None))
+        assert(scratch.completed_elements() == 2u64)
+        assert(invoke_slice<SliceArguments>(seq_t, mut seq_args, mut env, mut scratch, 2u64) == .Ok(.None))
+        assert(scratch.completed_elements() == 4u64)
+        let seq_done: Result<Option<calc_value.CalcValue>, FunctionFault> =
+            invoke_slice<SliceArguments>(seq_t, mut seq_args, mut env, mut scratch, 2u64)
+        let seq_ok: bool = match seq_done {
+            .Ok(.Some(v)) => match v.as_array() {
+                .Some(arr) => arr.shape().rows == 2u64 && arr.shape().cols == 3u64
+                    && arr.cells_view()[0u64] == wb2_num(1.0)
+                    && arr.cells_view()[5u64] == wb2_num(11.0)
+                .None => false
+            }
+            _ => false
+        }
+        assert(seq_ok)
+
+        // 2. MAP({1,2,3}, DOUBLE) stepped via invoke_slice
+        let map_t: FunctionCallTarget = wb2_target("MAP")
+        let map_args: SliceArguments = SliceArguments.new([
+            wb2_arr(1u64, 3u64, [wb2_num(1.0), wb2_num(2.0), wb2_num(3.0)]),
+            wb2_callable("DOUBLE", 1u64, 1u64),
+        ])
+        assert(invoke_slice<SliceArguments>(map_t, mut map_args, mut env, mut scratch, 2u64) == .Ok(.None))
+        let map_done: Result<Option<calc_value.CalcValue>, FunctionFault> =
+            invoke_slice<SliceArguments>(map_t, mut map_args, mut env, mut scratch, 2u64)
+        let map_ok: bool = match map_done {
+            .Ok(.Some(v)) => match v.as_array() {
+                .Some(arr) => arr.cells_view().len() == 3u64
+                    && arr.cells_view()[0u64] == wb2_num(2.0)
+                    && arr.cells_view()[1u64] == wb2_num(4.0)
+                    && arr.cells_view()[2u64] == wb2_num(6.0)
+                .None => false
+            }
+            _ => false
+        }
+        assert(map_ok)
+
+        // 3. REDUCE(10, {1,2,3}, ADD) -> 16
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("REDUCE"),
+                [wb2_num(10.0), wb2_arr(1u64, 3u64, [wb2_num(1.0), wb2_num(2.0), wb2_num(3.0)]), wb2_callable("ADD", 2u64, 2u64)],
+                mut env,
+                mut scratch,
+            ),
+            16.0,
+            0.0,
+        )
+
+        // 4. SCAN(0, {1,2,3}, ADD) -> {1, 3, 6}
+        let scan_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("SCAN"),
+            [wb2_num(0.0), wb2_arr(1u64, 3u64, [wb2_num(1.0), wb2_num(2.0), wb2_num(3.0)]), wb2_callable("ADD", 2u64, 2u64)],
+            mut env,
+            mut scratch,
+        )
+        let scan_ok: bool = match scan_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.cells_view()[2u64] == wb2_num(6.0)
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(scan_ok)
+
+        // 5. BYROW({1,2;3,4}, SUM) -> {3; 7}
+        let byrow_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("BYROW"),
+            [wb2_arr(2u64, 2u64, [wb2_num(1.0), wb2_num(2.0), wb2_num(3.0), wb2_num(4.0)]), wb2_callable("SUM", 1u64, 1u64)],
+            mut env,
+            mut scratch,
+        )
+        let byrow_ok: bool = match byrow_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.shape().rows == 2u64 && arr.shape().cols == 1u64
+                    && arr.cells_view()[0u64] == wb2_num(3.0)
+                    && arr.cells_view()[1u64] == wb2_num(7.0)
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(byrow_ok)
+
+        // 6. BYCOL({1,2;3,4}, SUM) -> {4, 6}
+        let bycol_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("BYCOL"),
+            [wb2_arr(2u64, 2u64, [wb2_num(1.0), wb2_num(2.0), wb2_num(3.0), wb2_num(4.0)]), wb2_callable("SUM", 1u64, 1u64)],
+            mut env,
+            mut scratch,
+        )
+        let bycol_ok: bool = match bycol_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.shape().rows == 1u64 && arr.shape().cols == 2u64
+                    && arr.cells_view()[0u64] == wb2_num(4.0)
+                    && arr.cells_view()[1u64] == wb2_num(6.0)
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(bycol_ok)
+
+        // 7. MAKEARRAY(2, 2, PAIR) -> {11, 12; 21, 22}
+        let mk_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("MAKEARRAY"),
+            [wb2_num(2.0), wb2_num(2.0), wb2_callable("PAIR", 2u64, 2u64)],
+            mut env,
+            mut scratch,
+        )
+        let mk_ok: bool = match mk_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.cells_view()[0u64] == wb2_num(11.0)
+                    && arr.cells_view()[3u64] == wb2_num(22.0)
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(mk_ok)
+
+        // 8. GROUPBY({"A";"B";"A"}, {10;20;30}, SUM, 0, 0)
+        let gb_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("GROUPBY"),
+            [
+                wb2_arr(3u64, 1u64, [wb2_txt("A"), wb2_txt("B"), wb2_txt("A")]),
+                wb2_arr(3u64, 1u64, [wb2_num(10.0), wb2_num(20.0), wb2_num(30.0)]),
+                wb2_callable("SUM", 1u64, 255u64),
+                wb2_num(0.0),
+                wb2_num(0.0),
+            ],
+            mut env,
+            mut scratch,
+        )
+        let gb_ok: bool = match gb_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.shape().rows == 2u64 && arr.shape().cols == 2u64
+                    && arr.cells_view()[1u64] == wb2_num(40.0)
+                    && arr.cells_view()[3u64] == wb2_num(20.0)
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(gb_ok)
+
+        // 9. PIVOTBY({"A";"B"}, {"X";"X"}, {10;20}, SUM, 0, 0, , 0)
+        let pb_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("PIVOTBY"),
+            [
+                wb2_arr(2u64, 1u64, [wb2_txt("A"), wb2_txt("B")]),
+                wb2_arr(2u64, 1u64, [wb2_txt("X"), wb2_txt("X")]),
+                wb2_arr(2u64, 1u64, [wb2_num(10.0), wb2_num(20.0)]),
+                wb2_callable("SUM", 1u64, 255u64),
+                wb2_num(0.0),
+                wb2_num(0.0),
+                calc_value.CalcValue.missing(),
+                wb2_num(0.0),
+            ],
+            mut env,
+            mut scratch,
+        )
+        let pb_ok: bool = match pb_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.shape().rows >= 3u64 && arr.shape().cols >= 2u64
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(pb_ok)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: End-to-End Cross-Worker Integration (All 8 Wired Contracts)
+// ---------------------------------------------------------------------------
+
+test "wave b2: end-to-end cross-worker integration across A, B, C, and D" {
+    provide {
+        calc_soft87.SoftAmdFpu,
+        Wb2DbSheet,
+        HostFacts.Null,
+        Wb2LiveRefText,
+        RandomSource.Null,
+        WeekState.Null,
+        CallableInvoker.Null,
+        ConditionalObserver.Null,
+        Collation.Cached,
+        Wb2LiveCube,
+    } {
+        let env: EvalEnv = wb2_full_env()
+        let scratch: FunctionCallScratch = FunctionCallScratch.new()
+
+        // Edge 1 (Worker A -> Worker C): DB & AMORDEGRC -> round_in_kernel
+        // Excel DB(1000000, 100000, 6, 1, 7) = 186083.33333333334
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("DB"),
+                [wb2_num(1000000.0), wb2_num(100000.0), wb2_num(6.0), wb2_num(1.0), wb2_num(7.0)],
+                mut env,
+                mut scratch,
+            ),
+            186083.33333333334,
+            1e-9,
+        )
+        // Excel AMORDEGRC(2400, 39679, 39813, 300, 1, 0.15, 1) = 776
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("AMORDEGRC"),
+                [
+                    wb2_num(2400.0),
+                    wb2_num(39679.0),
+                    wb2_num(39813.0),
+                    wb2_num(300.0),
+                    wb2_num(1.0),
+                    wb2_num(0.15),
+                    wb2_num(1.0),
+                ],
+                mut env,
+                mut scratch,
+            ),
+            776.0,
+            1e-9,
+        )
+
+        // Edge 3 (Worker D -> Worker C): XMATCH & XLOOKUP match_mode = 3 -> real PCRE2 regex
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("XMATCH"),
+                [
+                    wb2_txt("^[a-z]+[0-9]+$$"),
+                    wb2_arr(1u64, 3u64, [wb2_txt("123"), wb2_txt("foo42"), wb2_txt("bar")]),
+                    wb2_num(3.0),
+                ],
+                mut env,
+                mut scratch,
+            ),
+            2.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("XLOOKUP"),
+                [
+                    wb2_txt("(?i)^foo"),
+                    wb2_arr(1u64, 2u64, [wb2_txt("bar"), wb2_txt("FOO99")]),
+                    wb2_arr(1u64, 2u64, [wb2_num(10.0), wb2_num(20.0)]),
+                    wb2_txt("miss"),
+                    wb2_num(3.0),
+                ],
+                mut env,
+                mut scratch,
+            ),
+            20.0,
+            0.0,
+        )
+
+        // Edges 2 & 4a/4b (Worker B + Worker C -> Worker D): Database functions
+        // Table A1:B5: Apple=10, Apricot=20, Banana=30, Apple=40
+        // Criteria D1:D2: Fruit="App" (prefix match -> Apple=10, Apple=40; excludes Apricot=20 -> sum=50)
+        // Criteria E1:E2: Qty=">10" (numeric comparison -> 20, 30, 40 -> sum=90, sample var=100, pop var=200/3, sample stdev=10)
+        let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+        let db_ref: calc_value.CalcValue = wb2_area_ref(sheet, 1u32, 1u32, 5u32, 2u32)
+        let crit_app: calc_value.CalcValue = wb2_area_ref(sheet, 1u32, 4u32, 2u32, 4u32)
+        let crit_gt10: calc_value.CalcValue = wb2_area_ref(sheet, 1u32, 5u32, 2u32, 5u32)
+
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DSUM"), [db_ref.clone(), wb2_txt("Qty"), crit_app.clone()], mut env, mut scratch),
+            50.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DSUM"), [db_ref.clone(), wb2_txt("Qty"), crit_gt10.clone()], mut env, mut scratch),
+            90.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DCOUNT"), [db_ref.clone(), wb2_txt("Qty"), crit_gt10.clone()], mut env, mut scratch),
+            3.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DVAR"), [db_ref.clone(), wb2_txt("Qty"), crit_gt10.clone()], mut env, mut scratch),
+            100.0,
+            1e-12,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DSTDEV"), [db_ref.clone(), wb2_txt("Qty"), crit_gt10.clone()], mut env, mut scratch),
+            10.0,
+            1e-12,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DVARP"), [db_ref.clone(), wb2_txt("Qty"), crit_gt10.clone()], mut env, mut scratch),
+            200.0 / 3.0,
+            1e-12,
+        )
+
+        // Edge 4c (Worker C -> Worker D): array-lifted CUBEMEMBER (arg 2 lifts via cond_lift) & CUBEVALUE
+        let cm_res: Result<calc_value.CalcValue, FunctionFault> = invoke_values(
+            wb2_target("CUBEMEMBER"),
+            [
+                wb2_txt("ThisWorkbookDataModel"),
+                wb2_txt("[Table1].[Region].&[East]"),
+                wb2_arr(1u64, 2u64, [wb2_txt("Cap1"), wb2_txt("Cap2")]),
+            ],
+            mut env,
+            mut scratch,
+        )
+        let cm_ok: bool = match cm_res {
+            .Ok(v) => match v.as_array() {
+                .Some(arr) => arr.shape().rows == 1u64 && arr.shape().cols == 2u64
+                    && arr.cells_view()[0u64].as_text() == .Some(calc_value.ExcelText.from_interop_assignment("Cap1"))
+                    && arr.cells_view()[1u64].as_text() == .Some(calc_value.ExcelText.from_interop_assignment("Cap2"))
+                .None => false
+            }
+            .Err(_) => false
+        }
+        assert(cm_ok)
+
+        // CUBEVALUE("ThisWorkbookDataModel", "[Measures].[Total]", "[Table1].[Region].&[East]") -> exact 0.3
+        wb2_assert_num_bits(
+            invoke_values(
+                wb2_target("CUBEVALUE"),
+                [
+                    wb2_txt("ThisWorkbookDataModel"),
+                    wb2_txt("[Measures].[Total]"),
+                    wb2_txt("[Table1].[Region].&[East]"),
+                ],
+                mut env,
+                mut scratch,
+            ),
+            0x3fd3333333333333u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: End-to-End Representative Smoke Across All 4 Workers (incl. Ops & Logical)
+// ---------------------------------------------------------------------------
+
+test "wave b2: representative end-to-end invoke smoke across all 4 workers" {
+    provide {
+        calc_soft87.SoftAmdFpu,
+        Wb2DbSheet,
+        HostFacts.Null,
+        Wb2LiveRefText,
+        RandomSource.Null,
+        WeekState.Null,
+        CallableInvoker.Null,
+        ConditionalObserver.Null,
+        Collation.Cached,
+        CubeProvider.Null,
+    } {
+        let env: EvalEnv = EvalEnv.fast().with_environment(CalcEnvironment.dates(.System1900))
+        let scratch: FunctionCallScratch = FunctionCallScratch.new()
+
+        // Worker A: arithmetic op +, ROUND, BESSELJ (Excel ATP exact 1.00000000283141), _EUROTOOL.EUROCONVERT
+        wb2_assert_num_close(
+            invoke_values(wb2_target_op(.Infix, "+"), [wb2_num(1.5), wb2_num(2.25)], mut env, mut scratch),
+            3.75,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("ROUND"), [wb2_num(2.675), wb2_num(2.0)], mut env, mut scratch),
+            2.68,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("BESSELJ"), [wb2_num(0.0), wb2_num(0.0)], mut env, mut scratch),
+            1.00000000283141,
+            1e-12,
+        )
+        wb2_assert_num_close(
+            invoke_values(
+                wb2_target("_EUROTOOL.EUROCONVERT"),
+                [wb2_num(1.0), wb2_txt("DEM"), wb2_txt("EUR")],
+                mut env,
+                mut scratch,
+            ),
+            0.51,
+            0.0,
+        )
+
+        // Worker B: SUM, NORM.S.INV
+        wb2_assert_num_close(
+            invoke_values(wb2_target("SUM"), [wb2_num(10.0), wb2_num(20.0), wb2_num(30.0)], mut env, mut scratch),
+            60.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("NORM.S.INV"), [wb2_num(0.5)], mut env, mut scratch),
+            0.0,
+            0.0,
+        )
+
+        // Worker C: DATE, PERCENTOF, VLOOKUP
+        wb2_assert_num_close(
+            invoke_values(wb2_target("DATE"), [wb2_num(2020.0), wb2_num(1.0), wb2_num(1.0)], mut env, mut scratch),
+            43831.0,
+            0.0,
+        )
+        wb2_assert_num_close(
+            invoke_values(wb2_target("PERCENTOF"), [wb2_num(25.0), wb2_num(100.0)], mut env, mut scratch),
+            0.25,
+            0.0,
+        )
+
+        // Worker D: comparison ops, &, logical (AND/OR/XOR/NOT/TRUE/FALSE/IFS/SWITCH), INDIRECT, REGEXTEST, FILTERXML
+        assert(
+            invoke_values(wb2_target_op(.Infix, "="), [wb2_num(3.0), wb2_num(3.0)], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(true))
+        )
+        assert(
+            invoke_values(wb2_target_op(.Infix, "<>"), [wb2_txt("abc"), wb2_txt("ABC")], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(false))
+        )
+        assert(
+            invoke_values(wb2_target_op(.Infix, "<"), [wb2_num(2.0), wb2_num(5.0)], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(true))
+        )
+        wb2_assert_txt(
+            invoke_values(wb2_target_op(.Infix, "&"), [wb2_txt("Blood"), wb2_txt("Cell")], mut env, mut scratch),
+            "BloodCell",
+        )
+        assert(
+            invoke_values(
+                wb2_target("AND"),
+                [calc_value.CalcValue.logical(true), wb2_num(1.0)],
+                mut env,
+                mut scratch,
+            ) == .Ok(calc_value.CalcValue.logical(true))
+        )
+        assert(
+            invoke_values(
+                wb2_target("XOR"),
+                [calc_value.CalcValue.logical(true), calc_value.CalcValue.logical(true)],
+                mut env,
+                mut scratch,
+            ) == .Ok(calc_value.CalcValue.logical(false))
+        )
+        assert(
+            invoke_values(wb2_target("NOT"), [calc_value.CalcValue.logical(false)], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(true))
+        )
+        assert(
+            invoke_values(wb2_target("TRUE"), [], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(true))
+        )
+        assert(
+            invoke_values(wb2_target("FALSE"), [], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(false))
+        )
+        wb2_assert_txt(
+            invoke_values(
+                wb2_target("IFS"),
+                [calc_value.CalcValue.logical(false), wb2_txt("no"), calc_value.CalcValue.logical(true), wb2_txt("yes")],
+                mut env,
+                mut scratch,
+            ),
+            "yes",
+        )
+        wb2_assert_txt(
+            invoke_values(
+                wb2_target("SWITCH"),
+                [wb2_num(2.0), wb2_num(1.0), wb2_txt("one"), wb2_num(2.0), wb2_txt("two"), wb2_txt("other")],
+                mut env,
+                mut scratch,
+            ),
+            "two",
+        )
+        let ind_ok: bool = match invoke_values(wb2_target("INDIRECT"), [wb2_txt("A2")], mut env, mut scratch) {
+            .Ok(v) => v.as_reference() is .Some(_)
+            .Err(_) => false
+        }
+        assert(ind_ok)
+        assert(
+            invoke_values(wb2_target("REGEXTEST"), [wb2_txt("abc123"), wb2_txt("[0-9]+")], mut env, mut scratch)
+                == .Ok(calc_value.CalcValue.logical(true))
+        )
+        wb2_assert_txt(
+            invoke_values(
+                wb2_target("FILTERXML"),
+                [wb2_txt("<root><item>ok</item></root>"), wb2_txt("//item")],
+                mut env,
+                mut scratch,
+            ),
+            "ok",
+        )
+    }
+}

@@ -1,0 +1,1461 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Regex Compiler (AST -> Backtracking VM Bytecode, Widths, Auto-Possessification,
+// First-Char & Required-Unit Optimizations)
+// Ported from $DNACALC_ROOT/crates/calc-func/src/ported/regex/compile.rs
+// ---------------------------------------------------------------------------
+
+const RE_LOOKBEHIND_LIMIT: u64 = 255u64
+const RE_FIXED_LOOKBEHIND_LIMIT: u64 = 65_535u64
+
+pub enum ReSingle {
+    Char { ch: u32 }
+    Caseless { ch: u32, caseless: ReCaseless }
+    Set { set: std.Box<ReSet> }
+    Any
+    NotNewline
+}
+
+pub enum ReInst {
+    One { single: ReSingle }
+    Run { single: ReSingle, min: u64, max: Option<u64>, greedy: bool, possessive: bool, class: bool }
+    Linebreak { anycrlf: bool }
+    Grapheme
+    Assert { kind: ReAssertion }
+    Split { first: u64, second: u64, alternative: Option<u32> }
+    AltEnter { id: u32 }
+    Jump { to: u64 }
+    Frame
+    Open { group: u64 }
+    Close { group: u64 }
+    LoopInit { reg: u64 }
+    Loop { reg: u64, min: u32, max: Option<u32>, greedy: bool, body: u64, exit: u64, frames: bool }
+    LoopBody { reg: u64 }
+    LoopEnd { reg: u64, test_pc: u64, min: u32, unbounded: bool }
+    AtomicStart { reg: u64 }
+    AtomicEnd { reg: u64, hold: bool }
+    LookStart { negate: bool, atomic: bool, cond_else: Option<u64>, end: u64 }
+    ScanStart { groups: Vec<u64>, end: u64 }
+    RunStart { reg: u64 }
+    RunEnd { reg: u64 }
+    Behind { min: u64, max: u64 }
+    BehindEnd
+    LookEnd
+    Backref { groups: Vec<u64>, caseless: ReCaseless }
+    Call { group: u64 }
+    IfGroup { groups: Vec<u64>, no: u64 }
+    IfRecursion { groups: Option<Vec<u64>>, no: u64 }
+    Accept { groups: Vec<u64> }
+    Fail
+    Commit
+    Prune
+    Skip
+    SkipTo { name: str }
+    Then { alternative: Option<u32> }
+    Mark { name: str }
+    SetMark { name: str }
+    Keep
+    Match
+}
+
+pub struct ReProgram {
+    pub insts: Vec<ReInst>
+    pub group_start: Vec<u64>
+    pub registers: u64
+    pub groups: u64
+    pub settings: ReSettings
+    pub names_cr_or_lf: bool
+    pub first: Option<ReSingle>
+    pub required: Option<[u16; 2]>
+    pub startline: bool
+    pub anchored: bool
+}
+
+// --- Widths (zero RefCell, plain mutable Map memoization) ---
+
+pub struct ReWidths {
+    pub root: ReNode
+    pub groups: Map<u64, Result<(u64, Option<u64>), PatternError>>
+}
+
+pub fn re_widths_new(root: ReNode) -> ReWidths {
+    ReWidths { root: root.clone(), groups: Map.new<u64, Result<(u64, Option<u64>), PatternError>>() }
+}
+
+priv fn re_find_groups(node: ReNode, group: u64, mut found: Vec<ReNode>) {
+    match node {
+        .Capture { index, body } => {
+            if index == group {
+                found.push(body.get())
+            }
+            re_find_groups(body.view(), group, mut found)
+        }
+        .Seq { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                re_find_groups(items[i], group, mut found)
+                i = i + 1u64
+            }
+        }
+        .Alt { branches } => {
+            let i: u64 = 0u64
+            while i < branches.len() {
+                re_find_groups(branches[i], group, mut found)
+                i = i + 1u64
+            }
+        }
+        .Atomic { body }
+        | .Repeat { body, .. }
+        | .Look { body, .. }
+        | .ScriptRun { body, .. }
+        | .Scan { body, .. } => re_find_groups(body.view(), group, mut found)
+        .Cond { cond, yes, no } => {
+            match cond {
+                .Assert { body, .. } => re_find_groups(body.view(), group, mut found)
+                _ => {}
+            }
+            re_find_groups(yes.view(), group, mut found)
+            re_find_groups(no.view(), group, mut found)
+        }
+        _ => {}
+    }
+}
+
+priv fn re_widths_group(mut w: ReWidths, group: u64, depth: u64) -> Result<(u64, Option<u64>), PatternError> {
+    if group == 0u64 {
+        return .Err(.Invalid)
+    }
+    match w.groups.get_view(group) {
+        .Some(known) => return known.to_owned()
+        .None => {}
+    }
+    w.groups.insert(group, .Err(.Invalid))
+    let bodies: Vec<ReNode> = []
+    re_find_groups(w.root, group, mut bodies)
+    let res: Result<(u64, Option<u64>), PatternError> = if bodies.len() == 1u64 {
+        re_widths_width(mut w, bodies[0u64], depth + 1u64)
+    } else {
+        .Err(.Invalid)
+    }
+    w.groups.insert(group, res)
+    res
+}
+
+pub fn re_widths_width(mut w: ReWidths, node: ReNode, depth: u64) -> Result<(u64, Option<u64>), PatternError> {
+    if depth > 1000u64 {
+        return .Err(.Invalid)
+    }
+    match node {
+        .Empty | .Assert { .. } | .Look { .. } | .Verb { .. } | .Keep | .Scan { .. } => .Ok((0u64, .Some(0u64)))
+        .Char { .. } | .Set { .. } | .AnyChar | .NotNewline => .Ok((1u64, .Some(1u64)))
+        .Linebreak { .. } => .Ok((1u64, .Some(2u64)))
+        .Grapheme => .Ok((1u64, .None))
+        .Seq { items } => {
+            let tlo: u64 = 0u64
+            let thi: Option<u64> = .Some(0u64)
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Verb { verb: .Accept { .. }, .. } => break
+                    _ => {}
+                }
+                let (lo, hi): (u64, Option<u64>) = match re_widths_width(mut w, items[i], depth + 1u64) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                tlo = std.u64.saturating_add(tlo, lo)
+                thi = match (thi, hi) {
+                    (.Some(a), .Some(b)) => .Some(std.u64.saturating_add(a, b))
+                    _ => .None
+                }
+                i = i + 1u64
+            }
+            .Ok((tlo, thi))
+        }
+        .Alt { branches } => {
+            let rlo: u64 = std.u64.MAX
+            let rhi: Option<u64> = .Some(0u64)
+            let i: u64 = 0u64
+            while i < branches.len() {
+                let (lo, hi): (u64, Option<u64>) = match re_widths_width(mut w, branches[i], depth + 1u64) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if lo < rlo { rlo = lo }
+                rhi = match (rhi, hi) {
+                    (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+                    _ => .None
+                }
+                i = i + 1u64
+            }
+            .Ok((rlo, rhi))
+        }
+        .Capture { body, .. } | .Atomic { body } | .ScriptRun { body, .. } => {
+            re_widths_width(mut w, body.view(), depth + 1u64)
+        }
+        .Repeat { body, min, max, .. } => {
+            let (lo, hi): (u64, Option<u64>) = match re_widths_width(mut w, body.view(), depth + 1u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let rhi: Option<u64> = match (hi, max) {
+                (.Some(0u64), _) => .Some(0u64)
+                (.Some(h), .Some(m)) => .Some(std.u64.saturating_mul(h, m.to_u64()))
+                _ => .None
+            }
+            .Ok((std.u64.saturating_mul(lo, min.to_u64()), rhi))
+        }
+        .Backref { target, .. } => {
+            let gs: Vec<u64> = target.groups()
+            let has_any: bool = false
+            let rlo: u64 = 0u64
+            let rhi: Option<u64> = .Some(0u64)
+            let i: u64 = 0u64
+            while i < gs.len() {
+                let (lo, hi): (u64, Option<u64>) = match re_widths_group(mut w, gs[i], depth) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if !has_any {
+                    has_any = true
+                    rlo = lo
+                    rhi = hi
+                } else {
+                    if lo < rlo { rlo = lo }
+                    rhi = match (rhi, hi) {
+                        (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+                        _ => .None
+                    }
+                }
+                i = i + 1u64
+            }
+            if rhi != .Some(rlo) {
+                return .Err(.Invalid)
+            }
+            .Ok((rlo, rhi))
+        }
+        .Call { target } => {
+            let gs: Vec<u64> = target.groups()
+            if gs.len() == 0u64 { return .Err(.Invalid) }
+            re_widths_group(mut w, gs[0u64], depth)
+        }
+        .Cond { cond, yes, no } => {
+            match cond {
+                .Define => return .Ok((0u64, .Some(0u64)))
+                _ => {}
+            }
+            let (alo, ahi): (u64, Option<u64>) = match re_widths_width(mut w, yes.view(), depth + 1u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let (blo, bhi): (u64, Option<u64>) = match re_widths_width(mut w, no.view(), depth + 1u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let rlo: u64 = if alo < blo { alo } else { blo }
+            let rhi: Option<u64> = match (ahi, bhi) {
+                (.Some(x), .Some(y)) => .Some(if x > y { x } else { y })
+                _ => .None
+            }
+            .Ok((rlo, rhi))
+        }
+    }
+}
+
+// --- Tree predicates & transformations ---
+
+priv fn re_single_of(node: ReNode) -> Option<ReSingle> {
+    match node {
+        .Char { ch, caseless } => {
+            if caseless.on {
+                .Some(.Caseless { ch, caseless })
+            } else {
+                .Some(.Char { ch })
+            }
+        }
+        .Set { set } => .Some(.Set { set: std.Box.new(set.get()) })
+        .AnyChar => .Some(.Any)
+        .NotNewline => .Some(.NotNewline)
+        _ => .None
+    }
+}
+
+priv fn re_any_node(node: ReNode, pred: ReNode -> bool) -> bool {
+    if pred(node) {
+        return true
+    }
+    match node {
+        .Seq { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if re_any_node(items[i], pred) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Alt { branches } => {
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if re_any_node(branches[i], pred) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Capture { body, .. }
+        | .Atomic { body }
+        | .Repeat { body, .. }
+        | .Look { body, .. }
+        | .ScriptRun { body, .. }
+        | .Scan { body, .. } => re_any_node(body.view(), pred)
+        .Cond { cond, yes, no } => {
+            let in_c: bool = match cond {
+                .Assert { body, .. } => re_any_node(body.view(), pred)
+                _ => false
+            }
+            in_c || re_any_node(yes.view(), pred) || re_any_node(no.view(), pred)
+        }
+        _ => false
+    }
+}
+
+priv fn re_is_class_set(set: ReSet) -> bool {
+    if !set.bracketed {
+        return false
+    }
+    if set.operands.len() == 1u64 && set.operands[0u64].len() == 1u64 {
+        match set.operands[0u64][0u64] {
+            .Char { .. } => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn re_single_forms(s: ReSingle) -> Option<Vec<u32>> {
+    match s {
+        .Char { ch } => .Some([ch])
+        .Caseless { ch, caseless } => {
+            let raw: Vec<u32> = re_uni_caseless_set(ch, caseless.turkish)
+            let out: Vec<u32> = []
+            let i: u64 = 0u64
+            while i < raw.len() {
+                if re_uni_caseless_equal(raw[i], ch, caseless) {
+                    out.push(raw[i])
+                }
+                i = i + 1u64
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn re_single_passes(s: ReSingle, ch: u32) -> bool {
+    match s {
+        .Char { ch: c } => c == ch
+        .Caseless { ch: c, caseless } => re_uni_caseless_equal(ch, c, caseless)
+        .Set { set } => re_set_matches(set.view(), ch)
+        .Any | .NotNewline => true
+    }
+}
+
+priv fn re_disjoint(a: ReSingle, b: ReSingle) -> bool {
+    match re_single_forms(a) {
+        .Some(chars) => {
+            let i: u64 = 0u64
+            while i < chars.len() {
+                if re_single_passes(b, chars[i]) { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        .None => {}
+    }
+    match re_single_forms(b) {
+        .Some(chars) => {
+            let i: u64 = 0u64
+            while i < chars.len() {
+                if re_single_passes(a, chars[i]) { return false }
+                i = i + 1u64
+            }
+            return true
+        }
+        .None => false
+    }
+}
+
+priv fn re_names_cr_or_lf(node: ReNode) -> bool {
+    re_any_node(node, { n =>
+        match n {
+            .Char { ch, .. } => ch == 13u32 || ch == 10u32
+            .Set { set } => re_set_lists(set.view(), 13u32) || re_set_lists(set.view(), 10u32)
+            _ => false
+        }
+    })
+}
+
+priv fn re_is_anchored(node: ReNode) -> bool {
+    match node {
+        .Assert { kind: .Start } | .Assert { kind: .SearchStart } => true
+        .Seq { items } => items.len() > 0u64 && re_is_anchored(items[0u64])
+        .Alt { branches } => {
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !re_is_anchored(branches[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Capture { body, .. } | .Atomic { body } => re_is_anchored(body.view())
+        _ => false
+    }
+}
+
+priv fn re_is_startline(node: ReNode) -> bool {
+    match node {
+        .Assert { kind: .StartLine } => true
+        .Seq { items } => items.len() > 0u64 && re_is_startline(items[0u64])
+        .Alt { branches } => {
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !re_is_startline(branches[i]) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Capture { body, .. } | .Atomic { body } => re_is_startline(body.view())
+        _ => false
+    }
+}
+
+priv fn re_as_matched(node: ReNode) -> ReNode {
+    match node {
+        .Repeat { body, min, max, greedy, possessive } => {
+            match body.view() {
+                .Look { .. } => {
+                    if max == .Some(0u32) {
+                        .Repeat { body: std.Box.new(re_as_matched(body.view())), min: 0u32, max: .Some(0u32), greedy, possessive }
+                    } else if min == 0u32 {
+                        .Repeat { body: std.Box.new(re_as_matched(body.view())), min: 0u32, max: .Some(1u32), greedy, possessive }
+                    } else {
+                        re_as_matched(body.view())
+                    }
+                }
+                .Verb { verb: .Accept { .. }, .. } => {
+                    let capped: Option<u32> = match max {
+                        .Some(m) => .Some(if m < 1u32 { m } else { 1u32 })
+                        .None => .None
+                    }
+                    .Repeat { body: std.Box.new(re_as_matched(body.view())), min, max: capped, greedy, possessive }
+                }
+                _ => .Repeat { body: std.Box.new(re_as_matched(body.view())), min, max, greedy, possessive }
+            }
+        }
+        .Seq { items } => {
+            let out: Vec<ReNode> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(re_as_matched(items[i]))
+                i = i + 1u64
+            }
+            .Seq { items: move out }
+        }
+        .Alt { branches } => {
+            let out: Vec<ReNode> = Vec.with_capacity(branches.len())
+            let i: u64 = 0u64
+            while i < branches.len() {
+                out.push(re_as_matched(branches[i]))
+                i = i + 1u64
+            }
+            .Alt { branches: move out }
+        }
+        .Capture { index, body } => .Capture { index, body: std.Box.new(re_as_matched(body.view())) }
+        .Atomic { body } => .Atomic { body: std.Box.new(re_as_matched(body.view())) }
+        .Look { behind, negate, atomic, body } => .Look { behind, negate, atomic, body: std.Box.new(re_as_matched(body.view())) }
+        .Cond { cond, yes, no } => {
+            let ncond: ReCond = match cond {
+                .Assert { behind, negate, body } => .Assert { behind, negate, body: std.Box.new(re_as_matched(body.view())) }
+                other => other.clone()
+            }
+            .Cond { cond: move ncond, yes: std.Box.new(re_as_matched(yes.view())), no: std.Box.new(re_as_matched(no.view())) }
+        }
+        .ScriptRun { atomic, body } => .ScriptRun { atomic, body: std.Box.new(re_as_matched(body.view())) }
+        .Scan { groups, body } => .Scan { groups: groups.clone(), body: std.Box.new(re_as_matched(body.view())) }
+        other => other.clone()
+    }
+}
+
+// --- Follow Context for Auto-Possessification ---
+
+priv enum ReFollow {
+    End
+    GroupEnd
+    Items { items: Vec<ReNode>, start: u64, then: std.Box<ReFollow> }
+    Unknown
+}
+
+@derive(Copy, Eq)
+priv enum ReBranches {
+    All
+    NotLast
+    None
+}
+
+priv struct ReCompiler {
+    pub insts: Vec<ReInst>
+    pub registers: u64
+    pub group_start: Vec<Option<u64>>
+    pub alternations: u32
+    pub enclosing: Vec<Option<u32>>
+    pub settings: ReSettings
+    pub widths: ReWidths
+    pub has_then: bool
+    pub has_call: bool
+    pub comparisons: u32
+}
+
+priv fn re_c_emit(mut c: ReCompiler, move inst: ReInst) -> u64 {
+    c.insts.push(move inst)
+    c.insts.len() - 1u64
+}
+
+priv fn re_c_reg(mut c: ReCompiler, count: u64) -> u64 {
+    let r: u64 = c.registers
+    c.registers = c.registers + count
+    r
+}
+
+priv fn re_c_auto_possessive(mut c: ReCompiler, run: ReSingle, greedy: bool, follow_in: ReFollow) -> bool {
+    if c.settings.no_auto_possess || c.comparisons == 0u32 {
+        return false
+    }
+    c.comparisons = c.comparisons - 1u32
+    let cur: ReFollow = follow_in.clone()
+    while true {
+        match cur {
+            .End => return greedy && !c.has_call
+            .GroupEnd => return greedy
+            .Unknown => return false
+            .Items { items, start, then } => {
+                if start >= items.len() {
+                    cur = then.get()
+                } else {
+                    let next_item: view ReNode = items[start]
+                    let is_opt: bool = false
+                    let inner_single: Option<ReSingle> = match next_item {
+                        .Repeat { body, min, .. } => {
+                            is_opt = min == 0u32
+                            re_single_of(body.view())
+                        }
+                        other => re_single_of(other)
+                    }
+                    match inner_single {
+                        .Some(other) => {
+                            if !re_disjoint(run, other) {
+                                return false
+                            }
+                        }
+                        .None => return false
+                    }
+                    if !is_opt {
+                        return true
+                    }
+                    cur = .Items { items, start: start + 1u64, then }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn re_c_can_be_empty(mut c: ReCompiler, node: ReNode) -> bool {
+    match re_widths_width(mut c.widths, node, 0u64) {
+        .Ok((lo, _)) => lo == 0u64
+        .Err(_) => false
+    }
+}
+
+priv fn re_c_alternation_nodes(
+    mut c: ReCompiler,
+    branches: [ReNode],
+    frames: ReBranches,
+    follow: ReFollow,
+) -> Result<(), PatternError> {
+    let id: u32 = c.alternations
+    c.alternations = c.alternations + 1u32
+    let _ae: u64 = re_c_emit(mut c, .AltEnter { id })
+    c.enclosing.push(.Some(id))
+    let jumps: Vec<u64> = []
+    let n: u64 = branches.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let split: u64 = re_c_emit(mut c, .Split { first: 0u64, second: 0u64, alternative: .Some(id) })
+        if frames != .None {
+            let _f: u64 = re_c_emit(mut c, .Frame)
+        }
+        match re_c_node_before(mut c, branches[i], follow) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        jumps.push(re_c_emit(mut c, .Jump { to: 0u64 }))
+        let next: u64 = c.insts.len()
+        c.insts[split] = .Split { first: split + 1u64, second: next, alternative: .Some(id) }
+        i = i + 1u64
+    }
+    if frames == .All {
+        let _f: u64 = re_c_emit(mut c, .Frame)
+    }
+    match re_c_node_before(mut c, branches[n - 1u64], follow) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let _ep: Option<Option<u32>> = try { .Some(c.enclosing.pop()?) } catch { std.NotFound => .None }
+    let end: u64 = c.insts.len()
+    let ji: u64 = 0u64
+    while ji < jumps.len() {
+        c.insts[jumps[ji]] = .Jump { to: end }
+        ji = ji + 1u64
+    }
+    .Ok(())
+}
+
+priv fn re_c_group_body_before(
+    mut c: ReCompiler,
+    body: ReNode,
+    branches_in: ReBranches,
+    follow: ReFollow,
+) -> Result<(), PatternError> {
+    let branches: ReBranches = if c.has_then && branches_in == .NotLast { .All } else { branches_in }
+    match body {
+        .Alt { branches: items } => re_c_alternation_nodes(mut c, items.view_of(), branches, follow)
+        _ => {
+            if branches == .All {
+                let _f: u64 = re_c_emit(mut c, .Frame)
+            }
+            re_c_node_before(mut c, body, follow)
+        }
+    }
+}
+
+priv fn re_c_node(mut c: ReCompiler, node: ReNode) -> Result<(), PatternError> {
+    re_c_node_before(mut c, node, .Unknown)
+}
+
+priv fn re_c_node_before(mut c: ReCompiler, node: ReNode, follow: ReFollow) -> Result<(), PatternError> {
+    if c.insts.len() > 1_000_000u64 {
+        return .Err(.Unsupported)
+    }
+    match re_single_of(node) {
+        .Some(single) => {
+            let _o: u64 = re_c_emit(mut c, .One { single: move single })
+            return .Ok(())
+        }
+        .None => {}
+    }
+    match node {
+        .Empty => .Ok(())
+        .Linebreak { anycrlf } => { let _i: u64 = re_c_emit(mut c, .Linebreak { anycrlf }); .Ok(()) }
+        .Grapheme => { let _i: u64 = re_c_emit(mut c, .Grapheme); .Ok(()) }
+        .Assert { kind } => { let _i: u64 = re_c_emit(mut c, .Assert { kind }); .Ok(()) }
+        .Seq { items } => {
+            if items.len() == 1u64 {
+                return re_c_group_body_before(mut c, items[0u64], .NotLast, .Unknown)
+            }
+            let at: u64 = 0u64
+            while at < items.len() {
+                let f: ReFollow = .Items {
+                    items: items.clone(),
+                    start: at + 1u64,
+                    then: std.Box.new(follow.clone()),
+                }
+                match re_c_node_before(mut c, items[at], f) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                at = at + 1u64
+            }
+            .Ok(())
+        }
+        .Alt { branches } => re_c_alternation_nodes(mut c, branches.view_of(), .NotLast, follow)
+        .Capture { index, body } => {
+            let open: u64 = re_c_emit(mut c, .Open { group: index })
+            if c.group_start[index] is .None {
+                c.group_start[index] = .Some(open)
+            }
+            match re_c_group_body_before(mut c, body.view(), .All, .Unknown) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            let _cl: u64 = re_c_emit(mut c, .Close { group: index })
+            .Ok(())
+        }
+        .Atomic { body } => {
+            let _f: u64 = re_c_emit(mut c, .Frame)
+            let reg: u64 = re_c_reg(mut c, 1u64)
+            let _s: u64 = re_c_emit(mut c, .AtomicStart { reg })
+            match re_c_group_body_before(mut c, body.view(), .None, .GroupEnd) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            let _e: u64 = re_c_emit(mut c, .AtomicEnd { reg, hold: true })
+            .Ok(())
+        }
+        .Repeat { body, min, max, greedy, possessive } => {
+            re_c_repeat(mut c, body.view(), min, max, greedy, possessive, follow)
+        }
+        .Backref { target, caseless } => {
+            let gs: Vec<u64> = target.groups()
+            let _b: u64 = re_c_emit(mut c, .Backref { groups: move gs, caseless })
+            .Ok(())
+        }
+        .Call { target } => {
+            let raw: Vec<u64> = target.groups()
+            let _call: u64 = re_c_emit(mut c, .Call { group: raw[0u64] })
+            .Ok(())
+        }
+        .Look { behind, negate, atomic, body } => re_c_look(mut c, behind, negate, atomic, .None, body.view())
+        .Cond { cond, yes, no } => re_c_conditional(mut c, cond, yes.view(), no.view())
+        .Verb { verb, name } => {
+            match name {
+                .Some(nm) => { let _sm: u64 = re_c_emit(mut c, .SetMark { name: nm.clone() }) }
+                .None => {}
+            }
+            let inst: ReInst = match verb {
+                .Accept { groups } => .Accept { groups: groups.clone() }
+                .Fail => .Fail
+                .Commit => .Commit
+                .Prune => .Prune
+                .Skip => .Skip
+                .SkipTo { name: nm } => .SkipTo { name: nm.clone() }
+                .Then => {
+                    let alt: Option<u32> = if c.enclosing.len() > 0u64 {
+                        c.enclosing[c.enclosing.len() - 1u64]
+                    } else {
+                        .None
+                    }
+                    .Then { alternative: alt }
+                }
+                .Mark { name: nm } => .Mark { name: nm.clone() }
+            }
+            let _v: u64 = re_c_emit(mut c, move inst)
+            .Ok(())
+        }
+        .Keep => { let _k: u64 = re_c_emit(mut c, .Keep); .Ok(()) }
+        .ScriptRun { atomic, body } => {
+            let _f: u64 = re_c_emit(mut c, .Frame)
+            let reg: u64 = re_c_reg(mut c, 1u64)
+            let _rs: u64 = re_c_emit(mut c, .RunStart { reg })
+            let areg: Option<u64> = if atomic {
+                let ar: u64 = re_c_reg(mut c, 1u64)
+                let _as: u64 = re_c_emit(mut c, .AtomicStart { reg: ar })
+                .Some(ar)
+            } else {
+                .None
+            }
+            match re_c_group_body_before(mut c, body.view(), .None, .Unknown) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            match areg {
+                .Some(ar) => { let _ae: u64 = re_c_emit(mut c, .AtomicEnd { reg: ar, hold: true }) }
+                .None => {}
+            }
+            let _re: u64 = re_c_emit(mut c, .RunEnd { reg })
+            .Ok(())
+        }
+        .Scan { groups, body } => {
+            let _f: u64 = re_c_emit(mut c, .Frame)
+            let flat: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < groups.len() {
+                let raw: Vec<u64> = groups[i].groups()
+                let k: u64 = 0u64
+                while k < raw.len() { flat.push(raw[k]); k = k + 1u64 }
+                i = i + 1u64
+            }
+            let start: u64 = re_c_emit(mut c, .ScanStart { groups: flat.clone(), end: 0u64 })
+            c.enclosing.push(.None)
+            match re_c_group_body_before(mut c, body.view(), .None, .Unknown) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            let _ep: Option<Option<u32>> = try { .Some(c.enclosing.pop()?) } catch { std.NotFound => .None }
+            let _le: u64 = re_c_emit(mut c, .LookEnd)
+            let end: u64 = c.insts.len()
+            c.insts[start] = .ScanStart { groups: move flat, end }
+            .Ok(())
+        }
+        _ => .Ok(())
+    }
+}
+
+priv fn re_c_repeat_body(mut cc: ReCompiler, body: ReNode, can_be_empty: bool) -> Result<(), PatternError> {
+    match body {
+        .Seq { items } => {
+            if items.len() == 1u64 && can_be_empty {
+                re_c_group_body_before(mut cc, items[0u64], .All, .Unknown)
+            } else {
+                re_c_node(mut cc, body)
+            }
+        }
+        _ => re_c_node(mut cc, body)
+    }
+}
+
+priv fn re_c_repeat(
+    mut c: ReCompiler,
+    body: ReNode,
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    possessive_in: bool,
+    follow: ReFollow,
+) -> Result<(), PatternError> {
+    if max == .Some(0u32) {
+        let jump: u64 = re_c_emit(mut c, .Jump { to: 0u64 })
+        match re_c_node(mut c, body) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        let end: u64 = c.insts.len()
+        c.insts[jump] = .Jump { to: end }
+        return .Ok(())
+    }
+    match re_single_of(body) {
+        .Some(single) => {
+            let possessive: bool = possessive_in || (max != .Some(min) && re_c_auto_possessive(mut c, single, greedy, follow))
+            let class: bool = match single {
+                .Set { set } => re_is_class_set(set.view())
+                _ => false
+            }
+            let max_u64: Option<u64> = match max { .Some(m) => .Some(m.to_u64()), .None => .None }
+            let _r: u64 = re_c_emit(mut c, .Run {
+                single: move single,
+                min: min.to_u64(),
+                max: max_u64,
+                greedy: greedy || possessive,
+                possessive,
+                class,
+            })
+            return .Ok(())
+        }
+        .None => {}
+    }
+    let is_simple_body: bool = match body {
+        .Backref { .. } | .Grapheme | .Linebreak { .. } | .Assert { .. } => true
+        _ => false
+    }
+    let group: bool = !possessive_in && !is_simple_body
+    let can_be_empty: bool = re_c_can_be_empty(mut c, body)
+    let atomic_reg: Option<u64> = if possessive_in {
+        let ar: u64 = re_c_reg(mut c, 1u64)
+        let _as: u64 = re_c_emit(mut c, .AtomicStart { reg: ar })
+        .Some(ar)
+    } else {
+        .None
+    }
+    if min == 0u32 && max == .Some(1u32) {
+        let split: u64 = re_c_emit(mut c, .Split { first: 0u64, second: 0u64, alternative: .None })
+        if greedy {
+            if group { let _f: u64 = re_c_emit(mut c, .Frame) }
+            match re_c_repeat_body(mut c, body, can_be_empty) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            let end: u64 = c.insts.len()
+            c.insts[split] = .Split { first: split + 1u64, second: end, alternative: .None }
+        } else {
+            let skip: u64 = c.insts.len()
+            if group { let _f: u64 = re_c_emit(mut c, .Frame) }
+            let jump: u64 = re_c_emit(mut c, .Jump { to: 0u64 })
+            let body_pc: u64 = c.insts.len()
+            match re_c_repeat_body(mut c, body, can_be_empty) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            let end: u64 = c.insts.len()
+            c.insts[jump] = .Jump { to: end }
+            c.insts[split] = .Split { first: skip, second: body_pc, alternative: .None }
+        }
+    } else {
+        let reg: u64 = re_c_reg(mut c, 2u64)
+        let _li: u64 = re_c_emit(mut c, .LoopInit { reg })
+        let test_pc: u64 = re_c_emit(mut c, .Loop { reg, min, max, greedy, body: 0u64, exit: 0u64, frames: group })
+        let body_pc: u64 = re_c_emit(mut c, .LoopBody { reg })
+        match re_c_repeat_body(mut c, body, can_be_empty) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        let _le: u64 = re_c_emit(mut c, .LoopEnd { reg, test_pc, min, unbounded: max is .None })
+        let exit: u64 = c.insts.len()
+        c.insts[test_pc] = .Loop { reg, min, max, greedy, body: body_pc, exit, frames: group }
+    }
+    match atomic_reg {
+        .Some(ar) => { let _ae: u64 = re_c_emit(mut c, .AtomicEnd { reg: ar, hold: false }) }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn re_c_look(
+    mut c: ReCompiler,
+    behind: bool,
+    negate: bool,
+    atomic: bool,
+    cond_else: Option<u64>,
+    body: ReNode,
+) -> Result<(), PatternError> {
+    let kept: bool = !negate && (cond_else is .None)
+    if kept {
+        let _f: u64 = re_c_emit(mut c, .Frame)
+    }
+    let start: u64 = re_c_emit(mut c, .LookStart { negate, atomic, cond_else, end: 0u64 })
+    if !kept {
+        let _f: u64 = re_c_emit(mut c, .Frame)
+    }
+    c.enclosing.push(.None)
+    if behind {
+        let branches: Vec<ReNode> = match body {
+            .Alt { branches: bs } => bs.clone()
+            other => [other.clone()]
+        }
+        let widths: Vec<(u64, u64)> = []
+        let bi: u64 = 0u64
+        while bi < branches.len() {
+            let (min_w, max_opt): (u64, Option<u64>) = match re_widths_width(mut c.widths, branches[bi], 0u64) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let max_w: u64 = match max_opt {
+                .Some(m) => m
+                .None => return .Err(.Invalid)
+            }
+            let limit: u64 = if min_w == max_w { RE_FIXED_LOOKBEHIND_LIMIT } else { RE_LOOKBEHIND_LIMIT }
+            if max_w > limit {
+                return .Err(.Invalid)
+            }
+            widths.push((min_w, max_w))
+            bi = bi + 1u64
+        }
+        let id: u32 = c.alternations
+        c.alternations = c.alternations + 1u32
+        let _ae: u64 = re_c_emit(mut c, .AltEnter { id })
+        c.enclosing.push(.Some(id))
+        let jumps: Vec<u64> = []
+        let n: u64 = branches.len()
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let split: u64 = re_c_emit(mut c, .Split { first: 0u64, second: 0u64, alternative: .Some(id) })
+            let _bh: u64 = re_c_emit(mut c, .Behind { min: widths[i].0, max: widths[i].1 })
+            match re_c_node(mut c, branches[i]) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            let _be: u64 = re_c_emit(mut c, .BehindEnd)
+            jumps.push(re_c_emit(mut c, .Jump { to: 0u64 }))
+            let next: u64 = c.insts.len()
+            c.insts[split] = .Split { first: split + 1u64, second: next, alternative: .Some(id) }
+            i = i + 1u64
+        }
+        let _bh: u64 = re_c_emit(mut c, .Behind { min: widths[n - 1u64].0, max: widths[n - 1u64].1 })
+        match re_c_node(mut c, branches[n - 1u64]) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        let _be: u64 = re_c_emit(mut c, .BehindEnd)
+        let _ep: Option<Option<u32>> = try { .Some(c.enclosing.pop()?) } catch { std.NotFound => .None }
+        let end_b: u64 = c.insts.len()
+        let ji: u64 = 0u64
+        while ji < jumps.len() {
+            c.insts[jumps[ji]] = .Jump { to: end_b }
+            ji = ji + 1u64
+        }
+    } else {
+        match re_c_node_before(mut c, body, .GroupEnd) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let _ep2: Option<Option<u32>> = try { .Some(c.enclosing.pop()?) } catch { std.NotFound => .None }
+    let _le: u64 = re_c_emit(mut c, .LookEnd)
+    let end: u64 = c.insts.len()
+    c.insts[start] = .LookStart { negate, atomic, cond_else, end }
+    .Ok(())
+}
+
+priv fn re_c_conditional(mut c: ReCompiler, cond: ReCond, yes: ReNode, no: ReNode) -> Result<(), PatternError> {
+    match cond {
+        .Group { .. } | .Recursion { .. } => { let _f: u64 = re_c_emit(mut c, .Frame) }
+        _ => {}
+    }
+    match cond {
+        .Version { holds: true } => {
+            match re_c_node(mut c, yes) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            let jump: u64 = re_c_emit(mut c, .Jump { to: 0u64 })
+            match re_c_node(mut c, no) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            let end: u64 = c.insts.len()
+            c.insts[jump] = .Jump { to: end }
+            return .Ok(())
+        }
+        _ => {}
+    }
+    let test_pc: u64 = match cond {
+        .Group { target } => {
+            let gs: Vec<u64> = target.groups()
+            re_c_emit(mut c, .IfGroup { groups: move gs, no: 0u64 })
+        }
+        .Recursion { target } => {
+            let gs_opt: Option<Vec<u64>> = match target {
+                .Some(t) => .Some(t.groups())
+                .None => .None
+            }
+            re_c_emit(mut c, .IfRecursion { groups: move gs_opt, no: 0u64 })
+        }
+        .Define | .Version { holds: false } => re_c_emit(mut c, .Jump { to: 0u64 })
+        .Assert { behind, negate, body } => {
+            let start: u64 = c.insts.len()
+            match re_c_look(mut c, behind, negate, true, .Some(0u64), body.view()) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            start
+        }
+        _ => 0u64
+    }
+    match re_c_node(mut c, yes) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let jump: u64 = re_c_emit(mut c, .Jump { to: 0u64 })
+    let no_pc: u64 = c.insts.len()
+    match re_c_node(mut c, no) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let end: u64 = c.insts.len()
+    c.insts[jump] = .Jump { to: end }
+    match cond {
+        .Group { .. } => match c.insts[test_pc] {
+            .IfGroup { groups, .. } => c.insts[test_pc] = .IfGroup { groups: groups.clone(), no: no_pc }
+            _ => {}
+        }
+        .Recursion { .. } => match c.insts[test_pc] {
+            .IfRecursion { groups, .. } => c.insts[test_pc] = .IfRecursion { groups: groups.clone(), no: no_pc }
+            _ => {}
+        }
+        .Version { holds: false } => c.insts[test_pc] = .Jump { to: no_pc }
+        .Define => c.insts[test_pc] = .Jump { to: end }
+        .Assert { .. } => match c.insts[test_pc] {
+            .LookStart { negate, atomic, end: lend, .. } => {
+                c.insts[test_pc] = .LookStart { negate, atomic, cond_else: .Some(no_pc), end: lend }
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+// --- First-Char & Required-Unit Optimizations ---
+
+priv fn re_first_chars(node: ReNode) -> Option<(Vec<ReSingle>, bool)> {
+    match re_single_of(node) {
+        .Some(s) => return .Some(([move s], false))
+        .None => {}
+    }
+    match node {
+        .Assert { kind: .StartLine } => .None
+        .Empty | .Assert { .. } | .Keep | .Look { .. } | .Scan { .. } => .Some(([], true))
+        .Verb { verb: .Accept { .. }, .. } => .None
+        .Verb { .. } => .Some(([], true))
+        .Linebreak { .. } => .Some(([.Set { set: std.Box.new(ReSet.of(.VerticalSpace, false)) }], false))
+        .Seq { items } => {
+            let set: Vec<ReSingle> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                let (first, empty): (Vec<ReSingle>, bool) = match re_first_chars(items[i]) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let k: u64 = 0u64
+                while k < first.len() { set.push(first[k].clone()); k = k + 1u64 }
+                if !empty { return .Some((move set, false)) }
+                i = i + 1u64
+            }
+            .Some((move set, true))
+        }
+        .Alt { branches } => {
+            let set: Vec<ReSingle> = []
+            let empty: bool = false
+            let i: u64 = 0u64
+            while i < branches.len() {
+                let (first, can_empty): (Vec<ReSingle>, bool) = match re_first_chars(branches[i]) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let k: u64 = 0u64
+                while k < first.len() { set.push(first[k].clone()); k = k + 1u64 }
+                if can_empty { empty = true }
+                i = i + 1u64
+            }
+            .Some((move set, empty))
+        }
+        .Capture { body, .. } | .Atomic { body } | .ScriptRun { body, .. } => re_first_chars(body.view())
+        .Repeat { body, min, .. } => {
+            let (set, empty): (Vec<ReSingle>, bool) = match re_first_chars(body.view()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some((move set, empty || min == 0u32))
+        }
+        _ => .None
+    }
+}
+
+priv fn re_same_single(a: ReSingle, b: ReSingle) -> bool {
+    match (a, b) {
+        (.Char { ch: x }, .Char { ch: y }) => x == y
+        (.Caseless { ch: x, caseless: p }, .Caseless { ch: y, caseless: q }) => {
+            if p != q || !re_uni_caseless_equal(x, y, p) {
+                return false
+            }
+            let cs: Vec<u32> = re_uni_caseless_set(x, p.turkish)
+            let i: u64 = 0u64
+            while i < cs.len() {
+                if re_uni_caseless_equal(cs[i], x, p) != re_uni_caseless_equal(cs[i], y, q) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ReReqUnit {
+    Unset
+    None
+    Set { unit: u16, caseless: bool, vary: bool }
+}
+
+priv fn re_ru_known(u: ReReqUnit) -> bool {
+    match u { .Set { .. } => true, _ => false }
+}
+
+priv fn re_ru_same(a: ReReqUnit, b: ReReqUnit) -> bool {
+    match (a, b) {
+        (.Set { unit: ua, caseless: ca, .. }, .Set { unit: ub, caseless: cb, .. }) => ua == ub && ca == cb
+        (x, y) => x == y
+    }
+}
+
+priv fn re_ru_or_vary(u: ReReqUnit, vary: bool) -> ReReqUnit {
+    match u {
+        .Set { unit, caseless, vary: was } => .Set { unit, caseless, vary: was || vary }
+        other => other
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ReReqBranch {
+    pub first: ReReqUnit
+    pub required: ReReqUnit
+    pub zero_first: ReReqUnit
+    pub zero_required: ReReqUnit
+}
+
+priv fn re_multicase(ch: u32, caseless: ReCaseless) -> bool {
+    if !caseless.on { return false }
+    if caseless.turkish && (ch == 0x69u32 || ch == 0x49u32 || ch == 0x130u32 || ch == 0x131u32) {
+        return true
+    }
+    let set: Vec<u32> = re_uni_caseless_set(ch, false)
+    if set.len() <= 2u64 { return false }
+    if caseless.restrict {
+        let i: u64 = 0u64
+        while i < set.len() {
+            if set[i] < 0x80u32 { return false }
+            i = i + 1u64
+        }
+    }
+    true
+}
+
+priv fn re_req_literal(mut branch: ReReqBranch, ch: u32, caseless: ReCaseless, vary: bool) {
+    if re_multicase(ch, caseless) {
+        if branch.first == .Unset {
+            branch.first = .None
+            branch.zero_first = .None
+        }
+        return
+    }
+    let u0: u16 = 0u16
+    let u1: u16 = 0u16
+    let ulen: u64 = 1u64
+    if ch <= 0xFFFFu32 {
+        u0 = ch.to_u16()
+    } else {
+        let v: u32 = ch - 0x10000u32
+        u0 = (0xD800u32 + (v >> 10u32)).to_u16()
+        u1 = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+        ulen = 2u64
+    }
+    let single: bool = ulen == 1u64 || !caseless.on
+    let last_u: u16 = if ulen == 2u64 { u1 } else { u0 }
+    let last: ReReqUnit = .Set { unit: last_u, caseless: caseless.on, vary }
+    if branch.first == .Unset {
+        branch.zero_first = .None
+        branch.zero_required = branch.required
+        if single {
+            branch.first = .Set { unit: u0, caseless: caseless.on, vary: false }
+            if ulen > 1u64 {
+                branch.required = last
+            }
+        } else {
+            branch.first = .None
+            branch.required = .None
+        }
+    } else {
+        branch.zero_first = branch.first
+        branch.zero_required = branch.required
+        if single {
+            branch.required = last
+        }
+    }
+}
+
+priv fn re_req_merge(merged_opt: Option<(ReReqUnit, ReReqUnit)>, first: ReReqUnit, req_in: ReReqUnit) -> (ReReqUnit, ReReqUnit) {
+    let (merged_first, merged_required): (ReReqUnit, ReReqUnit) = match merged_opt {
+        .Some(p) => p
+        .None => return (first, req_in)
+    }
+    let required: ReReqUnit = req_in
+    if !re_ru_same(merged_first, first) {
+        if re_ru_known(merged_first) && !re_ru_known(merged_required) {
+            merged_required = merged_first
+        }
+        merged_first = .None
+    }
+    if !re_ru_known(merged_first) && re_ru_known(first) && !re_ru_known(required) {
+        required = first
+    }
+    if re_ru_same(merged_required, required) {
+        let both: bool = match required { .Set { vary: true, .. } => true, _ => false }
+        (merged_first, re_ru_or_vary(merged_required, both))
+    } else {
+        (merged_first, .None)
+    }
+}
+
+priv fn re_req_branch_item(mut branch: ReReqBranch, node: ReNode, mut vary: bool) {
+    match node {
+        .Char { ch, caseless } => re_req_literal(mut branch, ch, caseless, vary)
+        .Set { .. } | .AnyChar | .NotNewline | .Linebreak { .. } | .Grapheme | .Backref { .. } | .Call { .. } => {
+            if branch.first == .Unset { branch.first = .None }
+            branch.zero_first = branch.first
+            branch.zero_required = branch.required
+        }
+        .Assert { kind: .StartLine } => {
+            if branch.first == .Unset {
+                branch.first = .None
+                branch.zero_first = .None
+            }
+        }
+        .Empty | .Assert { .. } | .Keep | .Verb { .. } | .Scan { .. } => {}
+        .Look { behind, negate, body, .. } => {
+            branch.zero_first = branch.first
+            branch.zero_required = branch.required
+            let (first, required): (ReReqUnit, ReReqUnit) = re_req_alternatives([body.get()], mut vary)
+            if !behind && !negate && re_ru_known(first) && re_ru_known(required) {
+                branch.required = required
+            }
+        }
+        .Repeat { body, min, max, .. } => {
+            let unset: bool = branch.first == .Unset
+            re_req_branch_item(mut branch, body.view(), mut vary)
+            let body_is_char: bool = match body.view() { .Char { .. } => true, _ => false }
+            if min > 1u32 && unset && re_ru_known(branch.first) && !re_ru_known(branch.required) && !body_is_char {
+                branch.required = branch.first
+            }
+            if min == 0u32 {
+                branch.first = branch.zero_first
+                branch.required = branch.zero_required
+            }
+            if min > 1u32 {
+                match body.view() {
+                    .Char { ch, caseless } => {
+                        if ch <= 0xFFFFu32 && !re_multicase(ch, caseless) {
+                            branch.required = .Set { unit: ch.to_u16(), caseless: caseless.on, vary }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if max != .Some(min) { vary = true }
+        }
+        .Seq { .. } | .Alt { .. } | .Capture { .. } | .Atomic { .. } | .ScriptRun { .. } | .Cond { .. } => {
+            branch.zero_first = branch.first
+            branch.zero_required = branch.required
+            let before: bool = vary
+            let (first, req_raw): (ReReqUnit, ReReqUnit) = match node {
+                .Capture { body, .. } | .Atomic { body } | .ScriptRun { body, .. } => re_req_alternatives([body.get()], mut vary)
+                .Cond { cond: .Define, .. } => (.None, .None)
+                .Cond { yes, no, .. } => re_req_alternatives([yes.get(), no.get()], mut vary)
+                other => re_req_alternatives([other.clone()], mut vary)
+            }
+            let required: ReReqUnit = req_raw
+            if branch.first == .Unset && first != .Unset {
+                branch.first = if re_ru_known(first) { first } else { .None }
+                branch.zero_first = .None
+            } else if re_ru_known(first) && !re_ru_known(required) {
+                required = re_ru_or_vary(first, before)
+            }
+            if re_ru_known(required) {
+                branch.required = required
+            }
+        }
+    }
+}
+
+priv fn re_req_alternatives(branches: [ReNode], mut vary: bool) -> (ReReqUnit, ReReqUnit) {
+    let merged: Option<(ReReqUnit, ReReqUnit)> = .None
+    let i: u64 = 0u64
+    while i < branches.len() {
+        match branches[i] {
+            .Alt { branches: inner } => {
+                let (f, r): (ReReqUnit, ReReqUnit) = re_req_alternatives(inner.view_of(), mut vary)
+                merged = .Some(re_req_merge(merged, f, r))
+            }
+            .Seq { items } => {
+                let b: ReReqBranch = ReReqBranch { first: .Unset, required: .Unset, zero_first: .Unset, zero_required: .Unset }
+                let k: u64 = 0u64
+                while k < items.len() {
+                    re_req_branch_item(mut b, items[k], mut vary)
+                    k = k + 1u64
+                }
+                merged = .Some(re_req_merge(merged, b.first, b.required))
+            }
+            other => {
+                let b: ReReqBranch = ReReqBranch { first: .Unset, required: .Unset, zero_first: .Unset, zero_required: .Unset }
+                re_req_branch_item(mut b, other, mut vary)
+                merged = .Some(re_req_merge(merged, b.first, b.required))
+            }
+        }
+        i = i + 1u64
+    }
+    match merged {
+        .Some(p) => p
+        .None => (.Unset, .Unset)
+    }
+}
+
+priv fn re_required_unit(root: ReNode, anchored: bool) -> Option<[u16; 2]> {
+    let vary: bool = false
+    let (_, required): (ReReqUnit, ReReqUnit) = re_req_alternatives([root.clone()], mut vary)
+    match required {
+        .Set { unit, caseless, vary: v } => {
+            if anchored && !v {
+                return .None
+            }
+            let other: u16 = if !caseless {
+                unit
+            } else if unit < 0x80u16 {
+                let b: u8 = unit.to_u8()
+                if b >= 65u8 && b <= 90u8 { (b + 32u8).to_u16() }
+                else if b >= 97u8 && b <= 122u8 { (b - 32u8).to_u16() }
+                else { unit }
+            } else {
+                let cp: u32 = unit.to_u32()
+                let found: u16 = unit
+                if re_is_valid_scalar(cp) {
+                    let cs: Vec<u32> = re_uni_caseless_set(cp, false)
+                    let i: u64 = 0u64
+                    while i < cs.len() {
+                        if cs[i] != cp && cs[i] <= 0xFFFFu32 {
+                            found = cs[i].to_u16()
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                found
+            }
+            .Some([unit, other])
+        }
+        _ => .None
+    }
+}
+
+pub fn re_compile(written: ReParsed) -> Result<ReProgram, PatternError> {
+    let matched_root: ReNode = re_as_matched(written.root)
+    let gs_init: Vec<Option<u64>> = Vec.with_capacity(written.groups + 1u64)
+    let gi: u64 = 0u64
+    while gi <= written.groups {
+        gs_init.push(.None)
+        gi = gi + 1u64
+    }
+    let has_then: bool = re_any_node(matched_root, { n => match n { .Verb { verb: .Then, .. } => true, _ => false } })
+    let has_call: bool = re_any_node(matched_root, { n => match n { .Call { .. } => true, _ => false } })
+    let has_accept: bool = re_any_node(matched_root, { n => match n { .Verb { verb: .Accept { .. }, .. } => true, _ => false } })
+    let c: ReCompiler = ReCompiler {
+        insts: [],
+        registers: written.groups + 1u64,
+        group_start: move gs_init,
+        alternations: 0u32,
+        enclosing: [],
+        settings: written.settings,
+        widths: re_widths_new(matched_root),
+        has_then,
+        has_call,
+        comparisons: 999u32,
+    }
+    c.group_start[0u64] = .Some(0u64)
+    match matched_root {
+        .Alt { branches } => match re_c_alternation_nodes(mut c, branches.view_of(), .All, .End) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        _ => {
+            let _f: u64 = re_c_emit(mut c, .Frame)
+            match re_c_node_before(mut c, matched_root, .End) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    let _m: u64 = re_c_emit(mut c, .Match)
+    let group_start: Vec<u64> = Vec.with_capacity(c.group_start.len())
+    let k: u64 = 0u64
+    while k < c.group_start.len() {
+        group_start.push(c.group_start[k] ?? 0u64)
+        k = k + 1u64
+    }
+    let first: Option<ReSingle> = if written.settings.no_start_optimize {
+        .None
+    } else {
+        match re_first_chars(matched_root) {
+            .Some((set, false)) => {
+                if set.len() > 0u64 {
+                    let is_char_like: bool = match set[0u64] {
+                        .Char { .. } | .Caseless { .. } => true
+                        _ => false
+                    }
+                    if is_char_like {
+                        let all_same: bool = true
+                        let si: u64 = 1u64
+                        while si < set.len() {
+                            if !re_same_single(set[0u64], set[si]) {
+                                all_same = false
+                                break
+                            }
+                            si = si + 1u64
+                        }
+                        if all_same { .Some(set[0u64].clone()) } else { .None }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    }
+    let anch: bool = re_is_anchored(matched_root)
+    let required: Option<[u16; 2]> = if written.settings.no_start_optimize || has_accept {
+        .None
+    } else {
+        re_required_unit(matched_root, anch)
+    }
+    .Ok(ReProgram {
+        insts: move c.insts,
+        group_start: move group_start,
+        registers: c.registers,
+        groups: written.groups,
+        settings: written.settings,
+        names_cr_or_lf: re_names_cr_or_lf(matched_root),
+        first: move first,
+        required,
+        startline: !written.settings.no_start_optimize && re_is_startline(matched_root),
+        anchored: anch,
+    })
+}

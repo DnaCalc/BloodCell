@@ -1,0 +1,2532 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Lookup Family (CODE = 9, 13 Functions: INDEX, MATCH, XMATCH, XLOOKUP,
+// VLOOKUP, HLOOKUP, LOOKUP, CHOOSE [lazy], ROW, COLUMN, ROWS, COLUMNS, AREAS)
+// Ported from crates/calc-func/src/catalogue/lookup.rs
+// ---------------------------------------------------------------------------
+
+// --- Shared Cross-Worker Exports ---
+
+/// The name a function value is matched and ordered by (matches `lookup::callable_name`).
+pub fn lookup_callable_name(value: calc_value.CalcValue) -> Option<str> {
+    match value.callable_value() {
+        .Some(c) => .Some(c.summary())
+        .None => .None
+    }
+}
+
+/// Order of two function values: worksheet functions alphabetically, then LAMBDA.
+pub fn lookup_callable_order(a: str, b: str) -> Ordering {
+    let lambda: str = binding_spelling(.Lambda)
+    let a_lam: bool = a == lambda
+    let b_lam: bool = b == lambda
+    if a_lam != b_lam {
+        return if a_lam { .Greater } else { .Less }
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Implicit intersection of `area` with `caller` (`lookup::intersected`).
+pub fn lookup_intersected(
+    area: calc_value.GridArea,
+    caller: calc_value.CellKey,
+) -> Option<calc_value.CellKey> {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    if area.cell_count() == 1u64 {
+        return .Some(first)
+    }
+    if area.sheet() != caller.sheet() {
+        return .None
+    }
+    let row: u32 = if first.row() == last.row() {
+        first.row()
+    } else if caller.row() >= first.row() && caller.row() <= last.row() {
+        caller.row()
+    } else {
+        return .None
+    }
+    let col: u32 = if first.column() == last.column() {
+        first.column()
+    } else if caller.column() >= first.column() && caller.column() <= last.column() {
+        caller.column()
+    } else {
+        return .None
+    }
+    try {
+        .Some(calc_value.CellKey.new(area.sheet(), row, col)?)
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => .None
+    }
+}
+
+pub fn lookup_u16_clone(units: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        out.push(units[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lookup_error_type_number(code: calc_value.WorksheetErrorCode) -> u8 {
+    match code {
+        .Busy => 0u8
+        .Null => 1u8
+        .Div0 => 2u8
+        .Value => 3u8
+        .Ref => 4u8
+        .Name => 5u8
+        .Num => 6u8
+        .NA => 7u8
+        .GettingData => 8u8
+        .Spill => 9u8
+        .Connect => 10u8
+        .Blocked => 11u8
+        .Field => 13u8
+        .Calc => 14u8
+    }
+}
+
+// --- Lookup Items, Ordering & Matching ---
+
+pub enum LookupItem {
+    Number { value: f64 }
+    Overflow { value: f64 }
+    Text { units: Vec<u16> }
+    Logical { value: bool }
+    Error { code: calc_value.WorksheetErrorCode }
+    Blank
+    Callable { name: str }
+}
+
+pub fn LookupItem.rank(it: LookupItem) -> u8 {
+    match it {
+        .Number { .. } | .Overflow { .. } => 0u8
+        .Text { .. } => 1u8
+        .Callable { .. } => 2u8
+        .Logical { .. } => 3u8
+        .Error { .. } => 4u8
+        .Blank => 5u8
+    }
+}
+
+pub fn LookupItem.clone_item(it: LookupItem) -> LookupItem {
+    match it {
+        .Number { value } => .Number { value }
+        .Overflow { value } => .Overflow { value }
+        .Text { units } => .Text { units: lookup_u16_clone(units.view_of()) }
+        .Logical { value } => .Logical { value }
+        .Error { code } => .Error { code }
+        .Blank => .Blank
+        .Callable { name } => .Callable { name: name.clone() }
+    }
+}
+
+pub fn lookup_item(site: Site, index: u64, value: calc_value.CalcValue) -> Result<LookupItem, Exit> {
+    match value.unread_cell() {
+        .Some(cell) => return .Err(.Fault { fault: .UnreadElement { cell } })
+        .None => {}
+    }
+    match lookup_callable_name(value) {
+        .Some(name) => return .Ok(.Callable { name })
+        .None => {}
+    }
+    match value.core() {
+        .Number { value: n } => {
+            if value.is_excel_overflow() {
+                .Ok(.Overflow { value: n })
+            } else {
+                match site.argument<f64>(index, coerce_operand(n)) {
+                    .Ok(v) => .Ok(.Number { value: v })
+                    .Err(e) => .Err(e)
+                }
+            }
+        }
+        .Text { value: t } => .Ok(.Text { units: lookup_u16_clone(t.utf16_code_units()) })
+        .Logical { value: b } => .Ok(.Logical { value: b })
+        .Error { code } => .Ok(.Error { code })
+        .Empty | .Missing => .Ok(.Blank)
+        .Reference { .. } => .Ok(.Error { code: .Value })
+        .Array { .. } => .Err(site.not_modelled(.Some(index)))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LookupBlankKey {
+    Zero
+    Blank
+}
+
+priv fn lookup_key(
+    site: Site,
+    value: calc_value.CalcValue,
+    blank: LookupBlankKey,
+) -> Result<LookupItem, Exit> {
+    if value.is_callable() {
+        return lookup_item(site, 0u64, value)
+    }
+    match value.core() {
+        .Error { code } => kit_fail<LookupItem>(code)
+        .Empty | .Missing => {
+            if blank == .Zero {
+                .Ok(.Number { value: 0.0 })
+            } else {
+                .Ok(.Blank)
+            }
+        }
+        _ => lookup_item(site, 0u64, value)
+    }
+}
+
+priv fn lookup_text_limit(key: LookupItem) -> Result<(), Exit> {
+    match key {
+        .Text { units } => {
+            if units.len() > 255u64 { kit_fail<()>(.Value) } else { .Ok(()) }
+        }
+        _ => .Ok(())
+    }
+}
+
+priv fn lookup_equal(
+    site: Site,
+    a: LookupItem,
+    b: LookupItem,
+) -> Result<bool, Exit> needs { Collation } {
+    match (a, b) {
+        (.Number { value: x }, .Number { value: y }) => .Ok(x == y)
+        (.Overflow { value: x }, .Overflow { value: y }) => .Ok(std.f64.to_bits(x) == std.f64.to_bits(y))
+        (.Text { units: x }, .Text { units: y }) => {
+            match compare_texts(x.view_of(), y.view_of(), .Equality) {
+                .Ok(ord) => .Ok(ord == .Equal)
+                .Err(_) => .Err(site.not_modelled(.None))
+            }
+        }
+        (.Logical { value: x }, .Logical { value: y }) => .Ok(x == y)
+        (.Error { code: x }, .Error { code: y }) => .Ok(x == y)
+        (.Blank, .Blank) => .Ok(true)
+        (.Callable { name: x }, .Callable { name: y }) => .Ok(x == y)
+        _ => .Ok(false)
+    }
+}
+
+priv fn lookup_order(
+    site: Site,
+    a: LookupItem,
+    b: LookupItem,
+) -> Result<Ordering, Exit> needs { Collation } {
+    match (a, b) {
+        (.Number { value: x }, .Number { value: y })
+        | (.Overflow { value: x }, .Overflow { value: y })
+        | (.Overflow { value: x }, .Number { value: y })
+        | (.Number { value: x }, .Overflow { value: y }) => {
+            let ux: f64 = if x == 0.0 { 0.0 } else { x }
+            let uy: f64 = if y == 0.0 { 0.0 } else { y }
+            .Ok(f64_total_cmp(ux, uy))
+        }
+        (.Text { units: x }, .Text { units: y }) => {
+            match compare_texts(x.view_of(), y.view_of(), .Order) {
+                .Ok(ord) => .Ok(ord)
+                .Err(_) => .Err(site.not_modelled(.None))
+            }
+        }
+        (.Logical { value: x }, .Logical { value: y }) => {
+            .Ok(if x == y { .Equal } else if !x && y { .Less } else { .Greater })
+        }
+        (.Error { code: x }, .Error { code: y }) => {
+            let rx: u8 = lookup_error_type_number(x)
+            let ry: u8 = lookup_error_type_number(y)
+            .Ok(if rx < ry { .Less } else if rx > ry { .Greater } else { .Equal })
+        }
+        (.Blank, .Blank) => .Ok(.Equal)
+        (.Callable { name: x }, .Callable { name: y }) => .Ok(lookup_callable_order(x, y))
+        _ => {
+            let ra: u8 = a.rank()
+            let rb: u8 = b.rank()
+            .Ok(if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal })
+        }
+    }
+}
+
+pub enum LookupTarget {
+    Value { key: LookupItem }
+    Pattern { pattern: WildcardPattern, longest: Option<u64> }
+    Regex { pattern: CrossRegex }
+}
+
+priv fn lookup_regex_text(
+    site: Site,
+    index: u64,
+    it: LookupItem,
+) -> Result<str, Exit> needs { calc_soft87.Fpu } {
+    let val: calc_value.CalcValue = match it {
+        .Text { units } => {
+            return try {
+                .Ok(std.utf16.utf16_to_utf8_strict(units.view_of())?)
+            } catch {
+                std.Malformed { .. } => .Err(site.not_modelled(.Some(index)))
+            }
+        }
+        .Number { value } => calc_value.CalcValue.number(value)
+        .Overflow { value } => match calc_value.CalcValue.excel_overflow_number(value) {
+            .Some(v) => v
+            .None => return .Err(site.not_modelled(.Some(index)))
+        }
+        .Logical { value } => calc_value.CalcValue.logical(value)
+        .Blank => return .Ok("")
+        .Callable { .. } => return .Err(site.not_modelled(.Some(index)))
+        .Error { code } => return kit_fail<str>(code)
+    }
+    let units: Vec<u16> = match site.text(index, val) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    try {
+        .Ok(std.utf16.utf16_to_utf8_strict(units.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err(site.not_modelled(.Some(index)))
+    }
+}
+
+priv fn lookup_regex_error(site: Site, err: PatternError) -> Exit {
+    match err {
+        .Invalid | .TooLong => .Error { code: .Value }
+        .Unsupported => site.not_modelled(.Some(0u64))
+    }
+}
+
+priv fn lookup_target_new(key: LookupItem, wildcards: bool) -> LookupTarget {
+    match key {
+        .Text { units } => {
+            if wildcards {
+                .Pattern { pattern: WildcardPattern.wildcards(units.view_of()), longest: .None }
+            } else {
+                .Value { key: .Text { units: lookup_u16_clone(units.view_of()) } }
+            }
+        }
+        other => .Value { key: other.clone_item() }
+    }
+}
+
+priv fn lookup_target_match_family(key: LookupItem) -> LookupTarget {
+    match lookup_target_new(key, true) {
+        .Pattern { pattern, .. } => .Pattern { pattern, longest: .Some(255u64) }
+        other => other
+    }
+}
+
+priv fn lookup_target_regex(site: Site, key: LookupItem) -> Result<LookupTarget, Exit> needs { calc_soft87.Fpu } {
+    let pat: str = match lookup_regex_text(site, 0u64, key) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match stub_parse_regex_pattern(pat, true) {
+        .Ok(compiled) => .Ok(.Regex { pattern: compiled })
+        .Err(err) => .Err(lookup_regex_error(site, err))
+    }
+}
+
+pub fn lookup_target_hits(
+    target: LookupTarget,
+    site: Site,
+    cell: LookupItem,
+) -> Result<bool, Exit> needs { calc_soft87.Fpu, Collation } {
+    match target {
+        .Value { key } => lookup_equal(site, key, cell)
+        .Pattern { pattern, longest } => {
+            match cell {
+                .Text { units } => {
+                    match longest {
+                        .Some(lim) => if units.len() > lim { return .Ok(false) }
+                        .None => {}
+                    }
+                    match pattern.matches(units.view_of()) {
+                        .Ok(m) => .Ok(m)
+                        .Err(_) => .Err(site.not_modelled(.None))
+                    }
+                }
+                _ => .Ok(false)
+            }
+        }
+        .Regex { pattern } => {
+            match cell {
+                .Error { .. } | .Callable { .. } => .Ok(false)
+                _ => {
+                    let hay: str = match lookup_regex_text(site, 1u64, cell) {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(e)
+                    }
+                    match stub_regex_matches_first(pattern, hay) {
+                        .Ok(m) => .Ok(m)
+                        .Err(err) => .Err(lookup_regex_error(site, err))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lookup_target_exact_key(target: LookupTarget) -> Option<ExactLookupKey> {
+    match target {
+        .Value { key } => match key {
+            .Number { value: n } => .Some(lookup_exact_key_number(n))
+            .Logical { value: b } => .Some(.Logical { value: b })
+            .Text { units } => match lookup_plain_text(units.view_of()) {
+                .Some(bytes) => .Some(.PlainText { bytes })
+                .None => .None
+            }
+            _ => .None
+        }
+        .Pattern { pattern, longest } => {
+            let lit: Vec<u16> = match pattern.literal() {
+                .Some(u) => u
+                .None => return .None
+            }
+            match longest {
+                .Some(lim) => if lit.len() > lim { return .None }
+                .None => {}
+            }
+            match lookup_plain_text(lit.view_of()) {
+                .Some(bytes) => .Some(.PlainText { bytes })
+                .None => .None
+            }
+        }
+        .Regex { .. } => .None
+    }
+}
+
+// --- Lines & Grids ---
+
+priv fn lookup_span(area: calc_value.GridArea, r0: u32, c0: u32, r1: u32, c1: u32) -> calc_value.GridArea {
+    try {
+        let k0: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), r0, c0)?
+        let k1: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), r1, c1)?
+        calc_value.GridArea.new(k0, k1)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => area
+    }
+}
+
+priv enum LookupLine {
+    Area { area: calc_value.GridArea, index: u64 }
+    Array { array: calc_value.CalcArray, along_row: bool, fixed: u64 }
+    One { value: calc_value.CalcValue }
+}
+
+priv fn LookupLine.len(line: LookupLine) -> u64 {
+    match line {
+        .Area { area, .. } => area.cell_count()
+        .Array { array, along_row, .. } => {
+            let sh: calc_value.ArrayShape = array.shape()
+            if along_row { sh.cols } else { sh.rows }
+        }
+        .One { .. } => 1u64
+    }
+}
+
+priv fn LookupLine.scan(
+    line: LookupLine,
+    site: Site,
+    visit: (u64, calc_value.CalcValue) -> Result<bool, Exit>,
+) -> Result<(), Exit> needs { CellReader } {
+    // visit returns Ok(true) to continue, Ok(false) to break.
+    match line {
+        .Area { area, index } => {
+            if !CellReader.is_present() {
+                return .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+            }
+            let entries: Vec<CellEntry> = match CellReader.read_area(area) {
+                .Ok(es) => es
+                .Err(_) => return .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+            }
+            let first: calc_value.CellKey = area.first()
+            let along_row: bool = area.row_count() == 1u32
+            let next: u64 = 0u64
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let key: calc_value.CellKey = entries[i].key
+                if !area.contains(key) {
+                    return .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+                }
+                let at: u64 = if along_row {
+                    (key.column() - first.column()).to_u64()
+                } else {
+                    (key.row() - first.row()).to_u64()
+                }
+                if at < next {
+                    return .Err(.Fault { fault: .ReferenceUnreadable { id: site.id(), index } })
+                }
+                next = at + 1u64
+                let is_blank: bool = match entries[i].value.core() {
+                    .Empty | .Missing => true
+                    _ => false
+                }
+                if !is_blank {
+                    match visit(at, entries[i].value.clone()) {
+                        .Ok(true) => {}
+                        .Ok(false) => break
+                        .Err(e) => return .Err(e.clone())
+                    }
+                }
+                i = i + 1u64
+            }
+            .Ok(())
+        }
+        .Array { array, along_row, fixed } => {
+            let n: u64 = line.len()
+            let sh: calc_value.ArrayShape = array.shape()
+            let cells: [calc_value.CalcValue] = array.cells_view()
+            let at: u64 = 0u64
+            while at < n {
+                let row: u64 = if along_row { fixed } else { at }
+                let col: u64 = if along_row { at } else { fixed }
+                let val: view calc_value.CalcValue = cells[row * sh.cols + col]
+                let is_blank: bool = match val.core() {
+                    .Empty | .Missing => true
+                    _ => false
+                }
+                if !is_blank {
+                    match visit(at, val.clone()) {
+                        .Ok(true) => {}
+                        .Ok(false) => break
+                        .Err(e) => return .Err(e.clone())
+                    }
+                }
+                at = at + 1u64
+            }
+            .Ok(())
+        }
+        .One { value } => {
+            let is_blank: bool = match value.core() {
+                .Empty | .Missing => true
+                _ => false
+            }
+            if !is_blank {
+                match visit(0u64, value.clone()) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn LookupLine.at(
+    line: LookupLine,
+    site: Site,
+    at: u64,
+) -> Result<Option<calc_value.CalcValue>, Exit> needs { CellReader } {
+    match line {
+        .Area { area, index } => {
+            let first: calc_value.CellKey = area.first()
+            let r: u32 = if area.row_count() == 1u32 { first.row() } else { first.row() + at.to_u32() }
+            let c: u32 = if area.row_count() == 1u32 { first.column() + at.to_u32() } else { first.column() }
+            let one_area: calc_value.GridArea = lookup_span(area, r, c, r, c)
+            let found: Option<calc_value.CalcValue> = .None
+            match (LookupLine.Area { area: one_area, index }).scan(site, { _p, val =>
+                found = .Some(val.clone())
+                .Ok(false)
+            }) {
+                .Ok(()) => .Ok(found)
+                .Err(e) => .Err(e)
+            }
+        }
+        .Array { array, along_row, fixed } => {
+            let sh: calc_value.ArrayShape = array.shape()
+            let row: u64 = if along_row { fixed } else { at }
+            let col: u64 = if along_row { at } else { fixed }
+            let val: calc_value.CalcValue = array.cells_view()[row * sh.cols + col].clone()
+            match val.core() {
+                .Empty | .Missing => .Ok(.None)
+                _ => .Ok(.Some(val))
+            }
+        }
+        .One { value } => {
+            match value.core() {
+                .Empty | .Missing => .Ok(.None)
+                _ => .Ok(.Some(value.clone()))
+            }
+        }
+    }
+}
+
+priv struct LookupHeld {
+    pub len: u64
+    pub cells: Vec<(u64, calc_value.CalcValue)>
+}
+
+priv fn LookupLine.held(line: LookupLine, site: Site) -> Result<LookupHeld, Exit> needs { CellReader } {
+    let cells: Vec<(u64, calc_value.CalcValue)> = []
+    match line.scan(site, { at, val =>
+        cells.push((at, val.clone()))
+        .Ok(true)
+    }) {
+        .Ok(()) => .Ok(LookupHeld { len: line.len(), cells })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn LookupHeld.blank(h: LookupHeld, from_end: bool) -> Option<u64> {
+    if from_end {
+        let expected: u64 = h.len
+        let i: u64 = h.cells.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let at: u64 = h.cells[i].0
+            if at + 1u64 != expected {
+                return .Some(expected - 1u64)
+            }
+            expected = at
+        }
+        if expected > 0u64 { .Some(expected - 1u64) } else { .None }
+    } else {
+        let expected: u64 = 0u64
+        let i: u64 = 0u64
+        while i < h.cells.len() {
+            let at: u64 = h.cells[i].0
+            if at != expected {
+                return .Some(expected)
+            }
+            expected = at + 1u64
+            i = i + 1u64
+        }
+        if expected < h.len { .Some(expected) } else { .None }
+    }
+}
+
+priv fn lookup_cell_value(
+    site: Site,
+    index: u64,
+    key: calc_value.CellKey,
+) -> Result<calc_value.CalcValue, Exit> needs { CellReader } {
+    let found: calc_value.CalcValue = calc_value.CalcValue.empty()
+    let line: LookupLine = .Area { area: calc_value.GridArea.cell(key), index }
+    match line.scan(site, { _at, val =>
+        found = val.clone()
+        .Ok(false)
+    }) {
+        .Ok(()) => .Ok(found)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv enum LookupGrid {
+    Area { area: calc_value.GridArea, index: u64 }
+    Array { array: calc_value.CalcArray }
+    One { value: calc_value.CalcValue }
+}
+
+priv fn LookupGrid.rows(g: LookupGrid) -> u64 {
+    match g {
+        .Area { area, .. } => area.row_count().to_u64()
+        .Array { array } => array.shape().rows
+        .One { .. } => 1u64
+    }
+}
+
+priv fn LookupGrid.columns(g: LookupGrid) -> u64 {
+    match g {
+        .Area { area, .. } => area.column_count().to_u64()
+        .Array { array } => array.shape().cols
+        .One { .. } => 1u64
+    }
+}
+
+priv fn LookupGrid.row_line(g: LookupGrid, row: u64) -> LookupLine {
+    match g {
+        .Area { area, index } => {
+            let first: calc_value.CellKey = area.first()
+            let r: u32 = first.row() + row.to_u32()
+            .Area { area: lookup_span(area, r, first.column(), r, area.last().column()), index }
+        }
+        .Array { array } => .Array { array: array.clone(), along_row: true, fixed: row }
+        .One { value } => .One { value: value.clone() }
+    }
+}
+
+priv fn LookupGrid.column_line(g: LookupGrid, col: u64) -> LookupLine {
+    match g {
+        .Area { area, index } => {
+            let first: calc_value.CellKey = area.first()
+            let c: u32 = first.column() + col.to_u32()
+            .Area { area: lookup_span(area, first.row(), c, area.last().row(), c), index }
+        }
+        .Array { array } => .Array { array: array.clone(), along_row: false, fixed: col }
+        .One { value } => .One { value: value.clone() }
+    }
+}
+
+priv fn LookupGrid.line(g: LookupGrid) -> Option<LookupLine> {
+    if g.rows() == 1u64 {
+        .Some(g.row_line(0u64))
+    } else if g.columns() == 1u64 {
+        .Some(g.column_line(0u64))
+    } else {
+        .None
+    }
+}
+
+priv fn LookupGrid.value(
+    g: LookupGrid,
+    site: Site,
+    row: u64,
+    col: u64,
+) -> Result<calc_value.CalcValue, Exit> needs { CellReader } {
+    match g {
+        .Area { area, index } => {
+            let first: calc_value.CellKey = area.first()
+            let key_opt: Option<calc_value.CellKey> = try {
+                .Some(calc_value.CellKey.new(area.sheet(), first.row() + row.to_u32(), first.column() + col.to_u32())?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+            match key_opt {
+                .Some(k) => lookup_cell_value(site, index, k)
+                .None => .Ok(calc_value.CalcValue.empty())
+            }
+        }
+        .Array { array } => {
+            let sh: calc_value.ArrayShape = array.shape()
+            let val: calc_value.CalcValue = array.cells_view()[row * sh.cols + col].clone()
+            match val.core() {
+                .Missing => .Ok(calc_value.CalcValue.empty())
+                _ => .Ok(val)
+            }
+        }
+        .One { value } => .Ok(value.clone())
+    }
+}
+
+priv enum LookupShape {
+    Grid { grid: LookupGrid }
+    Error { code: calc_value.WorksheetErrorCode }
+    Areas
+    Blank
+}
+
+priv fn lookup_shape(value: calc_value.CalcValue, index: u64) -> LookupShape {
+    if value.is_callable() {
+        return .Grid { grid: .One { value: value.clone() } }
+    }
+    match value.core() {
+        .Reference { value: r } => {
+            let areas: [calc_value.GridArea] = r.areas()
+            if areas.len() == 1u64 {
+                .Grid { grid: .Area { area: areas[0u64], index } }
+            } else {
+                .Areas
+            }
+        }
+        .Array { value: arr } => .Grid { grid: .Array { array: arr.clone() } }
+        .Error { code } => .Error { code }
+        .Empty | .Missing => .Blank
+        .Number { .. } | .Text { .. } | .Logical { .. } => .Grid { grid: .One { value: value.clone() } }
+    }
+}
+
+priv fn lookup_read_single_text(site: Site, value: calc_value.CalcValue) -> Result<(), Exit> needs { calc_soft87.Fpu } {
+    match value.as_text() {
+        .Some(t) => {
+            if t.len_utf16_code_units() <= 255u64 {
+                match site.number_argument(1u64, value) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+// --- Searches ---
+
+priv fn lookup_from_index(
+    line: LookupLine,
+    target: LookupTarget,
+    from_end: bool,
+) -> Option<Option<u64>> needs { CellReader } {
+    if !CellReader.is_present() {
+        return .None
+    }
+    let area: calc_value.GridArea = match line {
+        .Area { area, .. } => area
+        _ => return .None
+    }
+    let key: ExactLookupKey = match lookup_target_exact_key(target) {
+        .Some(k) => k
+        .None => return .None
+    }
+    CellReader.search_line_exact(area, key, from_end)
+}
+
+priv fn lookup_first_hit(
+    site: Site,
+    line: LookupLine,
+    target: LookupTarget,
+) -> Result<Option<u64>, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    match lookup_from_index(line, target, false) {
+        .Some(found) => return .Ok(found)
+        .None => {}
+    }
+    let found: Option<u64> = .None
+    match line.scan(site, { at, val =>
+        let cell: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        match lookup_target_hits(target, site, cell) {
+            .Ok(true) => {
+                found = .Some(at)
+                .Ok(false)
+            }
+            .Ok(false) => .Ok(true)
+            .Err(e) => .Err(e.clone())
+        }
+    }) {
+        .Ok(()) => .Ok(found)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn lookup_lotus_exact(
+    site: Site,
+    line: LookupLine,
+    units: [u16],
+    wildcards: bool,
+) -> Result<Option<u64>, Exit> needs { CellReader } {
+    let found: Option<u64> = .None
+    match line.scan(site, { at, val =>
+        let cell: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let hit: bool = match cell {
+            .Text { units: held } => {
+                if wildcards {
+                    held.len() <= 255u64 && wildcard_matches_units(units, held.view_of())
+                } else {
+                    std.slice.eq<u16>(held.view_of(), units)
+                }
+            }
+            _ => false
+        }
+        if hit {
+            found = .Some(at)
+            .Ok(false)
+        } else {
+            .Ok(true)
+        }
+    }) {
+        .Ok(()) => .Ok(found)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn lookup_lotus_walk(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+) -> Result<Option<u64>, Exit> needs { CellReader, Collation } {
+    let found: Option<u64> = .None
+    let kr: u8 = key.rank()
+    match line.scan(site, { at, val =>
+        let held: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if held.rank() != kr {
+            return .Ok(true)
+        }
+        match lookup_order(site, held, key.clone_item()) {
+            .Ok(.Greater) => .Ok(false)
+            .Ok(.Equal) => {
+                found = .Some(at)
+                .Ok(false)
+            }
+            .Ok(.Less) => {
+                found = .Some(at)
+                .Ok(true)
+            }
+            .Err(e) => .Err(e.clone())
+        }
+    }) {
+        .Ok(()) => .Ok(found)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn lookup_too_long(cell: LookupItem) -> bool {
+    match cell {
+        .Text { units } => units.len() > 255u64
+        _ => false
+    }
+}
+
+priv fn lookup_bisect_area_of_kind(
+    site: Site,
+    area: calc_value.GridArea,
+    index: u64,
+    key_rank: u8,
+    from: u64,
+    to: u64,
+) -> Result<Option<(u64, calc_value.CalcValue)>, Exit> needs { CellReader } {
+    let along_row: bool = area.row_count() == 1u32
+    let first: calc_value.CellKey = area.first()
+    let r0: u32 = if along_row { first.row() } else { first.row() + from.to_u32() }
+    let c0: u32 = if along_row { first.column() + from.to_u32() } else { first.column() }
+    let one_line: LookupLine = .Area { area: lookup_span(area, r0, c0, r0, c0), index }
+    let found: Option<(u64, calc_value.CalcValue)> = .None
+    match one_line.scan(site, { at, val =>
+        let cell: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if cell.rank() == key_rank && !lookup_too_long(cell) {
+            found = .Some((from + at, val.clone()))
+            .Ok(false)
+        } else {
+            .Ok(true)
+        }
+    }) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    if (found is .Some(_)) || from >= to {
+        return .Ok(found)
+    }
+    let next_from: u64 = from + 1u64
+    let r1: u32 = if along_row { first.row() } else { first.row() + next_from.to_u32() }
+    let c1: u32 = if along_row { first.column() + next_from.to_u32() } else { first.column() }
+    let r2: u32 = if along_row { first.row() } else { first.row() + to.to_u32() }
+    let c2: u32 = if along_row { first.column() + to.to_u32() } else { first.column() }
+    let rest_line: LookupLine = .Area { area: lookup_span(area, r1, c1, r2, c2), index }
+    match rest_line.scan(site, { at, val =>
+        let cell: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if cell.rank() == key_rank && !lookup_too_long(cell) {
+            found = .Some((next_from + at, val.clone()))
+            .Ok(false)
+        } else {
+            .Ok(true)
+        }
+    }) {
+        .Ok(()) => .Ok(found)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn lookup_bisect_area(
+    site: Site,
+    area: calc_value.GridArea,
+    index: u64,
+    key: LookupItem,
+) -> Result<Option<u64>, Exit> needs { CellReader, Collation } {
+    let kr: u8 = key.rank()
+    let lo: i64 = 0i64
+    let hi: i64 = area.cell_count().to_i64() - 1i64
+    let best: Option<u64> = .None
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2i64
+        let pair_opt: Option<(u64, calc_value.CalcValue)> = match lookup_bisect_area_of_kind(site, area, index, kr, mid.to_u64(), hi.to_u64()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let (at, val) = match pair_opt {
+            .Some(p) => p
+            .None => {
+                hi = mid - 1i64
+                continue
+            }
+        }
+        let it: LookupItem = match lookup_item(site, 1u64, val) { .Ok(c) => c, .Err(e) => return .Err(e) }
+        match lookup_order(site, it, key.clone_item()) {
+            .Err(e) => return .Err(e.clone())
+            .Ok(.Equal) => {
+                let last: u64 = at
+                while last.to_i64() < hi {
+                    match lookup_bisect_area_of_kind(site, area, index, kr, last + 1u64, last + 1u64) {
+                        .Err(e) => return .Err(e)
+                        .Ok(.Some((next_at, next_val))) => {
+                            let ni: LookupItem = match lookup_item(site, 1u64, next_val) { .Ok(c) => c, .Err(e) => return .Err(e) }
+                            match lookup_equal(site, ni, key.clone_item()) {
+                                .Ok(true) => last = next_at
+                                .Ok(false) => break
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                        .Ok(.None) => break
+                    }
+                }
+                return .Ok(.Some(last))
+            }
+            .Ok(.Less) => {
+                best = .Some(at)
+                lo = at.to_i64() + 1i64
+            }
+            .Ok(.Greater) => hi = at.to_i64() - 1i64
+        }
+    }
+    .Ok(best)
+}
+
+priv fn lookup_held_of_kind(
+    site: Site,
+    held: LookupHeld,
+    key_rank: u8,
+    from: i64,
+    to: i64,
+) -> Result<Option<(u64, calc_value.CalcValue)>, Exit> {
+    let lo: u64 = 0u64
+    let hi: u64 = held.cells.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if held.cells[mid].0.to_i64() < from {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i: u64 = lo
+    while i < held.cells.len() {
+        let at: u64 = held.cells[i].0
+        if at.to_i64() > to {
+            break
+        }
+        let cell: LookupItem = match lookup_item(site, 1u64, held.cells[i].1.clone()) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if cell.rank() == key_rank && !lookup_too_long(cell) {
+            return .Ok(.Some((at, held.cells[i].1.clone())))
+        }
+        i = i + 1u64
+    }
+    .Ok(.None)
+}
+
+priv fn lookup_bisect_held(
+    site: Site,
+    held: LookupHeld,
+    key: LookupItem,
+) -> Result<Option<u64>, Exit> needs { Collation } {
+    let kr: u8 = key.rank()
+    let lo: i64 = 0i64
+    let hi: i64 = held.len.to_i64() - 1i64
+    let best: Option<u64> = .None
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2i64
+        let pair_opt: Option<(u64, calc_value.CalcValue)> = match lookup_held_of_kind(site, held, kr, mid, hi) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let (at, val) = match pair_opt {
+            .Some(p) => p
+            .None => {
+                hi = mid - 1i64
+                continue
+            }
+        }
+        let it: LookupItem = match lookup_item(site, 1u64, val) { .Ok(c) => c, .Err(e) => return .Err(e) }
+        match lookup_order(site, it, key.clone_item()) {
+            .Err(e) => return .Err(e.clone())
+            .Ok(.Equal) => {
+                let last: u64 = at
+                while last.to_i64() < hi {
+                    match lookup_held_of_kind(site, held, kr, last.to_i64() + 1i64, last.to_i64() + 1i64) {
+                        .Err(e) => return .Err(e)
+                        .Ok(.Some((next_at, next_val))) => {
+                            let ni: LookupItem = match lookup_item(site, 1u64, next_val) { .Ok(c) => c, .Err(e) => return .Err(e) }
+                            match lookup_equal(site, ni, key.clone_item()) {
+                                .Ok(true) => last = next_at
+                                .Ok(false) => break
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        }
+                        .Ok(.None) => break
+                    }
+                }
+                return .Ok(.Some(last))
+            }
+            .Ok(.Less) => {
+                best = .Some(at)
+                lo = at.to_i64() + 1i64
+            }
+            .Ok(.Greater) => hi = at.to_i64() - 1i64
+        }
+    }
+    .Ok(best)
+}
+
+priv fn lookup_bisect_line(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+) -> Result<Option<u64>, Exit> needs { CellReader, Collation } {
+    match line {
+        .Area { area, index } => lookup_bisect_area(site, area, index, key)
+        _ => match line.held(site) {
+            .Ok(h) => lookup_bisect_held(site, h, key)
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+priv fn lookup_walk_descending(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+) -> Result<Option<u64>, Exit> needs { CellReader, Collation } {
+    let best: Option<u64> = .None
+    let kr: u8 = key.rank()
+    match line.scan(site, { at, val =>
+        let cell: LookupItem = match lookup_item(site, 1u64, val) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if cell.rank() != kr || lookup_too_long(cell) {
+            return .Ok(true)
+        }
+        match lookup_order(site, cell, key.clone_item()) {
+            .Ok(.Equal) => {
+                best = .Some(at)
+                .Ok(false)
+            }
+            .Ok(.Greater) => {
+                best = .Some(at)
+                .Ok(true)
+            }
+            .Ok(.Less) => .Ok(false)
+            .Err(e) => .Err(e.clone())
+        }
+    }) {
+        .Ok(()) => .Ok(best)
+        .Err(e) => .Err(e)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LookupMode {
+    Exact
+    NextSmaller
+    NextLarger
+    Wildcard
+    Regex
+}
+
+@derive(Copy, Eq)
+priv enum LookupSearch {
+    FirstToLast
+    LastToFirst
+    Ascending
+    Descending
+}
+
+priv fn lookup_xmatch_linear(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+    mode: LookupMode,
+    from_end: bool,
+) -> Result<Option<u64>, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    let is_blank_key: bool = match key { .Blank => true, _ => false }
+    if !from_end && (mode == .Exact || mode == .Wildcard) && !is_blank_key {
+        let target: LookupTarget = lookup_target_new(key.clone_item(), mode == .Wildcard)
+        return lookup_first_hit(site, line, target)
+    }
+    if mode == .Exact || mode == .Wildcard {
+        let target: LookupTarget = lookup_target_new(key.clone_item(), mode == .Wildcard)
+        match lookup_from_index(line, target, from_end) {
+            .Some(found) => return .Ok(found)
+            .None => {}
+        }
+    }
+    let held: LookupHeld = match line.held(site) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    if is_blank_key {
+        match held.blank(from_end) {
+            .Some(at) => return .Ok(.Some(at))
+            .None => {}
+        }
+        if mode != .NextSmaller {
+            return .Ok(.None)
+        }
+    }
+    let target: LookupTarget = lookup_target_new(key.clone_item(), mode == .Wildcard)
+    let n: u64 = held.cells.len()
+    let step_idx: u64 = 0u64
+    while step_idx < n {
+        let idx: u64 = if from_end { n - 1u64 - step_idx } else { step_idx }
+        let at: u64 = held.cells[idx].0
+        let cell: LookupItem = match lookup_item(site, 1u64, held.cells[idx].1.clone()) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        match lookup_target_hits(target, site, cell) {
+            .Ok(true) => return .Ok(.Some(at))
+            .Ok(false) => {}
+            .Err(e) => return .Err(e.clone())
+        }
+        step_idx = step_idx + 1u64
+    }
+    if mode == .Exact || mode == .Wildcard {
+        return .Ok(.None)
+    }
+    let wanted: Ordering = if mode == .NextSmaller { .Less } else { .Greater }
+    let rev_wanted: Ordering = if mode == .NextSmaller { .Greater } else { .Less }
+    let nearest_at: Vec<u64> = []
+    let nearest_item: Vec<LookupItem> = []
+    let si: u64 = 0u64
+    while si < n {
+        let idx: u64 = if from_end { n - 1u64 - si } else { si }
+        let at: u64 = held.cells[idx].0
+        let cell: LookupItem = match lookup_item(site, 1u64, held.cells[idx].1.clone()) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let ord: Ordering = match lookup_order(site, cell.clone_item(), key.clone_item()) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        if ord == wanted {
+            if nearest_item.len() == 0u64 {
+                nearest_at.push(at)
+                nearest_item.push(move cell)
+            } else {
+                let kept_r: u8 = nearest_item[0u64].rank()
+                let cell_r: u8 = cell.rank()
+                if cell_r == kept_r {
+                    nearest_at.push(at)
+                    nearest_item.push(move cell)
+                } else {
+                    let rank_ord: Ordering = if cell_r < kept_r { .Less } else { .Greater }
+                    if rank_ord == rev_wanted {
+                        nearest_at.clear()
+                        nearest_item.clear()
+                        nearest_at.push(at)
+                        nearest_item.push(move cell)
+                    }
+                }
+            }
+        }
+        si = si + 1u64
+    }
+    let best_at: Option<u64> = .None
+    let best_idx: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < nearest_at.len() {
+        let nearer: bool = match best_at {
+            .None => true
+            .Some(_) => match lookup_order(site, nearest_item[ki].clone_item(), nearest_item[best_idx].clone_item()) {
+                .Ok(o) => o == rev_wanted
+                .Err(e) => return .Err(e)
+            }
+        }
+        if nearer {
+            best_at = .Some(nearest_at[ki])
+            best_idx = ki
+        }
+        ki = ki + 1u64
+    }
+    match best_at {
+        .Some(at) => .Ok(.Some(at))
+        .None => if mode == .NextLarger { .Ok(held.blank(from_end)) } else { .Ok(.None) }
+    }
+}
+
+priv fn lookup_xmatch_binary(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+    mode: LookupMode,
+    descending: bool,
+) -> Result<Option<u64>, Exit> needs { CellReader, Collation } {
+    let lo: i64 = 0i64
+    let hi: i64 = line.len().to_i64() - 1i64
+    let exact: Option<u64> = .None
+    let candidate: Option<u64> = .None
+    let kr: u8 = key.rank()
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2i64
+        let val_opt: Option<calc_value.CalcValue> = match line.at(site, mid.to_u64()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let cell: LookupItem = match val_opt {
+            .Some(v) => match lookup_item(site, 1u64, v) { .Ok(c) => c, .Err(e) => return .Err(e) }
+            .None => .Blank
+        }
+        let is_eq: bool = if cell.rank() == kr {
+            match lookup_equal(site, cell.clone_item(), key.clone_item()) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            false
+        }
+        let go_left: bool = if is_eq {
+            exact = .Some(mid.to_u64())
+            !descending
+        } else {
+            let ord: Ordering = match lookup_order(site, cell, key.clone_item()) {
+                .Ok(o) => o
+                .Err(e) => return .Err(e)
+            }
+            if ord == .Less {
+                if mode == .NextSmaller {
+                    candidate = .Some(mid.to_u64())
+                }
+                descending
+            } else {
+                if mode == .NextLarger {
+                    candidate = .Some(mid.to_u64())
+                }
+                !descending
+            }
+        }
+        if go_left {
+            hi = mid - 1i64
+        } else {
+            lo = mid + 1i64
+        }
+    }
+    match exact {
+        .Some(e) => .Ok(.Some(e))
+        .None => .Ok(candidate)
+    }
+}
+
+priv fn lookup_regex_search(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+    from_end: bool,
+) -> Result<Option<u64>, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    match key {
+        .Callable { .. } => return .Ok(.None)
+        _ => {}
+    }
+    let target: LookupTarget = match lookup_target_regex(site, key) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let matches_blank: bool = match lookup_target_hits(target, site, .Blank) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let held: LookupHeld = match line.held(site) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let blank: Option<u64> = if matches_blank { held.blank(from_end) } else { .None }
+    let n: u64 = held.cells.len()
+    let si: u64 = 0u64
+    while si < n {
+        let idx: u64 = if from_end { n - 1u64 - si } else { si }
+        let at: u64 = held.cells[idx].0
+        match blank {
+            .Some(b_at) => {
+                let blank_before: bool = if from_end { b_at > at } else { b_at < at }
+                if blank_before {
+                    return .Ok(.Some(b_at))
+                }
+            }
+            .None => {}
+        }
+        let cell: LookupItem = match lookup_item(site, 1u64, held.cells[idx].1.clone()) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        match lookup_target_hits(target, site, cell) {
+            .Ok(true) => return .Ok(.Some(at))
+            .Ok(false) => {}
+            .Err(e) => return .Err(e.clone())
+        }
+        si = si + 1u64
+    }
+    .Ok(blank)
+}
+
+priv fn lookup_xsearch(
+    site: Site,
+    line: LookupLine,
+    key: LookupItem,
+    mode: LookupMode,
+    search: LookupSearch,
+) -> Result<Option<u64>, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    if mode == .Regex {
+        return lookup_regex_search(site, line, key, search == .LastToFirst)
+    }
+    match search {
+        .FirstToLast => lookup_xmatch_linear(site, line, key, mode, false)
+        .LastToFirst => lookup_xmatch_linear(site, line, key, mode, true)
+        .Ascending => lookup_xmatch_binary(site, line, key, mode, false)
+        .Descending => lookup_xmatch_binary(site, line, key, mode, true)
+    }
+}
+
+priv fn lookup_read_mode_num(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    index: u64,
+    default_v: f64,
+    missing_is_default: bool,
+) -> Result<f64, Exit> needs { calc_soft87.Fpu } {
+    if index >= arguments.len() {
+        return .Ok(default_v)
+    }
+    if arguments[index].is_missing() {
+        return .Ok(if missing_is_default { default_v } else { 0.0 })
+    }
+    if arguments[index].is_empty() {
+        return .Ok(0.0)
+    }
+    match site.whole_number_argument(index, arguments[index]) {
+        .Ok(v) => .Ok(date_integer_floor(v))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn lookup_modes(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    match_idx: u64,
+    search_idx: u64,
+) -> Result<(LookupMode, LookupSearch), Exit> needs { calc_soft87.Fpu } {
+    let mode_n: f64 = match lookup_read_mode_num(site, arguments, match_idx, 0.0, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let search_n: f64 = match lookup_read_mode_num(site, arguments, search_idx, 1.0, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let mode: LookupMode = if mode_n == 0.0 {
+        .Exact
+    } else if mode_n == -1.0 {
+        .NextSmaller
+    } else if mode_n == 1.0 {
+        .NextLarger
+    } else if mode_n == 2.0 {
+        .Wildcard
+    } else if mode_n == 3.0 {
+        .Regex
+    } else {
+        return kit_fail<(LookupMode, LookupSearch)>(.Value)
+    }
+    let search: LookupSearch = if search_n == 1.0 {
+        .FirstToLast
+    } else if search_n == -1.0 {
+        .LastToFirst
+    } else if search_n == 2.0 {
+        .Ascending
+    } else if search_n == -2.0 {
+        .Descending
+    } else {
+        return kit_fail<(LookupMode, LookupSearch)>(.Value)
+    }
+    if (mode == .Wildcard || mode == .Regex) && (search == .Ascending || search == .Descending) {
+        return kit_fail<(LookupMode, LookupSearch)>(.Value)
+    }
+    .Ok((mode, search))
+}
+
+priv fn lookup_position(site: Site, at: u64) -> Result<calc_value.CalcValue, Exit> {
+    site.number((at + 1u64).to_f64())
+}
+
+// --- MATCH / XMATCH / XLOOKUP ---
+
+priv fn lookup_matched(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    env: EvalEnv,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader, HostFacts, Collation } {
+    let mode_opt: Option<calc_value.CalcValue> = if arguments.len() > 2u64 {
+        match arguments[2u64].as_array() {
+            .Some(arr) => {
+                if arr.cell_count() == 1u64 {
+                    .Some(arr.cells_view()[0u64].clone())
+                } else {
+                    return .Err(site.not_modelled(.Some(2u64)))
+                }
+            }
+            .None => .Some(arguments[2u64].clone())
+        }
+    } else {
+        .None
+    }
+    let key: LookupItem = match lookup_key(site, arguments[0u64], .Zero) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    match lookup_text_limit(key) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let grid_opt: Option<LookupGrid> = match lookup_shape(arguments[1u64], 1u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Grid { grid: .One { value } } => {
+            match lookup_read_single_text(site, value) {
+                .Ok(()) => .None
+                .Err(e) => return .Err(e)
+            }
+        }
+        .Grid { grid } => .Some(grid)
+        .Areas | .Blank => .None
+    }
+    let sign: f64 = match mode_opt {
+        .None => 1.0
+        .Some(val) => {
+            if val.is_missing() || val.is_empty() {
+                0.0
+            } else {
+                match val.as_reference() {
+                    .Some(r) => {
+                        let areas: [calc_value.GridArea] = r.areas()
+                        if areas.len() != 1u64 {
+                            return kit_fail<calc_value.CalcValue>(.Ref)
+                        }
+                        let area: calc_value.GridArea = areas[0u64]
+                        let at: calc_value.CellKey = if area.cell_count() == 1u64 {
+                            area.first()
+                        } else {
+                            if !HostFacts.is_present() {
+                                return .Err(site.not_modelled(.Some(2u64)))
+                            }
+                            let caller: calc_value.CellKey = match HostFacts.caller() {
+                                .Some(c) => c
+                                .None => return .Err(site.not_modelled(.Some(2u64)))
+                            }
+                            match lookup_intersected(area, caller) {
+                                .Some(k) => k
+                                .None => return kit_fail<calc_value.CalcValue>(.Ref)
+                            }
+                        }
+                        let cell: calc_value.CalcValue = match lookup_cell_value(site, 2u64, at) {
+                            .Ok(c) => c
+                            .Err(e) => return .Err(e)
+                        }
+                        match cell.core() {
+                            .Empty => 0.0
+                            .Error { .. } => return kit_fail<calc_value.CalcValue>(.Ref)
+                            _ => match kit_value_as_stored(site, 2u64, cell) {
+                                .Ok(n) => n
+                                .Err(.Error { .. }) | .Err(.Unconverted { .. }) => return kit_fail<calc_value.CalcValue>(.Ref)
+                                .Err(fault) => return .Err(fault.clone())
+                            }
+                        }
+                    }
+                    .None => match kit_value_as_stored(site, 2u64, val) {
+                        .Ok(n) => n
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    let line: LookupLine = match grid_opt {
+        .None => return kit_fail<calc_value.CalcValue>(.NA)
+        .Some(.One { .. }) => return kit_fail<calc_value.CalcValue>(.NA)
+        .Some(g) => match g.line() {
+            .Some(l) => l
+            .None => return kit_fail<calc_value.CalcValue>(.NA)
+        }
+    }
+    let found: Option<u64> = if sign > 0.0 {
+        match lookup_bisect_line(site, line, key) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if sign < 0.0 {
+        match lookup_walk_descending(site, line, key) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        match key {
+            .Text { units } => {
+                if env.lotus() {
+                    match lookup_lotus_exact(site, line, units.view_of(), true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                } else {
+                    match lookup_first_hit(site, line, lookup_target_match_family(.Text { units })) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            other => match lookup_first_hit(site, line, lookup_target_match_family(other)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    match found {
+        .Some(at) => lookup_position(site, at)
+        .None => kit_fail<calc_value.CalcValue>(.NA)
+    }
+}
+
+priv fn lookup_xmatched(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    let key: LookupItem = match lookup_key(site, arguments[0u64], .Blank) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let grid_opt: Option<LookupGrid> = match lookup_shape(arguments[1u64], 1u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Areas => .None
+        .Blank => return kit_fail<calc_value.CalcValue>(.Value)
+        .Grid { grid } => .Some(grid)
+    }
+    let (mode, search) = match lookup_modes(site, arguments, 2u64, 3u64) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let grid: LookupGrid = match grid_opt {
+        .Some(g) => g
+        .None => return kit_fail<calc_value.CalcValue>(.NA)
+    }
+    let line: LookupLine = match grid.line() {
+        .Some(l) => l
+        .None => return kit_fail<calc_value.CalcValue>(.Value)
+    }
+    match lookup_xsearch(site, line, key, mode, search) {
+        .Ok(.Some(at)) => lookup_position(site, at)
+        .Ok(.None) => kit_fail<calc_value.CalcValue>(.NA)
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn lookup_observe_xlookup(
+    site: Site,
+    line: LookupLine,
+    result: LookupGrid,
+    key: LookupItem,
+    mode: LookupMode,
+    chosen: Option<u64>,
+    by_row: bool,
+) -> Result<(), Exit> needs { calc_soft87.Fpu, CellReader, ConditionalObserver, Collation } {
+    if !ConditionalObserver.is_present() {
+        return .Ok(())
+    }
+    let area: calc_value.GridArea = match line {
+        .Area { area, .. } => area
+        _ => return .Ok(())
+    }
+    let res_line: LookupLine = if by_row { result.column_line(0u64) } else { result.row_line(0u64) }
+    let target_area: Option<calc_value.GridArea> = match res_line {
+        .Area { area: ra, .. } => if res_line.len() == line.len() { .Some(ra) } else { .None }
+        _ => .None
+    }
+    let ranges_arr: [calc_value.GridArea; 1] = [area]
+    if !ConditionalObserver.begin(site.id(), ranges_arr, target_area) {
+        return .Err(site.not_modelled(.None))
+    }
+    let held: LookupHeld = match line.held(site) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let target: LookupTarget = if mode == .Regex {
+        match lookup_target_regex(site, key.clone_item()) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        lookup_target_new(key.clone_item(), mode == .Wildcard)
+    }
+    let cur: u64 = 0u64
+    let offset: u64 = 0u64
+    while offset < held.len {
+        let cand_res: Result<LookupItem, Exit> = if cur < held.cells.len() && held.cells[cur].0 == offset {
+            let v: calc_value.CalcValue = held.cells[cur].1.clone()
+            cur = cur + 1u64
+            lookup_item(site, 1u64, v)
+        } else {
+            .Ok(.Blank)
+        }
+        let verdict: CriterionVerdict = match cand_res {
+            .Err(_) => .Unknown
+            .Ok(cand) => match lookup_target_hits(target, site, cand.clone_item()) {
+                .Ok(true) => .Yes
+                .Err(_) => .Unknown
+                .Ok(false) => match mode {
+                    .NextSmaller => match lookup_order(site, cand, key.clone_item()) {
+                        .Ok(.Less) => .Yes
+                        .Ok(_) => .No
+                        .Err(_) => .Unknown
+                    }
+                    .NextLarger => match lookup_order(site, cand, key.clone_item()) {
+                        .Ok(.Greater) => .Yes
+                        .Ok(_) => .No
+                        .Err(_) => .Unknown
+                    }
+                    _ => .No
+                }
+            }
+        }
+        let vs: [CriterionVerdict; 1] = [verdict]
+        if !ConditionalObserver.observe(offset, vs) {
+            return .Err(site.not_modelled(.None))
+        }
+        offset = offset + 1u64
+    }
+    match chosen {
+        .Some(off) => ConditionalObserver.selected(off)
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn lookup_part(
+    original: calc_value.CalcValue,
+    grid: LookupGrid,
+    by_row: bool,
+    at: u64,
+    cell: bool,
+) -> calc_value.CalcValue {
+    match grid {
+        .Area { area, .. } => {
+            let first: calc_value.CellKey = area.first()
+            let last: calc_value.CellKey = area.last()
+            let selected: calc_value.GridArea = if by_row {
+                let r: u32 = first.row() + at.to_u32()
+                lookup_span(area, r, first.column(), r, last.column())
+            } else {
+                let c: u32 = first.column() + at.to_u32()
+                lookup_span(area, first.row(), c, last.row(), c)
+            }
+            if cell {
+                calc_value.CalcValue.reference(calc_value.ReferenceLike.picked(selected))
+            } else {
+                calc_value.CalcValue.reference(calc_value.ReferenceLike.area(selected))
+            }
+        }
+        .Array { array } => {
+            let sh: calc_value.ArrayShape = array.shape()
+            let raw: [calc_value.CalcValue] = array.cells_view()
+            let cells: Vec<calc_value.CalcValue> = if by_row {
+                let out: Vec<calc_value.CalcValue> = Vec.with_capacity(sh.cols)
+                let c: u64 = 0u64
+                while c < sh.cols {
+                    out.push(raw[at * sh.cols + c].clone())
+                    c = c + 1u64
+                }
+                out
+            } else {
+                let out: Vec<calc_value.CalcValue> = Vec.with_capacity(sh.rows)
+                let r: u64 = 0u64
+                while r < sh.rows {
+                    out.push(raw[r * sh.cols + at].clone())
+                    r = r + 1u64
+                }
+                out
+            }
+            if cells.len() == 1u64 {
+                return cells[0u64].clone()
+            }
+            let out_sh: calc_value.ArrayShape = if by_row {
+                calc_value.ArrayShape { rows: 1u64, cols: cells.len() }
+            } else {
+                calc_value.ArrayShape { rows: cells.len(), cols: 1u64 }
+            }
+            match calc_value.CalcArray.new(out_sh, move cells) {
+                .Some(arr) => calc_value.CalcValue.array(move arr)
+                .None => calc_value.CalcValue.error(.Value)
+            }
+        }
+        .One { .. } => original.clone()
+    }
+}
+
+priv fn lookup_xlooked_up(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader, ConditionalObserver, Collation } {
+    let key: LookupItem = match lookup_key(site, arguments[0u64], .Blank) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let lgrid_opt: Option<LookupGrid> = match lookup_shape(arguments[1u64], 1u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Areas => .None
+        .Blank => return kit_fail<calc_value.CalcValue>(.Value)
+        .Grid { grid } => .Some(grid)
+    }
+    let rgrid_opt: Option<LookupGrid> = match lookup_shape(arguments[2u64], 2u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Areas => .None
+        .Blank => return kit_fail<calc_value.CalcValue>(.Value)
+        .Grid { grid } => .Some(grid)
+    }
+    let (mode, search) = match lookup_modes(site, arguments, 4u64, 5u64) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let lgrid: LookupGrid = match lgrid_opt { .Some(g) => g, .None => return kit_fail<calc_value.CalcValue>(.NA) }
+    let line: LookupLine = match lgrid.line() { .Some(l) => l, .None => return kit_fail<calc_value.CalcValue>(.Value) }
+    let rgrid: LookupGrid = match rgrid_opt { .Some(g) => g, .None => return kit_fail<calc_value.CalcValue>(.NA) }
+    let rows: u64 = lgrid.rows()
+    let cols: u64 = lgrid.columns()
+    let by_row: bool = if rows == 1u64 && cols == 1u64 {
+        if rgrid.rows() == 1u64 {
+            true
+        } else if rgrid.columns() == 1u64 {
+            false
+        } else {
+            return kit_fail<calc_value.CalcValue>(.Value)
+        }
+    } else if cols == 1u64 {
+        if rgrid.rows() != rows { return kit_fail<calc_value.CalcValue>(.Value) }
+        true
+    } else {
+        if rgrid.columns() != cols { return kit_fail<calc_value.CalcValue>(.Value) }
+        false
+    }
+    let chosen: Option<u64> = match lookup_xsearch(site, line, key.clone_item(), mode, search) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match lookup_observe_xlookup(site, line, rgrid, key, mode, chosen, by_row) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let at: u64 = match chosen {
+        .Some(v) => v
+        .None => {
+            if arguments.len() > 3u64 && !arguments[3u64].is_missing() {
+                return .Ok(arguments[3u64].clone())
+            }
+            return kit_fail<calc_value.CalcValue>(.NA)
+        }
+    }
+    let written: bool = arguments[1u64].is_written() && arguments[2u64].is_written()
+    .Ok(lookup_part(arguments[2u64], rgrid, by_row, at, written))
+}
+
+// --- VLOOKUP, HLOOKUP, LOOKUP ---
+
+priv fn lookup_held_cells(site: Site, value: calc_value.CalcValue) -> Result<calc_value.CalcValue, Exit> needs { CellReader } {
+    let rf: calc_value.ReferenceLike = match value.as_reference() {
+        .Some(r) => r.to_owned()
+        .None => return .Ok(value.clone())
+    }
+    let areas: [calc_value.GridArea] = rf.areas()
+    if areas.len() != 1u64 {
+        return .Err(site.not_modelled(.None))
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    let grid: LookupGrid = .Area { area, index: 1u64 }
+    if area.cell_count() == 1u64 {
+        return grid.value(site, 0u64, 0u64)
+    }
+    let rows: u64 = grid.rows()
+    let cols: u64 = grid.columns()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(rows * cols)
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            match grid.value(site, r, c) {
+                .Ok(v) => cells.push(v)
+                .Err(e) => return .Err(e)
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let sh: calc_value.ArrayShape = calc_value.ArrayShape { rows, cols }
+    match calc_value.CalcArray.new(sh, move cells) {
+        .Some(arr) => .Ok(calc_value.CalcValue.array(move arr))
+        .None => kit_fail<calc_value.CalcValue>(.Value)
+    }
+}
+
+priv fn lookup_table_offset(number: f64, width: u64) -> Result<u64, Exit> needs { calc_soft87.Fpu } {
+    let chosen: f64 = date_integer_floor(number)
+    if chosen <= -2_147_483_648.0 || chosen > width.to_f64() {
+        return kit_fail<u64>(.Ref)
+    }
+    if chosen < 1.0 {
+        return kit_fail<u64>(.Value)
+    }
+    .Ok(chosen.to_u64() - 1u64)
+}
+
+priv fn lookup_table_cell_offset(
+    site: Site,
+    value: calc_value.CalcValue,
+    width: u64,
+) -> Result<u64, Exit> needs { calc_soft87.Fpu } {
+    if value.is_callable() || (value.as_error() is .Some(_)) {
+        return kit_fail<u64>(.Ref)
+    }
+    let num: f64 = match site.whole_number_argument(2u64, value) {
+        .Ok(v) => v
+        .Err(.Error { .. }) | .Err(.Unconverted { .. }) => return kit_fail<u64>(.Ref)
+        .Err(fault) => return .Err(fault.clone())
+    }
+    lookup_table_offset(num, width)
+}
+
+priv fn lookup_table(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    env: EvalEnv,
+    vertical: bool,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    let key: LookupItem = match lookup_key(site, arguments[0u64], .Zero) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    match lookup_text_limit(key) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let grid_opt: Option<LookupGrid> = match lookup_shape(arguments[1u64], 1u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Grid { grid: .One { value } } => match lookup_read_single_text(site, value) {
+            .Ok(()) => .None
+            .Err(e) => return .Err(e)
+        }
+        .Areas | .Blank => .None
+        .Grid { grid } => .Some(grid)
+    }
+    let idx_arg: view calc_value.CalcValue = arguments[2u64]
+    let eager_index: Option<f64> = if idx_arg.is_callable()
+        || (idx_arg.as_reference() is .Some(_))
+        || (idx_arg.as_array() is .Some(_))
+    {
+        .None
+    } else {
+        match site.whole_number_argument(2u64, idx_arg) {
+            .Ok(v) => .Some(v)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let approximate: bool = if arguments.len() <= 3u64 {
+        true
+    } else {
+        match site.argument<bool>(3u64, coerce_logical(arguments[3u64])) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+    }
+    let grid: LookupGrid = match grid_opt {
+        .Some(g) => g
+        .None => return kit_fail<calc_value.CalcValue>(.NA)
+    }
+    let line: LookupLine = if vertical { grid.column_line(0u64) } else { grid.row_line(0u64) }
+    let lotus: bool = env.lotus()
+    let found: Option<u64> = if lotus {
+        match key {
+            .Text { units } => match lookup_lotus_exact(site, line, units.view_of(), false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            other => {
+                if approximate {
+                    match lookup_lotus_walk(site, line, other) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                } else {
+                    match lookup_first_hit(site, line, lookup_target_match_family(other)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                }
+            }
+        }
+    } else if approximate {
+        match lookup_bisect_line(site, line, key) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        match lookup_first_hit(site, line, lookup_target_match_family(key)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let at: u64 = match found {
+        .Some(v) => v
+        .None => return kit_fail<calc_value.CalcValue>(if lotus { .Value } else { .NA })
+    }
+    let width: u64 = if vertical { grid.columns() } else { grid.rows() }
+    match eager_index {
+        .Some(number) => {
+            let other: u64 = match lookup_table_offset(number, width) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return if vertical { grid.value(site, at, other) } else { grid.value(site, other, at) }
+        }
+        .None => {}
+    }
+    let (rows, cols, offsets): (u64, u64, Vec<u64>) = match idx_arg.core() {
+        .Reference { value: r } => {
+            let areas: [calc_value.GridArea] = r.areas()
+            if areas.len() != 1u64 {
+                return kit_fail<calc_value.CalcValue>(.Ref)
+            }
+            let igrid: LookupGrid = .Area { area: areas[0u64], index: 2u64 }
+            let ir: u64 = igrid.rows()
+            let ic: u64 = igrid.columns()
+            let offs: Vec<u64> = []
+            let row: u64 = 0u64
+            while row < ir {
+                let next_c: u64 = 0u64
+                match igrid.row_line(row).scan(site, { col_at, val =>
+                    if col_at > next_c {
+                        match lookup_table_cell_offset(site, calc_value.CalcValue.empty(), width) {
+                            .Ok(_) => {}
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    match lookup_table_cell_offset(site, val, width) {
+                        .Ok(o) => offs.push(o)
+                        .Err(e) => return .Err(e)
+                    }
+                    next_c = col_at + 1u64
+                    .Ok(true)
+                }) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                if next_c < ic {
+                    match lookup_table_cell_offset(site, calc_value.CalcValue.empty(), width) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                row = row + 1u64
+            }
+            if offs.len() == 1u64 {
+                let o0: u64 = offs[0u64]
+                return if vertical { grid.value(site, at, o0) } else { grid.value(site, o0, at) }
+            }
+            (ir, ic, offs)
+        }
+        .Array { value: arr } => {
+            let sh: calc_value.ArrayShape = arr.shape()
+            let raw: [calc_value.CalcValue] = arr.cells_view()
+            let offs: Vec<u64> = Vec.with_capacity(raw.len())
+            let i: u64 = 0u64
+            while i < raw.len() {
+                let v: calc_value.CalcValue = match raw[i].core() {
+                    .Missing => calc_value.CalcValue.empty()
+                    _ => raw[i].clone()
+                }
+                match lookup_table_cell_offset(site, v, width) {
+                    .Ok(o) => offs.push(o)
+                    .Err(e) => return .Err(e)
+                }
+                i = i + 1u64
+            }
+            (sh.rows, sh.cols, offs)
+        }
+        _ => return kit_fail<calc_value.CalcValue>(.Ref)
+    }
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(offsets.len())
+    let k: u64 = 0u64
+    while k < offsets.len() {
+        let other: u64 = offsets[k]
+        let picked: calc_value.CalcValue = match if vertical { grid.value(site, at, other) } else { grid.value(site, other, at) } {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        cells.push(picked)
+        k = k + 1u64
+    }
+    let out_sh: calc_value.ArrayShape = calc_value.ArrayShape { rows, cols }
+    match calc_value.CalcArray.new(out_sh, move cells) {
+        .Some(arr) => .Ok(calc_value.CalcValue.array(move arr))
+        .None => kit_fail<calc_value.CalcValue>(.Value)
+    }
+}
+
+priv fn lookup_looked_up(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    env: EvalEnv,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu, CellReader, Collation } {
+    let key: LookupItem = match lookup_key(site, arguments[0u64], .Zero) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    match lookup_text_limit(key) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let grid_opt: Option<LookupGrid> = match lookup_shape(arguments[1u64], 1u64) {
+        .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+        .Areas => .None
+        .Blank => return kit_fail<calc_value.CalcValue>(.Value)
+        .Grid { grid } => .Some(grid)
+    }
+    let result_opt: Option<LookupGrid> = if arguments.len() > 2u64 {
+        match lookup_shape(arguments[2u64], 2u64) {
+            .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+            .Areas => return kit_fail<calc_value.CalcValue>(.NA)
+            .Blank => return kit_fail<calc_value.CalcValue>(.Value)
+            .Grid { grid } => .Some(grid)
+        }
+    } else {
+        .None
+    }
+    let grid: LookupGrid = match grid_opt { .Some(g) => g, .None => return kit_fail<calc_value.CalcValue>(.NA) }
+    let wide: bool = grid.columns() > grid.rows()
+    let line: LookupLine = if wide { grid.row_line(0u64) } else { grid.column_line(0u64) }
+    let found: Option<u64> = if env.lotus() {
+        match lookup_lotus_walk(site, line, key) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        match lookup_bisect_line(site, line, key) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let at: u64 = match found {
+        .Some(v) => v
+        .None => return kit_fail<calc_value.CalcValue>(.NA)
+    }
+    let result: LookupGrid = match result_opt {
+        .Some(r) => r
+        .None => {
+            return if wide {
+                grid.value(site, grid.rows() - 1u64, at)
+            } else {
+                grid.value(site, at, grid.columns() - 1u64)
+            }
+        }
+    }
+    let rows: u64 = result.rows()
+    let cols: u64 = result.columns()
+    let along_row: bool = if rows == 1u64 {
+        true
+    } else if cols == 1u64 {
+        false
+    } else {
+        return kit_fail<calc_value.CalcValue>(.NA)
+    }
+    let length: u64 = if along_row { cols } else { rows }
+    if at >= length {
+        return match result {
+            .Area { area, index } => {
+                let first: calc_value.CellKey = area.first()
+                let r: u64 = if along_row { first.row().to_u64() } else { first.row().to_u64() + at }
+                let c: u64 = if along_row { first.column().to_u64() + at } else { first.column().to_u64() }
+                if r > calc_value.MAX_ROWS.to_u64() || c > calc_value.MAX_COLUMNS.to_u64() {
+                    .Ok(calc_value.CalcValue.empty())
+                } else {
+                    let k_opt: Option<calc_value.CellKey> = try {
+                        .Some(calc_value.CellKey.new(area.sheet(), r.to_u32(), c.to_u32())?)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => .None
+                    }
+                    match k_opt {
+                        .Some(ck) => lookup_cell_value(site, index, ck)
+                        .None => .Ok(calc_value.CalcValue.empty())
+                    }
+                }
+            }
+            .Array { .. } | .One { .. } => kit_fail<calc_value.CalcValue>(.NA)
+        }
+    }
+    let found_val: calc_value.CalcValue = match if along_row { result.value(site, 0u64, at) } else { result.value(site, at, 0u64) } {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !found_val.is_callable() {
+        match found_val.as_reference() {
+            .Some(rf) => {
+                let areas: [calc_value.GridArea] = rf.areas()
+                if areas.len() == 1u64 && areas[0u64].cell_count() == 1u64 {
+                    return lookup_cell_value(site, 2u64, areas[0u64].first())
+                }
+                let one_arr: [calc_value.CalcValue; 1] = [found_val.clone()]
+                return kit_as_result(site, one_arr, 0u64)
+            }
+            .None => {}
+        }
+    }
+    .Ok(found_val)
+}
+
+// --- INDEX ---
+
+priv fn lookup_lotus_text_index(indexes: [calc_value.CalcValue], lotus: bool) -> bool {
+    if !lotus {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < indexes.len() {
+        if indexes[i].as_text() is .Some(_) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lookup_selector(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    index: u64,
+) -> Result<f64, Exit> needs { calc_soft87.Fpu } {
+    if index >= arguments.len() || arguments[index].is_missing() || arguments[index].is_empty() {
+        return .Ok(0.0)
+    }
+    site.whole_number_argument(index, arguments[index])
+}
+
+priv fn lookup_select_array(
+    array: calc_value.CalcArray,
+    row: u64,
+    col: u64,
+    whole: bool,
+) -> calc_value.CalcValue {
+    let sh: calc_value.ArrayShape = array.shape()
+    let raw: [calc_value.CalcValue] = array.cells_view()
+    if row > 0u64 && col > 0u64 {
+        let val: calc_value.CalcValue = raw[(row - 1u64) * sh.cols + (col - 1u64)].clone()
+        return match val.core() {
+            .Missing => calc_value.CalcValue.empty()
+            .Array { value: held } => {
+                if !val.is_callable() && !whole {
+                    calc_value.CalcValue.array(held.clone().boxed())
+                } else {
+                    val
+                }
+            }
+            _ => val
+        }
+    }
+    if array.is_boxed() && array.cell_count() == 1u64 {
+        return calc_value.CalcValue.array(array.clone())
+    }
+    let r_start: u64 = if row == 0u64 { 0u64 } else { row - 1u64 }
+    let r_end: u64 = if row == 0u64 { sh.rows } else { row }
+    let c_start: u64 = if col == 0u64 { 0u64 } else { col - 1u64 }
+    let c_end: u64 = if col == 0u64 { sh.cols } else { col }
+    let out_rows: u64 = r_end - r_start
+    let out_cols: u64 = c_end - c_start
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(out_rows * out_cols)
+    let r: u64 = r_start
+    while r < r_end {
+        let c: u64 = c_start
+        while c < c_end {
+            cells.push(raw[r * sh.cols + c].clone())
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let out_sh: calc_value.ArrayShape = calc_value.ArrayShape { rows: out_rows, cols: out_cols }
+    match calc_value.CalcArray.new(out_sh, move cells) {
+        .Some(sel) => {
+            if array.is_boxed() && !array.is_value_boxed() {
+                calc_value.CalcValue.array(sel.boxed())
+            } else {
+                calc_value.CalcValue.array(move sel)
+            }
+        }
+        .None => calc_value.CalcValue.error(.Value)
+    }
+}
+
+priv fn lookup_indexed(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    whole: bool,
+) -> Result<calc_value.CalcValue, Exit> needs { calc_soft87.Fpu } {
+    let source: calc_value.CalcValue = arguments[0u64].clone()
+    if !source.is_callable() {
+        match source.core() {
+            .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+            .Empty | .Missing => return kit_fail<calc_value.CalcValue>(.Value)
+            _ => {}
+        }
+    }
+    let row_in: f64 = match lookup_selector(site, arguments, 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let col_omitted: bool = arguments.len() < 3u64
+    let col_in: f64 = match lookup_selector(site, arguments, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let area_in: f64 = if arguments.len() <= 3u64 {
+        1.0
+    } else if arguments[3u64].is_missing() || arguments[3u64].is_empty() {
+        0.0
+    } else {
+        match site.whole_number_argument(3u64, arguments[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let row0: f64 = date_integer_floor(row_in)
+    let col0: f64 = date_integer_floor(col_in)
+    let area_num: f64 = date_integer_floor(area_in)
+    if row0 < 0.0 || col0 < 0.0 || area_num < 1.0 {
+        return kit_fail<calc_value.CalcValue>(.Value)
+    }
+    let grid: LookupGrid = match source.core() {
+        .Reference { value: r } => {
+            let areas: [calc_value.GridArea] = r.areas()
+            if area_num > areas.len().to_f64() {
+                return kit_fail<calc_value.CalcValue>(.Ref)
+            }
+            .Area { area: areas[area_num.to_u64() - 1u64], index: 0u64 }
+        }
+        .Array { value: arr } => {
+            if area_num > 1.0 { return kit_fail<calc_value.CalcValue>(.Ref) }
+            .Array { array: arr.clone() }
+        }
+        _ => {
+            if area_num > 1.0 { return kit_fail<calc_value.CalcValue>(.Ref) }
+            .One { value: source.clone() }
+        }
+    }
+    let rows_f: f64 = grid.rows().to_f64()
+    let cols_f: f64 = grid.columns().to_f64()
+    let is_area: bool = match grid { .Area { .. } => true, _ => false }
+    let (row_f, col_f): (f64, f64) = if !col_omitted {
+        (row0, col0)
+    } else if rows_f == 1.0 {
+        (1.0, row0)
+    } else if is_area {
+        if cols_f > 1.0 { return kit_fail<calc_value.CalcValue>(.Ref) }
+        (row0, 1.0)
+    } else {
+        (row0, 0.0)
+    }
+    if row_f > rows_f || col_f > cols_f {
+        return kit_fail<calc_value.CalcValue>(.Ref)
+    }
+    let row: u64 = row_f.to_u64()
+    let col: u64 = col_f.to_u64()
+    match grid {
+        .Area { area, .. } => {
+            let first: calc_value.CellKey = area.first()
+            let last: calc_value.CellKey = area.last()
+            let (top, bottom): (u32, u32) = if row == 0u64 {
+                (first.row(), last.row())
+            } else {
+                let r: u32 = first.row() + row.to_u32() - 1u32
+                (r, r)
+            }
+            let (left, right): (u32, u32) = if col == 0u64 {
+                (first.column(), last.column())
+            } else {
+                let c: u32 = first.column() + col.to_u32() - 1u32
+                (c, c)
+            }
+            let selected: calc_value.GridArea = lookup_span(area, top, left, bottom, right)
+            let w1: bool = arguments.len() <= 1u64 || arguments[1u64].is_missing() || arguments[1u64].is_written()
+            let w2: bool = arguments.len() <= 2u64 || arguments[2u64].is_missing() || arguments[2u64].is_written()
+            let picked: bool = row > 0u64 && col > 0u64 && w1 && w2
+            let cell_src: bool = match source.as_reference() {
+                .Some(r) => r.is_cell()
+                .None => false
+            }
+            if picked || cell_src {
+                .Ok(calc_value.CalcValue.reference(calc_value.ReferenceLike.picked(selected)))
+            } else {
+                .Ok(calc_value.CalcValue.reference(calc_value.ReferenceLike.area(selected)))
+            }
+        }
+        .Array { array } => .Ok(lookup_select_array(array, row, col, whole))
+        .One { value } => {
+            if row == 0u64 || col == 0u64 {
+                let arr: calc_value.CalcArray = calc_value.CalcArray.from_scalar(move value)
+                .Ok(calc_value.CalcValue.array(if whole { arr } else { arr.boxed() }))
+            } else {
+                .Ok(value)
+            }
+        }
+    }
+}
+
+// --- ROW, COLUMN, ROWS, COLUMNS, AREAS ---
+
+priv fn lookup_one_area(value: calc_value.CalcValue) -> Result<calc_value.GridArea, calc_value.WorksheetErrorCode> {
+    if value.is_callable() {
+        return .Err(.Value)
+    }
+    match value.core() {
+        .Error { code } => .Err(code)
+        .Reference { value: r } => {
+            let areas: [calc_value.GridArea] = r.areas()
+            if areas.len() == 1u64 { .Ok(areas[0u64]) } else { .Err(.Ref) }
+        }
+        _ => .Err(.Value)
+    }
+}
+
+priv fn lookup_position_of(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    of_row: bool,
+) -> Result<calc_value.CalcValue, Exit> needs { HostFacts } {
+    if arguments.len() == 0u64 {
+        if !HostFacts.is_present() {
+            return .Err(site.not_modelled(.None))
+        }
+        return match HostFacts.caller() {
+            .Some(at) => site.number(if of_row { at.row().to_f64() } else { at.column().to_f64() })
+            .None => .Err(site.not_modelled(.None))
+        }
+    }
+    let arg0: view calc_value.CalcValue = arguments[0u64]
+    match arg0.as_array() {
+        .Some(arr) => {
+            let raw: [calc_value.CalcValue] = arr.cells_view()
+            let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(raw.len())
+            let i: u64 = 0u64
+            while i < raw.len() {
+                match lookup_one_area(raw[i]) {
+                    .Ok(a) => {
+                        let pos: u32 = if of_row { a.first().row() } else { a.first().column() }
+                        cells.push(calc_value.CalcValue.number(pos.to_f64()))
+                    }
+                    .Err(code) => cells.push(calc_value.CalcValue.error(code))
+                }
+                i = i + 1u64
+            }
+            return match calc_value.CalcArray.new(arr.shape(), move cells) {
+                .Some(out) => .Ok(calc_value.CalcValue.array(move out))
+                .None => kit_fail<calc_value.CalcValue>(.Value)
+            }
+        }
+        .None => {}
+    }
+    let area: calc_value.GridArea = match lookup_one_area(arg0) {
+        .Ok(a) => a
+        .Err(code) => return kit_fail<calc_value.CalcValue>(code)
+    }
+    let first: u32 = if of_row { area.first().row() } else { area.first().column() }
+    let count: u32 = if of_row { area.row_count() } else { area.column_count() }
+    if count == 1u32 {
+        return site.number(first.to_f64())
+    }
+    let nums: Vec<calc_value.CalcValue> = Vec.with_capacity(count.to_u64())
+    let k: u32 = 0u32
+    while k < count {
+        nums.push(calc_value.CalcValue.number((first + k).to_f64()))
+        k = k + 1u32
+    }
+    let sh: calc_value.ArrayShape = if of_row {
+        calc_value.ArrayShape { rows: count.to_u64(), cols: 1u64 }
+    } else {
+        calc_value.ArrayShape { rows: 1u64, cols: count.to_u64() }
+    }
+    match calc_value.CalcArray.new(sh, move nums) {
+        .Some(out) => .Ok(calc_value.CalcValue.array(move out))
+        .None => kit_fail<calc_value.CalcValue>(.Value)
+    }
+}
+
+priv fn lookup_extent(
+    site: Site,
+    arg: calc_value.CalcValue,
+    of_rows: bool,
+) -> Result<calc_value.CalcValue, Exit> {
+    let count: u64 = if arg.is_callable() {
+        1u64
+    } else {
+        match arg.core() {
+            .Reference { value: r } => {
+                let areas: [calc_value.GridArea] = r.areas()
+                if areas.len() != 1u64 { return kit_fail<calc_value.CalcValue>(.Ref) }
+                if of_rows { areas[0u64].row_count().to_u64() } else { areas[0u64].column_count().to_u64() }
+            }
+            .Array { value: arr } => {
+                let sh: calc_value.ArrayShape = arr.shape()
+                if of_rows { sh.rows } else { sh.cols }
+            }
+            .Error { code } => return kit_fail<calc_value.CalcValue>(code)
+            .Number { .. } | .Text { .. } | .Logical { .. } => 1u64
+            .Empty | .Missing => return kit_fail<calc_value.CalcValue>(.Value)
+        }
+    }
+    site.number(count.to_f64())
+}
+
+// --- Lazy CHOOSE (member 8) & Eager Dispatch (members 1..7, 9..13) ---
+
+/// Lazy dispatch for `CHOOSE` (`9.8`).
+pub fn dispatch_lookup_lazy<P: PreparedArguments>(
+    id: FunctionId,
+    decl: DeclarationRef,
+    mut arguments: P,
+    count: u64,
+    mut env: EvalEnv,
+) -> Result<calc_value.CalcValue, FunctionFault> needs { calc_soft87.Fpu, CellReader } {
+    if id.member() != 8u16 {
+        return .Err(.NotImplemented { id, argument: .None })
+    }
+    let site: Site = Site.new(id, env)
+    let selector: calc_value.CalcValue = match lazy_argument<P>(decl, mut arguments, 0u64) {
+        .Ok(v) => v
+        .Err(f) => return .Err(f)
+    }
+    if selector.as_array() is .Some(_) {
+        return .Err(.NotImplemented { id, argument: .Some(0u64) })
+    }
+    if env.lotus() && (selector.as_text() is .Some(_)) {
+        return .Ok(calc_value.CalcValue.error(.Value))
+    }
+    let n: f64 = match site.whole_number_argument(0u64, selector) {
+        .Ok(v) => std.f64.trunc(v)
+        .Err(ex) => return Site.finish(.Err(ex), mut env)
+    }
+    if n < 1.0 || n > (count - 1u64).to_f64() {
+        return .Ok(calc_value.CalcValue.error(.Value))
+    }
+    lazy_argument<P>(decl, mut arguments, n.to_u64())
+}
+
+/// Eager dispatch for `lookup` family (`CODE = 9`, all members except lazy `CHOOSE`).
+pub fn dispatch_lookup(
+    id: FunctionId,
+    arguments: [calc_value.CalcValue],
+    mut env: EvalEnv,
+) -> Result<calc_value.CalcValue, FunctionFault> needs {
+    calc_soft87.Fpu,
+    CellReader,
+    HostFacts,
+    ConditionalObserver,
+    Collation,
+} {
+    let site: Site = Site.new(id, env)
+    let step: Result<calc_value.CalcValue, Exit> = match id.member() {
+        1u16 => {
+            // INDEX
+            if arguments.len() > 1u64 && lookup_lotus_text_index(arguments[1u64..arguments.len()], env.lotus()) {
+                return .Ok(calc_value.CalcValue.error(.Value))
+            }
+            lookup_indexed(site, arguments, env.whole_arrays)
+        }
+        2u16 => lookup_matched(site, arguments, env) // MATCH
+        3u16 => lookup_xmatched(site, arguments)     // XMATCH
+        4u16 => lookup_xlooked_up(site, arguments)   // XLOOKUP
+        5u16 => {
+            // VLOOKUP
+            match lookup_table(site, arguments, env, true) {
+                .Ok(v) => lookup_held_cells(site, v)
+                .Err(e) => .Err(e)
+            }
+        }
+        6u16 => {
+            // HLOOKUP
+            match lookup_table(site, arguments, env, false) {
+                .Ok(v) => lookup_held_cells(site, v)
+                .Err(e) => .Err(e)
+            }
+        }
+        7u16 => {
+            // LOOKUP
+            match lookup_looked_up(site, arguments, env) {
+                .Ok(v) => lookup_held_cells(site, v)
+                .Err(e) => .Err(e)
+            }
+        }
+        9u16 => lookup_position_of(site, arguments, true)   // ROW
+        10u16 => lookup_position_of(site, arguments, false) // COLUMN
+        11u16 => lookup_extent(site, arguments[0u64], true)  // ROWS
+        12u16 => lookup_extent(site, arguments[0u64], false) // COLUMNS
+        13u16 => {
+            // AREAS
+            match arguments[0u64].core() {
+                .Reference { value: r } => site.number(r.area_count().to_f64())
+                .Error { code } => kit_fail<calc_value.CalcValue>(code)
+                _ => kit_fail<calc_value.CalcValue>(.Value)
+            }
+        }
+        _ => .Err(site.not_modelled(.None))
+    }
+    Site.finish(step, mut env)
+}

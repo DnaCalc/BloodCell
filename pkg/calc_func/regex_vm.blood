@@ -1,0 +1,1439 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Regex Backtracking VM & Global Match Loop (PCRE2 10.45/10.46 Excel Semantics)
+// Ported from $DNACALC_ROOT/crates/calc-func/src/ported/regex/{vm,mod}.rs
+// Exports `RegexPattern`, `RegexMatch`, `RegexMatches`, `parse_regex_pattern`,
+// `regex_matches_first`, `regex_matches`, `regex_matches_up_to`.
+// ---------------------------------------------------------------------------
+
+const RE_STEP_BUDGET: u64 = 50_000_000u64
+const RE_HEAP_LIMIT: u64 = 32_000u64 * 1024u64
+const RE_MATCH_LIMIT: u64 = 1_000_000u64
+const RE_DEPTH_LIMIT: u64 = 10_000_000u64
+const RE_REQUIRED_SEARCH: u64 = 2000u64
+
+@derive(Eq, Show)
+pub struct RegexMatch {
+    pub whole: (u64, u64)
+    pub groups: Vec<Option<(u64, u64)>>
+    pub mark: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RegexMatches {
+    pub chars: Vec<u32>
+    pub found: Vec<RegexMatch>
+    pub group_count: u64
+    pub group_names: Vec<Option<str>>
+}
+
+/// Compiled PCRE2 pattern, ready for matching (`REGEXTEST`, `REGEXEXTRACT`, `REGEXREPLACE`, `XMATCH`/`XLOOKUP` mode 3).
+pub struct RegexPattern {
+    pub program: ReProgram
+    pub group_count: u64
+    pub group_names: Vec<Option<str>>
+}
+
+pub fn RegexPattern.group_count(p: RegexPattern) -> u64 {
+    p.group_count
+}
+
+pub fn parse_regex_pattern(pattern: str, case_sensitive: bool) -> Result<RegexPattern, PatternError> {
+    let chars: Vec<u32> = re_str_to_chars(pattern)
+    let parsed: ReParsed = match re_parse(chars.view_of(), !case_sensitive) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if re_size_pattern(parsed.root) > RE_SIZE_LIMIT {
+        return .Err(.Invalid)
+    }
+    let groups: u64 = parsed.groups
+    let group_names: Vec<Option<str>> = parsed.group_names.clone()
+    let program: ReProgram = match re_compile(parsed) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(RegexPattern { program: move program, group_count: groups, group_names: move group_names })
+}
+
+pub fn RegexPattern.matches(p: RegexPattern, text: str, limit: Option<u64>) -> Result<RegexMatches, PatternError> {
+    let chars: Vec<u32> = re_str_to_chars(text)
+    let found: Vec<RegexMatch> = match re_find_within(p.program, chars.view_of(), limit, RE_STEP_BUDGET) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    .Ok(RegexMatches {
+        chars: move chars,
+        found: move found,
+        group_count: p.group_count,
+        group_names: p.group_names.clone(),
+    })
+}
+
+/// Cross-worker contract entry point (`XMATCH`/`XLOOKUP` mode 3).
+pub fn regex_matches_first(pattern: RegexPattern, text: str) -> Result<bool, PatternError> {
+    match pattern.matches(text, .Some(1u64)) {
+        .Ok(m) => .Ok(m.found.len() > 0u64)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn regex_matches(
+    text: str,
+    pattern: str,
+    case_sensitive: bool,
+    first_only: bool,
+) -> Result<RegexMatches, PatternError> {
+    regex_matches_up_to(text, pattern, case_sensitive, if first_only { .Some(1u64) } else { .None })
+}
+
+pub fn regex_matches_up_to(
+    text: str,
+    pattern: str,
+    case_sensitive: bool,
+    limit: Option<u64>,
+) -> Result<RegexMatches, PatternError> {
+    let compiled: RegexPattern = match parse_regex_pattern(pattern, case_sensitive) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    compiled.matches(text, limit)
+}
+
+// --- VM Internal Types ---
+
+@derive(Copy, Eq)
+priv enum ReOutcome {
+    Match { start: u64, end: u64 }
+    NoMatch
+    Commit
+    Prune
+    Skip { at: u64 }
+}
+
+priv struct ReCallCtx {
+    pub group: u64
+    pub ret: u64
+    pub at: u64
+    pub outer_at: Option<u64>
+    pub id: u32
+    pub saved_caps: Vec<(u64, Option<(u64, u64)>)>
+    pub saved_regs: Vec<(u64, u64)>
+}
+
+priv enum ReContext {
+    Call { ctx: std.Box<ReCallCtx> }
+    Look { at: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum ReVerbKind {
+    Commit
+    Prune
+    Skip
+    Then { alternative: Option<u32> }
+}
+
+priv enum ReFrame {
+    Choice { pc: u64, pos: u64, alternative: Option<u32> }
+    AltEnter { id: u32 }
+    Greedy { pc: u64, start: u64, min: u64, current: u64 }
+    Lazy { pc: u64, start: u64, max: Option<u64>, current: u64, single: u64 }
+    Behind { pc: u64, saved: u64, len: u64, min: u64 }
+    Look { negate: bool, atomic: bool, cond_else: Option<u64>, end: u64, saved: u64, limit: Option<u64> }
+    Cap { group: u64, old: Option<(u64, u64)> }
+    Reg { reg: u64, old: u64 }
+    Keep { old: u64 }
+    MarkSet { old: Option<u64> }
+    Depth
+    Held { frames: u64 }
+    CallEnter
+    CallReturn { ctx: std.Box<ReCallCtx> }
+    LookLeft { frame: u64 }
+    Verb { kind: ReVerbKind, pos: u64 }
+    SkipTo { name: u64, pos: u64 }
+    Mark { name: u64, pos: u64 }
+}
+
+priv fn re_frame_counted(f: ReFrame) -> bool {
+    match f {
+        .Depth | .Greedy { .. } | .Lazy { .. } | .Verb { .. } | .SkipTo { .. } | .Mark { .. } => true
+        _ => false
+    }
+}
+
+priv fn re_frame_count(f: ReFrame) -> u64 {
+    match f {
+        .Held { frames } => frames
+        _ => if re_frame_counted(f) { 1u64 } else { 0u64 }
+    }
+}
+
+priv fn re_frame_kept_by_cut(f: ReFrame) -> bool {
+    match f {
+        .Cap { .. }
+        | .Reg { .. }
+        | .Keep { .. }
+        | .MarkSet { .. }
+        | .CallEnter
+        | .CallReturn { .. }
+        | .LookLeft { .. }
+        | .Look { atomic: false, .. } => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ReFlow {
+    Resume { pc: u64, pos: u64 }
+    Done { outcome: ReOutcome }
+    Fail
+}
+
+@derive(Copy, Eq)
+priv struct ReLimits {
+    pub frames: u64
+    pub calls: u64
+    pub depth: u64
+}
+
+priv fn re_limits_new(groups: u64, heap_kib: Option<u32>, calls: Option<u32>, depth: Option<u32>) -> ReLimits {
+    let frame_sz: u64 = 136u64 + 16u64 * groups
+    let heap: u64 = match heap_kib {
+        .Some(kib) => {
+            let b: u64 = kib.to_u64() * 1024u64
+            if b < RE_HEAP_LIMIT { b } else { RE_HEAP_LIMIT }
+        }
+        .None => RE_HEAP_LIMIT
+    }
+    let lim_calls: u64 = match calls {
+        .Some(n) => {
+            let v: u64 = n.to_u64()
+            if v < RE_MATCH_LIMIT { v } else { RE_MATCH_LIMIT }
+        }
+        .None => RE_MATCH_LIMIT
+    }
+    let lim_depth: u64 = match depth {
+        .Some(n) => {
+            let v: u64 = n.to_u64()
+            if v < RE_DEPTH_LIMIT { v } else { RE_DEPTH_LIMIT }
+        }
+        .None => RE_DEPTH_LIMIT
+    }
+    ReLimits { frames: heap / frame_sz, calls: lim_calls, depth: lim_depth }
+}
+
+priv struct ReVm {
+    pub text_len: u64
+    pub full: Vec<u32>
+    pub caps: Vec<Option<(u64, u64)>>
+    pub regs: Vec<u64>
+    pub keep: u64
+    pub stack: Vec<ReFrame>
+    pub contexts: Vec<ReContext>
+    pub calls: Vec<u64>
+    pub open_call: Vec<Option<u64>>
+    pub cap_owner: Vec<u32>
+    pub reg_owner: Vec<u32>
+    pub next_call: u32
+    pub depth: u64
+    pub match_calls: u64
+    pub limits: ReLimits
+    pub names: Vec<str>
+    pub mark: Option<u64>
+    pub remaining: u64
+    pub runs: Map<u64, Vec<u32>>
+    pub search_start: u64
+    pub not_empty_at_start: bool
+    pub not_empty: bool
+}
+
+priv fn re_vm_new(chars: [u32], prog: ReProgram, budget: u64) -> ReVm {
+    let full: Vec<u32> = Vec.with_capacity(chars.len())
+    let i: u64 = 0u64
+    while i < chars.len() { full.push(chars[i]); i = i + 1u64 }
+    let caps: Vec<Option<(u64, u64)>> = Vec.with_capacity(prog.groups + 1u64)
+    let open_call: Vec<Option<u64>> = Vec.with_capacity(prog.groups + 1u64)
+    let cap_owner: Vec<u32> = Vec.with_capacity(prog.groups + 1u64)
+    let gi: u64 = 0u64
+    while gi <= prog.groups {
+        caps.push(.None)
+        open_call.push(.None)
+        cap_owner.push(0u32)
+        gi = gi + 1u64
+    }
+    let regs: Vec<u64> = Vec.with_capacity(prog.registers)
+    let reg_owner: Vec<u32> = Vec.with_capacity(prog.registers)
+    let ri: u64 = 0u64
+    while ri < prog.registers {
+        regs.push(0u64)
+        reg_owner.push(0u32)
+        ri = ri + 1u64
+    }
+    let n: u64 = full.len()
+    ReVm {
+        text_len: n,
+        full: move full,
+        caps: move caps,
+        regs: move regs,
+        keep: 0u64,
+        stack: [],
+        contexts: [],
+        calls: [],
+        open_call: move open_call,
+        cap_owner: move cap_owner,
+        reg_owner: move reg_owner,
+        next_call: 0u32,
+        depth: 0u64,
+        match_calls: 0u64,
+        limits: re_limits_new(prog.groups, prog.settings.heap_limit, prog.settings.match_limit, prog.settings.depth_limit),
+        names: [],
+        mark: .None,
+        remaining: budget,
+        runs: Map.new<u64, Vec<u32>>(),
+        search_start: 0u64,
+        not_empty_at_start: false,
+        not_empty: prog.settings.not_empty,
+    }
+}
+
+priv fn re_vm_spend(mut vm: ReVm, steps: u64) -> Result<(), PatternError> {
+    if steps > vm.remaining {
+        return .Err(.Unsupported)
+    }
+    vm.remaining = vm.remaining - steps
+    .Ok(())
+}
+
+priv fn re_vm_single_in(text: [u32], prog: ReProgram, single: ReSingle, pos: u64) -> bool {
+    if pos >= text.len() {
+        return false
+    }
+    let ch: u32 = text[pos]
+    match single {
+        .Char { ch: c } => ch == c
+        .Caseless { ch: c, caseless } => re_uni_caseless_equal(ch, c, caseless)
+        .Set { set } => re_set_matches(set.view(), ch)
+        .Any => true
+        .NotNewline => prog.settings.newline.at(text, pos) is .None
+    }
+}
+
+priv fn re_vm_single_matches(vm: ReVm, prog: ReProgram, single: ReSingle, pos: u64) -> bool {
+    re_vm_single_in(vm.full.view_of()[0u64..vm.text_len], prog, single, pos)
+}
+
+priv fn re_vm_run_length(
+    mut vm: ReVm,
+    prog: ReProgram,
+    pc: u64,
+    single: ReSingle,
+    pos: u64,
+    max: Option<u64>,
+) -> Result<u64, PatternError> {
+    let whole: bool = vm.text_len == vm.full.len()
+    if !whole || (vm.runs.len() >= 64u64 && !vm.runs.contains(pc)) {
+        let count: u64 = 0u64
+        while (match max { .Some(m) => count < m, .None => true }) && re_vm_single_matches(vm, prog, single, pos + count) {
+            count = count + 1u64
+        }
+        match re_vm_spend(mut vm, count) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        return .Ok(count)
+    }
+    let n: u64 = vm.full.len()
+    let lengths: Vec<u32> = match vm.runs.remove(pc) {
+        .Some(v) => v
+        .None => {
+            let v: Vec<u32> = Vec.with_capacity(n + 1u64)
+            let k: u64 = 0u64
+            while k <= n { v.push(std.u32.MAX); k = k + 1u64 }
+            v
+        }
+    }
+    let end: u64 = pos
+    while end < n && lengths[end] == std.u32.MAX && re_vm_single_in(vm.full.view_of(), prog, single, end) {
+        end = end + 1u64
+    }
+    let tail: u32 = if end <= n && lengths[end] != std.u32.MAX { lengths[end] } else { 0u32 }
+    if end <= n && lengths[end] == std.u32.MAX {
+        lengths[end] = 0u32
+    }
+    let at: u64 = pos
+    while at < end {
+        lengths[at] = (end - at).to_u32() + tail
+        at = at + 1u64
+    }
+    let raw_len: u64 = lengths[pos].to_u64()
+    let count: u64 = match max {
+        .Some(m) => if raw_len < m { raw_len } else { m }
+        .None => raw_len
+    }
+    vm.runs.insert(pc, move lengths)
+    match re_vm_spend(mut vm, end - pos) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    .Ok(count)
+}
+
+priv fn re_vm_name_index(mut vm: ReVm, name: str) -> u64 {
+    let i: u64 = 0u64
+    while i < vm.names.len() {
+        if vm.names[i] == name { return i }
+        i = i + 1u64
+    }
+    vm.names.push(name.clone())
+    vm.names.len() - 1u64
+}
+
+priv fn re_vm_word_at(vm: ReVm, pos: u64, ascii: bool) -> bool {
+    pos < vm.text_len && re_is_word(vm.full[pos], ascii)
+}
+
+priv fn re_vm_assertion(vm: ReVm, prog: ReProgram, kind: ReAssertion, pos: u64) -> bool {
+    let text: [u32] = vm.full.view_of()[0u64..vm.text_len]
+    let len: u64 = text.len()
+    let nl: ReNewline = prog.settings.newline
+    match kind {
+        .Start => pos == 0u64
+        .StartLine => pos == 0u64 || nl.before(text, pos)
+        .End => pos == len
+        .EndOrFinalNewline => pos == len || match nl.at(text, pos) {
+            .Some(n) => pos + n == len
+            .None => false
+        }
+        .EndLine => pos == len || (nl.at(text, pos) is .Some(_))
+        .WordBoundary { ascii } => (pos > 0u64 && re_vm_word_at(vm, pos - 1u64, ascii)) != re_vm_word_at(vm, pos, ascii)
+        .NotWordBoundary { ascii } => (pos > 0u64 && re_vm_word_at(vm, pos - 1u64, ascii)) == re_vm_word_at(vm, pos, ascii)
+        .SearchStart => pos == vm.search_start
+        .WordStart { ascii } => !(pos > 0u64 && re_vm_word_at(vm, pos - 1u64, ascii)) && re_vm_word_at(vm, pos, ascii)
+        .WordEnd { ascii } => (pos > 0u64 && re_vm_word_at(vm, pos - 1u64, ascii)) && !re_vm_word_at(vm, pos, ascii)
+    }
+}
+
+priv fn re_vm_set_reg(mut vm: ReVm, reg: u64, value: u64) {
+    let old: u64 = vm.regs[reg]
+    if vm.calls.len() > 0u64 {
+        let at: u64 = vm.calls[vm.calls.len() - 1u64]
+        match vm.contexts[at] {
+            .Call { ctx } => {
+                let id: u32 = ctx.view().id
+                if vm.reg_owner[reg] != id {
+                    let c: ReCallCtx = ctx.get()
+                    c.saved_regs.push((reg, old))
+                    vm.contexts[at] = .Call { ctx: std.Box.new(move c) }
+                    vm.reg_owner[reg] = id
+                }
+            }
+            .Look { .. } => {}
+        }
+    }
+    vm.stack.push(.Reg { reg, old })
+    vm.regs[reg] = value
+}
+
+priv fn re_vm_set_cap(mut vm: ReVm, group: u64, value: Option<(u64, u64)>) {
+    let old: Option<(u64, u64)> = vm.caps[group]
+    if vm.calls.len() > 0u64 {
+        let at: u64 = vm.calls[vm.calls.len() - 1u64]
+        match vm.contexts[at] {
+            .Call { ctx } => {
+                let id: u32 = ctx.view().id
+                if vm.cap_owner[group] != id {
+                    let c: ReCallCtx = ctx.get()
+                    c.saved_caps.push((group, old))
+                    vm.contexts[at] = .Call { ctx: std.Box.new(move c) }
+                    vm.cap_owner[group] = id
+                }
+            }
+            .Look { .. } => {}
+        }
+    }
+    vm.stack.push(.Cap { group, old })
+    vm.caps[group] = value
+}
+
+priv fn re_vm_enter_frame(mut vm: ReVm) -> Result<(), PatternError> {
+    vm.depth = vm.depth + 1u64
+    vm.match_calls = vm.match_calls + 1u64
+    if vm.depth > vm.limits.frames || vm.depth > vm.limits.depth || vm.match_calls > vm.limits.calls {
+        return .Err(.Invalid)
+    }
+    .Ok(())
+}
+
+priv fn re_vm_push(mut vm: ReVm, move frame: ReFrame) -> Result<(), PatternError> {
+    if re_frame_counted(frame) {
+        match re_vm_enter_frame(mut vm) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    }
+    vm.stack.push(move frame)
+    .Ok(())
+}
+
+priv fn re_vm_pop(mut vm: ReVm) -> Option<ReFrame> {
+    let f: ReFrame = try { vm.stack.pop()? } catch { std.NotFound => return .None }
+    vm.depth = vm.depth - re_frame_count(f)
+    .Some(move f)
+}
+
+priv fn re_vm_leave_call(mut vm: ReVm) -> std.Box<ReCallCtx> {
+    let ctx_raw: ReContext = try { vm.contexts.pop()? } catch {
+        std.NotFound => .Call {
+            ctx: std.Box.new(ReCallCtx { group: 0u64, ret: 0u64, at: 0u64, outer_at: .None, id: 0u32, saved_caps: [], saved_regs: [] })
+        }
+    }
+    let _cp: Option<u64> = try { .Some(vm.calls.pop()?) } catch { std.NotFound => .None }
+    match ctx_raw {
+        .Call { ctx } => {
+            vm.open_call[ctx.view().group] = ctx.view().outer_at
+            ctx
+        }
+        .Look { .. } => std.Box.new(ReCallCtx { group: 0u64, ret: 0u64, at: 0u64, outer_at: .None, id: 0u32, saved_caps: [], saved_regs: [] })
+    }
+}
+
+priv fn re_vm_resume_call(mut vm: ReVm, move ctx: std.Box<ReCallCtx>) {
+    vm.open_call[ctx.view().group] = .Some(ctx.view().at)
+    vm.contexts.push(.Call { ctx: move ctx })
+    vm.calls.push(vm.contexts.len() - 1u64)
+}
+
+priv fn re_vm_undo(mut vm: ReVm, move frame: ReFrame) {
+    match frame {
+        .Cap { group, old } => vm.caps[group] = old
+        .Reg { reg, old } => vm.regs[reg] = old
+        .Keep { old } => vm.keep = old
+        .MarkSet { old } => vm.mark = old
+        .CallEnter => { let _c: std.Box<ReCallCtx> = re_vm_leave_call(mut vm) }
+        .Look { limit, .. } => {
+            let _cp: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+            match limit { .Some(l) => vm.text_len = l, .None => {} }
+        }
+        .CallReturn { ctx } => re_vm_resume_call(mut vm, move ctx)
+        .LookLeft { frame: lf } => vm.contexts.push(.Look { at: lf })
+        _ => {}
+    }
+}
+
+priv fn re_vm_unwind_to(mut vm: ReVm, height: u64) {
+    while vm.stack.len() > height {
+        match re_vm_pop(mut vm) {
+            .Some(f) => re_vm_undo(mut vm, move f)
+            .None => break
+        }
+    }
+}
+
+priv fn re_vm_cut(mut vm: ReVm, height: u64, hold: bool) {
+    let write: u64 = height
+    let frames: u64 = 0u64
+    let read: u64 = height
+    while read < vm.stack.len() {
+        frames = frames + re_frame_count(vm.stack[read])
+        if re_frame_kept_by_cut(vm.stack[read]) {
+            if write != read {
+                std.Vec.swap<ReFrame>(mut vm.stack, write, read)
+            }
+            write = write + 1u64
+        }
+        read = read + 1u64
+    }
+    vm.stack.truncate(write)
+    if hold && frames > 0u64 {
+        vm.stack.push(.Held { frames })
+    } else {
+        vm.depth = vm.depth - frames
+    }
+}
+
+priv fn re_vm_look_info(vm: ReVm, at: u64) -> (bool, bool, Option<u64>, u64, u64, Option<u64>) {
+    match vm.stack[at] {
+        .Look { negate, atomic, cond_else, end, saved, limit } => (negate, atomic, cond_else, end, saved, limit)
+        _ => (false, true, .None, 0u64, 0u64, .None)
+    }
+}
+
+priv fn re_vm_innermost_look_saved(vm: ReVm) -> u64 {
+    if vm.contexts.len() > 0u64 {
+        match vm.contexts[vm.contexts.len() - 1u64] {
+            .Look { at } => return re_vm_look_info(vm, at).4
+            _ => {}
+        }
+    }
+    0u64
+}
+
+priv fn re_vm_return_from_call(mut vm: ReVm) -> Result<u64, PatternError> {
+    let ctx: std.Box<ReCallCtx> = re_vm_leave_call(mut vm)
+    let sc_len: u64 = ctx.view().saved_caps.len()
+    let sr_len: u64 = ctx.view().saved_regs.len()
+    match re_vm_spend(mut vm, sc_len + sr_len) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let i: u64 = sc_len
+    while i > 0u64 {
+        i = i - 1u64
+        let (group, old): (u64, Option<(u64, u64)>) = ctx.view().saved_caps[i]
+        if vm.caps[group] != old {
+            vm.stack.push(.Cap { group, old: vm.caps[group] })
+            vm.caps[group] = old
+        }
+    }
+    let j: u64 = sr_len
+    while j > 0u64 {
+        j = j - 1u64
+        let (reg, old): (u64, u64) = ctx.view().saved_regs[j]
+        if vm.regs[reg] != old {
+            vm.stack.push(.Reg { reg, old: vm.regs[reg] })
+            vm.regs[reg] = old
+        }
+    }
+    let ret: u64 = ctx.view().ret
+    vm.stack.push(.CallReturn { ctx: move ctx })
+    .Ok(ret)
+}
+
+priv fn re_vm_match_accepted(vm: ReVm, end: u64) -> bool {
+    let empty: bool = vm.keep == end
+    !(empty && (vm.not_empty || (vm.not_empty_at_start && end == vm.search_start)))
+}
+
+priv fn re_vm_look_succeeded(mut vm: ReVm, accept: bool) -> ReFlow {
+    let at: u64 = match vm.contexts[vm.contexts.len() - 1u64] {
+        .Look { at: a } => a
+        _ => return .Fail
+    }
+    let (negate, atomic, cond_else, end, saved, limit): (bool, bool, Option<u64>, u64, u64, Option<u64>) = re_vm_look_info(vm, at)
+    match limit { .Some(l) => vm.text_len = l, .None => {} }
+    if negate {
+        return match cond_else {
+            .Some(no) => {
+                re_vm_cut(mut vm, at, false)
+                let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+                .Resume { pc: no, pos: saved }
+            }
+            .None => {
+                re_vm_unwind_to(mut vm, at)
+                .Fail
+            }
+        }
+    }
+    if atomic || accept {
+        re_vm_cut(mut vm, at, !accept && (cond_else is .None))
+        let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+    } else {
+        let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+        vm.stack.push(.LookLeft { frame: at })
+    }
+    .Resume { pc: end, pos: saved }
+}
+
+priv fn re_vm_then(mut vm: ReVm, alternative: Option<u32>) -> ReFlow {
+    let depth: u64 = vm.contexts.len()
+    while true {
+        let frame: ReFrame = match re_vm_pop(mut vm) {
+            .Some(f) => f
+            .None => return .Done { outcome: .Prune }
+        }
+        let here: bool = vm.contexts.len() == depth
+        match frame {
+            .Choice { pc, pos, alternative: alt_opt } => {
+                if here && (alt_opt is .Some(_)) && alt_opt == alternative {
+                    return .Resume { pc, pos }
+                }
+            }
+            .AltEnter { id } => {
+                if here && Option.Some(id) == alternative {
+                    return .Fail
+                }
+            }
+            .Look { negate, cond_else, end, saved, limit, .. } => {
+                if here {
+                    let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+                    match limit { .Some(l) => vm.text_len = l, .None => {} }
+                    if negate { return .Resume { pc: end, pos: saved } }
+                    return match cond_else {
+                        .Some(no) => .Resume { pc: no, pos: saved }
+                        .None => .Fail
+                    }
+                } else {
+                    re_vm_undo(mut vm, move frame)
+                }
+            }
+            .CallEnter => {
+                if here {
+                    let _c: std.Box<ReCallCtx> = re_vm_leave_call(mut vm)
+                    return .Fail
+                } else {
+                    re_vm_undo(mut vm, frame.clone())
+                }
+            }
+            other => re_vm_undo(mut vm, other.clone())
+        }
+    }
+    .Fail
+}
+
+priv fn re_vm_verb(mut vm: ReVm, kind: ReVerbKind, pos_opt: Option<u64>) -> ReFlow {
+    match kind {
+        .Then { alternative } => return re_vm_then(mut vm, alternative)
+        _ => {}
+    }
+    let depth: u64 = vm.contexts.len()
+    while depth > 0u64 {
+        depth = depth - 1u64
+        match vm.contexts[depth] {
+            .Look { at } => {
+                let (negate, _, cond_else, end, saved, _): (bool, bool, Option<u64>, u64, u64, Option<u64>) = re_vm_look_info(vm, at)
+                if negate {
+                    re_vm_unwind_to(mut vm, at)
+                    return .Resume { pc: end, pos: saved }
+                }
+                match cond_else {
+                    .Some(no) => {
+                        re_vm_unwind_to(mut vm, at)
+                        return .Resume { pc: no, pos: saved }
+                    }
+                    .None => {}
+                }
+            }
+            .Call { .. } => {
+                while vm.contexts.len() > depth {
+                    match re_vm_pop(mut vm) {
+                        .Some(f) => re_vm_undo(mut vm, move f)
+                        .None => break
+                    }
+                }
+                return .Fail
+            }
+        }
+    }
+    .Done {
+        outcome: match kind {
+            .Commit => .Commit
+            .Prune => .Prune
+            .Skip => .Skip { at: pos_opt ?? 0u64 }
+            .Then { .. } => .Prune
+        },
+    }
+}
+
+priv fn re_vm_backtrack(mut vm: ReVm, prog: ReProgram) -> Result<ReFlow, PatternError> {
+    while true {
+        let frame: ReFrame = match re_vm_pop(mut vm) {
+            .Some(f) => f
+            .None => return .Ok(.Done { outcome: .NoMatch })
+        }
+        match frame {
+            .Choice { pc, pos, .. } => return .Ok(.Resume { pc, pos })
+            .Greedy { pc, start, min, current } => {
+                let nc: u64 = current - 1u64
+                if nc > min {
+                    match re_vm_push(mut vm, .Greedy { pc, start, min, current: nc }) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                return .Ok(.Resume { pc, pos: start + nc })
+            }
+            .Lazy { pc, start, max, current, single } => {
+                match re_vm_spend(mut vm, 1u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                let matched: bool = match prog.insts[single] {
+                    .Run { single: pred, .. } => re_vm_single_matches(vm, prog, pred, start + current)
+                    _ => false
+                }
+                if matched {
+                    let nc: u64 = current + 1u64
+                    let push_more: bool = match max { .Some(m) => nc < m, .None => true }
+                    if push_more {
+                        match re_vm_push(mut vm, .Lazy { pc, start, max, current: nc, single }) {
+                            .Ok(()) => {}
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    return .Ok(.Resume { pc, pos: start + nc })
+                }
+            }
+            .Behind { pc, saved, len, min } => {
+                let nl: u64 = len - 1u64
+                if nl > min {
+                    vm.stack.push(.Behind { pc, saved, len: nl, min })
+                }
+                return .Ok(.Resume { pc, pos: saved - nl })
+            }
+            .Look { negate, cond_else, end, saved, limit, .. } => {
+                let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+                match limit { .Some(l) => vm.text_len = l, .None => {} }
+                if negate { return .Ok(.Resume { pc: end, pos: saved }) }
+                match cond_else {
+                    .Some(no) => return .Ok(.Resume { pc: no, pos: saved })
+                    .None => {}
+                }
+            }
+            .Verb { kind, pos } => {
+                let fl: ReFlow = re_vm_verb(mut vm, kind, .Some(pos))
+                if fl != .Fail { return .Ok(fl) }
+            }
+            .SkipTo { name, .. } => {
+                let mark_at: Option<u64> = .None
+                let si: u64 = vm.stack.len()
+                while si > 0u64 {
+                    si = si - 1u64
+                    match vm.stack[si] {
+                        .Mark { name: known, pos: mp } => {
+                            if known == name {
+                                mark_at = .Some(mp)
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match mark_at {
+                    .Some(at) => {
+                        let fl: ReFlow = re_vm_verb(mut vm, .Skip, .Some(at))
+                        if fl != .Fail { return .Ok(fl) }
+                    }
+                    .None => {}
+                }
+            }
+            other => re_vm_undo(mut vm, move other)
+        }
+    }
+    .Ok(.Done { outcome: .NoMatch })
+}
+
+/// Extended grapheme cluster boundary (Unicode 16.0, UAX #29) for `\X`.
+pub fn re_grapheme_end(text: [u32], pos: u64) -> Option<u64> {
+    if pos >= text.len() {
+        return .None
+    }
+    let first: u32 = text[pos]
+    let prev: ReGcb = re_uni_grapheme_break(first)
+    let regional: u64 = if prev == .RegionalIndicator { 1u64 } else { 0u64 }
+    let pictographic: bool = re_uni_is_extended_pictographic(first)
+    let joiner: bool = false
+    let end: u64 = pos + 1u64
+    while end < text.len() {
+        let ch: u32 = text[end]
+        let next: ReGcb = re_uni_grapheme_break(ch)
+        let join: bool = match (prev, next) {
+            (.Cr, .Lf) => true
+            (.Cr, _) | (.Lf, _) | (.Control, _) | (_, .Cr) | (_, .Lf) | (_, .Control) => false
+            (.L, .L) | (.L, .V) | (.L, .Lv) | (.L, .Lvt) => true
+            (.Lv, .V) | (.Lv, .T) | (.V, .V) | (.V, .T) => true
+            (.Lvt, .T) | (.T, .T) => true
+            (_, .Extend) | (_, .Zwj) | (_, .SpacingMark) | (.Prepend, _) => true
+            (.Zwj, _) => joiner && re_uni_is_extended_pictographic(ch)
+            (.RegionalIndicator, .RegionalIndicator) => (regional % 2u64) == 1u64
+            _ => false
+        }
+        if !join { break }
+        joiner = next == .Zwj && pictographic
+        pictographic = match next {
+            .Extend => pictographic
+            .Zwj => false
+            _ => re_uni_is_extended_pictographic(ch)
+        }
+        regional = if next == .RegionalIndicator { regional + 1u64 } else { 0u64 }
+        prev = next
+        end = end + 1u64
+    }
+    .Some(end)
+}
+
+priv fn re_vm_attempt(mut vm: ReVm, prog: ReProgram, start: u64) -> Result<ReOutcome, PatternError> {
+    vm.text_len = vm.full.len()
+    let ci: u64 = 0u64
+    while ci < vm.caps.len() { vm.caps[ci] = .None; vm.open_call[ci] = .None; ci = ci + 1u64 }
+    let ri: u64 = 0u64
+    while ri < vm.regs.len() { vm.regs[ri] = 0u64; ri = ri + 1u64 }
+    vm.keep = start
+    vm.mark = .None
+    vm.stack.clear()
+    vm.contexts.clear()
+    vm.calls.clear()
+    vm.depth = 0u64
+    vm.match_calls = 0u64
+    match re_vm_enter_frame(mut vm) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let pc: u64 = 0u64
+    let pos: u64 = start
+    while true {
+        match re_vm_spend(mut vm, 1u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        let failed: bool = false
+        match prog.insts[pc] {
+            .One { single } => {
+                if re_vm_single_matches(vm, prog, single, pos) {
+                    pos = pos + 1u64
+                    pc = pc + 1u64
+                } else {
+                    failed = true
+                }
+            }
+            .Run { single, min, max, greedy, possessive, class } => {
+                if greedy {
+                    let count: u64 = match re_vm_run_length(mut vm, prog, pc, single, pos, max) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    if count < min {
+                        failed = true
+                    } else {
+                        if !possessive && count > min {
+                            match re_vm_push(mut vm, .Greedy { pc: pc + 1u64, start: pos, min, current: count }) {
+                                .Ok(()) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                        } else if !possessive && class {
+                            match re_vm_push(mut vm, .Depth) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                        }
+                        pos = pos + count
+                        pc = pc + 1u64
+                    }
+                } else {
+                    let count: u64 = 0u64
+                    while count < min && re_vm_single_matches(vm, prog, single, pos + count) {
+                        count = count + 1u64
+                    }
+                    match re_vm_spend(mut vm, count) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                    if count < min {
+                        failed = true
+                    } else {
+                        let push_lazy: bool = !possessive && match max { .Some(m) => count < m, .None => true }
+                        if push_lazy {
+                            match re_vm_push(mut vm, .Lazy { pc: pc + 1u64, start: pos, max, current: count, single: pc }) {
+                                .Ok(()) => {}
+                                .Err(e) => return .Err(e)
+                            }
+                        }
+                        pos = pos + count
+                        pc = pc + 1u64
+                    }
+                }
+            }
+            .Linebreak { anycrlf } => {
+                if pos < vm.text_len {
+                    let ch: u32 = vm.full[pos]
+                    if ch == 13u32 {
+                        pos = pos + (if (pos + 1u64) < vm.text_len && vm.full[pos + 1u64] == 10u32 { 2u64 } else { 1u64 })
+                        pc = pc + 1u64
+                    } else if ch == 10u32 {
+                        pos = pos + 1u64
+                        pc = pc + 1u64
+                    } else if !anycrlf && (ch == 11u32 || ch == 12u32 || ch == 0x85u32 || ch == 0x2028u32 || ch == 0x2029u32) {
+                        pos = pos + 1u64
+                        pc = pc + 1u64
+                    } else {
+                        failed = true
+                    }
+                } else {
+                    failed = true
+                }
+            }
+            .Grapheme => {
+                match re_grapheme_end(vm.full.view_of()[0u64..vm.text_len], pos) {
+                    .Some(end) => {
+                        match re_vm_spend(mut vm, end - pos) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                        pos = end
+                        pc = pc + 1u64
+                    }
+                    .None => failed = true
+                }
+            }
+            .Assert { kind } => {
+                if re_vm_assertion(vm, prog, kind, pos) { pc = pc + 1u64 } else { failed = true }
+            }
+            .Split { first, second, alternative } => {
+                vm.stack.push(.Choice { pc: second, pos, alternative })
+                pc = first
+            }
+            .AltEnter { id } => {
+                vm.stack.push(.AltEnter { id })
+                pc = pc + 1u64
+            }
+            .Jump { to } => pc = to
+            .Frame => {
+                match re_vm_push(mut vm, .Depth) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                pc = pc + 1u64
+            }
+            .Open { group } => {
+                re_vm_set_reg(mut vm, group, pos)
+                pc = pc + 1u64
+            }
+            .Close { group } => {
+                let is_ret: bool = vm.contexts.len() > 0u64 && match vm.contexts[vm.contexts.len() - 1u64] {
+                    .Call { ctx } => ctx.view().group == group
+                    _ => false
+                }
+                if is_ret {
+                    pc = match re_vm_return_from_call(mut vm) { .Ok(r) => r, .Err(e) => return .Err(e) }
+                } else {
+                    let st: u64 = vm.regs[group]
+                    re_vm_set_cap(mut vm, group, .Some((st, pos)))
+                    pc = pc + 1u64
+                }
+            }
+            .LoopInit { reg } => {
+                re_vm_set_reg(mut vm, reg, 0u64)
+                pc = pc + 1u64
+            }
+            .Loop { reg, min, max, greedy, body, exit, frames } => {
+                let count: u32 = vm.regs[reg].to_u32()
+                if count < min {
+                    pc = body
+                } else if max == .Some(count) {
+                    pc = exit
+                } else if greedy {
+                    vm.stack.push(.Choice { pc: exit, pos, alternative: .None })
+                    if frames { match re_vm_push(mut vm, .Depth) { .Ok(()) => {}, .Err(e) => return .Err(e) } }
+                    pc = body
+                } else {
+                    vm.stack.push(.Choice { pc: body, pos, alternative: .None })
+                    if frames { match re_vm_push(mut vm, .Depth) { .Ok(()) => {}, .Err(e) => return .Err(e) } }
+                    pc = exit
+                }
+            }
+            .LoopBody { reg } => {
+                re_vm_set_reg(mut vm, reg + 1u64, pos)
+                pc = pc + 1u64
+            }
+            .LoopEnd { reg, test_pc, min, unbounded } => {
+                let count: u64 = vm.regs[reg]
+                if unbounded && count >= min.to_u64() && pos == vm.regs[reg + 1u64] {
+                    pc = pc + 1u64
+                } else {
+                    re_vm_set_reg(mut vm, reg, count + 1u64)
+                    pc = test_pc
+                }
+            }
+            .AtomicStart { reg } => {
+                vm.stack.push(.Reg { reg, old: vm.regs[reg] })
+                vm.regs[reg] = vm.stack.len()
+                pc = pc + 1u64
+            }
+            .AtomicEnd { reg, hold } => {
+                re_vm_cut(mut vm, vm.regs[reg], hold)
+                pc = pc + 1u64
+            }
+            .LookStart { negate, atomic, cond_else, end } => {
+                vm.stack.push(.Look { negate, atomic, cond_else, end, saved: pos, limit: .None })
+                vm.contexts.push(.Look { at: vm.stack.len() - 1u64 })
+                pc = pc + 1u64
+            }
+            .ScanStart { groups, end } => {
+                let found: Option<(u64, u64)> = .None
+                let i: u64 = 0u64
+                while i < groups.len() {
+                    match vm.caps[groups[i]] {
+                        .Some(r) => { found = .Some(r); break }
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+                match found {
+                    .Some((from, to)) => {
+                        vm.stack.push(.Look { negate: false, atomic: true, cond_else: .None, end, saved: pos, limit: .Some(vm.text_len) })
+                        vm.contexts.push(.Look { at: vm.stack.len() - 1u64 })
+                        vm.text_len = to
+                        pos = from
+                        pc = pc + 1u64
+                    }
+                    .None => failed = true
+                }
+            }
+            .RunStart { reg } => {
+                re_vm_set_reg(mut vm, reg, pos)
+                pc = pc + 1u64
+            }
+            .RunEnd { reg } => {
+                let from: u64 = if vm.regs[reg] < pos { vm.regs[reg] } else { pos }
+                match re_vm_spend(mut vm, pos - from) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                if re_uni_is_script_run(vm.full.view_of()[from..pos]) {
+                    pc = pc + 1u64
+                } else {
+                    failed = true
+                }
+            }
+            .Behind { min, max } => {
+                let saved: u64 = re_vm_innermost_look_saved(vm)
+                let longest: u64 = if max < saved { max } else { saved }
+                if longest < min {
+                    failed = true
+                } else {
+                    if longest > min {
+                        vm.stack.push(.Behind { pc: pc + 1u64, saved, len: longest, min })
+                    }
+                    pos = saved - longest
+                    pc = pc + 1u64
+                }
+            }
+            .BehindEnd => {
+                if pos == re_vm_innermost_look_saved(vm) { pc = pc + 1u64 } else { failed = true }
+            }
+            .LookEnd => {
+                match re_vm_look_succeeded(mut vm, false) {
+                    .Resume { pc: to, pos: at } => { pc = to; pos = at }
+                    _ => failed = true
+                }
+            }
+            .Backref { groups, caseless } => {
+                let found: Option<(u64, u64)> = .None
+                let i: u64 = 0u64
+                while i < groups.len() {
+                    match vm.caps[groups[i]] {
+                        .Some(r) => { found = .Some(r); break }
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+                match found {
+                    .Some((from, to)) => {
+                        let length: u64 = if to > from { to - from } else { 0u64 }
+                        match re_vm_spend(mut vm, length) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                        if pos + length <= vm.text_len {
+                            let same: bool = true
+                            let k: u64 = 0u64
+                            while k < length {
+                                let a: u32 = vm.full[pos + k]
+                                let b: u32 = vm.full[from + k]
+                                if a != b && !(caseless.on && re_uni_caseless_equal(a, b, caseless)) {
+                                    same = false
+                                    break
+                                }
+                                k = k + 1u64
+                            }
+                            if same {
+                                pos = pos + length
+                                pc = pc + 1u64
+                            } else {
+                                failed = true
+                            }
+                        } else {
+                            failed = true
+                        }
+                    }
+                    .None => failed = true
+                }
+            }
+            .Call { group } => {
+                let outer_at: Option<u64> = vm.open_call[group]
+                if outer_at == .Some(pos) {
+                    return .Err(.Invalid)
+                }
+                vm.next_call = vm.next_call + 1u32
+                let ctx: ReCallCtx = ReCallCtx {
+                    group,
+                    ret: pc + 1u64,
+                    at: pos,
+                    outer_at,
+                    id: vm.next_call,
+                    saved_caps: [],
+                    saved_regs: [],
+                }
+                vm.stack.push(.CallEnter)
+                re_vm_resume_call(mut vm, std.Box.new(move ctx))
+                pc = prog.group_start[group]
+            }
+            .IfGroup { groups, no } => {
+                let any_set: bool = false
+                let i: u64 = 0u64
+                while i < groups.len() {
+                    if vm.caps[groups[i]] is .Some(_) { any_set = true; break }
+                    i = i + 1u64
+                }
+                pc = if any_set { pc + 1u64 } else { no }
+            }
+            .IfRecursion { groups, no } => {
+                let holds: bool = if vm.calls.len() == 0u64 {
+                    false
+                } else {
+                    match groups {
+                        .None => true
+                        .Some(gs) => {
+                            let at: u64 = vm.calls[vm.calls.len() - 1u64]
+                            let cg: u64 = match vm.contexts[at] {
+                                .Call { ctx } => ctx.view().group
+                                _ => 0u64
+                            }
+                            let hit: bool = false
+                            let i: u64 = 0u64
+                            while i < gs.len() { if gs[i] == cg { hit = true; break }; i = i + 1u64 }
+                            hit
+                        }
+                    }
+                }
+                pc = if holds { pc + 1u64 } else { no }
+            }
+            .Accept { groups } => {
+                let i: u64 = 0u64
+                while i < groups.len() {
+                    let g: u64 = groups[i]
+                    re_vm_set_cap(mut vm, g, .Some((vm.regs[g], pos)))
+                    i = i + 1u64
+                }
+                if vm.contexts.len() == 0u64 {
+                    if re_vm_match_accepted(vm, pos) {
+                        return .Ok(.Match { start: vm.keep, end: pos })
+                    }
+                    failed = true
+                } else {
+                    match vm.contexts[vm.contexts.len() - 1u64] {
+                        .Call { .. } => {
+                            pc = match re_vm_return_from_call(mut vm) { .Ok(r) => r, .Err(e) => return .Err(e) }
+                        }
+                        .Look { at } => {
+                            let (negate, _, cond_else, _, saved, _): (bool, bool, Option<u64>, u64, u64, Option<u64>) = re_vm_look_info(vm, at)
+                            if negate {
+                                match cond_else {
+                                    .Some(no) => {
+                                        re_vm_cut(mut vm, at, false)
+                                        let _p: Option<ReContext> = try { .Some(vm.contexts.pop()?) } catch { std.NotFound => .None }
+                                        pc = no
+                                        pos = saved
+                                    }
+                                    .None => {
+                                        re_vm_unwind_to(mut vm, at)
+                                        failed = true
+                                    }
+                                }
+                            } else {
+                                match re_vm_look_succeeded(mut vm, true) {
+                                    .Resume { pc: to, pos: at2 } => { pc = to; pos = at2 }
+                                    _ => failed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Fail => failed = true
+            .Commit => { match re_vm_push(mut vm, .Verb { kind: .Commit, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }; pc = pc + 1u64 }
+            .Prune => { match re_vm_push(mut vm, .Verb { kind: .Prune, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }; pc = pc + 1u64 }
+            .Skip => { match re_vm_push(mut vm, .Verb { kind: .Skip, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }; pc = pc + 1u64 }
+            .Then { alternative } => { match re_vm_push(mut vm, .Verb { kind: .Then { alternative }, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }; pc = pc + 1u64 }
+            .SkipTo { name } => {
+                let idx: u64 = re_vm_name_index(mut vm, name)
+                match re_vm_push(mut vm, .SkipTo { name: idx, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                pc = pc + 1u64
+            }
+            .Mark { name } => {
+                let idx: u64 = re_vm_name_index(mut vm, name)
+                vm.stack.push(.MarkSet { old: vm.mark })
+                vm.mark = .Some(idx)
+                match re_vm_push(mut vm, .Mark { name: idx, pos }) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                pc = pc + 1u64
+            }
+            .SetMark { name } => {
+                let idx: u64 = re_vm_name_index(mut vm, name)
+                vm.stack.push(.MarkSet { old: vm.mark })
+                vm.mark = .Some(idx)
+                pc = pc + 1u64
+            }
+            .Keep => {
+                vm.stack.push(.Keep { old: vm.keep })
+                vm.keep = pos
+                pc = pc + 1u64
+            }
+            .Match => {
+                let is_ret0: bool = vm.contexts.len() > 0u64 && match vm.contexts[vm.contexts.len() - 1u64] {
+                    .Call { ctx } => ctx.view().group == 0u64
+                    _ => false
+                }
+                if is_ret0 {
+                    pc = match re_vm_return_from_call(mut vm) { .Ok(r) => r, .Err(e) => return .Err(e) }
+                } else if re_vm_match_accepted(vm, pos) {
+                    return .Ok(.Match { start: vm.keep, end: pos })
+                } else {
+                    failed = true
+                }
+            }
+        }
+        if failed {
+            match re_vm_backtrack(mut vm, prog) {
+                .Ok(.Resume { pc: to, pos: at }) => { pc = to; pos = at }
+                .Ok(.Done { outcome }) => return .Ok(outcome)
+                .Ok(.Fail) => return .Ok(.NoMatch)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    .Ok(.NoMatch)
+}
+
+priv fn re_vm_run_at(mut vm: ReVm, prog: ReProgram, start: u64) -> Result<ReOutcome, PatternError> {
+    let res: Result<ReOutcome, PatternError> = re_vm_attempt(mut vm, prog, start)
+    vm.text_len = vm.full.len()
+    res
+}
+
+priv fn re_search(
+    mut vm: ReVm,
+    prog: ReProgram,
+    chars: [u32],
+    from: u64,
+    anchored: bool,
+    last_required: Option<u64>,
+    units: [u64],
+    total_units: u64,
+) -> Result<Option<(u64, u64)>, PatternError> {
+    vm.search_start = from
+    let position: u64 = from
+    let crlf_newline: bool = prog.settings.newline.takes_cr_lf()
+    while position <= chars.len() {
+        match prog.first {
+            .Some(first) => {
+                if anchored && !re_vm_single_in(vm.full.view_of(), prog, first, position) {
+                    return .Ok(.None)
+                }
+                while position < chars.len() && !re_vm_single_in(vm.full.view_of(), prog, first, position) {
+                    position = position + 1u64
+                }
+                if position == chars.len() {
+                    return .Ok(.None)
+                }
+            }
+            .None => {}
+        }
+        if prog.required is .Some(_) {
+            let at: u64 = if position < units.len() { units[position] } else { total_units }
+            let limit: u64 = if prog.anchored || anchored { RE_REQUIRED_SEARCH } else { RE_REQUIRED_SEARCH * 1000u64 }
+            let min_req: u64 = at + (if (prog.first is .Some(_)) && !prog.anchored { 1u64 } else { 0u64 })
+            let missing_req: bool = match last_required {
+                .Some(last) => last < min_req
+                .None => true
+            }
+            if (total_units - at) < limit && missing_req {
+                return .Ok(.None)
+            }
+        }
+        match re_vm_run_at(mut vm, prog, position) {
+            .Ok(.Match { start, end }) => return .Ok(.Some((start, end)))
+            .Ok(.Commit) => return .Ok(.None)
+            .Ok(.Skip { at }) => {
+                if at > position && !anchored {
+                    position = at
+                    continue
+                }
+            }
+            .Ok(.NoMatch) | .Ok(.Prune) => {}
+            .Err(e) => return .Err(e)
+        }
+        if anchored {
+            break
+        }
+        position = position + 1u64
+        if prog.startline {
+            let nl: ReNewline = prog.settings.newline
+            while position < chars.len() && !nl.before(chars, position) {
+                position = position + 1u64
+            }
+            let any: bool = nl == .AnyCrLf || nl == .Any
+            if any && position < chars.len() && chars[position - 1u64] == 13u32 && chars[position] == 10u32 {
+                position = position + 1u64
+            }
+        } else if crlf_newline && !prog.names_cr_or_lf && position < chars.len() && chars[position] == 10u32 && chars[position - 1u64] == 13u32 {
+            position = position + 1u64
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn re_find_within(
+    prog: ReProgram,
+    chars: [u32],
+    limit: Option<u64>,
+    budget: u64,
+) -> Result<Vec<RegexMatch>, PatternError> {
+    let vm: ReVm = re_vm_new(chars, prog, budget)
+    let found: Vec<RegexMatch> = []
+    let length: u64 = chars.len()
+    let units: Vec<u64> = Vec.with_capacity(length)
+    let total_units: u64 = 0u64
+    let i: u64 = 0u64
+    while i < length {
+        units.push(total_units)
+        total_units = total_units + re_char_utf16_len(chars[i])
+        i = i + 1u64
+    }
+    let last_required: Option<u64> = match prog.required {
+        .Some(req) => {
+            let res: Option<u64> = .None
+            let ri: u64 = length
+            while ri > 0u64 {
+                ri = ri - 1u64
+                let ch: u32 = chars[ri]
+                let at: u64 = units[ri]
+                if ch <= 0xFFFFu32 {
+                    let u0: u16 = ch.to_u16()
+                    if u0 == req[0u64] || u0 == req[1u64] {
+                        res = .Some(at)
+                        break
+                    }
+                } else {
+                    let v: u32 = ch - 0x10000u32
+                    let hi: u16 = (0xD800u32 + (v >> 10u32)).to_u16()
+                    let lo: u16 = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+                    if lo == req[0u64] || lo == req[1u64] {
+                        res = .Some(at + 1u64)
+                        break
+                    }
+                    if hi == req[0u64] || hi == req[1u64] {
+                        res = .Some(at)
+                        break
+                    }
+                }
+            }
+            res
+        }
+        .None => .None
+    }
+    let start: u64 = 0u64
+    let after_empty: bool = false
+    while true {
+        vm.not_empty_at_start = after_empty || prog.settings.not_empty_at_start
+        let hit: Option<(u64, u64)> = match re_search(mut vm, prog, chars, start, after_empty, last_required, units.view_of(), total_units) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        match hit {
+            .Some((begin, end)) => {
+                let groups: Vec<Option<(u64, u64)>> = Vec.with_capacity(prog.groups)
+                let gi: u64 = 1u64
+                while gi < vm.caps.len() {
+                    groups.push(vm.caps[gi])
+                    gi = gi + 1u64
+                }
+                let mark_name: Option<str> = match vm.mark {
+                    .Some(idx) => .Some(vm.names[idx].clone())
+                    .None => .None
+                }
+                let wend: u64 = if end > begin { end } else { begin }
+                found.push(RegexMatch { whole: (begin, wend), groups: move groups, mark: mark_name })
+                if limit == .Some(found.len()) {
+                    break
+                }
+                start = end
+                after_empty = begin == end
+            }
+            .None => {
+                if after_empty && start < length {
+                    if chars[start] > 0xFFFFu32 {
+                        return .Err(.Invalid)
+                    }
+                    let unit: u64 = units[start]
+                    let before: u32 = if start == 0u64 { total_units.to_u32() } else { chars[start - 1u64] }
+                    let one_unit: bool = prog.settings.newline == .Cr || prog.settings.newline == .Lf
+                    let crlf: bool = !one_unit && before == 13u32 && chars[start] == 10u32
+                    after_empty = false
+                    if crlf && (unit + 1u64) < total_units && (start + 1u64) < length {
+                        if chars[start + 1u64] > 0xFFFFu32 {
+                            return .Err(.Invalid)
+                        }
+                        start = start + 2u64
+                    } else {
+                        start = start + 1u64
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    .Ok(found)
+}

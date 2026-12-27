@@ -1,0 +1,1605 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Excel VALUE / DATEVALUE / TIMEVALUE / coercion text-to-number/date/time parser
+// Ported from crates/calc-func/src/value_text.rs + catalogue/text_format.rs:22-85
+// ---------------------------------------------------------------------------
+
+/// Maximum text length in measured scalar numeric readers (`VALUE`, `DATEVALUE`, `TIMEVALUE`, etc.).
+pub const MAX_READER_TEXT: u64 = 255u64
+
+/// What text reads as.
+@derive(Copy, Show)
+pub enum Reading {
+    /// Number text, a fraction, or a percentage.
+    Number { value: f64 }
+    /// A date, a time, or both: the serial date number they make.
+    DateTime { value: f64 }
+}
+
+pub fn Reading.value(r: Reading) -> f64 {
+    match r {
+        .Number { value } | .DateTime { value } => value
+    }
+}
+
+/// The number format Excel gives a General cell for a typed text.
+@derive(Eq, Show)
+pub enum EntryFormat {
+    General
+    Code { code: str }
+    Currency { decimals: bool }
+    PlainCurrency
+    Unmeasured
+}
+
+/// Why text gives no reading.
+@derive(Copy, Eq, Hash, Show)
+pub enum Unread {
+    /// The grammar does not read it (`#VALUE!`).
+    Rejected
+    /// What Excel reads it as is not modelled.
+    NotModelled
+}
+
+/// The context text is read in.
+pub struct ReadContext {
+    pub profile: Option<FormatProfile>
+    pub decimal: str
+    pub group: str
+    pub date_system: DateSystem
+    pub now: Option<f64>
+    pub dates_first: bool
+}
+
+pub fn ReadContext.new(profile: FormatProfile, date_system: DateSystem, now: Option<f64>) -> ReadContext {
+    let dec: str = profile.decimal_separator.clone()
+    let grp: str = profile.thousands_separator.clone()
+    ReadContext {
+        profile: .Some(profile.clone()),
+        decimal: dec,
+        group: grp,
+        date_system,
+        now,
+        dates_first: false,
+    }
+}
+
+pub fn ReadContext.separators(
+    decimal: str,
+    group: str,
+    date_system: DateSystem,
+    now: Option<f64>,
+) -> Option<ReadContext> {
+    let dec: str = match working_separator(decimal) { .Some(v) => v, .None => return .None }
+    let grp: str = match working_separator(group) { .Some(v) => v, .None => return .None }
+    .Some(ReadContext {
+        profile: .None,
+        decimal: dec,
+        group: grp,
+        date_system,
+        now,
+        dates_first: false,
+    })
+}
+
+priv fn vt_date_mark(ctx: ReadContext) -> Option<u32> {
+    match ctx.profile {
+        .Some(p) => if p.date_separator == "." { .Some(46u32) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn vt_fraction_mark(ctx: ReadContext) -> str {
+    if ctx.decimal == "." && vt_date_mark(ctx) == .Some(46u32) {
+        ""
+    } else {
+        ctx.decimal.clone()
+    }
+}
+
+/// The numeric-text host grammar measured by the fn8 scalar questions.
+pub fn measured_host_reader(profile: FormatProfile) -> bool {
+    (profile.id == .EnZa || profile.id == .CurrentExcelHost)
+        && profile.decimal_separator == "."
+        && (profile.thousands_separator == " " || profile.thousands_separator == "\u{00A0}" || profile.thousands_separator == ",")
+        && profile.currency_symbol == "R"
+}
+
+/// Spaces with retained negative numeric-text controls.
+pub fn measured_space(ch: u32, profile: FormatProfile) -> bool {
+    if ch == 0x00A0u32 || ch == 0x2003u32 || ch == 0x202Fu32 || ch == 0x3000u32 {
+        return true
+    }
+    ((ch >= 0x2000u32 && ch <= 0x200Au32) || ch == 0x2029u32) && measured_host_reader(profile)
+}
+
+priv const VT_DECIMAL_ZEROS: [u32; 17] = [
+    0x0660u32, 0x06F0u32, 0x0966u32, 0x09E6u32, 0x0A66u32, 0x0AE6u32, 0x0B66u32, 0x0BE6u32, 0x0C66u32,
+    0x0CE6u32, 0x0D66u32, 0x0E50u32, 0x0ED0u32, 0x0F20u32, 0x1040u32, 0x17E0u32, 0x1810u32,
+]
+
+priv fn vt_decimal_digit(cp: u32) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < 17u64 {
+        let z: u32 = VT_DECIMAL_ZEROS[i]
+        if cp >= z && cp < z + 10u32 {
+            return .Some(48u8 + (cp - z).to_u8())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Whether Excel's automatic percent entry completes `typed` in a percent cell.
+pub fn takes_percent_sign(typed: str) -> bool {
+    if std.text.ends_with(typed, "%") {
+        return false
+    }
+    let at: u64 = 0u64
+    if typed.len() > 0u64 {
+        let b0: u8 = std.text.byte(typed, 0u64)
+        if b0 == 43u8 || b0 == 45u8 {
+            at = 1u64
+        }
+    }
+    if at >= typed.len() {
+        return false
+    }
+    let d: std.text.Decoded = std.text.decode_char(typed, at)
+    let cp: u32 = d.c
+    fmt_is_ascii_digit_cp(cp) || (cp >= 0xFF10u32 && cp <= 0xFF19u32) || vt_decimal_digit(cp) is .Some(_)
+}
+
+priv fn vt_ethiopic_unit(cp: u32) -> bool {
+    cp >= 0x1369u32 && cp <= 0x1371u32
+}
+
+priv fn vt_in_region(cp: u32, profile: FormatProfile, ctx: ReadContext) -> bool {
+    let cs: str = std.text.from_scalar(cp)
+    if !fmt_is_whitespace_cp(cp)
+        && (std.text.contains(profile.currency_symbol, cs)
+            || std.text.contains(ctx.decimal, cs)
+            || std.text.contains(ctx.group, cs))
+    {
+        return true
+    }
+    if fmt_is_alpha_cp(cp) {
+        let lc_s: str = std.text.from_scalar(fmt_lower_cp(cp))
+        let ms: Vec<str> = format_region_months(profile.id)
+        let i: u64 = 0u64
+        while i < ms.len() {
+            if std.text.contains(std.text.lower(ms[i]), lc_s) {
+                return true
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+/// All UTF-16 code units before the first U+0000.
+pub fn until_nul(units: [u16]) -> [u16] {
+    let i: u64 = 0u64
+    let n: u64 = units.len()
+    while i < n {
+        if units[i] == 0u16 {
+            return units[0u64..i]
+        }
+        i = i + 1u64
+    }
+    units
+}
+
+/// Reads `units` (UTF-16 code units) as `VALUE` reads text.
+pub fn value_text_read(units: [u16], context: ReadContext) -> Result<Reading, Unread> needs { calc_soft87.Fpu } {
+    match vt_read_text(units, context, false) {
+        .Ok((reading, _)) => .Ok(reading)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Reads `units` as a cell entry: its value and the number format Excel gives a General cell.
+pub fn value_text_read_entry(units: [u16], context: ReadContext) -> Result<(f64, EntryFormat), Unread> needs { calc_soft87.Fpu } {
+    let blank: bool = units.len() > 0u64 && units[0u64] == 32u16
+    let (reading, fmt0) = match vt_read_text(units, context, blank) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let all_ascii_or_euro: bool = true
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u16 = units[i]
+        if u >= 0x80u16 && u != 0x20ACu16 {
+            all_ascii_or_euro = false
+            break
+        }
+        i = i + 1u64
+    }
+    let fmt: EntryFormat = if all_ascii_or_euro { fmt0 } else { .Unmeasured }
+    .Ok((Reading.value(reading), fmt))
+}
+
+/// Reads text as an operator or number argument reads it (leading blank is a field of a date/time).
+pub fn value_text_read_argument(units: [u16], context: ReadContext) -> Result<Reading, Unread> needs { calc_soft87.Fpu } {
+    let blank: bool = units.len() > 0u64 && units[0u64] == 32u16
+    match vt_read_text(units, context, blank) {
+        .Ok((reading, _)) => .Ok(reading)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn vt_east_asian_date(units: [u16]) -> Option<Result<Vec<u16>, Unread>> {
+    let text: str = try {
+        std.utf16.utf16_to_utf8_strict(units)?
+    } catch {
+        std.Malformed => return .None
+    }
+    let chars_v: Vec<u32> = fmt_decode_scalars(text)
+    let chars: [u32] = chars_v.view_of()
+    let start: u64 = 0u64
+    let end: u64 = chars.len()
+    while start < end && chars[start] == 32u32 { start = start + 1u64 }
+    while end > start && chars[end - 1u64] == 32u32 { end = end - 1u64 }
+    let rest: str = fmt_encode_scalars(chars, start, end)
+    let era: bool = false
+    let eras: [str; 5] = ["明治", "大正", "昭和", "平成", "令和"]
+    let ei: u64 = 0u64
+    while ei < 5u64 {
+        if std.text.starts_with(rest, eras[ei]) {
+            let b: std.text.Builder = std.text.Builder.new()
+            let pref_len: u64 = eras[ei].len()
+            b.push_str_range(rest, pref_len, rest.len() - pref_len)
+            rest = b.finish()
+            era = true
+        }
+        ei = ei + 1u64
+    }
+    let marks: [str; 3] = ["年", "月", "日"]
+    let parts: [str; 3] = ["", "", ""]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let rb: [u8] = rest
+        let d_end: u64 = 0u64
+        while d_end < rb.len() && rb[d_end] >= 48u8 && rb[d_end] <= 57u8 {
+            d_end = d_end + 1u64
+        }
+        if d_end > 0u64 {
+            let after_b: std.text.Builder = std.text.Builder.new()
+            after_b.push_str_range(rest, d_end, rb.len() - d_end)
+            let after: str = after_b.finish()
+            if std.text.starts_with(after, marks[mi]) {
+                let pb: std.text.Builder = std.text.Builder.new()
+                pb.push_str_range(rest, 0u64, d_end)
+                parts[mi] = pb.finish()
+                let tail_b: std.text.Builder = std.text.Builder.new()
+                let ml: u64 = marks[mi].len()
+                tail_b.push_str_range(after, ml, after.len() - ml)
+                rest = tail_b.finish()
+            }
+        }
+        mi = mi + 1u64
+    }
+    let year: str = parts[0u64].clone()
+    let month: str = parts[1u64].clone()
+    let day: str = parts[2u64].clone()
+    if rest.len() > 0u64 || month.len() == 0u64 || (year.len() == 0u64 && day.len() == 0u64) {
+        return .None
+    }
+    if era || year.len() == 0u64 || day.len() == 0u64 {
+        return .Some(.Err(.NotModelled))
+    }
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str(year)
+    b.push_byte(47u8)
+    b.push_str(month)
+    b.push_byte(47u8)
+    b.push_str(day)
+    .Some(.Ok(std.utf16.utf8_to_utf16(b.finish())))
+}
+
+priv fn vt_read_text(
+    units_in: [u16],
+    context: ReadContext,
+    blank: bool,
+) -> Result<(Reading, EntryFormat), Unread> needs { calc_soft87.Fpu } {
+    let units: [u16] = until_nul(units_in)
+    let is_ea: bool = match context.profile {
+        .Some(p) => p.id == .JaJp || p.id == .ZhCn || p.id == .ZhTw
+        .None => false
+    }
+    if is_ea {
+        match vt_east_asian_date(units) {
+            .Some(.Ok(date_u16)) => {
+                let (reading, _) = match vt_read_text(date_u16.view_of(), context, blank) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok((reading, .Unmeasured))
+            }
+            .Some(.Err(e)) => return .Err(e)
+            .None => {}
+        }
+    }
+    let measured_digits: bool = match context.profile {
+        .Some(p) => p.id == .EnZa || p.id == .CurrentExcelHost
+        .None => false
+    }
+    let text_b: std.text.Builder = std.text.Builder.new()
+    let beyond: bool = false
+    let unread: bool = false
+    let has_measured_space: bool = false
+    let has_ethiopic: bool = false
+    let i: u64 = 0u64
+    let n: u64 = units.len()
+    while i < n {
+        let u: u16 = units[i]
+        let cp_opt: Option<u32> = if std.utf16.is_high_surrogate(u) {
+            if i + 1u64 < n && std.utf16.is_low_surrogate(units[i + 1u64]) {
+                let sc: u32 = std.utf16.surrogate_scalar(u, units[i + 1u64])
+                i = i + 2u64
+                .Some(sc)
+            } else {
+                i = i + 1u64
+                .None
+            }
+        } else if std.utf16.is_low_surrogate(u) {
+            i = i + 1u64
+            .None
+        } else {
+            i = i + 1u64
+            .Some(u.to_u32())
+        }
+        let cp: u32 = match cp_opt {
+            .Some(v) => v
+            .None => {
+                beyond = true
+                continue
+            }
+        }
+        if cp < 0x80u32 {
+            text_b.push_byte(cp.to_u8())
+        } else {
+            let prof: FormatProfile = match context.profile {
+                .Some(p) => p
+                .None => return .Err(.NotModelled)
+            }
+            if cp == 0x20ACu32 || vt_in_region(cp, prof, context) {
+                let _ = text_b.push_scalar(cp)
+            } else if measured_space(cp, prof) {
+                let _ = text_b.push_scalar(cp)
+                has_measured_space = true
+            } else if measured_digits && vt_ethiopic_unit(cp) {
+                has_ethiopic = true
+                let _ = text_b.push_scalar(cp)
+            } else if measured_digits && is_unicode_numeric(cp) {
+                match vt_decimal_digit(cp) {
+                    .Some(d) => text_b.push_byte(d)
+                    .None => return .Err(.Rejected)
+                }
+            } else if measured_digits && (cp == 0x0085u32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x205Fu32) {
+                beyond = true
+            } else {
+                match vt_decimal_digit(cp) {
+                    .Some(d) => text_b.push_byte(d)
+                    .None => {
+                        if is_unicode_numeric(cp) || fmt_is_whitespace_cp(cp) {
+                            unread = true
+                        } else {
+                            beyond = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if beyond { return .Err(.Rejected) }
+    if unread { return .Err(.NotModelled) }
+    let raw_text: str = text_b.finish()
+    let trailing_blank: bool = std.text.ends_with(raw_text, " ")
+    let raw_b: [u8] = raw_text
+    let t_start: u64 = 0u64
+    let t_end: u64 = raw_b.len()
+    while t_start < t_end && raw_b[t_start] == 32u8 { t_start = t_start + 1u64 }
+    while t_end > t_start && raw_b[t_end - 1u64] == 32u8 { t_end = t_end - 1u64 }
+    if t_start >= t_end {
+        return .Err(.Rejected)
+    }
+    let trim_b: std.text.Builder = std.text.Builder.new()
+    trim_b.push_str_range(raw_text, t_start, t_end - t_start)
+    let text: str = trim_b.finish()
+
+    let numeric_str: str = if has_ethiopic {
+        let end_pos: u64 = text.len()
+        let slash_opt: Option<u64> = try { .Some(std.text.find(text, "/")?) } catch { NotFound => .None }
+        let found_end: bool = false
+        match slash_opt {
+            .Some(sl) => {
+                let left_b: std.text.Builder = std.text.Builder.new()
+                left_b.push_str_range(text, 0u64, sl)
+                let left: str = left_b.finish()
+                let sp_opt: Option<u64> = try { .Some(std.text.rfind(left, " ")?) } catch { NotFound => .None }
+                match sp_opt {
+                    .Some(sp) => { end_pos = sp; found_end = true }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if !found_end {
+            let e_l: Option<u64> = try { .Some(std.text.find(text, "e")?) } catch { NotFound => .None }
+            let e_u: Option<u64> = try { .Some(std.text.find(text, "E")?) } catch { NotFound => .None }
+            end_pos = match (e_l, e_u) {
+                (.Some(a), .Some(b)) => if a < b { a } else { b }
+                (.Some(a), .None) => a
+                (.None, .Some(b)) => b
+                (.None, .None) => text.len()
+            }
+        }
+        let nb: std.text.Builder = std.text.Builder.new()
+        let at: u64 = 0u64
+        while at < end_pos {
+            let d: std.text.Decoded = std.text.decode_char(text, at)
+            if vt_ethiopic_unit(d.c) {
+                nb.push_byte(48u8 + (d.c - 0x1368u32).to_u8())
+            } else {
+                let _ = nb.push_scalar(d.c)
+            }
+            at = at + d.len
+        }
+        if end_pos < text.len() {
+            nb.push_str_range(text, end_pos, text.len() - end_pos)
+        }
+        nb.finish()
+    } else {
+        text.clone()
+    }
+
+    if context.dates_first && vt_date_mark(context) is .Some(_) {
+        match vt_date_time(text, context, blank, trailing_blank) {
+            .Ok((serial, fmt)) => return .Ok((.DateTime { value: serial }, fmt))
+            .Err(_) => {}
+        }
+    }
+    match vt_number(numeric_str, context) {
+        .Ok(.Some((num, fmt))) => {
+            if has_measured_space {
+                return .Err(.NotModelled)
+            }
+            return .Ok((.Number { value: num }, fmt))
+        }
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    if has_measured_space {
+        return .Err(.Rejected)
+    }
+    if context.profile is .None {
+        let at: u64 = 0u64
+        while at < text.len() {
+            let d: std.text.Decoded = std.text.decode_char(text, at)
+            let c: u32 = d.c
+            at = at + d.len
+            let ok_ascii: bool = fmt_is_ascii_digit_cp(c)
+                || c == 32u32 || c == 43u32 || c == 45u32 || c == 40u32 || c == 41u32
+                || c == 37u32 || c == 47u32 || c == 58u32 || c == 46u32 || c == 44u32
+                || std.text.contains(context.decimal, std.text.from_scalar(c))
+                || std.text.contains(context.group, std.text.from_scalar(c))
+            if fmt_is_ascii_alpha_cp(c) || !ok_ascii {
+                return .Err(.NotModelled)
+            }
+        }
+    }
+    match vt_date_time(text, context, blank, trailing_blank) {
+        .Ok((serial, fmt)) => .Ok((.DateTime { value: serial }, fmt))
+        .Err(e) => .Err(e)
+    }
+}
+
+// --- Numbers ---------------------------------------------------------------
+
+priv fn vt_bytes_starts_with(bytes: [u8], at: u64, needle: [u8]) -> bool {
+    if needle.len() == 0u64 || at + needle.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if bytes[at + i] != needle[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn vt_fraction_field(s: str) -> Option<f64> {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > 5u64 {
+        return .None
+    }
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    if acc > 32767i64 { return .None }
+    .Some(acc.to_f64())
+}
+
+@derive(Copy)
+priv struct VtMixed {
+    whole_len: u64
+    suffix_len: u64
+    quotient: f64
+    denom_len: u64
+}
+
+priv fn vt_fraction(text: str, space_grouping: bool) -> Option<VtMixed> needs { calc_soft87.Fpu } {
+    let sp1: std.text.Pair = try { std.text.split_once(text, "/")? } catch { NotFound => return .None }
+    let sp2: std.text.Pair = try { std.text.rsplit_once(sp1.before, " ")? } catch { NotFound => return .None }
+    let whole: str = sp2.before
+    let numerator: str = sp2.after
+    let wb: [u8] = whole
+    if wb.len() == 0u64 || wb[wb.len() - 1u64] < 48u8 || wb[wb.len() - 1u64] > 57u8 {
+        return .None
+    }
+    if space_grouping {
+        let first_end: u64 = 0u64
+        while first_end < wb.len() && wb[first_end] != 32u8 {
+            first_end = first_end + 1u64
+        }
+        let first_all_zero: bool = true
+        let k: u64 = 0u64
+        while k < first_end {
+            if wb[k] != 48u8 { first_all_zero = false; break }
+            k = k + 1u64
+        }
+        if first_all_zero {
+            if first_end != wb.len() { return .None }
+        } else if numerator.len() >= 3u64 {
+            return .None
+        }
+    }
+    let rb: [u8] = sp1.after
+    let dlen: u64 = 0u64
+    while dlen < rb.len() && rb[dlen] >= 48u8 && rb[dlen] <= 57u8 {
+        dlen = dlen + 1u64
+    }
+    let db: std.text.Builder = std.text.Builder.new()
+    db.push_str_range(sp1.after, 0u64, dlen)
+    let denom_str: str = db.finish()
+    let n_val: f64 = match vt_fraction_field(numerator) { .Some(v) => v, .None => return .None }
+    let d_val: f64 = match vt_fraction_field(denom_str) { .Some(v) => v, .None => return .None }
+    if d_val == 0.0 {
+        return .None
+    }
+    .Some(VtMixed {
+        whole_len: wb.len(),
+        suffix_len: rb.len() - dlen,
+        quotient: calc_soft87.excel_x87_div(n_val, d_val),
+        denom_len: dlen,
+    })
+}
+
+/// Excel's reading of ASCII decimal `digits` * 10^scale, cut to 15 significant digits.
+pub fn value_text_decimal(digits: str, scale: i64) -> Option<f64> needs { calc_soft87.Fpu } {
+    let trimmed: str = fe_trim_start_zero(digits)
+    let pos: i64 = try {
+        std.i64.checked_add(scale, trimmed.len().to_i64())?
+    } catch {
+        std.Overflow => return .None
+    }
+    if pos < -308i64 || pos > 308i64 {
+        return .None
+    }
+    if trimmed.len() == 0u64 {
+        return .Some(0.0)
+    }
+    let kept_len: u64 = if trimmed.len() < 15u64 { trimmed.len() } else { 15u64 }
+    let dropped: i64 = (trimmed.len() - kept_len).to_i64()
+    let coeff: u64 = 0u64
+    let tb: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < kept_len {
+        let b: u8 = tb[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        coeff = coeff * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    let eff_scale: i32 = (scale + dropped).to_i32()
+    let n: f64 = calc_soft87.excel_x87_decimal_scale(coeff.to_f64(), eff_scale)
+    .Some(if calc_soft87.f64_is_subnormal(n) { 0.0 } else { n })
+}
+
+priv fn vt_number(text: str, context: ReadContext) -> Result<Option<(f64, EntryFormat)>, Unread> needs { calc_soft87.Fpu } {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let currency_str: str = match context.profile { .Some(p) => p.currency_symbol.clone(), .None => "" }
+    let currency: [u8] = currency_str
+    let thousands_str: str = if context.group == "\u{00A0}" { " " } else { context.group.clone() }
+    let group: [u8] = thousands_str
+    let point: [u8] = context.decimal
+    let euro_str: str = "\u{20AC}"
+    let euro: [u8] = euro_str
+    let has_profile: bool = context.profile is .Some(_)
+
+    let at: u64 = 0u64
+    let signed: bool = false
+    let negative: bool = false
+    let paren: bool = false
+    let has_currency: bool = false
+    let percent: bool = false
+    let foreign: bool = false
+
+    loop {
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+        if at >= n { break }
+        let b: u8 = bytes[at]
+        if (b == 43u8 || b == 45u8) && !signed && !paren {
+            signed = true
+            negative = b == 45u8
+            at = at + 1u64
+        } else if b == 40u8 && !signed && !paren {
+            paren = true
+            at = at + 1u64
+        } else if b == 37u8 && !percent {
+            percent = true
+            at = at + 1u64
+        } else if !has_currency && currency.len() > 0u64 && vt_bytes_starts_with(bytes, at, currency) {
+            has_currency = true
+            foreign = false
+            at = at + currency.len()
+        } else if !has_currency && has_profile && vt_bytes_starts_with(bytes, at, euro) {
+            has_currency = true
+            foreign = !vt_bytes_starts_with(bytes, at, currency)
+            at = at + euro.len()
+        } else {
+            break
+        }
+    }
+
+    let rest_b: std.text.Builder = std.text.Builder.new()
+    rest_b.push_str_range(text, at, n - at)
+    let mixed: Option<VtMixed> = vt_fraction(rest_b.finish(), thousands_str == " ")
+    let whole_end: u64 = match mixed {
+        .Some(m) => at + m.whole_len
+        .None => n
+    }
+    let digits: str = ""
+    let fraction_digits: i64 = 0i64
+    let any_d: bool = false
+    let group_run: Option<u64> = .None
+    let inner_group: u64 = match context.profile {
+        .Some(p) => if FormatProfile.groups_in_pairs(p) { 2u64 } else { 3u64 }
+        .None => 3u64
+    }
+    let pointed: bool = false
+    while at < whole_end {
+        let b: u8 = bytes[at]
+        if b >= 48u8 && b <= 57u8 {
+            std.text.push_byte(mut digits, b)
+            any_d = true
+            match group_run {
+                .Some(r) => group_run = .Some(r + 1u64)
+                .None => {}
+            }
+            at = at + 1u64
+        } else if any_d && group.len() > 0u64 && vt_bytes_starts_with(bytes, at, group)
+            && at + group.len() < n && bytes[at + group.len()] >= 48u8 && bytes[at + group.len()] <= 57u8
+        {
+            if group_run is .None && !fe_has_non_zero_char(digits) {
+                return .Ok(.None)
+            }
+            match group_run {
+                .Some(r) => if r < inner_group { return .Ok(.None) }
+                .None => {}
+            }
+            group_run = .Some(0u64)
+            at = at + group.len()
+        } else {
+            break
+        }
+    }
+    match group_run {
+        .Some(r) => if r < 3u64 { return .Ok(.None) }
+        .None => {}
+    }
+    match mixed {
+        .Some(m) => {
+            if at != whole_end { return .Ok(.None) }
+            at = n - m.suffix_len
+        }
+        .None => {
+            if point.len() > 0u64 && vt_bytes_starts_with(bytes, at, point) {
+                at = at + point.len()
+                pointed = true
+                while at < n && bytes[at] >= 48u8 && bytes[at] <= 57u8 {
+                    let b: u8 = bytes[at]
+                    if b < 128u8 {
+                        std.text.push_byte(mut digits, b)
+                    }
+                    fraction_digits = fraction_digits + 1i64
+                    any_d = true
+                    at = at + 1u64
+                }
+            }
+        }
+    }
+    if !any_d { return .Ok(.None) }
+    let exponent: i64 = 0i64
+    let scientific: bool = false
+    if mixed is .None && at < n && (bytes[at] == 101u8 || bytes[at] == 69u8) {
+        scientific = true
+        let cursor: u64 = at + 1u64
+        let exp_neg: bool = false
+        if cursor < n && bytes[cursor] == 45u8 {
+            exp_neg = true
+            cursor = cursor + 1u64
+        } else if cursor < n && bytes[cursor] == 43u8 {
+            cursor = cursor + 1u64
+        }
+        let start_e: u64 = cursor
+        while cursor < n && bytes[cursor] >= 48u8 && bytes[cursor] <= 57u8 {
+            let cand: i64 = exponent * 10i64 + (bytes[cursor] - 48u8).to_i64()
+            exponent = if cand > 1_000_000i64 { 1_000_000i64 } else { cand }
+            cursor = cursor + 1u64
+        }
+        if cursor == start_e { return .Ok(.None) }
+        if exp_neg { exponent = -exponent }
+        at = cursor
+    }
+    while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+    if !has_currency && has_profile && vt_bytes_starts_with(bytes, at, euro) {
+        has_currency = true
+        at = at + euro.len()
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+        if currency_str != euro_str { foreign = true }
+    }
+    if at < n && bytes[at] == 37u8 && !percent {
+        percent = true
+        at = at + 1u64
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+    }
+    if paren {
+        if at >= n || bytes[at] != 41u8 { return .Ok(.None) }
+        at = at + 1u64
+        negative = true
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+    }
+    if !has_currency && has_profile && vt_bytes_starts_with(bytes, at, euro) {
+        has_currency = true
+        at = at + euro.len()
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+        if currency_str != euro_str { foreign = true }
+    }
+    if at < n && bytes[at] == 37u8 && !percent {
+        percent = true
+        at = at + 1u64
+        while at < n && bytes[at] == 32u8 { at = at + 1u64 }
+    }
+    if at != n { return .Ok(.None) }
+    let is_measured: bool = match context.profile {
+        .Some(p) => measured_host_reader(p)
+        .None => false
+    }
+    if has_currency && percent && is_measured {
+        return .Err(.Rejected)
+    }
+    let scale: i64 = exponent - fraction_digits - if percent { 2i64 } else { 0i64 }
+    let val: f64 = match value_text_decimal(digits, scale) {
+        .Some(v) => v
+        .None => return .Err(.Rejected)
+    }
+    match mixed {
+        .Some(m) => {
+            let part: f64 = if percent { m.quotient / 100.0 } else { m.quotient }
+            val = calc_soft87.excel_x87_add(val, part)
+        }
+        .None => {}
+    }
+    let fmt: EntryFormat = if scientific {
+        .Code { code: "0.00E+00" }
+    } else if percent {
+        .Code { code: if pointed || mixed is .Some(_) { "0.00%" } else { "0%" } }
+    } else {
+        match mixed {
+            .Some(m) => .Code { code: if m.denom_len == 1u64 { "# ?/?" } else { "# ??/??" } }
+            .None => if has_currency && !foreign {
+                .Currency { decimals: pointed }
+            } else if group_run is .Some(_) {
+                if foreign { .General } else { .Code { code: if pointed { "#,##0.00" } else { "#,##0" } } }
+            } else {
+                .General
+            }
+        }
+    }
+    let final_val: f64 = if negative && val != 0.0 { -val } else { val }
+    .Ok(.Some((final_val, fmt)))
+}
+
+// --- Dates and Times -------------------------------------------------------
+
+priv const VT_DATE_FIELDS: u64 = 9u64
+priv const VT_TOUCHING: u32 = 0u32
+priv const VT_AM: f64 = 4_294_967_274.0
+priv const VT_PM: f64 = 4_294_967_275.0
+
+@derive(Copy, Eq)
+priv enum VtFieldKind {
+    Blank
+    Number
+    Month
+    Marker
+    Missing
+}
+
+@derive(Copy)
+priv struct VtField {
+    kind: VtFieldKind
+    value: f64
+    width: u64
+    places: u64
+    after: u32
+}
+
+priv const VT_MISSING: VtField = VtField {
+    kind: .Missing,
+    value: -10_000.0,
+    width: 0u64,
+    places: 0u64,
+    after: 0u32,
+}
+
+priv fn vt_field_fits(f: VtField) -> bool {
+    f.width <= 2u64 || (f.width <= 4u64 && f.value >= 100.0)
+}
+
+priv fn vt_date_digit(cp: u32) -> bool {
+    fmt_is_ascii_digit_cp(cp) || vt_ethiopic_unit(cp)
+}
+
+priv fn vt_month_named(word: str, ctx: ReadContext) -> Option<i64> {
+    let prof: FormatProfile = match ctx.profile { .Some(p) => p, .None => return .None }
+    if std.text.char_count(word) < 3u64 {
+        return .None
+    }
+    let names: Vec<str> = format_region_months(prof.id)
+    let i: u64 = 0u64
+    while i < names.len() {
+        if std.text.starts_with(std.text.lower(names[i]), word) {
+            return .Some(i.to_i64() + 1i64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn vt_is_gap_char(c: u32) -> bool {
+    c == 32u32 || c == 47u32 || c == 45u32 || c == 58u32 || c == 46u32 || c == 44u32
+}
+
+priv fn vt_fields(
+    text: str,
+    context: ReadContext,
+    blank: bool,
+    trailing_blank: bool,
+) -> Result<Vec<VtField>, Unread> {
+    let out: Vec<VtField> = []
+    if blank {
+        out.push(VtField { kind: .Blank, value: -10_000.0, width: 0u64, places: 0u64, after: 32u32 })
+    }
+    let chars_v: Vec<u32> = fmt_decode_scalars(text)
+    let chars: [u32] = chars_v.view_of()
+    let n: u64 = chars.len()
+    let at: u64 = 0u64
+    let frac_mark: str = vt_fraction_mark(context)
+    let has_date_mark: bool = vt_date_mark(context) is .Some(_)
+    while at < n {
+        let first: u32 = chars[at]
+        if vt_date_digit(first) {
+            let end: u64 = at
+            let val: f64 = 0.0
+            while end < n && vt_date_digit(chars[end]) {
+                val = val * 10.0 + (chars[end] - 48u32).to_f64()
+                end = end + 1u64
+            }
+            let places: u64 = end - at
+            let prev_is_dot: bool = out.len() > 0u64 && out[out.len() - 1u64].after == 46u32
+            let width: u64 = if !prev_is_dot {
+                places
+            } else if val < 100.0 {
+                2u64
+            } else {
+                4u64
+            }
+            if width > 9u64 { return .Err(.Rejected) }
+            out.push(VtField { kind: .Number, value: val, width, places, after: VT_TOUCHING })
+            at = end
+        } else if fmt_is_alpha_cp(first) {
+            let end: u64 = at
+            let lb: std.text.Builder = std.text.Builder.new()
+            while end < n && fmt_is_alpha_cp(chars[end]) {
+                let _ = lb.push_scalar(fmt_lower_cp(chars[end]))
+                end = end + 1u64
+            }
+            let word: str = lb.finish()
+            let kind: VtFieldKind = .Marker
+            let val: f64 = 0.0
+            if word == "a" || word == "am" {
+                kind = .Marker
+                val = VT_AM
+            } else if word == "p" || word == "pm" {
+                kind = .Marker
+                val = VT_PM
+            } else {
+                let ord: i64 = match vt_month_named(word, context) {
+                    .Some(m) => m
+                    .None => return .Err(.Rejected)
+                }
+                kind = .Month
+                val = 4_294_967_296.0 - ord.to_f64()
+            }
+            out.push(VtField { kind, value: val, width: 2u64, places: 2u64, after: VT_TOUCHING })
+            at = end
+        } else {
+            let end: u64 = at
+            while end < n && vt_is_gap_char(chars[end]) {
+                end = end + 1u64
+            }
+            let gap: str = fmt_encode_scalars(chars, at, end)
+            let gb: [u8] = gap
+            let gs: u64 = 0u64
+            let ge: u64 = gb.len()
+            while gs < ge && gb[gs] == 32u8 { gs = gs + 1u64 }
+            while ge > gs && gb[ge - 1u64] == 32u8 { ge = ge - 1u64 }
+            let mark_b: std.text.Builder = std.text.Builder.new()
+            mark_b.push_str_range(gap, gs, ge - gs)
+            let mark: str = mark_b.finish()
+            let tail_empty: bool = end == n
+            let tail_starts_digit: bool = end < n && vt_date_digit(chars[end])
+            let gap_ends_space: bool = gb.len() > 0u64 && gb[gb.len() - 1u64] == 32u8
+            let after: u32 = if mark.len() == 0u64 && gap.len() > 0u64 {
+                32u32
+            } else if mark == "/" {
+                47u32
+            } else if mark == "-" {
+                45u32
+            } else if mark == ":" {
+                58u32
+            } else if mark == "." && has_date_mark && !tail_empty {
+                47u32
+            } else if mark == frac_mark && ((mark == "." && tail_empty) || tail_starts_digit) && !(mark == "," && gap_ends_space) {
+                46u32
+            } else if mark == "," && (gap_ends_space || (tail_empty && trailing_blank)) {
+                44u32
+            } else {
+                return .Err(.Rejected)
+            }
+            if out.len() == 0u64 {
+                return .Err(.Rejected)
+            }
+            out[out.len() - 1u64].after = after
+            at = end
+        }
+    }
+    let months: u64 = 0u64
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].kind == .Month { months = months + 1u64 }
+        i = i + 1u64
+    }
+    if out.len() > VT_DATE_FIELDS || months > 1u64 {
+        return .Err(.Rejected)
+    }
+    .Ok(out)
+}
+
+priv struct VtClock {
+    joins: str
+    count: u64
+    marked: bool
+}
+
+priv fn vt_clock_at(fields: [VtField]) -> Option<VtClock> {
+    if fields.len() == 0u64 { return .None }
+    let first: VtField = fields[0u64]
+    if first.kind == .Marker || (first.kind == .Blank && first.after != 58u32) {
+        return .None
+    }
+    let joins: str = ""
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    while i + 1u64 < fields.len() {
+        let gap: u32 = fields[i].after
+        let next: VtField = fields[i + 1u64]
+        let more: bool = count + 1u64 < fields.len()
+        if gap == 32u32 && next.kind == .Marker {
+            if more && ((joins == "" && (next.after == 58u32 || next.after == 46u32)) || (joins == ":" && next.after == 46u32)) {
+                std.text.push_byte(mut joins, 58u8)
+            } else {
+                return .Some(VtClock { joins, count: count + 1u64, marked: true })
+            }
+        } else if gap == 58u32 && next.kind != .Marker {
+            std.text.push_byte(mut joins, 58u8)
+        } else if gap == 46u32 && next.kind == .Number && !std.text.contains(joins, ".") {
+            std.text.push_byte(mut joins, 46u8)
+        } else {
+            break
+        }
+        count = count + 1u64
+        i = i + 1u64
+    }
+    let lone_hour: bool = fields.len() == 1u64 && first.after == 58u32
+    if lone_hour || joins.len() > 0u64 {
+        .Some(VtClock { joins, count, marked: false })
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn vt_u16_to_signed(u: u16) -> i16 {
+    let s: i32 = if u >= 32768u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+    s.to_i16()
+}
+
+@overflow(wrap)
+priv fn vt_f64_to_u32_sat_i16(x: f64) -> i16 {
+    let u: u32 = if !std.f64.is_finite(x) || x <= 0.0 {
+        0u32
+    } else if x >= 4_294_967_295.0 {
+        0xFFFF_FFFFu32
+    } else {
+        x.to_u32()
+    }
+    vt_u16_to_signed((u & 0xFFFFu32).to_u16())
+}
+
+@overflow(wrap)
+priv fn vt_f64_to_i32_sat_i16(x: f64) -> i16 {
+    let i: i32 = if !std.f64.is_finite(x) {
+        0i32
+    } else if x >= 2_147_483_647.0 {
+        2_147_483_647i32
+    } else if x <= -2_147_483_648.0 {
+        -2_147_483_648i32
+    } else {
+        x.to_i32()
+    }
+    let u: u32 = std.i32.cast_unsigned(i)
+    vt_u16_to_signed((u & 0xFFFFu32).to_u16())
+}
+
+priv fn vt_milliseconds(digits: f64, places: u64) -> Option<f64> {
+    let exp: i32 = if places > 3u64 { (places - 3u64).to_i32() } else { 0i32 }
+    let divisor: f64 = fe_f64_powi(10.0, exp)
+    let field: i16 = vt_f64_to_u32_sat_i16(std.f64.round(digits / divisor))
+    if field >= 0i16 {
+        let p: u32 = (if places < 3u64 { places } else { 3u64 }).to_u32()
+        .Some(field.to_f64() / dt_pow10_i64(p).to_f64())
+    } else {
+        .None
+    }
+}
+
+priv fn vt_clock_entry_format(clock: VtClock, values: [VtField], dated: bool) -> EntryFormat {
+    let jl: u64 = clock.joins.len()
+    let hours: f64 = values[0u64].value
+    let minutes: f64 = if 1u64 <= jl { values[1u64].value } else { 0.0 }
+    let seconds: f64 = if 2u64 <= jl { values[2u64].value } else { 0.0 }
+    let fraction: bool = std.text.contains(clock.joins, ".") && values[jl].kind != .Missing
+    if fraction {
+        return .Code { code: "mm:ss.0" }
+    }
+    if minutes >= 60.0 || seconds >= 60.0 {
+        return .General
+    }
+    if dated {
+        return if hours >= 24.0 { .General } else { .Code { code: "m/d/yyyy h:mm" } }
+    }
+    if hours >= 24.0 {
+        return .Code { code: "[h]:mm:ss" }
+    }
+    let has_sec: bool = std.text.starts_with(clock.joins, "::")
+    if has_sec && clock.marked { .Code { code: "h:mm:ss AM/PM" } }
+    else if has_sec { .Code { code: "h:mm:ss" } }
+    else if clock.marked { .Code { code: "h:mm AM/PM" } }
+    else { .Code { code: "h:mm" } }
+}
+
+priv fn vt_clock_days(clock: VtClock, values: [VtField], places: u64) -> Option<f64> {
+    let numbers: u64 = clock.joins.len() + 1u64
+    let marker: Option<f64> = if clock.marked {
+        let mv: f64 = values[numbers].value
+        if mv == VT_AM || mv == VT_PM { .Some(mv) } else { .None }
+    } else {
+        .None
+    }
+    let closed: bool = marker is .Some(_) || !clock.marked
+    let h: f64 = 0.0
+    let m: f64 = 0.0
+    let s: f64 = 0.0
+    if clock.joins == "" && closed {
+        h = values[0u64].value
+    } else if (clock.joins == "" && !closed) || (clock.joins == ":" && closed) {
+        h = values[0u64].value
+        m = values[1u64].value
+    } else if clock.joins == ":." && closed {
+        m = values[0u64].value
+        s = values[1u64].value
+    } else if ((clock.joins == ":" || clock.joins == ":.") && !closed)
+        || ((clock.joins == "::" || clock.joins == "::." || clock.joins == ":.:") && closed)
+    {
+        h = values[0u64].value
+        m = values[1u64].value
+        s = values[2u64].value
+    } else {
+        return .None
+    }
+    let dot_pos: Option<u64> = try { .Some(std.text.find(clock.joins, ".")?) } catch { NotFound => .None }
+    let fraction: f64 = match dot_pos {
+        .Some(at) => {
+            if values[at + 1u64].kind != .Missing {
+                match vt_milliseconds(values[at + 1u64].value, places) {
+                    .Some(ms) => ms
+                    .None => return .None
+                }
+            } else {
+                0.0
+            }
+        }
+        .None => 0.0
+    }
+    let over: u64 = (if h >= 24.0 { 1u64 } else { 0u64 })
+        + (if m >= 60.0 { 1u64 } else { 0u64 })
+        + (if s >= 60.0 { 1u64 } else { 0u64 })
+    match marker {
+        .Some(mk) => {
+            if h > 12.0 || over > 0u64 { return .None }
+            let h_rem: f64 = h - std.f64.trunc(h / 12.0) * 12.0
+            h = h_rem + if mk == VT_PM { 12.0 } else { 0.0 }
+        }
+        .None => {}
+    }
+    if over <= 1u64 {
+        .Some(((h * 3600.0 + m * 60.0) + (s + fraction)) / 86_400.0)
+    } else {
+        .None
+    }
+}
+
+priv struct VtParts {
+    fields: Vec<VtField>
+    date_start: u64
+    date_end: u64
+    clock: Option<f64>
+    clock_format: EntryFormat
+}
+
+priv fn vt_parts_values(fields: [VtField], index: u64) -> Vec<VtField> {
+    let blank: u64 = if fields.len() > 0u64 && fields[0u64].kind == .Blank { 1u64 } else { 0u64 }
+    let out: Vec<VtField> = []
+    let i: u64 = blank + index
+    while i < fields.len() {
+        out.push(fields[i])
+        i = i + 1u64
+    }
+    let pad: u64 = 0u64
+    while pad < 5u64 {
+        out.push(VT_MISSING)
+        pad = pad + 1u64
+    }
+    out
+}
+
+priv fn vt_is_date_gap(c: u32) -> bool {
+    c == VT_TOUCHING || c == 32u32 || c == 47u32 || c == 45u32 || c == 44u32
+}
+
+priv fn vt_parts(move fields: Vec<VtField>) -> Result<VtParts, Unread> {
+    let len: u64 = fields.len()
+    let end_gap: u32 = fields[len - 1u64].after
+    let found: Option<(u64, VtClock)> = match vt_clock_at(fields.view_of()) {
+        .Some(clk) => .Some((0u64, clk))
+        .None => {
+            let res: Option<(u64, VtClock)> = .None
+            let i: u64 = len
+            while i > 1u64 {
+                i = i - 1u64
+                if fields[i - 1u64].after == 32u32 {
+                    match vt_clock_at(fields.view_of()[i..len]) {
+                        .Some(clk) => { res = .Some((i, clk)); break }
+                        .None => {}
+                    }
+                }
+            }
+            res
+        }
+    }
+    let (from, clock) = match found {
+        .Some(pair) => pair
+        .None => {
+            if end_gap == VT_TOUCHING {
+                return .Ok(VtParts { fields, date_start: 0u64, date_end: len, clock: .None, clock_format: .General })
+            }
+            return .Err(.Rejected)
+        }
+    }
+    let stop: u64 = from + clock.count
+    let i: u64 = from
+    while i < stop {
+        if !vt_field_fits(fields[i]) { return .Err(.Rejected) }
+        i = i + 1u64
+    }
+    let has_num: bool = false
+    i = 0u64
+    while i < len {
+        if fields[i].kind == .Number { has_num = true; break }
+        i = i + 1u64
+    }
+    if !has_num { return .Err(.Rejected) }
+    let places_list: Vec<u64> = []
+    i = from + 1u64
+    while i < len {
+        if fields[i - 1u64].after == 46u32 {
+            places_list.push(fields[i].places)
+        }
+        i = i + 1u64
+    }
+    let scale: u64 = if places_list.len() > 0u64 { places_list[places_list.len() - 1u64] } else { 0u64 }
+    let second_point: bool = places_list.len() >= 2u64
+    let vals: Vec<VtField> = vt_parts_values(fields.view_of(), from)
+    let days: f64 = match vt_clock_days(clock, vals.view_of(), scale) {
+        .Some(d) => d
+        .None => return .Err(.Rejected)
+    }
+    let dated: bool = from > 0u64 || stop < len
+    let clock_format: EntryFormat = vt_clock_entry_format(clock, vals.view_of(), dated)
+    let fraction: bool = std.text.contains(clock.joins, ".")
+    let scaled: bool = fraction && stop >= 2u64 && fields[stop - 1u64].after == 46u32 && fields[stop - 2u64].after != 46u32 && stop < len
+    if scaled && from > 0u64 {
+        stop = stop + 1u64
+    }
+    let date_start: u64 = 0u64
+    let date_end: u64 = 0u64
+    if stop == len {
+        let closed: bool = if end_gap == 46u32 {
+            len < 2u64 || fields[len - 2u64].after != 46u32
+        } else if end_gap == 58u32 {
+            !(fraction && second_point)
+        } else {
+            true
+        }
+        if !closed { return .Err(.Rejected) }
+        date_start = 0u64
+        date_end = from
+    } else if from == 0u64 {
+        if end_gap != VT_TOUCHING || !(scaled || vt_is_date_gap(fields[stop - 1u64].after)) {
+            return .Err(.Rejected)
+        }
+        date_start = stop
+        date_end = len
+    } else {
+        let last: u64 = len - 1u64
+        i = stop - 1u64
+        while i < last {
+            if !vt_is_date_gap(fields[i].after) { return .Err(.Rejected) }
+            i = i + 1u64
+        }
+        i = stop
+        while i < len {
+            if fields[i].kind != .Number || !vt_field_fits(fields[i]) { return .Err(.Rejected) }
+            i = i + 1u64
+        }
+        if end_gap == 58u32 || end_gap == 46u32 { return .Err(.Rejected) }
+        date_start = 0u64
+        date_end = from
+    }
+    .Ok(VtParts { fields, date_start, date_end, clock: .Some(days), clock_format })
+}
+
+priv fn vt_year_of(f: VtField) -> Result<i64, Unread> {
+    if f.width > 4u64 { return .Err(.Rejected) }
+    let year: i64 = vt_f64_to_i32_sat_i16(f.value).to_i64()
+    if f.width <= 2u64 && year >= 0i64 && year < 30i64 {
+        .Ok(2000i64 + year)
+    } else if f.width <= 2u64 && year >= 30i64 && year < 100i64 {
+        .Ok(1900i64 + year)
+    } else {
+        .Ok(year)
+    }
+}
+
+priv fn vt_valid_day(year: i64, month: i64, day: i64) -> bool {
+    month >= 1i64 && month <= 12i64 && day >= 1i64
+        && (day <= days_in_month(year, month) || (year == 1900i64 && month == 2i64 && day == 29i64))
+}
+
+priv fn vt_this_year(ctx: ReadContext) -> Result<i64, Unread> {
+    let now: f64 = match ctx.now { .Some(v) => v, .None => return .Err(.NotModelled) }
+    if !std.f64.is_finite(now) || now < 0.0 || now >= 2_958_466.0 {
+        return .Err(.NotModelled)
+    }
+    let (y, _, _) = ymd_1900(std.f64.trunc(now).to_i64())
+    .Ok(y)
+}
+
+priv fn vt_serial_1900(year: i64, month: i64, day: i64) -> Result<i64, Unread> {
+    if year < 1900i64 || year > 9999i64 || !vt_valid_day(year, month, day) {
+        return .Err(.Rejected)
+    }
+    .Ok(serial_unbounded_1900(year, month, day))
+}
+
+priv fn vt_date_of(parts: VtParts, ctx: ReadContext) -> Result<(i64, EntryFormat), Unread> {
+    let dlen: u64 = parts.date_end - parts.date_start
+    let profile: FormatProfile = match ctx.profile { .Some(p) => p, .None => return .Err(.NotModelled) }
+    let gaps: Vec<u32> = []
+    let i: u64 = parts.date_start
+    while i + 1u64 < parts.date_end {
+        gaps.push(parts.fields[i].after)
+        i = i + 1u64
+    }
+    let named: bool = false
+    i = 0u64
+    while i < parts.fields.len() {
+        if parts.fields[i].kind == .Month { named = true; break }
+        i = i + 1u64
+    }
+    let has_comma: bool = false
+    i = 0u64
+    while i < gaps.len() {
+        let g: u32 = gaps[i]
+        if g == 58u32 || g == 46u32 { return .Err(.Rejected) }
+        if !named && g != 47u32 && g != 45u32 { return .Err(.Rejected) }
+        if g == 44u32 { has_comma = true }
+        i = i + 1u64
+    }
+    if dlen < 2u64 || dlen > 3u64 { return .Err(.Rejected) }
+    let comma: bool = dlen == 3u64 && has_comma
+    let three: bool = dlen == 3u64
+    let vals: Vec<VtField> = vt_parts_values(parts.fields.view_of(), parts.date_start)
+    let a: VtField = vals[0u64]
+    let b: VtField = vals[1u64]
+    let c: VtField = vals[2u64]
+    let year_res: Result<i64, Unread> = vt_this_year(ctx)
+    let order: DateComponentOrder = if a.width > 2u64 { .Ymd } else { profile.short_date_order }
+    if !named {
+        if a.kind != .Number || b.kind != .Number || (three && c.kind != .Number) {
+            return .Err(.Rejected)
+        }
+        if three {
+            let (yf, mf, df) = match order {
+                .Ymd => (a, b, c)
+                .Mdy => (c, a, b)
+                .Dmy => (c, b, a)
+            }
+            if mf.width > 2u64 || df.width > 2u64 { return .Err(.Rejected) }
+            let y: i64 = match vt_year_of(yf) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, mf.value.to_i64(), df.value.to_i64()) {
+                .Ok(s) => .Ok((s, .Code { code: "m/d/yyyy" }))
+                .Err(e) => .Err(e)
+            }
+        }
+        let test_year: i64 = match year_res { .Ok(y) => y, .Err(_) => 2024i64 }
+        let (mf, df) = if order == .Dmy { (b, a) } else { (a, b) }
+        let fits_md: bool = a.width <= 2u64 && b.width <= 2u64 && vt_valid_day(test_year, mf.value.to_i64(), df.value.to_i64())
+        let fits_dm: bool = a.width <= 2u64 && b.width <= 2u64 && vt_valid_day(test_year, df.value.to_i64(), mf.value.to_i64())
+        let (yf, m_alone) = if order == .Ymd { (a, b) } else { (b, a) }
+        let month_first: bool = profile.short_date_order != .Ymd
+        if fits_md {
+            let y: i64 = match year_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, mf.value.to_i64(), df.value.to_i64()) {
+                .Ok(s) => .Ok((s, .Code { code: "d-mmm" }))
+                .Err(e) => .Err(e)
+            }
+        } else if month_first && !(a.width <= 2u64 && a.value.to_i64() >= 1i64 && a.value.to_i64() <= 12i64) {
+            return .Err(.Rejected)
+        } else if !month_first && fits_dm {
+            let y: i64 = match year_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, df.value.to_i64(), mf.value.to_i64()) {
+                .Ok(s) => .Ok((s, .Code { code: "d-mmm" }))
+                .Err(e) => .Err(e)
+            }
+        } else if m_alone.width <= 2u64 && m_alone.value.to_i64() >= 1i64 && m_alone.value.to_i64() <= 12i64
+            && (yf.value.to_i64() != 0i64 || profile.short_date_order == .Mdy)
+        {
+            let y: i64 = match vt_year_of(yf) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, m_alone.value.to_i64(), 1i64) {
+                .Ok(s) => .Ok((s, .Code { code: "mmm-yy" }))
+                .Err(e) => .Err(e)
+            }
+        } else {
+            return .Err(.Rejected)
+        }
+    }
+    if gaps[0u64] == 44u32 && !(gaps.len() >= 2u64 && (gaps[1u64] == 47u32 || gaps[1u64] == 45u32 || gaps[1u64] == 44u32)) {
+        return .Err(.Rejected)
+    }
+    let day_v: i64 = a.value.to_i64()
+    let month_v: i64 = b.value.to_i64()
+    if a.kind == .Month {
+        let ord_a: i64 = (4_294_967_296.0 - a.value).to_i64()
+        if three {
+            if profile.short_date_order != .Mdy || b.kind != .Number || b.width > 2u64 || c.kind != .Number {
+                return .Err(.Rejected)
+            }
+            let y: i64 = match vt_year_of(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, ord_a, month_v) {
+                .Ok(s) => .Ok((s, .Code { code: "d-mmm-yy" }))
+                .Err(e) => .Err(e)
+            }
+        }
+        if b.kind != .Number { return .Err(.Rejected) }
+        let test_year: i64 = match year_res { .Ok(y) => y, .Err(_) => 2024i64 }
+        let day_first: bool = profile.short_date_order == .Dmy
+        if !day_first && b.width <= 2u64 && vt_valid_day(test_year, ord_a, month_v) {
+            let y: i64 = match year_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+            return match vt_serial_1900(y, ord_a, month_v) {
+                .Ok(s) => .Ok((s, .Code { code: "d-mmm" }))
+                .Err(e) => .Err(e)
+            }
+        }
+        let y: i64 = match vt_year_of(b) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return match vt_serial_1900(y, ord_a, 1i64) {
+            .Ok(s) => .Ok((s, .Code { code: "mmm-yy" }))
+            .Err(e) => .Err(e)
+        }
+    }
+    let eff_month: i64 = if b.kind == .Month {
+        (4_294_967_296.0 - b.value).to_i64()
+    } else if b.kind == .Number && comma && b.width <= 2u64 {
+        month_v
+    } else {
+        return .Err(.Rejected)
+    }
+    if a.kind != .Number || a.width > 2u64 {
+        return .Err(.Rejected)
+    }
+    if c.kind == .Number && three {
+        let y: i64 = match vt_year_of(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match vt_serial_1900(y, eff_month, day_v) {
+            .Ok(s) => .Ok((s, .Code { code: "d-mmm-yy" }))
+            .Err(e) => .Err(e)
+        }
+    } else if c.kind == .Missing || !three {
+        let y: i64 = match year_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match vt_serial_1900(y, eff_month, day_v) {
+            .Ok(s) => .Ok((s, .Code { code: "d-mmm" }))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Err(.Rejected)
+    }
+}
+
+priv fn vt_date_time(
+    text: str,
+    context: ReadContext,
+    blank: bool,
+    trailing_blank: bool,
+) -> Result<(f64, EntryFormat), Unread> needs { calc_soft87.Fpu } {
+    let flds: Vec<VtField> = match vt_fields(text, context, blank, trailing_blank) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let parts: VtParts = match vt_parts(move flds) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if parts.date_start >= parts.date_end {
+        return match parts.clock {
+            .Some(days) => .Ok((days, parts.clock_format))
+            .None => .Err(.Rejected)
+        }
+    }
+    let (date_i64, fmt) = match vt_date_of(parts, context) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let date: f64 = date_i64.to_f64()
+    if context.date_system == .System1904 {
+        if blank && parts.clock is .Some(_) {
+            return .Err(.NotModelled)
+        }
+        date = date - OFFSET_1904
+        if date < 0.0 {
+            return .Err(.Rejected)
+        }
+    }
+    match parts.clock {
+        .None => .Ok((date, fmt))
+        .Some(clk) => .Ok((calc_soft87.excel_x87_add(date, clk), parts.clock_format))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hoisted argument readers (from catalogue/text_format.rs:22-85)
+// Shared by VALUE, DATEVALUE, TIMEVALUE, and Date/Time kernels (Worker C + D)
+// ---------------------------------------------------------------------------
+
+/// Text read as `VALUE` reads it under `site`'s locale profile or host separators.
+/// Empty text and ASCII words without digits return `.Ok(.None)` without needing a profile.
+pub fn read_text(
+    site: Site,
+    units: [u16],
+    argument: Option<u64>,
+    dates_first: bool,
+) -> Result<Option<Reading>, Exit> needs { calc_soft87.Fpu } {
+    let all_ascii_word: bool = true
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u16 = units[i]
+        if !(u == 32u16 || (u >= 65u16 && u <= 90u16) || (u >= 97u16 && u <= 122u16)) {
+            all_ascii_word = false
+            break
+        }
+        i = i + 1u64
+    }
+    if all_ascii_word {
+        return .Ok(.None)
+    }
+    let env: CalcEnvironment = match site.environment {
+        .Some(e) => e.clone()
+        .None => return .Err(site.not_modelled(.None))
+    }
+    let ctx: ReadContext = match env.profile {
+        .Some(prof) => ReadContext.new(prof, env.date_system, env.now)
+        .None => match site.number_separators() {
+            .Some((dec, grp)) => match ReadContext.separators(dec, grp, env.date_system, env.now) {
+                .Some(c) => c
+                .None => return .Err(site.not_modelled(.None))
+            }
+            .None => return .Err(site.not_modelled(.None))
+        }
+    }
+    ctx.dates_first = dates_first
+    match value_text_read(units, ctx) {
+        .Ok(r) => .Ok(.Some(r))
+        .Err(.Rejected) => .Ok(.None)
+        .Err(.NotModelled) => .Err(site.not_modelled(argument))
+    }
+}
+
+priv fn vt_read_argument(
+    site: Site,
+    a: [calc_value.CalcValue],
+    index: u64,
+    dates_first: bool,
+) -> Result<Reading, Exit> needs { calc_soft87.Fpu } {
+    match a[index].core() {
+        .Text { value: text } => {
+            if text.len_utf16_code_units() > MAX_READER_TEXT {
+                return .Err(.Error { code: .Value })
+            }
+            match read_text(site, text.utf16_code_units(), .Some(index), dates_first) {
+                .Ok(.Some(r)) => .Ok(r)
+                .Ok(.None) => .Err(.Error { code: .Value })
+                .Err(e) => .Err(e.clone())
+            }
+        }
+        .Error { code } => .Err(.Error { code })
+        _ => .Err(.Error { code: .Value })
+    }
+}
+
+/// Text argument `index` read as `VALUE` reads it under `site`'s locale profile.
+pub fn read_value(
+    site: Site,
+    a: [calc_value.CalcValue],
+    index: u64,
+) -> Result<Reading, Exit> needs { calc_soft87.Fpu } {
+    vt_read_argument(site, a, index, false)
+}
+
+/// Text argument `index` for `DATEVALUE` and `TIMEVALUE` (dates read before numbers).
+pub fn read_date(
+    site: Site,
+    a: [calc_value.CalcValue],
+    index: u64,
+) -> Result<Reading, Exit> needs { calc_soft87.Fpu } {
+    vt_read_argument(site, a, index, true)
+}

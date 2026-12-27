@@ -21,8 +21,9 @@ use crate::captures::{
 };
 use crate::wire::{JsonlSink, WireVal, write_summary_json};
 use calc_doc_model::{
-    ArrayKind, CellInput, DataTableInputs, FormulaForm, NameScope, RowHidden, UnloadedCell,
+    ArrayKind, Axis, CellInput, DataTableInputs, FormulaForm, NameScope, RowHidden, UnloadedCell,
 };
+use calc_fml::HorizontalAlignment;
 use calc_func::Processor;
 use calc_host::HostState;
 use calc_host::value::{CellKey, ExcelText, SheetId};
@@ -52,6 +53,12 @@ struct AreaJson {
 #[derive(Serialize)]
 struct CellRefJson {
     sheet: String,
+    row: u32,
+    col: u32,
+}
+
+#[derive(Serialize)]
+struct TopLeftCellJson {
     row: u32,
     col: u32,
 }
@@ -124,6 +131,9 @@ enum ModelRecord {
         topology: &'static str,
         excel_version: u32,
         excel_build: u32,
+        compatibility_version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_cell: Option<CellRefJson>,
         recalc_context: RecalcContextJson,
         locale: Option<WorkbookLocaleJson>,
         clock_bits: Option<String>,
@@ -141,6 +151,8 @@ enum ModelRecord {
         visibility: String,
         sheet_kind: String,
         lotus_evaluation: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        top_left_cell: Option<TopLeftCellJson>,
     },
     #[serde(rename = "cell")]
     Cell {
@@ -207,6 +219,23 @@ enum ModelRecord {
         sheets: Vec<ExternalSheetJson>,
         defined_names: Vec<ExternalNameJson>,
     },
+    #[serde(rename = "cell_format")]
+    CellFormat {
+        sheet: String,
+        row: u32,
+        col: u32,
+        number_format: String,
+        builtin: Option<u32>,
+        horizontal: &'static str,
+        locked: bool,
+    },
+    #[serde(rename = "column_width")]
+    ColumnWidth {
+        sheet: String,
+        col: u32,
+        characters_bits: String,
+        is_default: bool,
+    },
     #[serde(rename = "target")]
     Target {
         sheet: String,
@@ -268,6 +297,8 @@ pub struct ExportStats {
     pub hidden_rows: usize,
     pub unloaded_cells: usize,
     pub external_books: usize,
+    pub cell_formats: usize,
+    pub column_widths: usize,
     pub targets: usize,
     pub missing_fixture_targets: usize,
 }
@@ -285,6 +316,36 @@ fn export_host_and_capture(
     let model = host.model();
     let defs = model.definitions();
     let applied = host.recalc_context();
+    let facts = host.workbook_facts();
+
+    // Pre-build sheet ID -> name map so workbook.active_cell can resolve sheet names.
+    let mut sheet_name_by_id: HashMap<SheetId, String> = HashMap::new();
+    let mut encoded_sheets: Vec<(SheetId, String, Option<Vec<u16>>, String, String, bool)> =
+        Vec::with_capacity(model.sheets().len());
+    for sheet in model.sheets() {
+        let (name, name_u16) = encode_excel_text(sheet.name().text());
+        sheet_name_by_id.insert(sheet.id(), name.clone());
+        encoded_sheets.push((
+            sheet.id(),
+            name,
+            name_u16,
+            format!("{:?}", sheet.visibility()),
+            format!("{:?}", sheet.kind()),
+            sheet.lotus_evaluation(),
+        ));
+    }
+
+    let resolve_sheet = |id: SheetId| -> String {
+        sheet_name_by_id
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("<sheet:{id:?}>"))
+    };
+    let cell_ref = |k: CellKey| CellRefJson {
+        sheet: resolve_sheet(k.sheet()),
+        row: k.row(),
+        col: k.column(),
+    };
 
     // 1. Workbook record
     let ev = capture_excel_version(capture);
@@ -296,6 +357,8 @@ fn export_host_and_capture(
         topology: topology_label,
         excel_version: ev.name(),
         excel_build: ev.build(),
+        compatibility_version: host.entry_environment().compatibility_version,
+        active_cell: facts.active_cell().map(cell_ref),
         recalc_context: RecalcContextJson {
             date1904: applied.date1904,
             iteration: applied.iteration,
@@ -323,32 +386,24 @@ fn export_host_and_capture(
     })?;
 
     // 2. Sheets
-    let mut sheet_name_by_id: HashMap<SheetId, String> = HashMap::new();
-    for (idx, sheet) in model.sheets().iter().enumerate() {
-        let (name, name_u16) = encode_excel_text(sheet.name().text());
-        sheet_name_by_id.insert(sheet.id(), name.clone());
+    for (idx, (sid, name, name_u16, visibility, sheet_kind, lotus_evaluation)) in
+        encoded_sheets.into_iter().enumerate()
+    {
+        let top_left_cell = facts.top_left_cell(sid).map(|k| TopLeftCellJson {
+            row: k.row(),
+            col: k.column(),
+        });
         sink.write_record(&ModelRecord::Sheet {
             index: idx + 1,
             name,
             name_u16,
-            visibility: format!("{:?}", sheet.visibility()),
-            sheet_kind: format!("{:?}", sheet.kind()),
-            lotus_evaluation: sheet.lotus_evaluation(),
+            visibility,
+            sheet_kind,
+            lotus_evaluation,
+            top_left_cell,
         })?;
         stats.sheets += 1;
     }
-
-    let resolve_sheet = |id: SheetId| -> String {
-        sheet_name_by_id
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("<sheet:{id:?}>"))
-    };
-    let cell_ref = |k: CellKey| CellRefJson {
-        sheet: resolve_sheet(k.sheet()),
-        row: k.row(),
-        col: k.column(),
-    };
 
     // 3. Occupied cells
     for (idx, sheet) in model.sheets().iter().enumerate() {
@@ -556,6 +611,114 @@ fn export_host_and_capture(
             defined_names,
         })?;
         stats.external_books += 1;
+    }
+
+    // 10b. Non-default cell formats (CELL("format"|"color"|"prefix"|"protect"))
+    let mut authored_format_cells: HashMap<SheetId, Vec<(u32, u32)>> = HashMap::new();
+    for (at, _) in defs.cell_formats() {
+        authored_format_cells
+            .entry(at.sheet())
+            .or_default()
+            .push((at.row(), at.column()));
+    }
+    for sheet in model.sheets() {
+        let sid = sheet.id();
+        let sname = resolve_sheet(sid);
+        let mut coords: BTreeSet<(u32, u32)> = BTreeSet::new();
+        if let Some(cells) = model.sheet_cells(sid) {
+            for (at, _) in cells {
+                coords.insert((at.row(), at.column()));
+            }
+        }
+        if let Some(loaded) = host.loaded().sheet(sid) {
+            for (row, col, _) in loaded.explicit_styles() {
+                coords.insert((row, col));
+            }
+        }
+        if let Some(authored) = authored_format_cells.get(&sid) {
+            for &(row, col) in authored {
+                coords.insert((row, col));
+            }
+        }
+        for (row, col) in coords {
+            let Ok(key) = CellKey::new(sid, row, col) else {
+                continue;
+            };
+            let Some(ff) = facts.cell_format(key) else {
+                continue;
+            };
+            if ff.number_format == "General"
+                && ff.builtin == Some(0)
+                && ff.horizontal == HorizontalAlignment::General
+                && ff.locked
+            {
+                continue;
+            }
+            let horizontal = match ff.horizontal {
+                HorizontalAlignment::General => "General",
+                HorizontalAlignment::Left => "Left",
+                HorizontalAlignment::Center => "Center",
+                HorizontalAlignment::Right => "Right",
+                HorizontalAlignment::Fill => "Fill",
+                HorizontalAlignment::Justify => "Justify",
+                HorizontalAlignment::CenterContinuous => "CenterContinuous",
+                HorizontalAlignment::Distributed => "Distributed",
+            };
+            sink.write_record(&ModelRecord::CellFormat {
+                sheet: sname.clone(),
+                row,
+                col,
+                number_format: ff.number_format,
+                builtin: ff.builtin,
+                horizontal,
+                locked: ff.locked,
+            })?;
+            stats.cell_formats += 1;
+        }
+    }
+
+    // 10c. Non-default column widths (CELL("width"))
+    let default_width_bits: u64 = 8.43_f64.to_bits();
+    for sheet in model.sheets() {
+        let sid = sheet.id();
+        let sname = resolve_sheet(sid);
+        let mut cols: BTreeSet<u32> = BTreeSet::new();
+        for (col, _) in defs.axis_layouts().bands(sid, Axis::Columns) {
+            cols.insert(col);
+        }
+        // Check if this sheet's default column width differs from the 8.43 baseline; if so,
+        // cover all occupied/target columns (and columns 1..=32) as well.
+        let sheet_def_nonstandard = facts
+            .column_width(sid, 16_384)
+            .is_some_and(|cw| cw.characters.to_bits() != default_width_bits || !cw.default);
+        if sheet_def_nonstandard {
+            let mut max_col = 32u32;
+            if let Some(cells) = model.sheet_cells(sid) {
+                for (at, _) in cells {
+                    if at.column() > max_col {
+                        max_col = at.column();
+                    }
+                }
+            }
+            for col in 1..=max_col {
+                cols.insert(col);
+            }
+        }
+        for col in cols {
+            let Some(cw) = facts.column_width(sid, col) else {
+                continue;
+            };
+            if cw.default && cw.characters.to_bits() == default_width_bits {
+                continue;
+            }
+            sink.write_record(&ModelRecord::ColumnWidth {
+                sheet: sname.clone(),
+                col,
+                characters_bits: format!("{:016x}", cw.characters.to_bits()),
+                is_default: cw.default,
+            })?;
+            stats.column_widths += 1;
+        }
     }
 
     // 11. Target inventory cells + expected observations

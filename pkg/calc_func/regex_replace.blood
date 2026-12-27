@@ -1,0 +1,553 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Regex Extended Replacement Parser & Substitution Engine (`REGEXREPLACE`)
+// Ported from $DNACALC_ROOT/crates/calc-func/src/ported/regex/replace.rs
+// ---------------------------------------------------------------------------
+
+const RE_REP_NEST_LIMIT: u64 = 10u64
+const RE_REP_OUTPUT_LIMIT: u64 = 65_535u64
+
+@derive(Copy, Eq)
+priv enum ReRepCase {
+    Upper
+    Lower
+}
+
+priv enum ReRepGroup {
+    Number { n: u64 }
+    Name { name: str }
+}
+
+priv enum ReRepPiece {
+    Text { ch: u32 }
+    Group { group: ReRepGroup }
+    Before
+    After
+    Subject
+    Mark
+    Choice { group: ReRepGroup, set: Vec<ReRepPiece>, unset: Vec<ReRepPiece> }
+    Rest { case: ReRepCase }
+    Next { case: ReRepCase }
+    End
+}
+
+pub struct RegexReplacement {
+    pub pieces: Result<Vec<ReRepPiece>, PatternError>
+}
+
+priv struct ReRepReader {
+    pub p: Vec<u32>
+    pub i: u64
+    pub depth: u64
+}
+
+priv fn re_rr_peek(r: ReRepReader) -> Option<u32> {
+    if r.i < r.p.len() { .Some(r.p[r.i]) } else { .None }
+}
+
+priv fn re_rr_eat(mut r: ReRepReader, ch: u32) -> bool {
+    if r.i < r.p.len() && r.p[r.i] == ch {
+        r.i = r.i + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn re_rr_eat_word(mut r: ReRepReader, word: str) -> bool {
+    let bs: [u8] = word
+    if r.i + bs.len() > r.p.len() { return false }
+    let k: u64 = 0u64
+    while k < bs.len() {
+        if r.p[r.i + k] != bs[k].to_u32() { return false }
+        k = k + 1u64
+    }
+    r.i = r.i + bs.len()
+    true
+}
+
+priv fn re_rr_number(mut r: ReRepReader) -> Option<u64> {
+    let start: u64 = r.i
+    while r.i < r.p.len() && re_is_ascii_digit(r.p[r.i]) {
+        r.i = r.i + 1u64
+    }
+    if r.i == start { return .None }
+    let v: u64 = 0u64
+    let k: u64 = start
+    while k < r.i {
+        let d: u64 = (r.p[k] - 48u32).to_u64()
+        v = std.u64.saturating_add(std.u64.saturating_mul(v, 10u64), d)
+        k = k + 1u64
+    }
+    .Some(v)
+}
+
+priv fn re_rr_name(mut r: ReRepReader) -> Option<str> {
+    match re_rr_peek(r) {
+        .Some(c) => if !re_is_name_start(c) { return .None }
+        .None => return .None
+    }
+    let start: u64 = r.i
+    while r.i < r.p.len() && re_is_name_char(r.p[r.i]) {
+        r.i = r.i + 1u64
+    }
+    .Some(re_chars_to_str(r.p.view_of()[start..r.i]))
+}
+
+priv fn re_rr_group(mut r: ReRepReader) -> Option<ReRepGroup> {
+    match re_rr_number(mut r) {
+        .Some(n) => return .Some(.Number { n })
+        .None => {}
+    }
+    match re_rr_name(mut r) {
+        .Some(name) => .Some(.Name { name })
+        .None => .None
+    }
+}
+
+priv fn re_rr_braced(mut r: ReRepReader, radix: u32) -> Result<u32, PatternError> {
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    while re_rr_peek(r) == .Some(32u32) { r.i = r.i + 1u64 }
+    while r.i < r.p.len() {
+        match re_to_digit(r.p[r.i], radix) {
+            .Some(d) => {
+                let next: u64 = value * radix.to_u64() + d.to_u64()
+                value = if next > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { next }
+                digits = digits + 1u64
+                r.i = r.i + 1u64
+            }
+            .None => break
+        }
+    }
+    while re_rr_peek(r) == .Some(32u32) { r.i = r.i + 1u64 }
+    if digits == 0u64 || !re_rr_eat(mut r, 125u32) { return .Err(.Invalid) }
+    if value > 0x10FFFFu64 { return .Err(.Invalid) }
+    let cp: u32 = value.to_u32()
+    if !re_is_valid_scalar(cp) { return .Err(.Invalid) }
+    .Ok(cp)
+}
+
+priv fn re_rr_dollar(mut r: ReRepReader) -> Result<ReRepPiece, PatternError> {
+    let ch: u32 = match re_rr_peek(r) { .Some(c) => c, .None => return .Err(.Invalid) }
+    r.i = r.i + 1u64
+    if ch == 36u32 { return .Ok(.Text { ch: 36u32 }) } // $$
+    if ch == 38u32 { return .Ok(.Group { group: .Number { n: 0u64 } }) } // $&
+    if ch == 96u32 { return .Ok(.Before) } // $`
+    if ch == 39u32 { return .Ok(.After) } // $'
+    if ch == 95u32 { return .Ok(.Subject) } // $_
+    if ch == 42u32 { // $*MARK
+        if re_rr_name(mut r) != .Some("MARK") { return .Err(.Invalid) }
+        return .Ok(.Mark)
+    }
+    if ch == 60u32 { // $<name>
+        let nm: str = match re_rr_name(mut r) { .Some(s) => s, .None => return .Err(.Invalid) }
+        if !re_rr_eat(mut r, 62u32) { return .Err(.Invalid) }
+        return .Ok(.Group { group: .Name { name: nm } })
+    }
+    if ch == 123u32 { // ${...}
+        if re_rr_eat(mut r, 42u32) {
+            if !re_rr_eat_word(mut r, "MARK") || !re_rr_eat(mut r, 125u32) { return .Err(.Invalid) }
+            return .Ok(.Mark)
+        }
+        let group: ReRepGroup = match re_rr_group(mut r) { .Some(g) => g, .None => return .Err(.Invalid) }
+        if re_rr_eat(mut r, 125u32) {
+            return .Ok(.Group { group: move group })
+        }
+        if !re_rr_eat(mut r, 58u32) { return .Err(.Invalid) } // ':'
+        r.depth = r.depth + 1u64
+        if r.depth > RE_REP_NEST_LIMIT { return .Err(.Invalid) }
+        let piece: ReRepPiece = if re_rr_eat(mut r, 45u32) { // '-'
+            let unset: Vec<ReRepPiece> = match re_rr_pieces(mut r, [125u32]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Choice { set: [.Group { group: group.clone() }], group: move group, unset: move unset }
+        } else if re_rr_eat(mut r, 43u32) { // '+'
+            let set: Vec<ReRepPiece> = match re_rr_pieces(mut r, [58u32, 125u32]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let unset: Vec<ReRepPiece> = if re_rr_eat(mut r, 58u32) {
+                match re_rr_pieces(mut r, [125u32]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            } else {
+                []
+            }
+            .Choice { group: move group, set: move set, unset: move unset }
+        } else {
+            return .Err(.Invalid)
+        }
+        if !re_rr_eat(mut r, 125u32) { return .Err(.Invalid) }
+        r.depth = r.depth - 1u64
+        return .Ok(piece)
+    }
+    if re_is_ascii_digit(ch) || re_is_name_start(ch) {
+        r.i = r.i - 1u64
+        let g: ReRepGroup = match re_rr_group(mut r) { .Some(v) => v, .None => return .Err(.Invalid) }
+        return .Ok(.Group { group: move g })
+    }
+    .Err(.Invalid)
+}
+
+priv fn re_rr_backslash(mut r: ReRepReader, mut out: Vec<ReRepPiece>) -> Result<(), PatternError> {
+    let ch: u32 = match re_rr_peek(r) { .Some(c) => c, .None => return .Err(.Invalid) }
+    r.i = r.i + 1u64
+    let text_ch: u32 = match ch {
+        97u32 => 7u32 // \a
+        98u32 => 8u32 // \b
+        101u32 => 27u32 // \e
+        102u32 => 12u32 // \f
+        110u32 => 10u32 // \n
+        114u32 => 13u32 // \r
+        116u32 => 9u32 // \t
+        118u32 => 11u32 // \v
+        99u32 => { // \c
+            let next: u32 = match re_rr_peek(r) { .Some(c) => c, .None => return .Err(.Invalid) }
+            if next < 32u32 || next > 126u32 { return .Err(.Invalid) }
+            r.i = r.i + 1u64
+            (re_to_ascii_upper_byte(next) ^ 0x40u8).to_u32()
+        }
+        120u32 => { // \x
+            if re_rr_eat(mut r, 123u32) {
+                match re_rr_braced(mut r, 16u32) { .Ok(c) => c, .Err(e) => return .Err(e) }
+            } else {
+                let value: u32 = 0u32
+                let digits: u64 = 0u64
+                while digits < 2u64 && r.i < r.p.len() {
+                    match re_to_digit(r.p[r.i], 16u32) {
+                        .Some(d) => { value = value * 16u32 + d; digits = digits + 1u64; r.i = r.i + 1u64 }
+                        .None => break
+                    }
+                }
+                if digits == 0u64 { return .Err(.Invalid) }
+                value
+            }
+        }
+        111u32 => { // \o{...}
+            if !re_rr_eat(mut r, 123u32) { return .Err(.Invalid) }
+            match re_rr_braced(mut r, 8u32) { .Ok(c) => c, .Err(e) => return .Err(e) }
+        }
+        78u32 => { // \N{U+...}
+            if !re_rr_eat(mut r, 123u32) { return .Err(.Invalid) }
+            while re_rr_peek(r) == .Some(32u32) { r.i = r.i + 1u64 }
+            if !re_rr_eat_word(mut r, "U+") || re_rr_peek(r) == .Some(32u32) { return .Err(.Invalid) }
+            match re_rr_braced(mut r, 16u32) { .Ok(c) => c, .Err(e) => return .Err(e) }
+        }
+        48u32 | 49u32 | 50u32 | 51u32 | 52u32 | 53u32 | 54u32 | 55u32 | 56u32 | 57u32 => {
+            let start: u64 = r.i - 1u64
+            let oct_val: u32 = 0u32
+            let oct_cnt: u64 = 0u64
+            while oct_cnt < 3u64 && (start + oct_cnt) < r.p.len() {
+                match re_to_digit(r.p[start + oct_cnt], 8u32) {
+                    .Some(d) => { oct_val = oct_val * 8u32 + d; oct_cnt = oct_cnt + 1u64 }
+                    .None => break
+                }
+            }
+            if oct_cnt == 3u64 {
+                if oct_val > 255u32 { return .Err(.Invalid) }
+                r.i = start + 3u64
+                oct_val
+            } else if ch == 48u32 {
+                let mval: u32 = 0u32
+                let mcnt: u64 = 0u64
+                while mcnt < 2u64 && (r.i + mcnt) < r.p.len() {
+                    match re_to_digit(r.p[r.i + mcnt], 8u32) {
+                        .Some(d) => { mval = mval * 8u32 + d; mcnt = mcnt + 1u64 }
+                        .None => break
+                    }
+                }
+                if mcnt == 0u64 { return .Err(.Invalid) }
+                r.i = r.i + mcnt
+                mval
+            } else {
+                let number: u64 = (ch - 48u32).to_u64()
+                while r.i < r.p.len() && re_is_ascii_digit(r.p[r.i]) {
+                    let d: u64 = (r.p[r.i] - 48u32).to_u64()
+                    number = std.u64.saturating_add(std.u64.saturating_mul(number, 10u64), d)
+                    r.i = r.i + 1u64
+                }
+                out.push(.Group { group: .Number { n: number } })
+                return .Ok(())
+            }
+        }
+        81u32 => { // \Q...\E
+            while r.i < r.p.len() {
+                let q: u32 = r.p[r.i]
+                r.i = r.i + 1u64
+                if q == 92u32 && re_rr_peek(r) == .Some(69u32) {
+                    r.i = r.i + 1u64
+                    break
+                }
+                out.push(.Text { ch: q })
+            }
+            return .Ok(())
+        }
+        69u32 => { out.push(.End); return .Ok(()) }
+        85u32 => { out.push(.Rest { case: .Upper }); return .Ok(()) }
+        76u32 => { out.push(.Rest { case: .Lower }); return .Ok(()) }
+        117u32 => { out.push(.Next { case: .Upper }); return .Ok(()) }
+        108u32 => { out.push(.Next { case: .Lower }); return .Ok(()) }
+        _ => {
+            if re_is_ascii_alnum(ch) { return .Err(.Invalid) }
+            ch
+        }
+    }
+    out.push(.Text { ch: text_ch })
+    .Ok(())
+}
+
+priv fn re_rr_pieces(mut r: ReRepReader, stops: [u32]) -> Result<Vec<ReRepPiece>, PatternError> {
+    let out: Vec<ReRepPiece> = []
+    while r.i < r.p.len() {
+        let ch: u32 = r.p[r.i]
+        let si: u64 = 0u64
+        while si < stops.len() {
+            if stops[si] == ch { return .Ok(out) }
+            si = si + 1u64
+        }
+        r.i = r.i + 1u64
+        if ch == 36u32 {
+            let p: ReRepPiece = match re_rr_dollar(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            out.push(move p)
+        } else if ch == 92u32 {
+            match re_rr_backslash(mut r, mut out) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        } else {
+            out.push(.Text { ch })
+        }
+    }
+    if stops.len() == 0u64 { .Ok(out) } else { .Err(.Invalid) }
+}
+
+pub fn re_parse_replacement(replacement: str) -> RegexReplacement {
+    let chars: Vec<u32> = re_str_to_chars(replacement)
+    let r: ReRepReader = ReRepReader { p: move chars, i: 0u64, depth: 0u64 }
+    let empty: [u32; 0] = []
+    RegexReplacement { pieces: re_rr_pieces(mut r, empty) }
+}
+
+priv fn re_rep_forced(chars: [u32], case: ReRepCase) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(chars.len())
+    let start: u64 = 0u64
+    let idx: u64 = 0u64
+    while true {
+        let end: u64 = start
+        while end < chars.len() && chars[end] != 0u32 {
+            end = end + 1u64
+        }
+        if idx > 0u64 {
+            out.push(0u32)
+        }
+        let u16s: Vec<u16> = []
+        let k: u64 = start
+        while k < end {
+            let cp: u32 = chars[k]
+            if cp <= 0xFFFFu32 {
+                u16s.push(cp.to_u16())
+            } else {
+                let v: u32 = cp - 0x10000u32
+                u16s.push((0xD800u32 + (v >> 10u32)).to_u16())
+                u16s.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            }
+            k = k + 1u64
+        }
+        let et: calc_value.ExcelText = calc_value.ExcelText.from_utf16_code_units(move u16s)
+        let cased: calc_value.ExcelText = match case {
+            .Upper => tk_upper(et)
+            .Lower => tk_lower(et)
+        }
+        let dec: Vec<u32> = re_str_to_chars(cased.to_string_lossy())
+        let di: u64 = 0u64
+        while di < dec.len() { out.push(dec[di]); di = di + 1u64 }
+        if end >= chars.len() { break }
+        start = end + 1u64
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv struct ReRepForcing {
+    pub next: Option<ReRepCase>
+    pub rest: Option<ReRepCase>
+    pub pending: Vec<u32>
+}
+
+priv fn re_rf_flush(mut f: ReRepForcing, mut out: Vec<u32>) {
+    match f.rest {
+        .Some(case) => {
+            if f.pending.len() > 0u64 {
+                let cased: Vec<u32> = re_rep_forced(f.pending.view_of(), case)
+                let i: u64 = 0u64
+                while i < cased.len() { out.push(cased[i]); i = i + 1u64 }
+                f.pending.clear()
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn re_rf_push(mut f: ReRepForcing, mut out: Vec<u32>, ch: u32) {
+    match f.next {
+        .Some(case) => {
+            f.next = .None
+            re_rf_flush(mut f, mut out)
+            let cased: Vec<u32> = re_rep_forced([ch], case)
+            let i: u64 = 0u64
+            while i < cased.len() { out.push(cased[i]); i = i + 1u64 }
+        }
+        .None => {
+            if f.rest is .Some(_) {
+                f.pending.push(ch)
+            } else {
+                out.push(ch)
+            }
+        }
+    }
+}
+
+priv fn re_rep_group_range(matches: RegexMatches, found: RegexMatch, group: ReRepGroup) -> Result<Option<(u64, u64)>, PatternError> {
+    match group {
+        .Number { n } => {
+            if n == 0u64 {
+                .Ok(.Some(found.whole))
+            } else if n <= matches.group_count {
+                .Ok(found.groups[n - 1u64])
+            } else {
+                .Err(.Invalid)
+            }
+        }
+        .Name { name } => {
+            let any_named: bool = false
+            let first_set: Option<(u64, u64)> = .None
+            let i: u64 = 0u64
+            while i < matches.group_names.len() {
+                if matches.group_names[i] == Option.Some(name.clone()) {
+                    any_named = true
+                    if first_set is .None {
+                        match found.groups[i] {
+                            .Some(r) => first_set = .Some(r)
+                            .None => {}
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            if !any_named { return .Err(.Invalid) }
+            .Ok(first_set)
+        }
+    }
+}
+
+priv fn re_rep_expand(
+    matches: RegexMatches,
+    found: RegexMatch,
+    pieces: [ReRepPiece],
+    mut forcing: ReRepForcing,
+    mut out: Vec<u32>,
+) -> Result<(), PatternError> {
+    let chars: [u32] = matches.chars.view_of()
+    let pi: u64 = 0u64
+    while pi < pieces.len() {
+        if out.len() + forcing.pending.len() > RE_REP_OUTPUT_LIMIT {
+            return .Err(.TooLong)
+        }
+        match pieces[pi] {
+            .Text { ch } => re_rf_push(mut forcing, mut out, ch)
+            .Group { group } => {
+                let range: Option<(u64, u64)> = match re_rep_group_range(matches, found, group) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                match range {
+                    .Some((from, to)) => {
+                        let k: u64 = from
+                        while k < to { re_rf_push(mut forcing, mut out, chars[k]); k = k + 1u64 }
+                    }
+                    .None => {}
+                }
+            }
+            .Before => {
+                let k: u64 = 0u64
+                while k < found.whole.0 { re_rf_push(mut forcing, mut out, chars[k]); k = k + 1u64 }
+            }
+            .After => {
+                let k: u64 = found.whole.1
+                while k < chars.len() { re_rf_push(mut forcing, mut out, chars[k]); k = k + 1u64 }
+            }
+            .Subject => {
+                let k: u64 = 0u64
+                while k < chars.len() { re_rf_push(mut forcing, mut out, chars[k]); k = k + 1u64 }
+            }
+            .Mark => {
+                match found.mark {
+                    .Some(m) => {
+                        let mcs: Vec<u32> = re_str_to_chars(m)
+                        let k: u64 = 0u64
+                        while k < mcs.len() { re_rf_push(mut forcing, mut out, mcs[k]); k = k + 1u64 }
+                    }
+                    .None => {}
+                }
+            }
+            .Choice { group, set, unset } => {
+                let is_set: bool = match re_rep_group_range(matches, found, group) {
+                    .Ok(opt) => opt is .Some(_)
+                    .Err(e) => return .Err(e)
+                }
+                let chosen: [ReRepPiece] = if is_set { set.view_of() } else { unset.view_of() }
+                match re_rep_expand(matches, found, chosen, mut forcing, mut out) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Rest { case } => {
+                re_rf_flush(mut forcing, mut out)
+                forcing.rest = .Some(case)
+            }
+            .Next { case } => {
+                re_rf_flush(mut forcing, mut out)
+                forcing.next = .Some(case)
+                forcing.rest = .None
+            }
+            .End => {
+                re_rf_flush(mut forcing, mut out)
+                forcing.next = .None
+                forcing.rest = .None
+            }
+        }
+        pi = pi + 1u64
+    }
+    .Ok(())
+}
+
+pub fn re_substitute(
+    matches: RegexMatches,
+    selected: [RegexMatch],
+    replacement: RegexReplacement,
+) -> Result<Vec<u32>, PatternError> {
+    let pieces: [ReRepPiece] = match replacement.pieces {
+        .Ok(ps) => ps.view_of()
+        .Err(e) => return .Err(e)
+    }
+    let chars: [u32] = matches.chars.view_of()
+    let out: Vec<u32> = Vec.with_capacity(chars.len())
+    let cursor: u64 = 0u64
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let (start, end): (u64, u64) = selected[si].whole
+        let up_to: u64 = if start > cursor { start } else { cursor }
+        let k: u64 = cursor
+        while k < up_to { out.push(chars[k]); k = k + 1u64 }
+        let forcing: ReRepForcing = ReRepForcing { next: .None, rest: .None, pending: [] }
+        match re_rep_expand(matches, selected[si], pieces, mut forcing, mut out) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        re_rf_flush(mut forcing, mut out)
+        cursor = if end > cursor { end } else { cursor }
+        si = si + 1u64
+    }
+    let tail_start: u64 = if cursor < chars.len() { cursor } else { chars.len() }
+    let tk_i: u64 = tail_start
+    while tk_i < chars.len() { out.push(chars[tk_i]); tk_i = tk_i + 1u64 }
+    let u16_len: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        u16_len = u16_len + re_char_utf16_len(out[oi])
+        oi = oi + 1u64
+    }
+    if u16_len > RE_REP_OUTPUT_LIMIT { .Err(.TooLong) } else { .Ok(out) }
+}

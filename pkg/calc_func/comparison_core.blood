@@ -1,0 +1,499 @@
+namespace calc_func
+
+// ---------------------------------------------------------------------------
+// Core comparison helpers: 15-digit Excel numeric comparison, overflow numbers,
+// criteria numeric comparison, unified scalar comparison, and Lotus mode.
+// Ported from $DNACALC_ROOT/crates/calc-func/src/catalogue/comparison.rs
+// (The 6 operator dispatch wrappers `= <> < <= > >=` live in `fam_comparison.blood`.)
+// ---------------------------------------------------------------------------
+
+/// Share of the larger magnitude beyond which two numbers cannot have the same
+/// 15-significant-digit rounding (`1e-14`, with margin for subtraction/product rounding).
+pub const COMP_APART: f64 = 2e-14
+
+/// Bit pattern of `2^1023`, the smallest magnitude of binary64's top binade.
+pub const COMP_TOP_BINADE_BITS: u64 = 0x7FE0_0000_0000_0000u64
+
+const COMP_MIN_NORMAL_ROUNDED_BITS: u64 = 0x000F_FFFF_FFFF_FFFAu64
+const COMP_ROUNDED_TO_20_MAX_BITS: u64 = 0x0010_0000_0000_0007u64
+
+/// Exact IEEE-754 `totalOrder` comparison matching Rust `f64::total_cmp`.
+/// Orders `-qNaN < -sNaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +sNaN < +qNaN`.
+pub fn comp_f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ab: u64 = std.f64.to_bits(a)
+    let bb: u64 = std.f64.to_bits(b)
+    let ka: u64 = if (ab >> 63u64) != 0u64 {
+        ab ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        ab ^ 0x8000_0000_0000_0000u64
+    }
+    let kb: u64 = if (bb >> 63u64) != 0u64 {
+        bb ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        bb ^ 0x8000_0000_0000_0000u64
+    }
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+/// Lotus 1-2-3 comparison operand rewrite (`lotus_evaluation == true`):
+/// - Blank beside text becomes `0.0` beside `0.0`.
+/// - Beside a number, text reads as `0.0` and logical as `1.0` / `0.0`.
+/// - Returns `.None` when `lotus_evaluation` is false or nothing changes.
+pub fn lotus_compare_operands(
+    arguments: [calc_value.CalcValue],
+    lotus_evaluation: bool,
+) -> Option<Vec<calc_value.CalcValue>> {
+    if !lotus_evaluation || arguments.len() != 2u64 {
+        return .None
+    }
+    let left = arguments[0u64]
+    let right = arguments[1u64]
+    let left_blank: bool = left.is_empty()
+    let right_blank: bool = right.is_empty()
+    let left_text: bool = left.as_text() is .Some(_)
+    let right_text: bool = right.as_text() is .Some(_)
+    if (left_blank && right_text) || (left_text && right_blank) {
+        return .Some([calc_value.CalcValue.number(0.0), calc_value.CalcValue.number(0.0)])
+    }
+    if right.as_number() is .Some(_) {
+        match lotus_read_numeric(left) {
+            .Some(l) => return .Some([move l, right.clone()])
+            .None => {}
+        }
+    }
+    if left.as_number() is .Some(_) {
+        match lotus_read_numeric(right) {
+            .Some(r) => return .Some([left.clone(), move r])
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn lotus_read_numeric(v: calc_value.CalcValue) -> Option<calc_value.CalcValue> {
+    if v.as_text() is .Some(_) {
+        return .Some(calc_value.CalcValue.number(0.0))
+    }
+    match v.as_logical() {
+        .Some(b) => .Some(calc_value.CalcValue.number(if b { 1.0 } else { 0.0 }))
+        .None => .None
+    }
+}
+
+priv fn comp_subnormal_effective(x: f64) -> f64 {
+    let mag: u64 = std.f64.to_bits(std.f64.abs(x))
+    if calc_soft87.f64_is_normal(x) && mag <= COMP_ROUNDED_TO_20_MAX_BITS {
+        std.f64.copysign(std.f64.from_bits(COMP_MIN_NORMAL_ROUNDED_BITS), x)
+    } else {
+        x
+    }
+}
+
+priv fn comp_trim_trailing_zeros(digits: str) -> Vec<u8> {
+    let bs: [u8] = digits
+    let end: u64 = bs.len()
+    while end > 0u64 && bs[end - 1u64] == 48u8 {
+        end = end - 1u64
+    }
+    let out: Vec<u8> = std.Vec.with_capacity_u8(end)
+    let i: u64 = 0u64
+    while i < end {
+        out.push(bs[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn comp_criteria_mag_key(num: CriteriaNum) -> (i32, Vec<u8>) {
+    let dec: ExactDecimal = if num.overflow {
+        number_text_overflow_decimal(num.value)
+    } else {
+        number_text_decimal(std.f64.abs(num.value))
+    }
+    let digits: str = Natural.digits(dec.coefficient)
+    let dlen: u64 = digits.len()
+    let exp: i32 = dec.exponent + dlen.to_i32() - 1i32
+    let trimmed: Vec<u8> = comp_trim_trailing_zeros(digits)
+    (exp, trimmed)
+}
+
+/// Qualified numeric operand for criteria comparison (`COUNTIF*`, `SUMIF*`, `SWITCH`, `D*`).
+@derive(Copy, Eq, Show)
+pub struct CriteriaNum {
+    pub value: f64
+    pub overflow: bool
+}
+
+/// Core 15-significant-digit Excel comparison of two finite binary64 numbers
+/// (asymmetric top-binade rule `|b| >= 2^1023`, subnormal boundary snap
+/// `0x0010_0000_0000_0000..=0x0010_0000_0000_0007 -> 0x000f_ffff_ffff_fffa`,
+/// and `ExactDecimal.compared` for near normal numbers).
+pub fn compare_excel_numbers_15(
+    site: Site,
+    a: f64,
+    b: f64,
+) -> Result<Ordering, Exit> needs { calc_soft87.Fpu } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+        return .Err(site.not_modelled(.None))
+    }
+    if a == b {
+        return .Ok(.Equal)
+    }
+    let diff_raw: f64 = match site.subtract(a, b) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let difference: f64 = std.f64.abs(diff_raw)
+    let abs_a: f64 = std.f64.abs(a)
+    let abs_b: f64 = std.f64.abs(b)
+    let larger: f64 = if abs_a >= abs_b { abs_a } else { abs_b }
+    let apart: f64 = match site.multiply(larger, COMP_APART) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if difference > apart || calc_soft87.f64_is_sign_negative(a) != calc_soft87.f64_is_sign_negative(b) {
+        return .Ok(comp_f64_total_cmp(a, b))
+    }
+    if abs_b >= std.f64.from_bits(COMP_TOP_BINADE_BITS) {
+        return .Ok(comp_f64_total_cmp(a, b))
+    }
+    if calc_soft87.f64_is_subnormal(a) || calc_soft87.f64_is_subnormal(b) {
+        return .Ok(comp_f64_total_cmp(comp_subnormal_effective(a), comp_subnormal_effective(b)))
+    }
+    if ExactDecimal.compared(a) == ExactDecimal.compared(b) {
+        .Ok(.Equal)
+    } else {
+        .Ok(comp_f64_total_cmp(a, b))
+    }
+}
+
+/// Binary64 (`NumericMode.Fast`) 15-digit comparison without `Site` plumbing.
+/// Returns `.None` if either operand is non-finite.
+pub fn compare_excel_numbers_15_binary64(a: f64, b: f64) -> Option<Ordering> needs { calc_soft87.Fpu } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+        return .None
+    }
+    if a == b {
+        return .Some(.Equal)
+    }
+    let difference: f64 = std.f64.abs(calc_soft87.excel_x87_sub(a, b))
+    let abs_a: f64 = std.f64.abs(a)
+    let abs_b: f64 = std.f64.abs(b)
+    let larger: f64 = if abs_a >= abs_b { abs_a } else { abs_b }
+    let apart: f64 = calc_soft87.excel_x87_mul(larger, COMP_APART)
+    if difference > apart || calc_soft87.f64_is_sign_negative(a) != calc_soft87.f64_is_sign_negative(b) {
+        return .Some(comp_f64_total_cmp(a, b))
+    }
+    if abs_b >= std.f64.from_bits(COMP_TOP_BINADE_BITS) {
+        return .Some(comp_f64_total_cmp(a, b))
+    }
+    if calc_soft87.f64_is_subnormal(a) || calc_soft87.f64_is_subnormal(b) {
+        return .Some(comp_f64_total_cmp(comp_subnormal_effective(a), comp_subnormal_effective(b)))
+    }
+    if ExactDecimal.compared(a) == ExactDecimal.compared(b) {
+        .Some(.Equal)
+    } else {
+        .Some(comp_f64_total_cmp(a, b))
+    }
+}
+
+/// Ordering of Excel-qualified exponent-2047 overflow encodings and validated finite numbers.
+pub fn compare_overflow_numbers(
+    site: Site,
+    a: f64,
+    b: f64,
+) -> Result<Ordering, Exit> needs { calc_soft87.Fpu } {
+    if (!std.f64.is_finite(a) && !std.f64.is_nan(a)) || (!std.f64.is_finite(b) && !std.f64.is_nan(b)) {
+        return .Err(site.not_modelled(.None))
+    }
+    if !(std.f64.is_nan(a) || std.f64.is_nan(b)) {
+        return compare_excel_numbers_15(site, a, b)
+    }
+    if std.f64.to_bits(a) == std.f64.to_bits(b) {
+        return .Ok(.Equal)
+    }
+    match site.binary64() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    .Ok(comp_f64_total_cmp(a, b))
+}
+
+/// Binary64 (`NumericMode.Fast`) overflow comparison without `Site`.
+pub fn compare_overflow_numbers_binary64(a: f64, b: f64) -> Option<Ordering> needs { calc_soft87.Fpu } {
+    if (!std.f64.is_finite(a) && !std.f64.is_nan(a)) || (!std.f64.is_finite(b) && !std.f64.is_nan(b)) {
+        return .None
+    }
+    if !(std.f64.is_nan(a) || std.f64.is_nan(b)) {
+        return compare_excel_numbers_15_binary64(a, b)
+    }
+    if std.f64.to_bits(a) == std.f64.to_bits(b) {
+        return .Some(.Equal)
+    }
+    .Some(comp_f64_total_cmp(a, b))
+}
+
+/// Symmetric 15-significant-digit numeric comparison for worksheet criteria
+/// (`COUNTIF*`, `SUMIF*`, `AVERAGEIF*`, `MAXIFS`/`MINIFS`, `SWITCH`, database criteria),
+/// including binary64's top binade (`>= 2^1023`) and qualified overflow numbers.
+pub fn criteria_numbers(
+    site: Site,
+    a: CriteriaNum,
+    b: CriteriaNum,
+) -> Result<Ordering, Exit> needs { calc_soft87.Fpu } {
+    if (!std.f64.is_finite(a.value) && !a.overflow) || (!std.f64.is_finite(b.value) && !b.overflow) {
+        return .Err(site.not_modelled(.None))
+    }
+    let top_binade: f64 = std.f64.from_bits(COMP_TOP_BINADE_BITS)
+    if !a.overflow && !b.overflow && std.f64.abs(a.value) < top_binade && std.f64.abs(b.value) < top_binade {
+        return compare_excel_numbers_15(site, a.value, b.value)
+    }
+    if a.overflow == b.overflow && std.f64.to_bits(a.value) == std.f64.to_bits(b.value) {
+        return .Ok(.Equal)
+    }
+    match site.binary64() {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if a.value == 0.0 {
+        return .Ok(if calc_soft87.f64_is_sign_negative(b.value) { .Greater } else { .Less })
+    }
+    if b.value == 0.0 {
+        return .Ok(if calc_soft87.f64_is_sign_negative(a.value) { .Less } else { .Greater })
+    }
+    if calc_soft87.f64_is_sign_negative(a.value) != calc_soft87.f64_is_sign_negative(b.value) {
+        return .Ok(comp_f64_total_cmp(a.value, b.value))
+    }
+    let ka = comp_criteria_mag_key(a)
+    let kb = comp_criteria_mag_key(b)
+    if ka.0 == kb.0 && std.slice.eq<u8>(ka.1.view_of(), kb.1.view_of()) {
+        .Ok(.Equal)
+    } else {
+        .Ok(comp_f64_total_cmp(a.value, b.value))
+    }
+}
+
+/// Binary64 (`NumericMode.Fast`) criteria numeric comparison without `Site`.
+pub fn criteria_numbers_binary64(
+    a: CriteriaNum,
+    b: CriteriaNum,
+) -> Option<Ordering> needs { calc_soft87.Fpu } {
+    if (!std.f64.is_finite(a.value) && !a.overflow) || (!std.f64.is_finite(b.value) && !b.overflow) {
+        return .None
+    }
+    let top_binade: f64 = std.f64.from_bits(COMP_TOP_BINADE_BITS)
+    if !a.overflow && !b.overflow && std.f64.abs(a.value) < top_binade && std.f64.abs(b.value) < top_binade {
+        return compare_excel_numbers_15_binary64(a.value, b.value)
+    }
+    if a.overflow == b.overflow && std.f64.to_bits(a.value) == std.f64.to_bits(b.value) {
+        return .Some(.Equal)
+    }
+    if a.value == 0.0 {
+        return .Some(if calc_soft87.f64_is_sign_negative(b.value) { .Greater } else { .Less })
+    }
+    if b.value == 0.0 {
+        return .Some(if calc_soft87.f64_is_sign_negative(a.value) { .Less } else { .Greater })
+    }
+    if calc_soft87.f64_is_sign_negative(a.value) != calc_soft87.f64_is_sign_negative(b.value) {
+        return .Some(comp_f64_total_cmp(a.value, b.value))
+    }
+    let ka = comp_criteria_mag_key(a)
+    let kb = comp_criteria_mag_key(b)
+    if ka.0 == kb.0 && std.slice.eq<u8>(ka.1.view_of(), kb.1.view_of()) {
+        .Some(.Equal)
+    } else {
+        .Some(comp_f64_total_cmp(a.value, b.value))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CompOperand {
+    Number { value: f64 }
+    Overflow { value: f64 }
+    Text { arg_index: Option<u64> }
+    Logical { value: bool }
+    Blank
+}
+
+/// Type precedence of comparison operands: `Number/Overflow/Blank (0) < Text (1) < Logical (2)`.
+pub fn compare_kind_rank(v: calc_value.CalcValue) -> u8 {
+    match v.core() {
+        .Number { .. } | .Empty | .Missing => 0u8
+        .Text { .. } => 1u8
+        .Logical { .. } => 2u8
+        _ => 3u8
+    }
+}
+
+priv fn comp_operand_kind(op: CompOperand) -> u8 {
+    match op {
+        .Number { .. } | .Overflow { .. } | .Blank => 0u8
+        .Text { .. } => 1u8
+        .Logical { .. } => 2u8
+    }
+}
+
+priv fn comp_operand_blank(op: CompOperand) -> CompOperand {
+    match op {
+        .Number { .. } | .Overflow { .. } => .Number { value: 0.0 }
+        .Text { .. } => .Text { arg_index: .None }
+        .Logical { .. } => .Logical { value: false }
+        .Blank => .Blank
+    }
+}
+
+priv fn comp_decode_operand(
+    site: Site,
+    index: u64,
+    argument: calc_value.CalcValue,
+) -> Result<CompOperand, Exit> {
+    if argument.is_callable() {
+        return .Err(.Error { code: .Value })
+    }
+    match argument.core() {
+        .Number { value } => {
+            if argument.is_excel_overflow() {
+                .Ok(.Overflow { value })
+            } else if calc_soft87.f64_is_subnormal(value) {
+                .Ok(.Number { value })
+            } else if std.f64.is_finite(value) {
+                .Ok(.Number { value })
+            } else {
+                .Err(site.not_modelled(.Some(index)))
+            }
+        }
+        .Text { .. } => .Ok(.Text { arg_index: .Some(index) })
+        .Logical { value } => .Ok(.Logical { value })
+        .Empty | .Missing => .Ok(.Blank)
+        .Error { code } => .Err(.Error { code })
+        .Array { .. } | .Reference { .. } => .Err(site.not_modelled(.Some(index)))
+    }
+}
+
+priv fn comp_extract_text(arguments: [calc_value.CalcValue], arg_index: Option<u64>, empty: [u16]) -> [u16] from { arguments, empty } {
+    match arg_index {
+        .None => empty
+        .Some(i) => {
+            match arguments[i].as_text() {
+                .Some(t) => t.utf16_code_units()
+                .None => empty
+            }
+        }
+    }
+}
+
+/// Compares two scalar `CalcValue` operands according to Excel's comparison operator rules:
+/// - Array operands fail `not_modelled` before checking errors.
+/// - Image pairs compare `(source, alt_text)` for `Equality` and `#VALUE!` for `Order`.
+/// - Callables return `#VALUE!`; operand errors propagate left-to-right.
+/// - Blank compares as `0.0` / `""` / `FALSE` (with subnormal high-16-bit zero test).
+/// - Different kinds order `Number (0) < Text (1) < Logical (2)`.
+pub fn compare_values(
+    site: Site,
+    arguments: [calc_value.CalcValue],
+    want: TextCompareWant,
+) -> Result<Ordering, Exit> needs { calc_soft87.Fpu, Collation } {
+    match site.scalar_operands(arguments) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if arguments.len() == 2u64 {
+        match (arguments[0u64].image_value(), arguments[1u64].image_value()) {
+            (.Some(li), .Some(ri)) => {
+                return match want {
+                    .Equality => {
+                        if li.source == ri.source && li.alt_text == ri.alt_text {
+                            .Ok(.Equal)
+                        } else {
+                            .Ok(.Less)
+                        }
+                    }
+                    .Order => .Err(.Error { code: .Value })
+                }
+            }
+            _ => {}
+        }
+    }
+    if arguments.len() != 2u64 {
+        return .Err(site.not_modelled(.None))
+    }
+    let op0: CompOperand = match comp_decode_operand(site, 0u64, arguments[0u64]) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let op1: CompOperand = match comp_decode_operand(site, 1u64, arguments[1u64]) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let left: CompOperand = op0
+    let right: CompOperand = op1
+    match (op0, op1) {
+        (.Blank, .Blank) => return .Ok(.Equal)
+        (.Blank, .Number { value }) => {
+            if calc_soft87.f64_is_subnormal(value) {
+                match site.binary64() {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(if value < 0.0 {
+                    .Greater
+                } else if calc_soft87.excel_hi16_zero(value) {
+                    .Equal
+                } else {
+                    .Less
+                })
+            }
+            left = comp_operand_blank(op1)
+            right = op1
+        }
+        (.Number { value }, .Blank) => {
+            if calc_soft87.f64_is_subnormal(value) {
+                match site.binary64() {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                return .Ok(if value < 0.0 {
+                    .Less
+                } else if calc_soft87.excel_hi16_zero(value) {
+                    .Equal
+                } else {
+                    .Greater
+                })
+            }
+            left = op0
+            right = comp_operand_blank(op0)
+        }
+        (.Blank, other) => {
+            left = comp_operand_blank(other)
+            right = other
+        }
+        (other, .Blank) => {
+            left = other
+            right = comp_operand_blank(other)
+        }
+        _ => {}
+    }
+    match (left, right) {
+        (.Number { value: a }, .Number { value: b }) => compare_excel_numbers_15(site, a, b)
+        (.Overflow { value: a }, .Number { value: b }) => compare_overflow_numbers(site, a, b)
+        (.Number { value: a }, .Overflow { value: b }) => compare_overflow_numbers(site, a, b)
+        (.Overflow { value: a }, .Overflow { value: b }) => compare_overflow_numbers(site, a, b)
+        (.Text { arg_index: ia }, .Text { arg_index: ib }) => {
+            let empty_u16: [u16; 0] = []
+            let ua: [u16] = comp_extract_text(arguments, ia, empty_u16)
+            let ub: [u16] = comp_extract_text(arguments, ib, empty_u16)
+            match compare_texts(ua, ub, want) {
+                .Ok(o) => .Ok(o)
+                .Err(beyond) => .Err(site.not_modelled(.Some(beyond.operand)))
+            }
+        }
+        (.Logical { value: a }, .Logical { value: b }) => {
+            .Ok(if a == b { .Equal } else if !a { .Less } else { .Greater })
+        }
+        (a, b) => {
+            let ka: u8 = comp_operand_kind(a)
+            let kb: u8 = comp_operand_kind(b)
+            .Ok(if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal })
+        }
+    }
+}

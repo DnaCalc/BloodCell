@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,7 @@ RUST_MANIFEST_DIR = REPO_ROOT / "target" / "rust-oracle-manifest"
 RUST_TARGET_DIR = REPO_ROOT / "target" / "rust-oracle"
 RUST_BIN = RUST_TARGET_DIR / "release" / "parity-driver-rust"
 BLOOD_BIN = REPO_ROOT / "target" / "blood" / "parity_driver"
+MODEL_CACHE_DIR = REPO_ROOT / "target" / "model-cache"
 RUST_SYNC_MD = REPO_ROOT / "docs" / "RUST_SYNC.md"
 MILESTONE_FILE = REPO_ROOT / ".parity-milestone"
 
@@ -447,7 +449,7 @@ def run_blood_workspace_checks(
         ("blood lint", ["blood", "lint"]),
     ]
     if include_test:
-        checks.append(("blood test", ["blood", "test"]))
+        checks.append(("blood test --all-reaching", ["blood", "test", "--all-reaching"]))
 
     for name, cmd in checks:
         t0 = time.monotonic()
@@ -1038,10 +1040,13 @@ def run_planted_fault_checks(
     x87_paired_jsonl: Path,
     env: dict[str, str],
     tmp: Path,
+    witness_paired_jsonl: Path | None = None,
 ) -> CheckResult:
-    """Run in-driver verify-fault-detection PLUS 4 independent file-level negative checks.
+    """Run in-driver verify-fault-detection PLUS file-level negative checks.
 
     EVERY planted fault MUST cause a non-zero exit code from `parity_driver compare`.
+    When `witness_paired_jsonl` is provided (Chunk 2+), also runs witness 1-ULP and
+    error-code-swap negative probes on real witness output rows.
     """
     t0 = time.monotonic()
     ok = True
@@ -1149,12 +1154,98 @@ def run_planted_fault_checks(
         ok = False
         details.append(f"PLANTED FAULT MISSED [missing row]: rc={p4.returncode}, out={s4}")
 
+    # Optional Chunk 2 witness negative probes (real numeric 1-ULP + real error swap)
+    caught_wit_checks = 0
+    if witness_paired_jsonl is not None:
+        wit_sample: list[dict[str, Any]] = []
+        num_idx: int | None = None
+        err_idx: int | None = None
+        with witness_paired_jsonl.open("r", encoding="utf-8") as fin:
+            for line in fin:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                act = rec.get("actual") or {}
+                t = act.get("t")
+                if len(wit_sample) < 64:
+                    idx = len(wit_sample)
+                    wit_sample.append({"id": rec["id"], "value": act})
+                    if num_idx is None and t == "n":
+                        num_idx = idx
+                    if err_idx is None and t == "err":
+                        err_idx = idx
+                elif num_idx is None and t == "n":
+                    num_idx = len(wit_sample)
+                    wit_sample.append({"id": rec["id"], "value": act})
+                elif err_idx is None and t == "err":
+                    err_idx = len(wit_sample)
+                    wit_sample.append({"id": rec["id"], "value": act})
+                if len(wit_sample) >= 64 and num_idx is not None and err_idx is not None:
+                    break
+
+        if num_idx is None or err_idx is None:
+            ok = False
+            details.append("witness baseline missing numeric or error row for negative probes")
+        else:
+            w_exp = tmp / "fault_wit_exp.jsonl"
+            write_jsonl(w_exp, wit_sample)
+
+            # Witness probe 1: 1-ULP LSB flip on a real numeric witness row
+            w_mut_ulp = tmp / "fault_wit_1ulp.jsonl"
+            mut_w1 = [dict(r) for r in wit_sample]
+            orig_w_hex = mut_w1[num_idx]["value"]["bits"]
+            mut_w1[num_idx] = {
+                "id": mut_w1[num_idx]["id"],
+                "value": {"t": "n", "bits": f"{int(orig_w_hex, 16) ^ 1:016x}"},
+            }
+            write_jsonl(w_mut_ulp, mut_w1)
+            pw1 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--allow-fault-match", "--expected", str(w_exp), "--actual", str(w_mut_ulp)],
+                env=env,
+            )
+            sw1 = parse_json_output("fault check wit 1-ulp", pw1) if pw1.stdout.strip() else {}
+            if pw1.returncode != 0 and sw1.get("ok") is False and sw1.get("failed", 0) >= 1:
+                caught_wit_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [wit 1-ulp]: rc={pw1.returncode}, out={sw1}")
+
+            # Witness probe 2: Error-code swap on a real error witness row
+            w_mut_err = tmp / "fault_wit_err.jsonl"
+            mut_w2 = [dict(r) for r in wit_sample]
+            orig_code = mut_w2[err_idx]["value"]["code"]
+            swapped_code = "#NUM!" if orig_code != "#NUM!" else "#VALUE!"
+            mut_w2[err_idx] = {
+                "id": mut_w2[err_idx]["id"],
+                "value": {"t": "err", "code": swapped_code},
+            }
+            write_jsonl(w_mut_err, mut_w2)
+            pw2 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--allow-fault-match", "--expected", str(w_exp), "--actual", str(w_mut_err)],
+                env=env,
+            )
+            sw2 = parse_json_output("fault check wit err-swap", pw2) if pw2.stdout.strip() else {}
+            if pw2.returncode != 0 and sw2.get("ok") is False and sw2.get("failed", 0) >= 1:
+                caught_wit_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [wit err-swap]: rc={pw2.returncode}, out={sw2}")
+
     dt = time.monotonic() - t0
-    msg = (
-        f"driver={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} + "
-        f"file-level={caught_file_checks}/4 caught (1-ULP, -0.0, err-swap, missing-row)"
-    )
-    return CheckResult("planted faults (neg)", ok and caught_file_checks == 4, msg, dt, details)
+    if witness_paired_jsonl is not None:
+        msg = (
+            f"driver={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} + "
+            f"x87={caught_file_checks}/4 + wit={caught_wit_checks}/2 caught"
+        )
+        all_caught = ok and caught_file_checks == 4 and caught_wit_checks == 2
+    else:
+        msg = (
+            f"driver={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} + "
+            f"file-level={caught_file_checks}/4 caught (1-ULP, -0.0, err-swap, missing-row)"
+        )
+        all_caught = ok and caught_file_checks == 4
+    return CheckResult("planted faults (neg)", all_caught, msg, dt, details)
 
 
 def print_results_table(title: str, results: list[CheckResult], total_elapsed_s: float) -> bool:
@@ -1808,6 +1899,522 @@ def run_chunk1_checks(
     return all(r.passed for r in results), results, elapsed
 
 
+def ensure_func_model_cache(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+) -> Path:
+    """Cache ONLY the static `.xlsx -> ModelRoot` input export under target/model-cache/.
+
+    Keyed by (<dnacalc-sha>, <export-model-sha>) so any change to $DNACALC_ROOT or
+    `export_model.rs`/`captures.rs`/`wire.rs` automatically refreshes the static inputs.
+    BloodCell ALWAYS evaluates every workbook freshly with BLOOD_NO_VERDICT_CACHE=1.
+    """
+    git_proc = run_cmd(["git", "-C", str(dnacalc_root), "rev-parse", "HEAD"], env=env, cwd=REPO_ROOT)
+    dnacalc_sha = git_proc.stdout.strip()[:12] if git_proc.returncode == 0 and git_proc.stdout.strip() else "unknown"
+
+    h = hashlib.sha256()
+    for rel in ("src/export_model.rs", "src/captures.rs", "src/wire.rs"):
+        p = RUST_DRIVER_SRC / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    export_sha = h.hexdigest()[:12]
+
+    cache_root = MODEL_CACHE_DIR / f"{dnacalc_sha}-{export_sha}" / "func"
+    models_dir = cache_root / "calc-func"
+    complete_stamp = cache_root / ".complete"
+
+    if not force_rebuild and complete_stamp.is_file() and models_dir.is_dir():
+        existing_models = list(models_dir.rglob("*.model.jsonl"))
+        if len(existing_models) == 90:
+            return models_dir
+
+    cache_root.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-func-", dir=str(cache_root.parent)))
+    try:
+        sum_path = staging / "export.summary.json"
+        eproc = run_cmd(
+            [
+                str(RUST_BIN),
+                "export-model",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--crate",
+                "func",
+                "--out-dir",
+                str(staging),
+                "--summary-json",
+                str(sum_path),
+            ],
+            env=env,
+        )
+        if eproc.returncode != 0 or not sum_path.is_file():
+            raise RuntimeError(
+                f"export-model --crate func failed (rc={eproc.returncode}): {eproc.stderr.strip()}"
+            )
+        esum = json.loads(sum_path.read_text(encoding="utf-8"))
+        staged_models = list((staging / "calc-func").rglob("*.model.jsonl"))
+        if (
+            esum.get("files_exported") != 90
+            or esum.get("total_targets") != 87819
+            or len(staged_models) != 90
+        ):
+            raise RuntimeError(
+                f"export-model --crate func incomplete: summary={esum}, files={len(staged_models)}"
+            )
+        (staging / ".complete").write_text(
+            json.dumps(
+                {
+                    "dnacalc_sha": dnacalc_sha,
+                    "export_sha": export_sha,
+                    "files_exported": esum.get("files_exported"),
+                    "total_targets": esum.get("total_targets"),
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if cache_root.exists():
+            shutil.rmtree(cache_root)
+        staging.rename(cache_root)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return models_dir
+
+
+def _normalize_capture_fault_stream(src: Path, dst: Path, value_field: str) -> int:
+    """Normalize ONLY diagnostic prose suffixes on `Rejected:*` and `NotModeled:*` faults.
+
+    All evaluated numbers (exact 16-hex IEEE-754 bits), bools, texts, empties, Excel error
+    codes, arrays, `MissingFixture`, and `Failed:*` values are copied 100% verbatim.
+    Applied symmetrically to BOTH Rust and BloodCell streams for 87,819-row comparison.
+    """
+    rows = 0
+    with src.open("r", encoding="utf-8") as fin, dst.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            s = line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            val = rec.get(value_field)
+            if isinstance(val, dict) and val.get("t") == "fault":
+                kind = str(val.get("kind", ""))
+                if kind.startswith("Rejected:"):
+                    val = {"t": "fault", "kind": "Rejected"}
+                elif kind.startswith("NotModeled:"):
+                    val = {"t": "fault", "kind": "NotModeled"}
+            fout.write(json.dumps({"id": rec["id"], "value": val}, separators=(",", ":")) + "\n")
+            rows += 1
+    return rows
+
+
+def run_chunk2_sweep_check(dnacalc_root: Path, env: dict[str, str], tmp: Path) -> CheckResult:
+    t0 = time.monotonic()
+    sum_path = tmp / "c2_sweep.sum.json"
+    proc = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "sweep-check",
+            "--dnacalc-root",
+            str(dnacalc_root),
+            "--summary-json",
+            str(sum_path),
+        ],
+        env=env,
+    )
+    details: list[str] = []
+    bsum: dict[str, Any] = {}
+    ok = proc.returncode == 0 and sum_path.is_file()
+    if sum_path.is_file():
+        bsum = json.loads(sum_path.read_text(encoding="utf-8"))
+        if not (
+            bsum.get("ok") is True
+            and bsum.get("sweep_rows") == 532
+            and bsum.get("sweep_matched") == 532
+            and bsum.get("ticked") == 522
+            and bsum.get("repair") == 4
+            and bsum.get("deferred") == 6
+            and bsum.get("unknown_state") == 0
+            and bsum.get("unheld_expected") == 16
+            and bsum.get("unheld_matched") == 16
+            and bsum.get("trim_refs_expected") == 3
+            and bsum.get("trim_refs_matched") == 3
+            and bsum.get("declarations_total") == 549
+            and bsum.get("error_count") == 0
+        ):
+            ok = False
+            details.append(f"unexpected sweep-check summary: {bsum}")
+    else:
+        details.append(f"blood sweep-check failed (rc={proc.returncode}): {proc.stderr.strip()}")
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{bsum.get('sweep_matched', 0)}/{bsum.get('sweep_rows', 532)} sweep + "
+        f"{bsum.get('unheld_matched', 0)}/16 unheld + {bsum.get('trim_refs_matched', 0)}/3 trim + "
+        f"{bsum.get('declarations_total', 0)}/549 decls"
+        if ok
+        else f"FAIL (errors={bsum.get('error_count', '?')})"
+    )
+    return CheckResult("sweep-check", ok, msg, dt, details)
+
+
+def run_chunk2_witnesses(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+    compare_rust: bool = True,
+) -> tuple[CheckResult, Path]:
+    t0 = time.monotonic()
+    blood_jsonl = tmp / "c2_blood_witnesses.jsonl"
+    blood_sum = tmp / "c2_blood_witnesses.sum.json"
+    details: list[str] = []
+    ok = True
+
+    bp = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "witnesses",
+            "--dnacalc-root",
+            str(dnacalc_root),
+            "--out",
+            str(blood_jsonl),
+            "--summary-json",
+            str(blood_sum),
+        ],
+        env=env,
+    )
+    bsum: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_sum.is_file() or not blood_jsonl.is_file():
+        ok = False
+        details.append(f"blood witnesses failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum.read_text(encoding="utf-8"))
+        if not (
+            bsum.get("files_evaluated") == 288
+            and bsum.get("total") == 41030
+            and bsum.get("excel_matched") == 41017
+            and bsum.get("pinned_diff") == 13
+            and bsum.get("matched_with_pins") == 41030
+            and bsum.get("unexpected_fail") == 0
+            and bsum.get("pinned_diff_by_function") == {"WEEKNUM": 13}
+        ):
+            ok = False
+            details.append(f"unexpected blood witnesses counts: {bsum}")
+
+    if ok:
+        # 1. BloodCell paired stream WITH --allow-pinned: MUST exit 0
+        p_allow = run_cmd(
+            [str(BLOOD_BIN), "compare-paired", "--allow-pinned", str(blood_jsonl)],
+            env=env,
+        )
+        try:
+            cs_allow = parse_json_output("blood witnesses compare-paired --allow-pinned", p_allow)
+        except RuntimeError as exc:
+            ok = False
+            details.append(str(exc))
+            cs_allow = {}
+        if not (
+            p_allow.returncode == 0
+            and cs_allow.get("ok") is True
+            and cs_allow.get("passed") == 41017
+            and cs_allow.get("pinned_matched") == 13
+            and cs_allow.get("total") == 41030
+            and cs_allow.get("failed") == 0
+            and cs_allow.get("duplicate_ids") == 0
+        ):
+            ok = False
+            details.append(f"blood witnesses --allow-pinned failed: {cs_allow}")
+
+        # 2. BloodCell paired stream WITHOUT --allow-pinned: MUST exit non-zero (13 Fault rows rejected!)
+        p_strict = run_cmd([str(BLOOD_BIN), "compare-paired", str(blood_jsonl)], env=env)
+        try:
+            cs_strict = parse_json_output("blood witnesses compare-paired strict", p_strict)
+        except RuntimeError as exc:
+            ok = False
+            details.append(str(exc))
+            cs_strict = {}
+        if not (
+            p_strict.returncode != 0
+            and cs_strict.get("ok") is False
+            and cs_strict.get("passed") == 41017
+            and cs_strict.get("failed") == 13
+            and cs_strict.get("pinned_matched") == 0
+            and cs_strict.get("duplicate_ids") == 0
+        ):
+            ok = False
+            details.append(f"blood witnesses strict comparator failed to reject 13 pins: {cs_strict}")
+
+    rust_note = ""
+    if ok and compare_rust:
+        rust_raw = tmp / "c2_rust_witnesses_raw.jsonl"
+        rust_strict = tmp / "c2_rust_witnesses_strict.jsonl"
+        rust_pinned = tmp / "c2_rust_witnesses_pinned.jsonl"
+        rust_sum = tmp / "c2_rust_witnesses.sum.json"
+        rp = run_cmd(
+            [
+                str(RUST_BIN),
+                "witnesses",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--emit-jsonl",
+                str(rust_raw),
+                "--summary-json",
+                str(rust_sum),
+            ],
+            env=env,
+        )
+        if rp.returncode != 0 or not rust_raw.is_file():
+            ok = False
+            details.append(f"rust witnesses failed (rc={rp.returncode}): {rp.stderr.strip()}")
+        else:
+            pins = load_witness_pins(dnacalc_root)
+            n_rust, _dis, _att = prepare_witness_paired_streams(rust_raw, rust_strict, rust_pinned, pins)
+            if n_rust != 41030:
+                ok = False
+                details.append(f"rust witnesses row count {n_rust} != 41030")
+            else:
+                cp_rust = run_cmd(
+                    [
+                        str(BLOOD_BIN),
+                        "compare",
+                        "--use-actual",
+                        "--allow-fault-match",
+                        "--expected",
+                        str(rust_strict),
+                        "--actual",
+                        str(blood_jsonl),
+                    ],
+                    env=env,
+                )
+                try:
+                    cs_rust = parse_json_output("blood witnesses vs rust", cp_rust)
+                except RuntimeError as exc:
+                    ok = False
+                    details.append(str(exc))
+                    cs_rust = {}
+                if not (
+                    cp_rust.returncode == 0
+                    and cs_rust.get("ok") is True
+                    and cs_rust.get("total") == 41030
+                    and cs_rust.get("passed") == 41030
+                    and cs_rust.get("failed") == 0
+                    and cs_rust.get("duplicate_ids") == 0
+                ):
+                    ok = False
+                    details.append(f"blood witnesses vs rust diff: {cs_rust}")
+                else:
+                    rust_note = ", vs Rust 0 diffs"
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{bsum.get('excel_matched', 0)}+13pin/{bsum.get('total', 0)} (unexp=0, strict=fail/13{rust_note})"
+        if ok
+        else f"FAIL (excel={bsum.get('excel_matched', 0)}/{bsum.get('total', 0)}, unexp={bsum.get('unexpected_fail', '?')})"
+    )
+    return CheckResult("witnesses (288 files)", ok, msg, dt, details), blood_jsonl
+
+
+def run_chunk2_func_captures(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+    force_rebuild: bool = False,
+    compare_rust: bool = True,
+) -> CheckResult:
+    t0 = time.monotonic()
+    details: list[str] = []
+    ok = True
+
+    try:
+        models_dir = ensure_func_model_cache(dnacalc_root, env, force_rebuild)
+    except RuntimeError as exc:
+        return CheckResult("func-captures (90 files)", False, str(exc), time.monotonic() - t0, [str(exc)])
+
+    blood_jsonl = tmp / "c2_blood_func_captures.jsonl"
+    blood_sum = tmp / "c2_blood_func_captures.sum.json"
+    bcmd = [
+        str(BLOOD_BIN),
+        "eval-captures",
+        "--models",
+        str(models_dir),
+        "--summary-json",
+        str(blood_sum),
+    ]
+    if compare_rust:
+        bcmd.extend(["--out", str(blood_jsonl)])
+
+    bp = run_cmd(bcmd, env=env)
+    bsum: dict[str, Any] = {}
+    btot: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_sum.is_file():
+        ok = False
+        details.append(f"blood eval-captures failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum.read_text(encoding="utf-8"))
+        btot = bsum
+        files_list = bsum.get("per_file") or []
+        xlsx_files = [f for f in files_list if f.get("topology") in ("whole_workbook", "section")]
+        fn4_files = [f for f in files_list if f.get("topology") == "synthetic_fn4"]
+        xlsx_matched = sum(f["matched"] for f in xlsx_files)
+        xlsx_agreed = sum(f["agreed_rejection"] for f in xlsx_files)
+        xlsx_mm = sum(f["mismatched"] for f in xlsx_files)
+        xlsx_nm = sum(f["not_modeled"] for f in xlsx_files)
+        fn4_matched = sum(f["matched"] for f in fn4_files)
+        fn4_mm = sum(f["mismatched"] for f in fn4_files)
+        fn4_nm = sum(f["not_modeled"] for f in fn4_files)
+        fn4_mf = sum(f["missing_fixture"] for f in fn4_files)
+
+        if not (
+            bsum.get("ok") is True
+            and btot.get("files") == 90
+            and btot.get("denominator") == 87819
+            and btot.get("matched") == 82865
+            and btot.get("mismatched") == 0
+            and btot.get("agreed_rejection") == 31
+            and btot.get("entry_accepted") == 0
+            and btot.get("entry_rejected_wrongly") == 0
+            and btot.get("not_modeled") == 260
+            and btot.get("xlsx_not_modeled") == 0
+            and btot.get("missing_fixture") == 4663
+            and btot.get("failed") == 0
+            and len(xlsx_files) == 85
+            and xlsx_matched == 75845
+            and xlsx_agreed == 31
+            and xlsx_mm == 0
+            and xlsx_nm == 0
+            and len(fn4_files) == 5
+            and fn4_matched == 7020
+            and fn4_mm == 0
+            and fn4_nm == 260
+            and fn4_mf == 4663
+        ):
+            ok = False
+            details.append(f"unexpected blood func-captures counts: total={btot.get('matched')}/{btot.get('denominator')}, mm={btot.get('mismatched')}")
+            for d in (bsum.get("diffs") or [])[:6]:
+                details.append(f"diff {d}")
+
+    rust_note = ""
+    if ok and compare_rust:
+        rust_jsonl = tmp / "c2_rust_func_captures.jsonl"
+        rust_sum = tmp / "c2_rust_func_captures.sum.json"
+        rp = run_cmd(
+            [
+                str(RUST_BIN),
+                "captures",
+                "--crate",
+                "func",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--emit-jsonl",
+                str(rust_jsonl),
+                "--summary-json",
+                str(rust_sum),
+            ],
+            env=env,
+        )
+        if rp.returncode != 0 or not rust_jsonl.is_file() or not rust_sum.is_file():
+            ok = False
+            details.append(f"rust captures[func] failed (rc={rp.returncode}): {rp.stderr.strip()}")
+        else:
+            rust_norm = tmp / "c2_rust_func_norm.jsonl"
+            blood_norm = tmp / "c2_blood_func_norm.jsonl"
+            rn = _normalize_capture_fault_stream(rust_jsonl, rust_norm, "actual")
+            bn = _normalize_capture_fault_stream(blood_jsonl, blood_norm, "value")
+            if rn != 87819 or bn != 87819:
+                ok = False
+                details.append(f"capture stream row count mismatch: rust={rn}, blood={bn}")
+            else:
+                cp = run_cmd(
+                    [
+                        str(BLOOD_BIN),
+                        "compare",
+                        "--allow-fault-match",
+                        "--expected",
+                        str(rust_norm),
+                        "--actual",
+                        str(blood_norm),
+                    ],
+                    env=env,
+                )
+                try:
+                    cs = parse_json_output("blood func-captures vs rust", cp)
+                except RuntimeError as exc:
+                    ok = False
+                    details.append(str(exc))
+                    cs = {}
+                if not (
+                    cp.returncode == 0
+                    and cs.get("ok") is True
+                    and cs.get("total") == 87819
+                    and cs.get("passed") == 87819
+                    and cs.get("failed") == 0
+                    and cs.get("missing") == 0
+                    and cs.get("extra") == 0
+                    and cs.get("duplicate_ids") == 0
+                ):
+                    ok = False
+                    details.append(f"blood func-captures vs rust diff: {cs}")
+                else:
+                    rust_note = ", vs Rust 0 diffs"
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"82865+31rej+260nm+4663mf/87819 (mm=0{rust_note})"
+        if ok
+        else f"FAIL (matched={btot.get('matched', 0)}/{btot.get('denominator', 87819)}, mm={btot.get('mismatched', '?')})"
+    )
+    return CheckResult("func-captures (90 files)", ok, msg, dt, details)
+
+
+def run_chunk2_checks(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+    quick: bool,
+) -> tuple[bool, list[CheckResult], float]:
+    t_start = time.monotonic()
+    ensure_drivers(dnacalc_root, env, force_rebuild)
+    results: list[CheckResult] = []
+    results.extend(run_blood_workspace_checks(env, include_test=not quick))
+
+    with tempfile.TemporaryDirectory(prefix="bloodcell-chunk2-") as td:
+        tmp = Path(td)
+        r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+        results.append(r_x87)
+        results.append(run_chunk1_x87_hw(dnacalc_root, env))
+        results.append(run_chunk1_arm_batch(dnacalc_root, env, tmp))
+        results.append(run_chunk1_intel_batch_amd(dnacalc_root, env, tmp))
+        results.append(run_chunk1_intel_batch_intel(dnacalc_root, env, tmp))
+        results.append(run_chunk1_syntax_diff(dnacalc_root, env, tmp))
+        results.append(run_chunk2_sweep_check(dnacalc_root, env, tmp))
+        r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=True)
+        results.append(r_wit)
+        results.append(
+            run_chunk2_func_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=not quick,
+            )
+        )
+        results.append(
+            run_planted_fault_checks(
+                blood_x87_jsonl,
+                env,
+                tmp,
+                witness_paired_jsonl=blood_wit_jsonl,
+            )
+        )
+
+    elapsed = time.monotonic() - t_start
+    return all(r.passed for r in results), results, elapsed
+
+
 def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_rebuild: bool) -> int:
     t_start = time.monotonic()
     ms = resolve_milestone_name(ms_arg)
@@ -1825,6 +2432,19 @@ def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force
             )
             return 1
         _all_ok, results, elapsed = run_chunk1_checks(dnacalc_root, env, force_rebuild, quick=True)
+        ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed)
+        return 0 if ok else 1
+
+    if ms == "chunk2":
+        missing = missing_milestone_packages(ms)
+        if missing:
+            print(
+                f"=== BloodCell Quick Status ({ms}) ===\n"
+                f"  [FAIL] milestone {ms:<20} not yet implemented (missing packages: {', '.join(missing)})\n"
+                f"RESULT: FAIL (milestone {ms} not yet implemented, BLOOD_NO_VERDICT_CACHE=1, {time.monotonic() - t_start:.2f}s)"
+            )
+            return 1
+        _all_ok, results, elapsed = run_chunk2_checks(dnacalc_root, env, force_rebuild, quick=True)
         ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed)
         return 0 if ok else 1
 
@@ -1912,6 +2532,10 @@ def cmd_milestone(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_re
         _all_ok, results, elapsed = run_chunk1_checks(dnacalc_root, env, force_rebuild, quick=False)
         ok = print_results_table("BloodCell Parity Gate --milestone chunk1", results, elapsed)
         return 0 if ok else 1
+    if ms == "chunk2":
+        _all_ok, results, elapsed = run_chunk2_checks(dnacalc_root, env, force_rebuild, quick=False)
+        ok = print_results_table("BloodCell Parity Gate --milestone chunk2", results, elapsed)
+        return 0 if ok else 1
     print(f"RESULT: FAIL — full runner for milestone {ms} not yet wired")
     return 1
 
@@ -1928,6 +2552,7 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
 
     ensure_drivers(dnacalc_root, env, force_rebuild)
     has_chunk1 = not missing_milestone_packages("chunk1")
+    has_chunk2 = not missing_milestone_packages("chunk2")
     results: list[CheckResult] = []
     with tempfile.TemporaryDirectory(prefix="bloodcell-suite-") as td:
         tmp = Path(td)
@@ -1955,9 +2580,15 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
                 results.append(r)
         if suite in ("syntax", "all") and has_chunk1:
             results.append(run_chunk1_syntax_diff(dnacalc_root, env, tmp))
+        if suite in ("sweep", "all") and has_chunk2:
+            results.append(run_chunk2_sweep_check(dnacalc_root, env, tmp))
         if suite in ("witnesses", "all"):
-            r, _, _ = run_witnesses_suite(dnacalc_root, env, tmp, check_comparator=True)
-            results.append(r)
+            if has_chunk2:
+                r, _ = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=True)
+                results.append(r)
+            else:
+                r, _, _ = run_witnesses_suite(dnacalc_root, env, tmp, check_comparator=True)
+                results.append(r)
         if suite in ("fml-captures", "all"):
             r, _, _ = run_capture_crate("fml", dnacalc_root, env, tmp, check_comparator=True)
             results.append(r)
@@ -1965,8 +2596,19 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
             r, _, _ = run_capture_crate("engine", dnacalc_root, env, tmp, check_comparator=True)
             results.append(r)
         if suite in ("func-captures", "all"):
-            r, _, _ = run_capture_crate("func", dnacalc_root, env, tmp, check_comparator=False)
-            results.append(r)
+            if has_chunk2:
+                results.append(
+                    run_chunk2_func_captures(
+                        dnacalc_root,
+                        env,
+                        tmp,
+                        force_rebuild=force_rebuild,
+                        compare_rust=True,
+                    )
+                )
+            else:
+                r, _, _ = run_capture_crate("func", dnacalc_root, env, tmp, check_comparator=False)
+                results.append(r)
 
     if not results:
         print(f"RESULT: FAIL — unknown suite '{suite}'")
@@ -2185,6 +2827,7 @@ def build_parser() -> argparse.ArgumentParser:
             "arm",
             "intel",
             "syntax",
+            "sweep",
             "witnesses",
             "func-captures",
             "fml-captures",
