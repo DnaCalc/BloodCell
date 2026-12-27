@@ -1,0 +1,776 @@
+namespace calc_soft87
+
+// ---------------------------------------------------------------------------
+// ARM-Batch Arithmetic & Formula Evaluator + Intel-Batch 21-Function Dispatch
+// Reusable directly by Wave B4 `tools/parity_driver/` and `kernels_tests.blood`
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Excel scalar arithmetic, SQRT, SUM, SUMPRODUCT kernels
+// ---------------------------------------------------------------------------
+
+/// Excel binary `+` (preserves subnormals; top-level caller applies `adjust_final_sum`).
+pub fn excel_op_add(a: f64, b: f64) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let r: f64 = excel_x87_add(a, b)
+    if std.f64.is_finite(r) { .Ok(r) } else { .Err(.Num) }
+}
+
+/// Excel binary `-` (preserves subnormals; top-level caller applies `adjust_final_sum`).
+pub fn excel_op_sub(a: f64, b: f64) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let r: f64 = excel_x87_sub(a, b)
+    if std.f64.is_finite(r) { .Ok(r) } else { .Err(.Num) }
+}
+
+/// Excel binary `*` (flushes subnormal result to `+0.0`).
+pub fn excel_op_mul(a: f64, b: f64) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let r: f64 = excel_x87_mul(a, b)
+    if !std.f64.is_finite(r) {
+        return .Err(.Num)
+    }
+    .Ok(if f64_is_subnormal(r) { 0.0 } else { r })
+}
+
+/// Excel binary `/` (subnormal or zero divisor -> `#DIV/0!`; flushes subnormal result to `+0.0`).
+pub fn excel_op_div(a: f64, b: f64) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    if b == 0.0 || f64_is_subnormal(b) {
+        return .Err(.Div0)
+    }
+    let r: f64 = excel_x87_div(a, b)
+    if !std.f64.is_finite(r) {
+        return .Err(.Num)
+    }
+    .Ok(if f64_is_subnormal(r) { 0.0 } else { r })
+}
+
+/// `SQRT(n)` (`n < 0 -> #NUM!`, else `excel_sqrt_staged(n)`).
+pub fn sqrt_kernel(n: f64) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    if n < 0.0 || !std.f64.is_finite(n) {
+        return .Err(.Num)
+    }
+    .Ok(excel_sqrt_staged(n))
+}
+
+/// `SUM(xs)` (left fold `excel_x87_add` tracking `last_left` + `adjust_final_sum`).
+pub fn sum_kernel(xs: [f64]) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let total: f64 = 0.0
+    let last_left: f64 = 0.0
+    let i: u64 = 0u64
+    while i < xs.len() {
+        last_left = total
+        total = excel_x87_add(total, xs[i])
+        if !std.f64.is_finite(total) {
+            return .Err(.Num)
+        }
+        i = i + 1u64
+    }
+    .Ok(adjust_final_sum(last_left, total))
+}
+
+/// `SUMPRODUCT(a, b)` (per-row `excel_underflow_to_zero(excel_x87_mul(a, b))` + `excel_x87_add`, no `adjust_final_sum`).
+pub fn sumproduct2_kernel(a: [f64], b: [f64]) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    if a.len() != b.len() {
+        return .Err(.Value)
+    }
+    let total: f64 = 0.0
+    let i: u64 = 0u64
+    while i < a.len() {
+        let prod_raw: f64 = excel_x87_mul(a[i], b[i])
+        if !std.f64.is_finite(prod_raw) {
+            return .Err(.Num)
+        }
+        let prod: f64 = excel_underflow_to_zero(prod_raw)
+        total = excel_x87_add(total, prod)
+        if !std.f64.is_finite(total) {
+            return .Err(.Num)
+        }
+        i = i + 1u64
+    }
+    .Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-Descent Arithmetic Expression Evaluator (for `from workbooks` literals)
+// Parses numeric literals strictly via `number_literal` (`excel_x87_decimal_scale`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ExprParser {
+    src: [u8]
+    pos: u64
+    last_top_add_left: Option<f64>
+}
+
+priv fn ExprParser.skip_ws(mut p: ExprParser) {
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ExprParser.peek(p: ExprParser) -> u8 {
+    if p.pos < p.src.len() { p.src[p.pos] } else { 0u8 }
+}
+
+priv fn parse_expr_add(mut p: ExprParser, is_root: bool) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let val: f64 = match parse_expr_mul(mut p) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let root_left: Option<f64> = .None
+    while true {
+        ExprParser.skip_ws(mut p)
+        let ch: u8 = ExprParser.peek(p)
+        if ch == 43u8 || ch == 45u8 {
+            p.pos = p.pos + 1u64
+            let rhs: f64 = match parse_expr_mul(mut p) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let left: f64 = val
+            val = if ch == 43u8 {
+                match excel_op_add(left, rhs) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                match excel_op_sub(left, rhs) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            if is_root {
+                root_left = .Some(left)
+            }
+        } else {
+            break
+        }
+    }
+    if is_root {
+        p.last_top_add_left = root_left
+    }
+    .Ok(val)
+}
+
+priv fn parse_expr_mul(mut p: ExprParser) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let val: f64 = match parse_expr_unary(mut p) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    while true {
+        ExprParser.skip_ws(mut p)
+        let ch: u8 = ExprParser.peek(p)
+        if ch == 42u8 || ch == 47u8 {
+            p.pos = p.pos + 1u64
+            let rhs: f64 = match parse_expr_unary(mut p) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            val = if ch == 42u8 {
+                match excel_op_mul(val, rhs) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                match excel_op_div(val, rhs) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+            }
+        } else {
+            break
+        }
+    }
+    .Ok(val)
+}
+
+priv fn parse_expr_unary(mut p: ExprParser) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    ExprParser.skip_ws(mut p)
+    let ch: u8 = ExprParser.peek(p)
+    if ch == 45u8 {
+        p.pos = p.pos + 1u64
+        let v: f64 = match parse_expr_unary(mut p) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(excel_negate(v))
+    }
+    if ch == 43u8 {
+        p.pos = p.pos + 1u64
+        return parse_expr_unary(mut p)
+    }
+    parse_expr_primary(mut p)
+}
+
+priv fn parse_expr_primary(mut p: ExprParser) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    ExprParser.skip_ws(mut p)
+    let ch: u8 = ExprParser.peek(p)
+    if ch == 40u8 {
+        p.pos = p.pos + 1u64
+        let v: f64 = match parse_expr_add(mut p, false) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        ExprParser.skip_ws(mut p)
+        if ExprParser.peek(p) != 41u8 {
+            return .Err(.Value)
+        }
+        p.pos = p.pos + 1u64
+        return .Ok(v)
+    }
+    let start: u64 = p.pos
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+    if p.pos < p.src.len() && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) {
+        p.pos = p.pos + 1u64
+        if p.pos < p.src.len() && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) {
+            p.pos = p.pos + 1u64
+        }
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+    }
+    if p.pos == start {
+        return .Err(.Value)
+    }
+    let lit: str = try {
+        std.text.from_utf8_slice(p.src[start..p.pos])?
+    } catch {
+        std.Malformed { .. } => return .Err(.Value)
+    }
+    match number_literal(lit) {
+        .Some(v) => .Ok(v)
+        .None => .Err(.Num)
+    }
+}
+
+/// Evaluates an Excel literal arithmetic formula (e.g. `=(21893.3539285714+2.91E-11)/(77.1-4.26E-14)`).
+pub fn eval_arm_arith_expr(formula: str) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let bs: [u8] = formula
+    let start: u64 = 0u64
+    if bs.len() > 0u64 && bs[0u64] == 61u8 {
+        start = 1u64
+    }
+    let p: ExprParser = ExprParser {
+        src: bs[start..bs.len()],
+        pos: 0u64,
+        last_top_add_left: .None,
+    }
+    let val: f64 = match parse_expr_add(mut p, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    ExprParser.skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .Err(.Value)
+    }
+    match p.last_top_add_left {
+        .Some(left) => .Ok(adjust_final_sum(left, val))
+        .None => .Ok(val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hex bit parsing & Batch Cell/Formula Helpers
+// ---------------------------------------------------------------------------
+
+priv fn batch_hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Parses `0x<hex>` (or `<hex>`) into raw `u64`.
+pub fn parse_batch_hex_u64(text: str) -> Option<u64> {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n && (bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 13u8 || bs[i] == 10u8) {
+        i = i + 1u64
+    }
+    while n > i && (bs[n - 1u64] == 32u8 || bs[n - 1u64] == 9u8 || bs[n - 1u64] == 13u8 || bs[n - 1u64] == 10u8) {
+        n = n - 1u64
+    }
+    if i + 2u64 <= n && bs[i] == 48u8 && (bs[i + 1u64] == 120u8 || bs[i + 1u64] == 88u8) {
+        i = i + 2u64
+    }
+    if i >= n || n - i > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    while i < n {
+        let d: u64 = match batch_hex_nibble(bs[i]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        acc = (acc << 4u64) | d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+/// Parses `0x<16-hex>` into exact IEEE-754 `f64`.
+pub fn parse_hex_f64(text: str) -> Option<f64> {
+    match parse_batch_hex_u64(text) {
+        .Some(bits) => .Some(std.f64.from_bits(bits))
+        .None => .None
+    }
+}
+
+/// Formats `u64` as lowercase 16-digit hex (no `0x` prefix).
+pub fn format_hex_u64(bits: u64) -> str {
+    let digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shift: i32 = 60i32
+    while shift >= 0i32 {
+        let nib: u64 = (bits >> shift.to_u64()) & 0xFu64
+        b.push_byte(digits[nib])
+        shift = shift - 4i32
+    }
+    std.bytes.Bytes.into_str(move b) ?? "0000000000000000"
+}
+
+/// Parses space-separated `CELL=0x<hex>` assignments into a `Map<str, f64>`.
+pub fn parse_batch_cells(cells_col: str) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new<str, f64>()
+    let bs: [u8] = cells_col
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 13u8 || bs[i] == 10u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let eq: u64 = n
+        while i < n && bs[i] != 32u8 && bs[i] != 9u8 && bs[i] != 13u8 && bs[i] != 10u8 {
+            if bs[i] == 61u8 && eq == n {
+                eq = i
+            }
+            i = i + 1u64
+        }
+        if eq > start && eq + 1u64 < i {
+            let ok: bool = true
+            let k: str = try {
+                std.text.from_utf8_slice(bs[start..eq])?
+            } catch {
+                std.Malformed { .. } => {
+                    ok = false
+                    ""
+                }
+            }
+            let v_str: str = try {
+                std.text.from_utf8_slice(bs[(eq + 1u64)..i])?
+            } catch {
+                std.Malformed { .. } => {
+                    ok = false
+                    ""
+                }
+            }
+            if ok {
+                match parse_hex_f64(v_str) {
+                    .Some(v) => { out.insert(k, v) }
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cell_lookup(cells: Map<str, f64>, name: str) -> Result<f64, calc_value.WorksheetErrorCode> {
+    try {
+        .Ok(cells.get(name)?)
+    } catch {
+        NotFound { .. } => .Err(.Name)
+    }
+}
+
+priv fn parse_col_row_range(cells: Map<str, f64>, range_spec: str) -> Result<Vec<f64>, calc_value.WorksheetErrorCode> {
+    let bs: [u8] = range_spec
+    let colon: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 58u8 {
+            colon = i
+            break
+        }
+        i = i + 1u64
+    }
+    if colon >= bs.len() || colon < 2u64 || colon + 2u64 >= bs.len() {
+        return .Err(.Ref)
+    }
+    let col_byte: u8 = bs[0u64]
+    if bs[colon + 1u64] != col_byte {
+        return .Err(.Ref)
+    }
+    let start_row: u64 = 0u64
+    let j: u64 = 1u64
+    while j < colon {
+        if bs[j] < 48u8 || bs[j] > 57u8 {
+            return .Err(.Ref)
+        }
+        start_row = start_row * 10u64 + (bs[j] - 48u8).to_u64()
+        j = j + 1u64
+    }
+    let end_row: u64 = 0u64
+    j = colon + 2u64
+    while j < bs.len() {
+        if bs[j] < 48u8 || bs[j] > 57u8 {
+            return .Err(.Ref)
+        }
+        end_row = end_row * 10u64 + (bs[j] - 48u8).to_u64()
+        j = j + 1u64
+    }
+    let out: Vec<f64> = []
+    let r: u64 = start_row
+    while r <= end_row {
+        let key_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        key_b.push_byte(col_byte)
+        key_b.push_u64(r)
+        let key: str = try {
+            std.bytes.Bytes.into_str(move key_b)?
+        } catch {
+            std.Malformed { .. } => return .Err(.Ref)
+        }
+        let v: f64 = match cell_lookup(cells, key) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        out.push(v)
+        r = r + 1u64
+    }
+    .Ok(out)
+}
+
+/// Extracts comma-separated argument tokens inside `=FUNC(...)`.
+priv fn extract_call_args(formula: str) -> Result<Vec<str>, calc_value.WorksheetErrorCode> {
+    let bs: [u8] = formula
+    let n: u64 = bs.len()
+    let open: u64 = n
+    let close: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 40u8 {
+            open = i
+            break
+        }
+        i = i + 1u64
+    }
+    let j: i64 = n.to_i64() - 1i64
+    while j >= 0i64 {
+        if bs[j.to_u64()] == 41u8 {
+            close = j.to_u64()
+            break
+        }
+        j = j - 1i64
+    }
+    if open >= close || close >= n {
+        return .Err(.Value)
+    }
+    let args: Vec<str> = []
+    let cur: u64 = open + 1u64
+    let k: u64 = cur
+    while k <= close {
+        if k == close || bs[k] == 44u8 {
+            let a: u64 = cur
+            let b: u64 = k
+            while a < b && (bs[a] == 32u8 || bs[a] == 9u8) {
+                a = a + 1u64
+            }
+            while b > a && (bs[b - 1u64] == 32u8 || bs[b - 1u64] == 9u8) {
+                b = b - 1u64
+            }
+            let arg_s: str = try {
+                std.text.from_utf8_slice(bs[a..b])?
+            } catch {
+                std.Malformed { .. } => return .Err(.Value)
+            }
+            args.push(arg_s)
+            cur = k + 1u64
+        }
+        k = k + 1u64
+    }
+    .Ok(args)
+}
+
+priv fn resolve_num_arg(cells: Map<str, f64>, token: str) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    if token == "TRUE" {
+        return .Ok(1.0)
+    }
+    if token == "FALSE" {
+        return .Ok(0.0)
+    }
+    try {
+        .Ok(cells.get(token)?)
+    } catch {
+        NotFound { .. } => match number_literal(token) {
+            .Some(v) => .Ok(v)
+            .None => .Err(.Value)
+        }
+    }
+}
+
+priv fn resolve_bool_arg(cells: Map<str, f64>, token: str) -> Result<bool, calc_value.WorksheetErrorCode> {
+    if token == "TRUE" {
+        return .Ok(true)
+    }
+    if token == "FALSE" {
+        return .Ok(false)
+    }
+    try {
+        .Ok(number_is_true(cells.get(token)?))
+    } catch {
+        NotFound { .. } => .Err(.Value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Batch Dispatch Helpers (for Wave B4 `tools/parity_driver/` & tests)
+// ---------------------------------------------------------------------------
+
+/// Evaluates one row of `$DNACALC_ROOT/tools/arm-batch/questions.tsv` under active `Fpu`.
+pub fn eval_arm_batch_row(
+    func_name: str,
+    formula: str,
+    cells_col: str,
+) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    if func_name == "arithmetic" {
+        return eval_arm_arith_expr(formula)
+    }
+    let cells: Map<str, f64> = parse_batch_cells(cells_col)
+    if func_name == "+" {
+        let a: f64 = match cell_lookup(cells, "B1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match cell_lookup(cells, "C1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let r: f64 = match excel_op_add(a, b) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(adjust_final_sum(a, r))
+    }
+    if func_name == "-" {
+        let a: f64 = match cell_lookup(cells, "B1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match cell_lookup(cells, "C1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let r: f64 = match excel_op_sub(a, b) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(adjust_final_sum(a, r))
+    }
+    if func_name == "*" {
+        let a: f64 = match cell_lookup(cells, "B1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match cell_lookup(cells, "C1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return excel_op_mul(a, b)
+    }
+    if func_name == "/" {
+        let a: f64 = match cell_lookup(cells, "B1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match cell_lookup(cells, "C1") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return excel_op_div(a, b)
+    }
+    let args: Vec<str> = match extract_call_args(formula) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if func_name == "SQRT" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return sqrt_kernel(x)
+    }
+    if func_name == "SUM" {
+        let xs: Vec<f64> = match parse_col_row_range(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return sum_kernel(xs.view_of())
+    }
+    if func_name == "SUMPRODUCT" {
+        let a: Vec<f64> = match parse_col_row_range(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: Vec<f64> = match parse_col_row_range(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return sumproduct2_kernel(a.view_of(), b.view_of())
+    }
+    .Err(.Name)
+}
+
+/// Evaluates one row of `$DNACALC_ROOT/tools/intel-batch/questions.tsv` (all 21 functions) under active `Fpu`.
+pub fn eval_intel_batch_row(
+    func_name: str,
+    formula: str,
+    cells_col: str,
+) -> Result<f64, calc_value.WorksheetErrorCode> needs { Fpu } {
+    let cells: Map<str, f64> = parse_batch_cells(cells_col)
+    let args: Vec<str> = match extract_call_args(formula) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if func_name == "EXP" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return exp_worksheet(x)
+    }
+    if func_name == "LN" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return ln_kernel(x)
+    }
+    if func_name == "SIN" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return sin_worksheet(x)
+    }
+    if func_name == "COS" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return cos_worksheet(x)
+    }
+    if func_name == "TAN" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return tan_worksheet(x)
+    }
+    if func_name == "ATAN" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return atan_worksheet(x)
+    }
+    if func_name == "ASIN" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return asin_kernel(x)
+    }
+    if func_name == "ACOS" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return acos_kernel(x)
+    }
+    if func_name == "ACOTH" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return acoth_kernel(x)
+    }
+    if func_name == "BESSELJ" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return besselj_kernel(x, n)
+    }
+    if func_name == "BESSELY" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return bessely_kernel(x, n)
+    }
+    if func_name == "GAMMA" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return gamma_kernel(x)
+    }
+    if func_name == "WEIBULL.DIST" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let a: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cum: bool = match resolve_bool_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return weibull_dist_kernel(x, a, b, cum)
+    }
+    if func_name == "FV" {
+        let r: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let nper: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let pmt: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let pv: f64 = if args.len() > 3u64 {
+            match resolve_num_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            0.0
+        }
+        let timing: PaymentTiming = if args.len() > 4u64 {
+            let t: f64 = match resolve_num_arg(cells, args[4u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            PaymentTiming.from_number(t)
+        } else {
+            .EndOfPeriod
+        }
+        return fv_kernel(r, nper, pmt, pv, timing)
+    }
+    if func_name == "RATE" {
+        let nper: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let pmt: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let pv: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let fv_arg: f64 = if args.len() > 3u64 {
+            match resolve_num_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            0.0
+        }
+        let timing: PaymentTiming = if args.len() > 4u64 {
+            let t: f64 = match resolve_num_arg(cells, args[4u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            PaymentTiming.from_number(t)
+        } else {
+            .EndOfPeriod
+        }
+        let guess_opt: Option<f64> = if args.len() > 5u64 {
+            let g: f64 = match resolve_num_arg(cells, args[5u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Some(g)
+        } else {
+            .None
+        }
+        return rate_kernel(nper, pmt, pv, fv_arg, timing, guess_opt)
+    }
+    if func_name == "LOGEST" {
+        let ky: Vec<f64> = match parse_col_row_range(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let kx: Vec<f64> = []
+        let cols: u64 = 0u64
+        if args.len() > 1u64 {
+            kx = match parse_col_row_range(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            cols = 1u64
+        }
+        return logest_scalar_kernel(ky.view_of(), kx.view_of(), cols, true)
+    }
+    if func_name == "BINOM.DIST" {
+        let s: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let tr: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let p: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cum: bool = match resolve_bool_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return binom_dist_kernel(s, tr, p, cum)
+    }
+    if func_name == "BETA.DIST" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let a: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cum: bool = match resolve_bool_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let lower: f64 = if args.len() > 4u64 {
+            match resolve_num_arg(cells, args[4u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            0.0
+        }
+        let upper: f64 = if args.len() > 5u64 {
+            match resolve_num_arg(cells, args[5u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            1.0
+        }
+        return beta_dist_worksheet(x, a, b, cum, lower, upper)
+    }
+    if func_name == "BETADIST" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let a: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let lower: f64 = if args.len() > 3u64 {
+            match resolve_num_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            0.0
+        }
+        let upper: f64 = if args.len() > 4u64 {
+            match resolve_num_arg(cells, args[4u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            1.0
+        }
+        return betadist_worksheet(x, a, b, lower, upper)
+    }
+    if func_name == "GAMMA.DIST" {
+        let x: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let a: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cum: bool = match resolve_bool_arg(cells, args[3u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return gamma_dist_kernel(x, a, b, cum)
+    }
+    if func_name == "GAMMA.INV" {
+        let p: f64 = match resolve_num_arg(cells, args[0u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let a: f64 = match resolve_num_arg(cells, args[1u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let b: f64 = match resolve_num_arg(cells, args[2u64]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return gamma_inv_kernel(p, a, b)
+    }
+    .Err(.Name)
+}

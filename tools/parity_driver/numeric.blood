@@ -1,0 +1,991 @@
+namespace parity_driver
+
+/// FPU backend selection for native BloodCell numeric oracle subcommands.
+@derive(Copy, Eq, Show)
+pub enum ProcessorChoice {
+    Amd
+    Intel
+    HybridAmd
+    HybridIntel
+    Hard
+}
+
+/// Parses `--processor` CLI flag values.
+pub fn parse_processor_choice(raw: str) -> Option<ProcessorChoice> {
+    if raw == "amd" {
+        .Some(.Amd)
+    } else if raw == "intel" {
+        .Some(.Intel)
+    } else if raw == "hybrid-amd" {
+        .Some(.HybridAmd)
+    } else if raw == "hybrid-intel" {
+        .Some(.HybridIntel)
+    } else if raw == "hard" {
+        .Some(.Hard)
+    } else {
+        .None
+    }
+}
+
+/// Canonical string label for a `ProcessorChoice`.
+pub fn processor_choice_name(p: ProcessorChoice) -> str {
+    match p {
+        .Amd => "amd"
+        .Intel => "intel"
+        .HybridAmd => "hybrid-amd"
+        .HybridIntel => "hybrid-intel"
+        .Hard => "hard"
+    }
+}
+
+/// Resolves `--dnacalc-root`, falling back to `$DNACALC_ROOT` or `../DnaCalc`.
+pub fn resolve_dnacalc_root(cli_root: Option<str>) -> str needs { std.sys.Env } {
+    match cli_root {
+        .Some(r) => {
+            if r.len() > 0u64 {
+                return r.clone()
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("DNACALC_ROOT") {
+        .Some(v) => {
+            let trimmed: str = std.text.trim(v)
+            if trimmed.len() > 0u64 {
+                return trimmed
+            }
+        }
+        .None => {}
+    }
+    "../DnaCalc"
+}
+
+/// Writes `bytes` either to a file path or stdout (`"-"`). Returns false on I/O failure.
+pub fn write_bytes_to_target(target: str, move data: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if target == "-" {
+        try {
+            std.sys.Stdio.write_out(data.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("parity_driver: stdout write failed ($path: $kind)")
+                false
+            }
+        }
+    } else {
+        let vec: Vec<u8> = std.bytes.Bytes.into_vec(move data)
+        try {
+            std.sys.Fs.write(target, vec)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("parity_driver: failed to write \"$path\" ($kind)")
+                false
+            }
+        }
+    }
+}
+
+/// Writes a UTF-8 string to a file path (`target`). Returns false on I/O failure.
+pub fn write_str_to_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    write_bytes_to_target(path, move b)
+}
+
+/// Reads a UTF-8 file as a string, printing diagnostics to stderr on failure.
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            std.sys.Stdio.eprintln("parity_driver: failed to read \"$err_path\" ($kind)")
+            .None
+        }
+        std.Malformed => {
+            std.sys.Stdio.eprintln("parity_driver: invalid UTF-8 in \"$path\"")
+            .None
+        }
+    }
+}
+
+/// Converts a `Result<f64, calc_value.WorksheetErrorCode>` into a canonical `WireVal`.
+pub fn result_f64_to_wire(res: Result<f64, calc_value.WorksheetErrorCode>) -> WireVal {
+    match res {
+        .Ok(v) => .Num { bits: std.f64.to_bits(v) }
+        .Err(code) => .Err { code: calc_value.WorksheetErrorCode.excel_spelling(code) }
+    }
+}
+
+/// Parses a witness/batch expected token (`0x...`, `number:0x...`, `error:...`, `#...`,
+/// `logical:...`, `text:...`, `blank`/`empty`) into a canonical `WireVal`, matching
+/// `tools/parity-driver-rust/src/wire.rs::WireVal::from_witness_str`.
+pub fn witness_token_to_wire(token: str) -> WireVal {
+    if std.text.starts_with(token, "0x") && token.len() == 18u64 {
+        match calc_soft87.parse_batch_hex_u64(token) {
+            .Some(bits) => return .Num { bits }
+            .None => {}
+        }
+    }
+    if std.text.starts_with(token, "number:0x") && token.len() == 25u64 {
+        try {
+            let sub: str = std.text.strip_prefix(token, "number:")?
+            match calc_soft87.parse_batch_hex_u64(sub) {
+                .Some(bits) => return .Num { bits }
+                .None => {}
+            }
+        } catch {
+            NotFound => return .Fault { kind: "UnparsedToken:$token" }
+        }
+    }
+    if std.text.starts_with(token, "text:") {
+        return try {
+            let body: str = std.text.strip_prefix(token, "text:")?
+            .Text { v: body, u16_units: .None }
+        } catch {
+            NotFound => .Fault { kind: "UnparsedToken:$token" }
+        }
+    }
+    if token == "logical:true" || token == "logical:True" || token == "TRUE" || token == "true" {
+        return .Bool { v: true }
+    }
+    if token == "logical:false" || token == "logical:False" || token == "FALSE" || token == "false" {
+        return .Bool { v: false }
+    }
+    if token == "blank" || token == "empty" {
+        return .Empty
+    }
+    if std.text.starts_with(token, "error:") {
+        let code_raw: str = try {
+            std.text.strip_prefix(token, "error:")?
+        } catch {
+            NotFound => return .Fault { kind: "UnparsedToken:$token" }
+        }
+        let spelling: str = if code_raw == "Null" || code_raw == "#NULL!" {
+            "#NULL!"
+        } else if code_raw == "Div0" || code_raw == "#DIV/0!" {
+            "#DIV/0!"
+        } else if code_raw == "Value" || code_raw == "#VALUE!" {
+            "#VALUE!"
+        } else if code_raw == "Ref" || code_raw == "#REF!" {
+            "#REF!"
+        } else if code_raw == "Name" || code_raw == "#NAME?" {
+            "#NAME?"
+        } else if code_raw == "Num" || code_raw == "#NUM!" {
+            "#NUM!"
+        } else if code_raw == "NA" || code_raw == "#N/A" {
+            "#N/A"
+        } else if code_raw == "Busy" || code_raw == "#BUSY!" {
+            "#BUSY!"
+        } else if code_raw == "GettingData" || code_raw == "#GETTING_DATA" {
+            "#GETTING_DATA"
+        } else if code_raw == "Spill" || code_raw == "#SPILL!" {
+            "#SPILL!"
+        } else if code_raw == "Calc" || code_raw == "#CALC!" {
+            "#CALC!"
+        } else if code_raw == "Field" || code_raw == "#FIELD!" {
+            "#FIELD!"
+        } else if code_raw == "Blocked" || code_raw == "#BLOCKED!" {
+            "#BLOCKED!"
+        } else if code_raw == "Connect" || code_raw == "#CONNECT!" {
+            "#CONNECT!"
+        } else {
+            code_raw
+        }
+        return .Err { code: spelling }
+    }
+    if std.text.starts_with(token, "#") {
+        return .Err { code: std.text.concat("", token) }
+    }
+    if std.text.starts_with(token, "fault:") {
+        return try {
+            let kind: str = std.text.strip_prefix(token, "fault:")?
+            .Fault { kind }
+        } catch {
+            NotFound => .Fault { kind: "UnparsedToken:$token" }
+        }
+    }
+    .Fault { kind: "UnparsedToken:$token" }
+}
+
+/// Writes one `WireRecord` JSONL line matching `tools/parity-driver-rust/src/wire.rs`.
+priv fn write_wire_record_line(
+    mut w: std.json.Writer,
+    id: str,
+    suite: str,
+    expected: WireVal,
+    actual: WireVal,
+    passed: bool,
+    detail: str,
+) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("suite", suite)
+    w.key("expected")
+    write_wire_val(mut w, expected)
+    w.key("actual")
+    write_wire_val(mut w, actual)
+    w.field_str("status", if passed { "pass" } else { "fail" })
+    if detail.len() > 0u64 {
+        w.field_str("detail", detail)
+    }
+    w.end_object()
+    w.newline()
+}
+
+/// Shared CLI options for `x87`, `arm-batch`, and `intel-batch`.
+pub struct NumericCliOpts {
+    pub dnacalc_root: Option<str>
+    pub processor: ProcessorChoice
+    pub out_path: Option<str>
+    pub summary_json: Option<str>
+}
+
+pub fn parse_numeric_cli_opts(cmd_name: str, args: Vec<str>) -> Option<NumericCliOpts> needs { std.sys.Stdio } {
+    let dnacalc_root: Option<str> = .None
+    let processor: ProcessorChoice = .Amd
+    let out_path: Option<str> = .None
+    let summary_json: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--dnacalc-root" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver $cmd_name: missing value for --dnacalc-root")
+                return .None
+            }
+            dnacalc_root = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--processor" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver $cmd_name: missing value for --processor")
+                return .None
+            }
+            let raw: str = args[i + 1u64]
+            match parse_processor_choice(raw) {
+                .Some(p) => processor = p
+                .None => {
+                    std.sys.Stdio.eprintln("parity_driver $cmd_name: unknown --processor \"$raw\" (expected amd|intel|hybrid-amd|hybrid-intel|hard)")
+                    return .None
+                }
+            }
+            i = i + 2u64
+        } else if a == "--out" || a == "--emit-jsonl" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver $cmd_name: missing value for $a")
+                return .None
+            }
+            out_path = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver $cmd_name: missing value for --summary-json")
+                return .None
+            }
+            summary_json = .Some(std.text.concat("", args[i + 1u64]))
+            i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("parity_driver $cmd_name: unknown argument \"$a\"")
+            return .None
+        }
+    }
+
+    .Some(NumericCliOpts {
+        dnacalc_root
+        processor
+        out_path
+        summary_json
+    })
+}
+
+/// Splits non-empty, non-comment lines of a TSV text into rows of tab-separated columns.
+priv fn read_tsv_rows(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let bytes: [u8] = text
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        let line: str = std.text.from_utf8_lossy(bytes[start..end])
+        let trimmed: str = std.text.trim(line)
+        if trimmed.len() == 0u64 || std.text.starts_with(trimmed, "#") {
+            continue
+        }
+        rows.push(std.text.split(line, "\t"))
+    }
+    move rows
+}
+
+/// Finds column index matching `name` in `header`.
+priv fn find_header_col(header: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < header.len() {
+        if header[i] == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Reads an `answers-amd.tsv` file into a map of `id -> excel_here`.
+priv fn read_answers_excel_here_map(path: str) -> Option<Map<str, str>> needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = match read_text_file(path) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let rows: Vec<Vec<str>> = read_tsv_rows(text)
+    if rows.len() == 0u64 {
+        std.sys.Stdio.eprintln("parity_driver: missing header in \"$path\"")
+        return .None
+    }
+    let here_idx: u64 = match find_header_col(rows[0u64], "excel_here") {
+        .Some(idx) => idx
+        .None => {
+            std.sys.Stdio.eprintln("parity_driver: missing excel_here column in \"$path\"")
+            return .None
+        }
+    }
+    let out: Map<str, str> = Map.with_capacity<str, str>(rows.len())
+    let i: u64 = 1u64
+    while i < rows.len() {
+        if rows[i].len() > here_idx {
+            let k: str = std.text.concat("", rows[i][0u64])
+            let v: str = std.text.concat("", rows[i][here_idx])
+            let _slot: u64 = out.put(move k, move v)
+        }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: `x87` (252 rows: 139 EXP + 113 LN)
+// ---------------------------------------------------------------------------
+
+pub struct X87RunResult {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub exp_passed: u64
+    pub exp_total: u64
+    pub ln_passed: u64
+    pub ln_total: u64
+    pub parse_error: Option<str>
+    pub jsonl_bytes: std.bytes.Bytes
+}
+
+/// Core `x87_excel_ground_truth.tsv` evaluator running under the provided `calc_soft87.Fpu`.
+pub fn eval_x87_tsv_text(text: str, emit_jsonl: bool) -> X87RunResult needs { calc_soft87.Fpu } {
+    let w: std.json.Writer = std.json.Writer.with_capacity(if emit_jsonl { 32_768u64 } else { 16u64 })
+    let total: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let exp_passed: u64 = 0u64
+    let exp_total: u64 = 0u64
+    let ln_passed: u64 = 0u64
+    let ln_total: u64 = 0u64
+
+    let rows: Vec<Vec<str>> = read_tsv_rows(text)
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let cols: Vec<str> = rows[ri]
+        if cols.len() != 3u64 {
+            return X87RunResult {
+                total, passed, failed, exp_passed, exp_total, ln_passed, ln_total,
+                parse_error: .Some("x87_excel_ground_truth.tsv row ${ri + 1u64}: expected 3 TSV columns, got ${cols.len()}"),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+        let func: str = std.text.trim(cols[0u64])
+        let x_bits: u64 = match calc_soft87.parse_batch_hex_u64(std.text.trim(cols[1u64])) {
+            .Some(b) => b
+            .None => return X87RunResult {
+                total, passed, failed, exp_passed, exp_total, ln_passed, ln_total,
+                parse_error: .Some("x87_excel_ground_truth.tsv row ${ri + 1u64}: bad x hex \"${cols[1u64]}\""),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+        let expected_bits: u64 = match calc_soft87.parse_batch_hex_u64(std.text.trim(cols[2u64])) {
+            .Some(b) => b
+            .None => return X87RunResult {
+                total, passed, failed, exp_passed, exp_total, ln_passed, ln_total,
+                parse_error: .Some("x87_excel_ground_truth.tsv row ${ri + 1u64}: bad expected hex \"${cols[2u64]}\""),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+
+        let x: f64 = std.f64.from_bits(x_bits)
+        let eval_res: Result<f64, calc_value.WorksheetErrorCode> = if func == "EXP" {
+            exp_total = exp_total + 1u64
+            calc_soft87.exp_worksheet(x)
+        } else if func == "LN" {
+            ln_total = ln_total + 1u64
+            calc_soft87.ln_kernel(x)
+        } else {
+            return X87RunResult {
+                total, passed, failed, exp_passed, exp_total, ln_passed, ln_total,
+                parse_error: .Some("x87_excel_ground_truth.tsv row ${ri + 1u64}: unexpected function \"$func\""),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+
+        total = total + 1u64
+        let expected_wire: WireVal = .Num { bits: expected_bits }
+        let actual_wire: WireVal = result_f64_to_wire(eval_res)
+        let ok: bool = wire_val_eq(expected_wire, actual_wire)
+        let detail: str = if ok {
+            ""
+        } else {
+            "bit mismatch: expected ${fmt_hex16(expected_bits)}, got ${wire_val_summary(actual_wire)}"
+        }
+
+        if ok {
+            passed = passed + 1u64
+            if func == "EXP" {
+                exp_passed = exp_passed + 1u64
+            } else {
+                ln_passed = ln_passed + 1u64
+            }
+        } else {
+            failed = failed + 1u64
+        }
+
+        if emit_jsonl {
+            let row_id: str = "x87:${total}:${func}:${fmt_hex16(x_bits)}"
+            write_wire_record_line(mut w, row_id, "x87", expected_wire, actual_wire, ok, detail)
+        }
+
+        ri = ri + 1u64
+    }
+
+    X87RunResult {
+        total, passed, failed, exp_passed, exp_total, ln_passed, ln_total,
+        parse_error: .None,
+        jsonl_bytes: w.finish_bytes(),
+    }
+}
+
+/// Implements `parity_driver x87` under the caller-provided `calc_soft87.Fpu` layer.
+pub fn run_x87_with_fpu(opts: NumericCliOpts) -> u8 needs { calc_soft87.Fpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let root: str = resolve_dnacalc_root(opts.dnacalc_root)
+    let tsv_path: str = std.path.join(root, "crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv")
+    let text: str = match read_text_file(tsv_path) {
+        .Some(t) => t
+        .None => return 1u8
+    }
+
+    let emit_jsonl: bool = opts.out_path is .Some(_)
+    let res: X87RunResult = eval_x87_tsv_text(text, emit_jsonl)
+    match res.parse_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("parity_driver x87: $err")
+            return 1u8
+        }
+        .None => {}
+    }
+
+    let jsonl_to_stdout: bool = match opts.out_path {
+        .Some(p) => {
+            let is_stdout: bool = p == "-"
+            if !write_bytes_to_target(p, move res.jsonl_bytes) {
+                return 1u8
+            }
+            is_stdout
+        }
+        .None => false
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let proc_name: str = processor_choice_name(opts.processor)
+
+    match opts.summary_json {
+        .Some(sp) => {
+            let sw: std.json.Writer = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("suite", "x87")
+            sw.field_str("processor", proc_name)
+            sw.field_u64("total", res.total)
+            sw.field_u64("passed", res.passed)
+            sw.field_u64("failed", res.failed)
+            sw.field_u64("exp_passed", res.exp_passed)
+            sw.field_u64("exp_total", res.exp_total)
+            sw.field_u64("ln_passed", res.ln_passed)
+            sw.field_u64("ln_total", res.ln_total)
+            sw.field_u64("elapsed_ms", elapsed_ms)
+            sw.end_object()
+            sw.newline()
+            if !write_bytes_to_target(sp, sw.finish_bytes()) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    let msg: str = "x87 (bloodcell $proc_name): passed=${res.passed}/${res.total} failed=${res.failed} (EXP=${res.exp_passed}/${res.exp_total}, LN=${res.ln_passed}/${res.ln_total}) [${elapsed_ms} ms]\n"
+    if jsonl_to_stdout {
+        std.sys.Stdio.eprintln(std.text.trim_end(msg))
+    } else {
+        if !write_stdout(msg) {
+            return 1u8
+        }
+    }
+
+    if res.total > 0u64 && res.failed == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: `arm-batch` (224 rows)
+// ---------------------------------------------------------------------------
+
+pub struct ArmBatchRunResult {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub answers_amd_matched: u64
+    pub parse_error: Option<str>
+    pub jsonl_bytes: std.bytes.Bytes
+}
+
+pub fn eval_arm_batch_tsv(
+    questions_text: str,
+    amd_answers: Option<Map<str, str>>,
+    emit_jsonl: bool,
+) -> ArmBatchRunResult needs { calc_soft87.Fpu } {
+    let w: std.json.Writer = std.json.Writer.with_capacity(if emit_jsonl { 32_768u64 } else { 16u64 })
+    let rows: Vec<Vec<str>> = read_tsv_rows(questions_text)
+    if rows.len() == 0u64 {
+        return ArmBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64, answers_amd_matched: 0u64,
+            parse_error: .Some("arm-batch questions.tsv missing header"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+    let header: Vec<str> = rows[0u64]
+    if header.len() < 6u64 || header[0u64] != "id" || header[2u64] != "function" || header[3u64] != "formula" || header[4u64] != "cells" {
+        return ArmBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64, answers_amd_matched: 0u64,
+            parse_error: .Some("arm-batch questions.tsv unexpected header"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+    let ext_col: u64 = match find_header_col(header, "extended_then_double") {
+        .Some(idx) => idx
+        .None => return ArmBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64, answers_amd_matched: 0u64,
+            parse_error: .Some("arm-batch questions.tsv missing extended_then_double column"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+
+    let total: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let answers_amd_matched: u64 = 0u64
+
+    let ri: u64 = 1u64
+    while ri < rows.len() {
+        let f: Vec<str> = rows[ri]
+        if f.len() != header.len() {
+            return ArmBatchRunResult {
+                total, passed, failed, answers_amd_matched,
+                parse_error: .Some("arm-batch row ${ri}: expected ${header.len()} cols, got ${f.len()}"),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+        let q_id: str = f[0u64]
+        let func_name: str = f[2u64]
+        let formula: str = f[3u64]
+        let cells_col: str = f[4u64]
+        let expected: WireVal = witness_token_to_wire(f[ext_col])
+        let actual: WireVal = result_f64_to_wire(calc_soft87.eval_arm_batch_row(func_name, formula, cells_col))
+        let ok: bool = wire_val_eq(expected, actual)
+
+        match amd_answers {
+            .Some(m) => match m.lookup_str(q_id) {
+                .Some(here) => {
+                    if wire_val_eq(actual, witness_token_to_wire(here)) {
+                        answers_amd_matched = answers_amd_matched + 1u64
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+
+        total = total + 1u64
+        let detail: str = if ok {
+            passed = passed + 1u64
+            ""
+        } else {
+            failed = failed + 1u64
+            "mismatch on $q_id ($func_name $formula): expected=${wire_val_summary(expected)} actual=${wire_val_summary(actual)}"
+        }
+
+        if emit_jsonl {
+            write_wire_record_line(mut w, "arm:$q_id", "arm-batch", expected, actual, ok, detail)
+        }
+        ri = ri + 1u64
+    }
+
+    ArmBatchRunResult {
+        total, passed, failed, answers_amd_matched,
+        parse_error: .None,
+        jsonl_bytes: w.finish_bytes(),
+    }
+}
+
+/// Implements `parity_driver arm-batch` under the caller-provided `calc_soft87.Fpu` layer.
+pub fn run_arm_batch_with_fpu(opts: NumericCliOpts) -> u8 needs { calc_soft87.Fpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let root: str = resolve_dnacalc_root(opts.dnacalc_root)
+    let q_path: str = std.path.join(root, "tools/arm-batch/questions.tsv")
+    let a_path: str = std.path.join(root, "tools/arm-batch/answers-amd.tsv")
+    let q_text: str = match read_text_file(q_path) {
+        .Some(t) => t
+        .None => return 1u8
+    }
+    let has_answers: bool = try {
+        std.sys.Fs.exists(a_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let amd_answers: Option<Map<str, str>> = if has_answers {
+        read_answers_excel_here_map(a_path)
+    } else {
+        .None
+    }
+
+    let emit_jsonl: bool = opts.out_path is .Some(_)
+    let res: ArmBatchRunResult = eval_arm_batch_tsv(q_text, amd_answers, emit_jsonl)
+    match res.parse_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("parity_driver arm-batch: $err")
+            return 1u8
+        }
+        .None => {}
+    }
+
+    let jsonl_to_stdout: bool = match opts.out_path {
+        .Some(p) => {
+            let is_stdout: bool = p == "-"
+            if !write_bytes_to_target(p, move res.jsonl_bytes) {
+                return 1u8
+            }
+            is_stdout
+        }
+        .None => false
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let proc_name: str = processor_choice_name(opts.processor)
+
+    match opts.summary_json {
+        .Some(sp) => {
+            let sw: std.json.Writer = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("suite", "arm-batch")
+            sw.field_str("processor", proc_name)
+            sw.field_u64("total", res.total)
+            sw.field_u64("passed", res.passed)
+            sw.field_u64("failed", res.failed)
+            sw.field_u64("answers_amd_matched", res.answers_amd_matched)
+            sw.field_u64("elapsed_ms", elapsed_ms)
+            sw.end_object()
+            sw.newline()
+            if !write_bytes_to_target(sp, sw.finish_bytes()) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    let msg: str = "arm-batch (bloodcell $proc_name): passed=${res.passed}/${res.total} failed=${res.failed} (answers-amd=${res.answers_amd_matched}/${res.total}) [${elapsed_ms} ms]\n"
+    if jsonl_to_stdout {
+        std.sys.Stdio.eprintln(std.text.trim_end(msg))
+    } else {
+        if !write_stdout(msg) {
+            return 1u8
+        }
+    }
+
+    if res.total > 0u64 && res.failed == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: `intel-batch` (558 rows, AMD & Intel modes)
+// ---------------------------------------------------------------------------
+
+pub struct IntelBatchRunResult {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub last_bit_total: u64
+    pub last_bit_passed: u64
+    pub ordinary_total: u64
+    pub ordinary_passed: u64
+    pub mismatches: Vec<str>
+    pub parse_error: Option<str>
+    pub jsonl_bytes: std.bytes.Bytes
+}
+
+priv fn is_intel_family(p: ProcessorChoice) -> bool {
+    match p {
+        .Intel | .HybridIntel | .Hard => true
+        .Amd | .HybridAmd => false
+    }
+}
+
+priv fn eval_intel_batch_tsv(
+    questions_text: str,
+    amd_answers: Map<str, str>,
+    intel_family: bool,
+    emit_jsonl: bool,
+) -> IntelBatchRunResult needs { calc_soft87.Fpu } {
+    let w: std.json.Writer = std.json.Writer.with_capacity(if emit_jsonl { 65_536u64 } else { 16u64 })
+    let mismatches: Vec<str> = []
+    let rows: Vec<Vec<str>> = read_tsv_rows(questions_text)
+    if rows.len() == 0u64 {
+        return IntelBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64,
+            last_bit_total: 0u64, last_bit_passed: 0u64,
+            ordinary_total: 0u64, ordinary_passed: 0u64,
+            mismatches: move mismatches,
+            parse_error: .Some("intel-batch questions.tsv missing header"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+    let header: Vec<str> = rows[0u64]
+    let amd_col: u64 = match find_header_col(header, "excel_on_amd") {
+        .Some(idx) => idx
+        .None => return IntelBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64,
+            last_bit_total: 0u64, last_bit_passed: 0u64,
+            ordinary_total: 0u64, ordinary_passed: 0u64,
+            mismatches: move mismatches,
+            parse_error: .Some("intel-batch questions.tsv missing excel_on_amd column"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+    let intel_col: u64 = match find_header_col(header, "dna_calc_on_intel") {
+        .Some(idx) => idx
+        .None => return IntelBatchRunResult {
+            total: 0u64, passed: 0u64, failed: 0u64,
+            last_bit_total: 0u64, last_bit_passed: 0u64,
+            ordinary_total: 0u64, ordinary_passed: 0u64,
+            mismatches: move mismatches,
+            parse_error: .Some("intel-batch questions.tsv missing dna_calc_on_intel column"),
+            jsonl_bytes: w.finish_bytes(),
+        }
+    }
+
+    let total: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let last_bit_total: u64 = 0u64
+    let last_bit_passed: u64 = 0u64
+    let ordinary_total: u64 = 0u64
+    let ordinary_passed: u64 = 0u64
+
+    let ri: u64 = 1u64
+    while ri < rows.len() {
+        let f: Vec<str> = rows[ri]
+        if f.len() != header.len() {
+            return IntelBatchRunResult {
+                total, passed, failed,
+                last_bit_total, last_bit_passed,
+                ordinary_total, ordinary_passed,
+                mismatches: move mismatches,
+                parse_error: .Some("intel-batch row ${ri}: expected ${header.len()} cols, got ${f.len()}"),
+                jsonl_bytes: w.finish_bytes(),
+            }
+        }
+        let q_id: str = f[0u64]
+        let kind: str = f[1u64]
+        let func_name: str = f[2u64]
+        let formula: str = f[3u64]
+        let cells_col: str = f[4u64]
+        let actual: WireVal = result_f64_to_wire(calc_soft87.eval_intel_batch_row(func_name, formula, cells_col))
+        total = total + 1u64
+
+        if !intel_family {
+            let here_str: str = match amd_answers.lookup_str(q_id) {
+                .Some(s) => s
+                .None => return IntelBatchRunResult {
+                    total, passed, failed,
+                    last_bit_total, last_bit_passed,
+                    ordinary_total, ordinary_passed,
+                    mismatches: move mismatches,
+                    parse_error: .Some("answers-amd.tsv missing row id $q_id"),
+                    jsonl_bytes: w.finish_bytes(),
+                }
+            }
+            let expected: WireVal = witness_token_to_wire(here_str)
+            let ok: bool = wire_val_eq(actual, expected)
+            let detail: str = ""
+            if kind == "last-bit" {
+                last_bit_total = last_bit_total + 1u64
+                let q_amd: WireVal = witness_token_to_wire(f[amd_col])
+                if !wire_val_eq(actual, q_amd) {
+                    ok = false
+                    detail = "differs from questions.tsv excel_on_amd=${wire_val_summary(q_amd)}"
+                }
+                if ok {
+                    last_bit_passed = last_bit_passed + 1u64
+                }
+            } else {
+                ordinary_total = ordinary_total + 1u64
+                if ok {
+                    ordinary_passed = ordinary_passed + 1u64
+                }
+            }
+
+            if ok {
+                passed = passed + 1u64
+            } else {
+                failed = failed + 1u64
+                if detail.len() == 0u64 {
+                    detail = "AMD mismatch on $q_id ($func_name $formula): expected=${wire_val_summary(expected)} actual=${wire_val_summary(actual)}"
+                }
+                if mismatches.len() < 20u64 {
+                    mismatches.push("$q_id:$func_name ($detail)")
+                }
+            }
+
+            if emit_jsonl {
+                write_wire_record_line(mut w, "intel-amd:$q_id", "intel-batch-amd", expected, actual, ok, detail)
+            }
+        } else {
+            let expected: WireVal = witness_token_to_wire(f[intel_col])
+            let ok: bool = wire_val_eq(actual, expected)
+            if kind == "last-bit" {
+                last_bit_total = last_bit_total + 1u64
+                if ok {
+                    last_bit_passed = last_bit_passed + 1u64
+                }
+            } else {
+                ordinary_total = ordinary_total + 1u64
+                if ok {
+                    ordinary_passed = ordinary_passed + 1u64
+                }
+            }
+            let detail: str = if ok {
+                passed = passed + 1u64
+                ""
+            } else {
+                failed = failed + 1u64
+                let d: str = "Intel-model vs Intel-silicon diff on $q_id ($func_name $formula): dna_calc_on_intel=${wire_val_summary(expected)} actual=${wire_val_summary(actual)}"
+                if mismatches.len() < 20u64 {
+                    mismatches.push("$q_id:$func_name ($d)")
+                }
+                d
+            }
+
+            if emit_jsonl {
+                write_wire_record_line(mut w, "intel-intel:$q_id", "intel-batch-intel", expected, actual, ok, detail)
+            }
+        }
+
+        ri = ri + 1u64
+    }
+
+    IntelBatchRunResult {
+        total, passed, failed,
+        last_bit_total, last_bit_passed,
+        ordinary_total, ordinary_passed,
+        mismatches: move mismatches,
+        parse_error: .None,
+        jsonl_bytes: w.finish_bytes(),
+    }
+}
+
+/// Implements `parity_driver intel-batch` under the caller-provided `calc_soft87.Fpu` layer.
+pub fn run_intel_batch_with_fpu(opts: NumericCliOpts) -> u8 needs { calc_soft87.Fpu, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let root: str = resolve_dnacalc_root(opts.dnacalc_root)
+    let q_path: str = std.path.join(root, "tools/intel-batch/questions.tsv")
+    let a_path: str = std.path.join(root, "tools/intel-batch/answers-amd.tsv")
+    let q_text: str = match read_text_file(q_path) {
+        .Some(t) => t
+        .None => return 1u8
+    }
+    let amd_answers: Map<str, str> = match read_answers_excel_here_map(a_path) {
+        .Some(m) => move m
+        .None => return 1u8
+    }
+
+    let emit_jsonl: bool = opts.out_path is .Some(_)
+    let intel_fam: bool = is_intel_family(opts.processor)
+    let res: IntelBatchRunResult = eval_intel_batch_tsv(q_text, amd_answers, intel_fam, emit_jsonl)
+    match res.parse_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("parity_driver intel-batch: $err")
+            return 1u8
+        }
+        .None => {}
+    }
+
+    let jsonl_to_stdout: bool = match opts.out_path {
+        .Some(p) => {
+            let is_stdout: bool = p == "-"
+            if !write_bytes_to_target(p, move res.jsonl_bytes) {
+                return 1u8
+            }
+            is_stdout
+        }
+        .None => false
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let proc_name: str = processor_choice_name(opts.processor)
+
+    match opts.summary_json {
+        .Some(sp) => {
+            let sw: std.json.Writer = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("suite", "intel-batch")
+            sw.field_str("processor", proc_name)
+            sw.field_u64("total", res.total)
+            sw.field_u64("passed", res.passed)
+            sw.field_u64("failed", res.failed)
+            sw.field_u64("last_bit_total", res.last_bit_total)
+            sw.field_u64("last_bit_passed", res.last_bit_passed)
+            sw.field_u64("ordinary_total", res.ordinary_total)
+            sw.field_u64("ordinary_passed", res.ordinary_passed)
+            sw.key("mismatches")
+            sw.begin_array()
+            let mi: u64 = 0u64
+            while mi < res.mismatches.len() {
+                sw.str(res.mismatches[mi])
+                mi = mi + 1u64
+            }
+            sw.end_array()
+            sw.field_u64("elapsed_ms", elapsed_ms)
+            sw.end_object()
+            sw.newline()
+            if !write_bytes_to_target(sp, sw.finish_bytes()) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    let msg: str = "intel-batch (bloodcell $proc_name): passed=${res.passed}/${res.total} failed=${res.failed} (last-bit=${res.last_bit_passed}/${res.last_bit_total}, ordinary=${res.ordinary_passed}/${res.ordinary_total}) [${elapsed_ms} ms]\n"
+    if jsonl_to_stdout {
+        std.sys.Stdio.eprintln(std.text.trim_end(msg))
+    } else {
+        if !write_stdout(msg) {
+            return 1u8
+        }
+    }
+
+    // AMD/HybridAmd/Hard require 0 failures; Intel/HybridIntel software model has 1 documented
+    // upstream EXP diff vs Intel silicon (row 87) while matching Rust SoftIntel 558/558.
+    let ok: bool = match opts.processor {
+        .Intel | .HybridIntel => res.total > 0u64 && res.failed <= 1u64
+        .Amd | .HybridAmd | .Hard => res.total > 0u64 && res.failed == 0u64
+    }
+    if ok { 0u8 } else { 1u8 }
+}

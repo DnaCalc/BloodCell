@@ -1,0 +1,1064 @@
+namespace calc_syntax
+
+/// Excel's documented limit of nested levels of function calls (both `CallExpr` and `InvokeExpr`).
+pub const MAX_FUNCTION_NESTING: u64 = 64u64
+
+priv struct Parser {
+    lexed: Vec<Token>
+    index: u64
+    nodes: std.arena.Arena<SyntaxNodeId, SyntaxNodeData>
+    committed_tokens: std.arena.Arena<TokenId, Token>
+    diagnostics: Vec<SyntaxDiagnostic>
+    pending_trivia: Vec<Trivia>
+    call_depth: u64
+}
+
+@derive(Copy, Eq)
+priv enum Rule {
+    Expression { allow_union_comma: bool }
+    Operand { allow_union_comma: bool }
+    Union { allow_union_comma: bool }
+    Intersection
+    Range
+    Postfix
+    Primary
+    ArgumentList
+    ArrayLiteral
+}
+
+@derive(Copy, Eq)
+priv enum Step {
+    Start(Rule)
+    Done(SyntaxNodeId)
+}
+
+@derive(Copy, Eq)
+priv struct PendingBinary {
+    left: SyntaxNodeId
+    op: TokenId
+    level: u64
+}
+
+@derive(Copy, Eq)
+priv enum Qualifier {
+    DeletedSheet(TokenId)
+    Sheet { name: TokenId, bang: TokenId }
+    Span { first: TokenId, colon: TokenId, last: TokenId, bang: TokenId }
+}
+
+priv enum Resume {
+    Binary { allow_union_comma: bool, pending: Vec<PendingBinary> }
+    Operand { prefixes: Vec<TokenId> }
+    Union { allow_union_comma: bool, left: Option<(SyntaxNodeId, TokenId)> }
+    IntersectionFirst
+    IntersectionRight { left: SyntaxNodeId, spaces: Vec<TokenId> }
+    SpacedColonRight { left: SyntaxNodeId, colon: TokenId }
+    SpacedColonRange
+    RangeFirst { ats: Vec<TokenId> }
+    At { ats: Vec<TokenId> }
+    SignedAt { ats: Vec<TokenId>, signs: Vec<TokenId> }
+    RangeRight { left: SyntaxNodeId, colon: TokenId }
+    TrimRight { left: SyntaxNodeId, tokens: Vec<TokenId> }
+    PostfixFirst
+    Invoke { callee: SyntaxNodeId }
+    Call { name: TokenId, qualifiers: Vec<Qualifier> }
+    Grouping { open: TokenId, qualifiers: Vec<Qualifier> }
+    Qualified { qualifiers: Vec<Qualifier> }
+    Argument { children: Vec<SyntaxElement> }
+    Element { children: Vec<SyntaxElement> }
+}
+
+priv fn element_span(p: Parser, elem: SyntaxElement) -> TextSpan {
+    match elem {
+        .Node(nid) => p.nodes.at_view(nid).span
+        .Token(tid) => p.committed_tokens.at_view(tid).span
+    }
+}
+
+priv fn alloc_node(mut p: Parser, kind: SyntaxKind, move children: Vec<SyntaxElement>) -> SyntaxNodeId {
+    let span: TextSpan = if !children.is_empty() {
+        let first_span: TextSpan = element_span(p, children[0u64])
+        let last_span: TextSpan = element_span(p, children[children.len() - 1u64])
+        TextSpan.covering(first_span, last_span)
+    } else {
+        TextSpan.new(0u64, 0u64)
+    }
+    p.nodes.alloc(SyntaxNodeData {
+        kind,
+        span,
+        children: move children,
+    })
+}
+
+priv fn alloc_empty_node(mut p: Parser, kind: SyntaxKind, at: u64) -> SyntaxNodeId {
+    p.nodes.alloc(SyntaxNodeData {
+        kind,
+        span: TextSpan.new(at, 0u64),
+        children: [],
+    })
+}
+
+priv fn current_kind(p: Parser) -> TokenKind {
+    p.lexed[p.index].kind
+}
+
+priv fn at_kind(p: Parser, kind: TokenKind) -> bool {
+    p.lexed[p.index].kind == kind
+}
+
+priv fn peek_kind(p: Parser, offset: u64) -> Option<TokenKind> {
+    let idx: u64 = p.index + offset
+    if idx < p.lexed.len() {
+        .Some(p.lexed[idx].kind)
+    } else {
+        .None
+    }
+}
+
+priv fn insertion_point(p: Parser) -> u64 {
+    if !p.pending_trivia.is_empty() {
+        p.pending_trivia[0u64].span.start
+    } else {
+        p.lexed[p.index].span.start
+    }
+}
+
+priv fn skip_whitespace(mut p: Parser) {
+    while at_kind(p, .Whitespace) {
+        let idx: u64 = p.index
+        p.pending_trivia.push(Trivia.new(p.lexed[idx].text, p.lexed[idx].span))
+        p.index += 1u64
+    }
+}
+
+priv fn adopt_whitespace_range(mut p: Parser, from: u64, to: u64) {
+    let i: u64 = from
+    while i < to {
+        p.pending_trivia.push(Trivia.new(p.lexed[i].text, p.lexed[i].span))
+        i += 1u64
+    }
+}
+
+priv fn commit_whitespace_range(mut p: Parser, from: u64, to: u64) -> Vec<TokenId> {
+    let spaces: Vec<TokenId> = Vec.with_capacity<TokenId>(to - from)
+    let i: u64 = from
+    while i < to {
+        let tid: TokenId = p.committed_tokens.alloc(Token {
+            kind: p.lexed[i].kind,
+            text: p.lexed[i].text.clone(),
+            span: p.lexed[i].span,
+            leading_trivia: [],
+            missing: false,
+        })
+        spaces.push(tid)
+        i += 1u64
+    }
+    spaces
+}
+
+priv fn bump(mut p: Parser) -> TokenId {
+    let idx: u64 = p.index
+    let kind: TokenKind = p.lexed[idx].kind
+    let text: str = p.lexed[idx].text.clone()
+    let span: TextSpan = p.lexed[idx].span
+    if p.index + 1u64 < p.lexed.len() {
+        p.index += 1u64
+    }
+    let trivia: Vec<Trivia> = std.mem.take<Vec<Trivia>>(mut p.pending_trivia)
+    let check_text: str = text.clone()
+    let tid: TokenId = p.committed_tokens.alloc(Token {
+        kind,
+        text: move text,
+        span,
+        leading_trivia: move trivia,
+        missing: false,
+    })
+    match kind {
+        .StringLiteral => {
+            if !quoted_text_is_closed(check_text, 0x22u8) {
+                p.diagnostics.push(SyntaxDiagnostic.message("unterminated string literal", span))
+            }
+        }
+        .QuotedIdentifier => {
+            if !quoted_text_is_closed(check_text, 0x27u8) {
+                p.diagnostics.push(SyntaxDiagnostic.message("unterminated quoted name", span))
+            }
+        }
+        _ => {}
+    }
+    tid
+}
+
+priv fn expect(mut p: Parser, kind: TokenKind, message: str) -> TokenId {
+    if at_kind(p, kind) {
+        return bump(mut p)
+    }
+    let at: u64 = insertion_point(p)
+    p.diagnostics.push(SyntaxDiagnostic.message(message, TextSpan.new(at, 0u64)))
+    p.committed_tokens.alloc(Token.missing(kind, at))
+}
+
+priv fn starts_reference_expr(p: Parser) -> bool {
+    match current_kind(p) {
+        .Identifier
+        | .QuotedIdentifier
+        | .BracketedQualifier
+        | .Number
+        | .At
+        | .Dot
+        | .LParen
+        | .LBrace
+        | .ErrorLiteral => true
+        _ => false
+    }
+}
+
+/// Whether `: Identifier !` follows (skipping whitespace, stopping at Eof).
+priv fn at_sheet_span_tail(p: Parser) -> bool {
+    let found: u64 = 0u64
+    let k0: TokenKind = .Eof
+    let k1: TokenKind = .Eof
+    let k2: TokenKind = .Eof
+    let i: u64 = p.index
+    while i < p.lexed.len() && found < 3u64 {
+        let k: TokenKind = p.lexed[i].kind
+        if k == .Eof {
+            break
+        }
+        if k != .Whitespace {
+            if found == 0u64 {
+                k0 = k
+            } else if found == 1u64 {
+                k1 = k
+            } else {
+                k2 = k
+            }
+            found += 1u64
+        }
+        i += 1u64
+    }
+    found == 3u64 && k0 == .Colon && k1 == .Identifier && k2 == .Bang
+}
+
+priv fn binary_level(kind: TokenKind) -> Option<u64> {
+    match kind {
+        .Equals
+        | .NotEqual
+        | .Less
+        | .LessEqual
+        | .Greater
+        | .GreaterEqual => .Some(0u64)
+        .Ampersand => .Some(1u64)
+        .Plus | .Minus => .Some(2u64)
+        .Star | .Slash => .Some(3u64)
+        .Caret => .Some(4u64)
+        _ => .None
+    }
+}
+
+priv fn is_all_ascii_digits(bs: [u8], from: u64) -> bool {
+    if from >= bs.len() {
+        return false
+    }
+    let i: u64 = from
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// `Some(true)` for an A1 column name (`E`, `$E`), `Some(false)` for a row number (`7`, `$7`).
+priv fn column_or_row_text(text: str) -> Option<bool> {
+    let bs: [u8] = text
+    let start: u64 = if !bs.is_empty() && bs[0u64] == 0x24u8 { 1u64 } else { 0u64 }
+    let name: str = if start == 0u64 {
+        text
+    } else {
+        std.text.from_utf8_lossy(bs[1u64..bs.len()])
+    }
+    if a1_column(name) {
+        .Some(true)
+    } else if is_all_ascii_digits(bs, start) {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn last_child_node(p: Parser, nid: SyntaxNodeId) -> Option<SyntaxNodeId> {
+    let n: view SyntaxNodeData = p.nodes.at_view(nid)
+    let i: u64 = n.children.len()
+    while i > 0u64 {
+        i -= 1u64
+        match n.children[i] {
+            .Node(child_id) => return .Some(child_id)
+            .Token(_) => {}
+        }
+    }
+    .None
+}
+
+priv fn column_or_row(p: Parser, nid: SyntaxNodeId) -> Option<bool> {
+    let n: view SyntaxNodeData = p.nodes.at_view(nid)
+    let end_id: SyntaxNodeId = match n.kind {
+        .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => {
+            match last_child_node(p, nid) {
+                .Some(cid) => cid
+                .None => return .None
+            }
+        }
+        _ => nid
+    }
+    let end_node: view SyntaxNodeData = p.nodes.at_view(end_id)
+    if (end_node.kind == .IdentifierExpr || end_node.kind == .NumberLiteralExpr)
+        && end_node.children.len() == 1u64
+    {
+        match end_node.children[0u64] {
+            .Token(tid) => return column_or_row_text(p.committed_tokens.at_view(tid).text)
+            .Node(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn at_column_before_sheet(mut p: Parser) -> bool {
+    if p.index >= p.lexed.len() {
+        return false
+    }
+    let idx: u64 = p.index
+    if p.lexed[idx].kind != .Identifier {
+        return false
+    }
+    if column_or_row_text(p.lexed[idx].text) != .Some(true) {
+        return false
+    }
+    p.index += 1u64
+    let is_span: bool = at_sheet_span_tail(p)
+    p.index -= 1u64
+    is_span
+}
+
+priv fn whole_range(mut p: Parser, nid: SyntaxNodeId) -> SyntaxNodeId {
+    let n_kind: SyntaxKind = p.nodes.at_view(nid).kind
+    if n_kind != .QualifiedReferenceExpr && n_kind != .SheetSpan3DReferenceExpr {
+        return nid
+    }
+    if peek_kind(p, 0u64) != .Some(.Colon) {
+        return nid
+    }
+    match peek_kind(p, 2u64) {
+        .Some(.Bang) | .Some(.LParen) | .Some(.Dot) | .Some(.Hash) => return nid
+        _ => {}
+    }
+    if p.index + 1u64 >= p.lexed.len() {
+        return nid
+    }
+    let next_idx: u64 = p.index + 1u64
+    let leaf_kind: SyntaxKind = match p.lexed[next_idx].kind {
+        .Identifier => .IdentifierExpr
+        .Number => .NumberLiteralExpr
+        _ => return nid
+    }
+    let form: Option<bool> = column_or_row(p, nid)
+    if form is .None || form != column_or_row_text(p.lexed[next_idx].text) {
+        return nid
+    }
+    let colon: TokenId = bump(mut p)
+    let last_tid: TokenId = bump(mut p)
+    let last_node: SyntaxNodeId = alloc_node(mut p, leaf_kind, [.Token(last_tid)])
+    alloc_node(mut p, .RangeExpr, [.Node(nid), .Token(colon), .Node(last_node)])
+}
+
+priv fn at_trim_range_operator(p: Parser) -> bool {
+    let next: Option<TokenKind> = peek_kind(p, 1u64)
+    (at_kind(p, .Dot) && next == .Some(.Colon))
+        || (at_kind(p, .Colon) && next == .Some(.Dot))
+}
+
+priv fn at_prefixed(mut p: Parser, ats: Vec<TokenId>, start_node: SyntaxNodeId) -> SyntaxNodeId {
+    let node: SyntaxNodeId = start_node
+    let i: u64 = ats.len()
+    while i > 0u64 {
+        i -= 1u64
+        node = alloc_node(mut p, .PrefixExpr, [.Token(ats[i]), .Node(node)])
+    }
+    node
+}
+
+priv fn qualify(mut p: Parser, qualifiers: Vec<Qualifier>, start_target: SyntaxNodeId) -> SyntaxNodeId {
+    let target: SyntaxNodeId = start_target
+    let i: u64 = qualifiers.len()
+    while i > 0u64 {
+        i -= 1u64
+        target = match qualifiers[i] {
+            .DeletedSheet(err) => {
+                alloc_node(mut p, .QualifiedReferenceExpr, [.Token(err), .Node(target)])
+            }
+            .Sheet { name, bang } => {
+                alloc_node(
+                    mut p,
+                    .QualifiedReferenceExpr,
+                    [.Token(name), .Token(bang), .Node(target)],
+                )
+            }
+            .Span { first, colon, last, bang } => {
+                alloc_node(
+                    mut p,
+                    .SheetSpan3DReferenceExpr,
+                    [.Token(first), .Token(colon), .Token(last), .Token(bang), .Node(target)],
+                )
+            }
+        }
+    }
+    target
+}
+
+priv fn enter_call(mut p: Parser, callee: TextSpan) {
+    p.call_depth += 1u64
+    if p.call_depth == MAX_FUNCTION_NESTING + 1u64 {
+        let msg: str = "more than 64 nested levels of functions: this call is level 65, and Excel's documentation limits a formula to 64 nested levels of functions"
+        p.diagnostics.push(SyntaxDiagnostic.message(msg, callee))
+    }
+}
+
+priv fn make_unsupported(
+    mut p: Parser,
+    before: Option<SyntaxNodeId>,
+    tokens: Vec<TokenId>,
+    after: Option<SyntaxNodeId>,
+    message: str,
+) -> SyntaxNodeId {
+    let span: TextSpan = if !tokens.is_empty() {
+        let first_span: TextSpan = p.committed_tokens.at_view(tokens[0u64]).span
+        let last_span: TextSpan = p.committed_tokens.at_view(tokens[tokens.len() - 1u64]).span
+        TextSpan.covering(first_span, last_span)
+    } else {
+        TextSpan.new(insertion_point(p), 0u64)
+    }
+    p.diagnostics.push(SyntaxDiagnostic.unsupported(message, span))
+    let children: Vec<SyntaxElement> = []
+    match before {
+        .Some(b) => children.push(.Node(b))
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        children.push(.Token(tokens[i]))
+        i += 1u64
+    }
+    match after {
+        .Some(a) => children.push(.Node(a))
+        .None => {}
+    }
+    alloc_node(mut p, .UnsupportedExpr, move children)
+}
+
+priv fn take_selector_tokens(mut p: Parser, allow_bracketed: bool) -> Vec<TokenId> {
+    let tokens: Vec<TokenId> = [bump(mut p)]
+    skip_whitespace(mut p)
+    if at_kind(p, .At) {
+        tokens.push(bump(mut p))
+        skip_whitespace(mut p)
+    }
+    if at_kind(p, .Identifier)
+        || at_kind(p, .Star)
+        || (allow_bracketed && at_kind(p, .BracketedQualifier))
+    {
+        tokens.push(bump(mut p))
+    }
+    tokens
+}
+
+priv fn parse_unsupported_caret_selector(mut p: Parser) -> SyntaxNodeId {
+    let tokens: Vec<TokenId> = []
+    while at_kind(p, .Caret) {
+        tokens.push(bump(mut p))
+    }
+    if at_kind(p, .Dot) {
+        tokens.push(bump(mut p))
+        skip_whitespace(mut p)
+        if at_kind(p, .Identifier) || at_kind(p, .Star) {
+            tokens.push(bump(mut p))
+        }
+    }
+    make_unsupported(
+        mut p,
+        .None,
+        tokens,
+        .None,
+        "unsupported syntax: a `^` selector cannot start an operand of an Excel formula",
+    )
+}
+
+priv fn parse_unsupported_leading_selector(mut p: Parser) -> SyntaxNodeId {
+    let tokens: Vec<TokenId> = take_selector_tokens(mut p, false)
+    make_unsupported(
+        mut p,
+        .None,
+        tokens,
+        .None,
+        "unsupported syntax: a `.` selector at the start of an operand is outside the Excel grammar this parser accepts",
+    )
+}
+
+priv fn parse_unsupported_member_selector(mut p: Parser, operand: SyntaxNodeId) -> SyntaxNodeId {
+    let tokens: Vec<TokenId> = take_selector_tokens(mut p, true)
+    make_unsupported(
+        mut p,
+        .Some(operand),
+        tokens,
+        .None,
+        "unsupported syntax: a `.` member selector after an operand is outside the Excel grammar this parser accepts",
+    )
+}
+
+priv fn parse_sheet_span(mut p: Parser, first: TokenId) -> Qualifier {
+    skip_whitespace(mut p)
+    let colon: TokenId = bump(mut p)
+    skip_whitespace(mut p)
+    let last: TokenId = bump(mut p)
+    skip_whitespace(mut p)
+    let bang: TokenId = bump(mut p)
+    skip_whitespace(mut p)
+    .Span { first, colon, last, bang }
+}
+
+priv fn parse_percent(mut p: Parser, prefixes: Vec<TokenId>, start_node: SyntaxNodeId) -> SyntaxNodeId {
+    let node: SyntaxNodeId = start_node
+    let i: u64 = prefixes.len()
+    while i > 0u64 {
+        i -= 1u64
+        node = alloc_node(mut p, .PrefixExpr, [.Token(prefixes[i]), .Node(node)])
+    }
+    while at_kind(p, .Percent) {
+        let pct: TokenId = bump(mut p)
+        node = alloc_node(mut p, .PostfixExpr, [.Node(node), .Token(pct)])
+    }
+    node
+}
+
+priv fn parse_binary(
+    mut p: Parser,
+    allow_union_comma: bool,
+    move pending: Vec<PendingBinary>,
+    operand: SyntaxNodeId,
+    mut stack: Vec<Resume>,
+) -> Step {
+    let next: Option<u64> = binary_level(current_kind(p))
+    let right: SyntaxNodeId = operand
+    while !pending.is_empty() {
+        let top: PendingBinary = pending[pending.len() - 1u64]
+        match next {
+            .Some(next_lvl) => {
+                if top.level < next_lvl {
+                    break
+                }
+            }
+            .None => {}
+        }
+        let popped: PendingBinary = try { pending.pop()? } catch { NotFound { .. } => break }
+        right = alloc_node(
+            mut p,
+            .BinaryExpr,
+            [.Node(popped.left), .Token(popped.op), .Node(right)],
+        )
+    }
+    let level: u64 = match next {
+        .Some(l) => l
+        .None => return .Done(right)
+    }
+    let op: TokenId = bump(mut p)
+    pending.push(PendingBinary { left: right, op, level })
+    stack.push(.Binary { allow_union_comma, pending: move pending })
+    .Start(.Operand { allow_union_comma })
+}
+
+priv fn parse_union(
+    mut p: Parser,
+    allow_union_comma: bool,
+    left: SyntaxNodeId,
+    mut stack: Vec<Resume>,
+) -> Step {
+    skip_whitespace(mut p)
+    if !(allow_union_comma && at_kind(p, .Comma)) {
+        return .Done(left)
+    }
+    let comma: TokenId = bump(mut p)
+    skip_whitespace(mut p)
+    stack.push(.Union { allow_union_comma, left: .Some((left, comma)) })
+    .Start(.Intersection)
+}
+
+/// Whitespace between two reference-starting operands forms `IntersectionExpr`.
+/// Whitespace before `:` is adopted as trivia on `RangeExpr`.
+/// Otherwise `index` rewinds cleanly with ZERO tokens committed to `committed_tokens`.
+priv fn parse_intersection(mut p: Parser, left: SyntaxNodeId, mut stack: Vec<Resume>) -> Step {
+    let before_ws: u64 = p.index
+    while at_kind(p, .Whitespace) {
+        p.index += 1u64
+    }
+    let after_ws: u64 = p.index
+    if after_ws == before_ws {
+        return .Done(left)
+    }
+    if at_kind(p, .Colon) {
+        adopt_whitespace_range(mut p, before_ws, after_ws)
+        let colon: TokenId = bump(mut p)
+        let after_colon_ws_start: u64 = p.index
+        while at_kind(p, .Whitespace) {
+            p.index += 1u64
+        }
+        adopt_whitespace_range(mut p, after_colon_ws_start, p.index)
+        stack.push(.SpacedColonRight { left, colon })
+        return .Start(.Postfix)
+    }
+    if !starts_reference_expr(p) {
+        p.index = before_ws
+        return .Done(left)
+    }
+    let spaces: Vec<TokenId> = commit_whitespace_range(mut p, before_ws, after_ws)
+    stack.push(.IntersectionRight { left, spaces: move spaces })
+    .Start(.Range)
+}
+
+priv fn parse_range(mut p: Parser, mut stack: Vec<Resume>) -> Step {
+    let ats: Vec<TokenId> = []
+    loop {
+        skip_whitespace(mut p)
+        if !at_kind(p, .At) {
+            break
+        }
+        ats.push(bump(mut p))
+    }
+    if !ats.is_empty() && (at_kind(p, .Plus) || at_kind(p, .Minus)) {
+        let signs: Vec<TokenId> = []
+        while at_kind(p, .Plus) || at_kind(p, .Minus) {
+            signs.push(bump(mut p))
+            skip_whitespace(mut p)
+        }
+        stack.push(.SignedAt { ats: move ats, signs: move signs })
+        return .Start(.Range)
+    }
+    if at_kind(p, .Caret) {
+        let sel: SyntaxNodeId = parse_unsupported_caret_selector(mut p)
+        return .Done(at_prefixed(mut p, ats, sel))
+    }
+    if at_kind(p, .Dot) {
+        let sel: SyntaxNodeId = parse_unsupported_leading_selector(mut p)
+        return .Done(at_prefixed(mut p, ats, sel))
+    }
+    stack.push(.RangeFirst { ats: move ats })
+    .Start(.Postfix)
+}
+
+priv fn parse_range_tail(mut p: Parser, start_left: SyntaxNodeId, mut stack: Vec<Resume>) -> Step {
+    let left: SyntaxNodeId = start_left
+    loop {
+        if at_trim_range_operator(p) {
+            let tokens: Vec<TokenId> = []
+            if at_kind(p, .Dot) {
+                tokens.push(bump(mut p))
+            }
+            tokens.push(bump(mut p))
+            if at_kind(p, .Dot) {
+                tokens.push(bump(mut p))
+            }
+            skip_whitespace(mut p)
+            stack.push(.TrimRight { left, tokens: move tokens })
+            return .Start(.Postfix)
+        }
+        if !at_kind(p, .Colon) {
+            return .Done(left)
+        }
+        let colon: TokenId = bump(mut p)
+        skip_whitespace(mut p)
+        if column_or_row(p, left) == .Some(true) && at_column_before_sheet(mut p) {
+            let last_tok: TokenId = bump(mut p)
+            let last: SyntaxNodeId = alloc_node(mut p, .IdentifierExpr, [.Token(last_tok)])
+            left = alloc_node(mut p, .RangeExpr, [.Node(left), .Token(colon), .Node(last)])
+            continue
+        }
+        stack.push(.RangeRight { left, colon })
+        return .Start(.Postfix)
+    }
+}
+
+priv fn parse_postfix_from(mut p: Parser, start_node: SyntaxNodeId, mut stack: Vec<Resume>) -> Step {
+    let node: SyntaxNodeId = start_node
+    loop {
+        if at_kind(p, .Hash) {
+            let hash: TokenId = bump(mut p)
+            node = alloc_node(mut p, .PostfixExpr, [.Node(node), .Token(hash)])
+        } else if at_kind(p, .LParen) {
+            let callee_span: TextSpan = p.nodes.at_view(node).span
+            enter_call(mut p, callee_span)
+            stack.push(.Invoke { callee: node })
+            return .Start(.ArgumentList)
+        } else if at_kind(p, .Dot) && !at_trim_range_operator(p) {
+            node = parse_unsupported_member_selector(mut p, node)
+        } else {
+            return .Done(node)
+        }
+    }
+}
+
+priv fn parse_primary(mut p: Parser, mut stack: Vec<Resume>) -> Step {
+    let qualifiers: Vec<Qualifier> = []
+    loop {
+        let qualifier_target: bool = !qualifiers.is_empty()
+        skip_whitespace(mut p)
+        let kind: TokenKind = current_kind(p)
+        let node: SyntaxNodeId = match kind {
+            .Number => {
+                let tok: TokenId = bump(mut p)
+                alloc_node(mut p, .NumberLiteralExpr, [.Token(tok)])
+            }
+            .StringLiteral => {
+                let tok: TokenId = bump(mut p)
+                alloc_node(mut p, .StringLiteralExpr, [.Token(tok)])
+            }
+            .ErrorLiteral => {
+                let err_tid: TokenId = bump(mut p)
+                let err_is_ref: bool = Token.error_code(p.committed_tokens.at_view(err_tid)) == .Some(.Ref)
+                let cur_idx: u64 = p.index
+                let cur_kind: TokenKind = p.lexed[cur_idx].kind
+                let ends_ref: bool = cur_kind == .Identifier
+                    || cur_kind == .Number
+                    || (cur_kind == .ErrorLiteral && lookup_error_literal(p.lexed[cur_idx].text) == .Some(.Ref))
+                if err_is_ref && ends_ref {
+                    qualifiers.push(.DeletedSheet(err_tid))
+                    continue
+                }
+                alloc_node(mut p, .ErrorLiteralExpr, [.Token(err_tid)])
+            }
+            .Identifier | .QuotedIdentifier | .BracketedQualifier => {
+                let name_tid: TokenId = bump(mut p)
+                let name_kind: TokenKind = p.committed_tokens.at_view(name_tid).kind
+                if !qualifier_target
+                    && (name_kind == .Identifier || name_kind == .QuotedIdentifier)
+                    && at_sheet_span_tail(p)
+                {
+                    let q: Qualifier = parse_sheet_span(mut p, name_tid)
+                    qualifiers.push(q)
+                    continue
+                }
+                if at_kind(p, .Bang) {
+                    let bang: TokenId = bump(mut p)
+                    skip_whitespace(mut p)
+                    qualifiers.push(.Sheet { name: name_tid, bang })
+                    continue
+                }
+                if name_kind == .Identifier && at_kind(p, .LParen) {
+                    let name_span: TextSpan = p.committed_tokens.at_view(name_tid).span
+                    enter_call(mut p, name_span)
+                    stack.push(.Call { name: name_tid, qualifiers: move qualifiers })
+                    return .Start(.ArgumentList)
+                }
+                if name_kind == .QuotedIdentifier {
+                    alloc_node(mut p, .QuotedIdentifierExpr, [.Token(name_tid)])
+                } else {
+                    alloc_node(mut p, .IdentifierExpr, [.Token(name_tid)])
+                }
+            }
+            .LParen => {
+                let open: TokenId = bump(mut p)
+                stack.push(.Grouping { open, qualifiers: move qualifiers })
+                return .Start(.Expression { allow_union_comma: true })
+            }
+            .LBrace => {
+                if !qualifiers.is_empty() {
+                    stack.push(.Qualified { qualifiers: move qualifiers })
+                }
+                return .Start(.ArrayLiteral)
+            }
+            .Eof => {
+                let at: u64 = insertion_point(p)
+                p.diagnostics.push(SyntaxDiagnostic.message("expected an expression", TextSpan.new(at, 0u64)))
+                alloc_empty_node(mut p, .MissingExpr, at)
+            }
+            other => {
+                let tok: TokenId = bump(mut p)
+                let tok_span: TextSpan = p.committed_tokens.at_view(tok).span
+                let msg: str = "unexpected token ${TokenKind.debug_name(other)}"
+                p.diagnostics.push(SyntaxDiagnostic.message(msg, tok_span))
+                alloc_node(mut p, .MissingExpr, [.Token(tok)])
+            }
+        }
+        return .Done(qualify(mut p, qualifiers, node))
+    }
+}
+
+priv fn omitted_argument(mut p: Parser) -> SyntaxNodeId {
+    alloc_empty_node(mut p, .OmittedArgExpr, insertion_point(p))
+}
+
+priv fn next_argument(mut p: Parser, mut children: Vec<SyntaxElement>) -> bool {
+    skip_whitespace(mut p)
+    if !at_kind(p, .Comma) {
+        return false
+    }
+    children.push(.Token(bump(mut p)))
+    skip_whitespace(mut p)
+    if at_kind(p, .RParen) {
+        children.push(.Node(omitted_argument(mut p)))
+        return false
+    }
+    true
+}
+
+priv fn close_argument_list(mut p: Parser, move children: Vec<SyntaxElement>) -> Step {
+    let close: TokenId = expect(mut p, .RParen, "expected ')'")
+    children.push(.Token(close))
+    .Done(alloc_node(mut p, .ArgumentList, move children))
+}
+
+priv fn parse_arguments(mut p: Parser, move children: Vec<SyntaxElement>, mut stack: Vec<Resume>) -> Step {
+    loop {
+        if at_kind(p, .RParen) || at_kind(p, .Eof) {
+            return close_argument_list(mut p, move children)
+        }
+        if !at_kind(p, .Comma) {
+            stack.push(.Argument { children: move children })
+            return .Start(.Expression { allow_union_comma: false })
+        }
+        children.push(.Node(omitted_argument(mut p)))
+        if !next_argument(mut p, mut children) {
+            return close_argument_list(mut p, move children)
+        }
+    }
+}
+
+priv fn close_array_literal(mut p: Parser, move children: Vec<SyntaxElement>) -> Step {
+    let close: TokenId = expect(mut p, .RBrace, "expected '}'")
+    children.push(.Token(close))
+    .Done(alloc_node(mut p, .ArrayLiteralExpr, move children))
+}
+
+priv fn parse_elements(mut p: Parser, move children: Vec<SyntaxElement>, mut stack: Vec<Resume>) -> Step {
+    if at_kind(p, .RBrace) || at_kind(p, .Eof) {
+        return close_array_literal(mut p, move children)
+    }
+    stack.push(.Element { children: move children })
+    .Start(.Expression { allow_union_comma: false })
+}
+
+priv fn start_rule(mut p: Parser, rule: Rule, mut stack: Vec<Resume>) -> Step {
+    match rule {
+        .Expression { allow_union_comma } => {
+            stack.push(.Binary { allow_union_comma, pending: [] })
+            .Start(.Operand { allow_union_comma })
+        }
+        .Operand { allow_union_comma } => {
+            let prefixes: Vec<TokenId> = []
+            loop {
+                skip_whitespace(mut p)
+                if !(at_kind(p, .Plus) || at_kind(p, .Minus)) {
+                    break
+                }
+                prefixes.push(bump(mut p))
+            }
+            stack.push(.Operand { prefixes: move prefixes })
+            .Start(.Union { allow_union_comma })
+        }
+        .Union { allow_union_comma } => {
+            stack.push(.Union { allow_union_comma, left: .None })
+            .Start(.Intersection)
+        }
+        .Intersection => {
+            stack.push(.IntersectionFirst)
+            .Start(.Range)
+        }
+        .Range => parse_range(mut p, mut stack)
+        .Postfix => {
+            stack.push(.PostfixFirst)
+            .Start(.Primary)
+        }
+        .Primary => parse_primary(mut p, mut stack)
+        .ArgumentList => {
+            let open: TokenId = expect(mut p, .LParen, "expected '('")
+            skip_whitespace(mut p)
+            parse_arguments(mut p, [.Token(open)], mut stack)
+        }
+        .ArrayLiteral => {
+            let open: TokenId = expect(mut p, .LBrace, "expected '{'")
+            skip_whitespace(mut p)
+            parse_elements(mut p, [.Token(open)], mut stack)
+        }
+    }
+}
+
+priv fn resume_rule(mut p: Parser, move res: Resume, node: SyntaxNodeId, mut stack: Vec<Resume>) -> Step {
+    match res {
+        .Binary { allow_union_comma, pending } => {
+            parse_binary(mut p, allow_union_comma, move pending, node, mut stack)
+        }
+        .Operand { prefixes } => .Done(parse_percent(mut p, prefixes, node))
+        .Union { allow_union_comma, left } => {
+            let combined: SyntaxNodeId = match left {
+                .None => node
+                .Some((l, comma)) => {
+                    alloc_node(mut p, .UnionExpr, [.Node(l), .Token(comma), .Node(node)])
+                }
+            }
+            parse_union(mut p, allow_union_comma, combined, mut stack)
+        }
+        .IntersectionFirst => parse_intersection(mut p, node, mut stack)
+        .IntersectionRight { left, spaces } => {
+            let children: Vec<SyntaxElement> = [.Node(left)]
+            let i: u64 = 0u64
+            while i < spaces.len() {
+                children.push(.Token(spaces[i]))
+                i += 1u64
+            }
+            children.push(.Node(node))
+            let combined: SyntaxNodeId = alloc_node(mut p, .IntersectionExpr, move children)
+            parse_intersection(mut p, combined, mut stack)
+        }
+        .SpacedColonRight { left, colon } => {
+            let range: SyntaxNodeId = alloc_node(mut p, .RangeExpr, [.Node(left), .Token(colon), .Node(node)])
+            stack.push(.SpacedColonRange)
+            parse_range_tail(mut p, range, mut stack)
+        }
+        .SpacedColonRange => parse_intersection(mut p, node, mut stack)
+        .RangeFirst { ats } => {
+            if !ats.is_empty() {
+                stack.push(.At { ats: move ats })
+            }
+            parse_range_tail(mut p, node, mut stack)
+        }
+        .At { ats } => .Done(at_prefixed(mut p, ats, node))
+        .SignedAt { ats, signs } => {
+            let signed: SyntaxNodeId = at_prefixed(mut p, signs, node)
+            .Done(at_prefixed(mut p, ats, signed))
+        }
+        .RangeRight { left, colon } => {
+            let right_node: SyntaxNodeId = if column_or_row(p, left) is .Some(_) {
+                node
+            } else {
+                whole_range(mut p, node)
+            }
+            let range: SyntaxNodeId = alloc_node(
+                mut p,
+                .RangeExpr,
+                [.Node(left), .Token(colon), .Node(right_node)],
+            )
+            parse_range_tail(mut p, range, mut stack)
+        }
+        .TrimRight { left, tokens } => {
+            let children: Vec<SyntaxElement> = [.Node(left)]
+            let i: u64 = 0u64
+            while i < tokens.len() {
+                children.push(.Token(tokens[i]))
+                i += 1u64
+            }
+            children.push(.Node(node))
+            let trim: SyntaxNodeId = alloc_node(mut p, .TrimRangeExpr, move children)
+            parse_range_tail(mut p, trim, mut stack)
+        }
+        .PostfixFirst => parse_postfix_from(mut p, node, mut stack)
+        .Invoke { callee } => {
+            p.call_depth -= 1u64
+            let invoke: SyntaxNodeId = alloc_node(mut p, .InvokeExpr, [.Node(callee), .Node(node)])
+            parse_postfix_from(mut p, invoke, mut stack)
+        }
+        .Call { name, qualifiers } => {
+            p.call_depth -= 1u64
+            let call: SyntaxNodeId = alloc_node(mut p, .CallExpr, [.Token(name), .Node(node)])
+            .Done(qualify(mut p, qualifiers, call))
+        }
+        .Grouping { open, qualifiers } => {
+            let close: TokenId = expect(mut p, .RParen, "expected ')'")
+            let grouping: SyntaxNodeId = alloc_node(
+                mut p,
+                .GroupingExpr,
+                [.Token(open), .Node(node), .Token(close)],
+            )
+            .Done(qualify(mut p, qualifiers, grouping))
+        }
+        .Qualified { qualifiers } => .Done(qualify(mut p, qualifiers, node))
+        .Argument { children } => {
+            children.push(.Node(node))
+            if next_argument(mut p, mut children) {
+                parse_arguments(mut p, move children, mut stack)
+            } else {
+                close_argument_list(mut p, move children)
+            }
+        }
+        .Element { children } => {
+            children.push(.Node(node))
+            skip_whitespace(mut p)
+            if at_kind(p, .Comma) || at_kind(p, .Semicolon) {
+                children.push(.Token(bump(mut p)))
+                skip_whitespace(mut p)
+                parse_elements(mut p, move children, mut stack)
+            } else {
+                close_array_literal(mut p, move children)
+            }
+        }
+    }
+}
+
+priv fn run_rule(mut p: Parser, initial: Rule) -> SyntaxNodeId {
+    let stack: Vec<Resume> = []
+    let step: Step = .Start(initial)
+    loop {
+        step = match step {
+            .Start(rule) => start_rule(mut p, rule, mut stack)
+            .Done(node) => {
+                if stack.is_empty() {
+                    return node
+                }
+                let res: Resume = try { stack.pop()? } catch { NotFound { .. } => return node }
+                resume_rule(mut p, move res, node, mut stack)
+            }
+        }
+    }
+}
+
+priv fn parse_formula_root(mut p: Parser) -> SyntaxNodeId {
+    let children: Vec<SyntaxElement> = []
+    skip_whitespace(mut p)
+    if at_kind(p, .Equals) {
+        children.push(.Token(bump(mut p)))
+    }
+    skip_whitespace(mut p)
+    let expr_id: SyntaxNodeId = run_rule(mut p, .Expression { allow_union_comma: true })
+    children.push(.Node(expr_id))
+    skip_whitespace(mut p)
+    while !at_kind(p, .Eof) {
+        let tok: TokenId = bump(mut p)
+        let tv: view Token = p.committed_tokens.at_view(tok)
+        let msg: str = "unexpected trailing token ${TokenKind.debug_name(tv.kind)}"
+        p.diagnostics.push(SyntaxDiagnostic.message(msg, tv.span))
+        children.push(.Token(tok))
+        skip_whitespace(mut p)
+    }
+    children.push(.Token(bump(mut p)))
+    alloc_node(mut p, .FormulaRoot, move children)
+}
+
+/// Parses formula text (with or without a leading `=`) into a lossless arena-backed `SyntaxTree`.
+pub fn parse_formula(source: str) -> SyntaxTree {
+    let lexed: Vec<Token> = lex(source)
+    let cap: u64 = lexed.len()
+    let p: Parser = Parser {
+        lexed: move lexed,
+        index: 0u64,
+        nodes: std.arena.Arena.with_capacity<SyntaxNodeId, SyntaxNodeData>(cap),
+        committed_tokens: std.arena.Arena.with_capacity<TokenId, Token>(cap),
+        diagnostics: [],
+        pending_trivia: [],
+        call_depth: 0u64,
+    }
+    let root: SyntaxNodeId = parse_formula_root(mut p)
+    SyntaxTree {
+        root,
+        nodes: move p.nodes,
+        tokens: move p.committed_tokens,
+        diagnostics: move p.diagnostics,
+    }
+}

@@ -1,0 +1,394 @@
+namespace calc_soft87
+
+/// ln(MAX) rounded down to tenths for the engineering functions (`BESSELI`, `IMEXP`).
+pub const ENGINEERING_EXP_LIMIT: f64 = 709.7
+
+/// Excel's circular trig argument-reduction limit: `|x| >= 2^27` -> `#NUM!`.
+pub const CIRCULAR_TRIG_LIMIT: f64 = 134_217_728.0
+
+// ---------------------------------------------------------------------------
+// Missing std.f64 IEEE-754 bit predicates & scaling helpers
+// ---------------------------------------------------------------------------
+
+pub fn f64_is_subnormal(x: f64) -> bool {
+    let abs: u64 = std.f64.to_bits(x) & 0x7FFF_FFFF_FFFF_FFFFu64
+    abs != 0u64 && abs < 0x0010_0000_0000_0000u64
+}
+
+pub fn f64_is_normal(x: f64) -> bool {
+    let exp: u64 = (std.f64.to_bits(x) >> 52u64) & 0x7FFu64
+    exp != 0u64 && exp != 0x7FFu64
+}
+
+pub fn f64_is_sign_negative(x: f64) -> bool {
+    (std.f64.to_bits(x) >> 63u64) != 0u64
+}
+
+/// Binary exponent `exp` matching C `frexp(x, &exp)` (`|x| = m * 2^exp`, `m in [0.5, 1.0)`).
+pub fn f64_frexp_exp(x: f64) -> i32 {
+    let bits: u64 = std.f64.to_bits(x) & 0x7FFF_FFFF_FFFF_FFFFu64
+    if bits == 0u64 || bits >= 0x7FF0_0000_0000_0000u64 {
+        return 0i32
+    }
+    let biased: i32 = (bits >> 52u64).to_i32()
+    if biased != 0i32 {
+        return biased - 1022i32
+    }
+    let lz: i32 = std.u64.leading_zeros(bits).to_i32()
+    -1010i32 - lz
+}
+
+/// Exact IEEE-754 `scalbn(x, n) = x * 2^n` with single rounding into binary64.
+pub fn f64_scalbn(x: f64, n: i32) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 || n == 0i32 {
+        return x
+    }
+    let u = unpack(ext_from_f64(x))
+    let e: i64 = u.exp.to_i64() + n.to_i64()
+    if e > 1024i64 {
+        return if u.neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if e < -1080i64 {
+        return if u.neg { std.f64.from_bits(0x8000_0000_0000_0000u64) } else { 0.0 }
+    }
+    ext_to_f64(pack(u.neg, e.to_i32(), u.sig), CW_CORE)
+}
+
+// ---------------------------------------------------------------------------
+// Excel numeric policies & subnormal / cancellation rules
+// ---------------------------------------------------------------------------
+
+/// Excel's final-sum cancellation adjustment (`SUM`, `AVERAGE`, and final formula `+`/`-`):
+/// if `result != 0.0 && exp(left) - exp(result) >= 50`, snap to `+0.0`.
+pub fn adjust_final_sum(left: f64, result: f64) -> f64 {
+    let left_exp: i64 = ((std.f64.to_bits(left) >> 52u64) & 0x7FFu64).to_i64()
+    let res_exp: i64 = ((std.f64.to_bits(result) >> 52u64) & 0x7FFu64).to_i64()
+    if result != 0.0 && left_exp - res_exp >= 50i64 {
+        0.0
+    } else {
+        result
+    }
+}
+
+/// Flush finite non-zero subnormals to `+0.0` (used on `*`, `/`, `SUMPRODUCT` products, etc.).
+pub fn excel_underflow_to_zero(value: f64) -> f64 {
+    if std.f64.is_finite(value) && value != 0.0 && std.f64.abs(value) < std.f64.MIN_POSITIVE {
+        0.0
+    } else {
+        value
+    }
+}
+
+/// Stored x87 product with subnormals flushed to `+0.0`.
+pub fn excel_stored_mul(a: f64, b: f64) -> f64 needs { Fpu } {
+    excel_underflow_to_zero(excel_x87_mul(a, b))
+}
+
+/// Stored x87 quotient with subnormals flushed to `+0.0`.
+pub fn excel_stored_div(a: f64, b: f64) -> f64 needs { Fpu } {
+    excel_underflow_to_zero(excel_x87_div(a, b))
+}
+
+/// Returns `value` if normal, else `0.0`.
+pub fn excel_stored_or_zero(value: f64) -> f64 {
+    if f64_is_normal(value) { value } else { 0.0 }
+}
+
+/// Returns `value` if finite, else `0.0` (keeps subnormals).
+pub fn excel_stored_sum_or_zero(value: f64) -> f64 {
+    if std.f64.is_finite(value) { value } else { 0.0 }
+}
+
+/// Exact Excel `hi16 == 0` predicate: `true` for `+0.0` and positive subnormals `< 2^-1026`,
+/// `false` for `-0.0` and all negative or normal numbers.
+pub fn excel_hi16_zero(x: f64) -> bool {
+    (std.f64.to_bits(x) >> 48u64) == 0u64
+}
+
+/// Excel's negation: numbers with `excel_hi16_zero(x)` stay unchanged; all others flip sign.
+pub fn excel_negate(value: f64) -> f64 {
+    if excel_hi16_zero(value) { value } else { -value }
+}
+
+/// Excel's number-to-logical test: `n != 0.0 && (n.to_bits() >> 48) != 0`.
+pub fn number_is_true(n: f64) -> bool {
+    n != 0.0 && (std.f64.to_bits(n) >> 48u64) != 0u64
+}
+
+/// Maps Excel's overflow NaN to signed infinity for kernels that continue past overflow.
+pub fn beyond_every_number(n: f64) -> f64 {
+    if std.f64.is_nan(n) { std.f64.copysign(std.f64.INFINITY, n) } else { n }
+}
+
+/// Sign of `n` by comparison with zero (`0.0` for NaN as well as `0.0`).
+pub fn compared_sign(n: f64) -> f64 {
+    if n > 0.0 {
+        1.0
+    } else if n < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// IEEE-754 total ordering fallback matching Rust `a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))`.
+pub fn value_order(a: f64, b: f64) -> Ordering {
+    if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
+    let ab: u64 = std.f64.to_bits(a)
+    let bb: u64 = std.f64.to_bits(b)
+    // IEEE-754 totalOrder key: flip all bits if negative, else flip sign bit.
+    let ka: u64 = if (ab >> 63u64) != 0u64 {
+        ab ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        ab ^ 0x8000_0000_0000_0000u64
+    }
+    let kb: u64 = if (bb >> 63u64) != 0u64 {
+        bb ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        bb ^ 0x8000_0000_0000_0000u64
+    }
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// ExcelRealPolicy (ArgDomainGuard + NonFinite)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ArgDomainGuard {
+    None
+    CircularTrigOverflow
+}
+
+@derive(Copy, Eq)
+pub enum NonFinite {
+    Allow
+    Num
+    SaturateSign
+}
+
+@derive(Copy, Eq)
+pub struct ExcelRealPolicy {
+    pub arg_domain_guard: ArgDomainGuard
+    pub non_finite: NonFinite
+}
+
+pub const REAL_POLICY_ALLOW: ExcelRealPolicy = ExcelRealPolicy {
+    arg_domain_guard: .None,
+    non_finite: .Allow,
+}
+
+pub const REAL_POLICY_FINITE: ExcelRealPolicy = ExcelRealPolicy {
+    arg_domain_guard: .None,
+    non_finite: .Num,
+}
+
+pub const REAL_POLICY_SATURATE_SIGN: ExcelRealPolicy = ExcelRealPolicy {
+    arg_domain_guard: .None,
+    non_finite: .SaturateSign,
+}
+
+pub const REAL_POLICY_CIRCULAR_TRIG: ExcelRealPolicy = ExcelRealPolicy {
+    arg_domain_guard: .CircularTrigOverflow,
+    non_finite: .Num,
+}
+
+pub fn ExcelRealPolicy.check_arg(p: ExcelRealPolicy, arg: f64) -> Option<calc_value.WorksheetErrorCode> {
+    match p.arg_domain_guard {
+        .None => .None
+        .CircularTrigOverflow => {
+            if std.f64.abs(arg) >= CIRCULAR_TRIG_LIMIT {
+                .Some(.Num)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn ExcelRealPolicy.publish(
+    p: ExcelRealPolicy,
+    arg: f64,
+    raw: f64,
+) -> Result<f64, calc_value.WorksheetErrorCode> {
+    match ExcelRealPolicy.check_arg(p, arg) {
+        .Some(err) => return .Err(err)
+        .None => {}
+    }
+    if std.f64.is_finite(raw) {
+        return .Ok(raw)
+    }
+    match p.non_finite {
+        .Allow => .Ok(raw)
+        .Num => .Err(.Num)
+        .SaturateSign => .Ok(compared_sign(arg))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Excel 15-digit x87 decimal literal parser (`number_literal`, `decimal_scale`)
+// ---------------------------------------------------------------------------
+
+/// Computes Excel's decimal scale `k` (`0.d1d2... * 10^k`) for a plain ASCII decimal string
+/// (optional leading `+`/`-`, digits, optional `.`, optional `e`/`E` signed exponent).
+pub fn decimal_scale(text: str) -> i64 {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && (bs[i] == 43u8 || bs[i] == 45u8) {
+        i = i + 1u64
+    }
+    // Locate 'e' or 'E'
+    let e_pos: u64 = n
+    let k: u64 = i
+    while k < n {
+        if bs[k] == 101u8 || bs[k] == 69u8 {
+            e_pos = k
+            break
+        }
+        k = k + 1u64
+    }
+    // Parse written exponent (clamped to 1_000_000)
+    let written: i64 = 0i64
+    if e_pos < n {
+        let ep: u64 = e_pos + 1u64
+        let exp_neg: bool = false
+        if ep < n && bs[ep] == 45u8 {
+            exp_neg = true
+            ep = ep + 1u64
+        } else if ep < n && bs[ep] == 43u8 {
+            ep = ep + 1u64
+        }
+        let size: i64 = 0i64
+        while ep < n {
+            let b: u8 = bs[ep]
+            if b >= 48u8 && b <= 57u8 {
+                size = size * 10i64 + (b - 48u8).to_i64()
+                if size > 1_000_000i64 {
+                    size = 1_000_000i64
+                }
+            }
+            ep = ep + 1u64
+        }
+        written = if exp_neg { -size } else { size }
+    }
+    // Split mantissa `bs[i..e_pos]` at '.'
+    let dot_pos: u64 = e_pos
+    let m: u64 = i
+    while m < e_pos {
+        if bs[m] == 46u8 {
+            dot_pos = m
+            break
+        }
+        m = m + 1u64
+    }
+    // Check whole part `bs[i..dot_pos]` for first non-'0'
+    let w: u64 = i
+    while w < dot_pos {
+        if bs[w] != 48u8 {
+            return written + (dot_pos - w).to_i64()
+        }
+        w = w + 1u64
+    }
+    // No non-zero in whole part: check fraction `bs[dot_pos+1..e_pos]`
+    if dot_pos < e_pos {
+        let frac_start: u64 = dot_pos + 1u64
+        let f: u64 = frac_start
+        while f < e_pos {
+            if bs[f] != 48u8 {
+                return written - (f - frac_start).to_i64()
+            }
+            f = f + 1u64
+        }
+        return written - (e_pos - frac_start).to_i64()
+    }
+    written
+}
+
+/// Whether a decimal literal's scale is accepted by Excel (`-308..=308`).
+pub fn literal_scale_is_readable(text: str) -> bool {
+    let pos: i64 = decimal_scale(text)
+    pos >= -308i64 && pos <= 308i64
+}
+
+/// Excel's reading of ASCII decimal digits `digits` times `10^scale`, truncated to 15 significant
+/// digits and scaled in the x87 registers via `excel_x87_decimal_scale`.
+pub fn excel_decimal_from_digits(digits: [u8], scale: i64) -> Option<f64> needs { Fpu } {
+    let n: u64 = digits.len()
+    let start: u64 = 0u64
+    while start < n && digits[start] == 48u8 {
+        start = start + 1u64
+    }
+    let sig_len: i64 = (n - start).to_i64()
+    let position: i64 = scale + sig_len
+    if position < -308i64 || position > 308i64 {
+        return .None
+    }
+    if sig_len == 0i64 {
+        return .Some(0.0)
+    }
+    let kept_len: u64 = if (n - start) < 15u64 { n - start } else { 15u64 }
+    let dropped: i64 = sig_len - kept_len.to_i64()
+    let coeff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < kept_len {
+        let b: u8 = digits[start + i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        coeff = coeff * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    let eff_scale: i32 = (scale + dropped).to_i32()
+    let val: f64 = excel_x87_decimal_scale(coeff.to_f64(), eff_scale)
+    .Some(if f64_is_subnormal(val) { 0.0 } else { val })
+}
+
+/// Formula numeric literal parser matching Excel (`coerce::number_literal`):
+/// keeps first 15 significant digits and scales via x87 `excel_x87_decimal_scale`.
+pub fn number_literal(text: str) -> Option<f64> needs { Fpu } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .None
+    }
+    let position: i64 = decimal_scale(text)
+    if position < -308i64 || position > 308i64 {
+        return .None
+    }
+    let negative: bool = bs[0u64] == 45u8
+    let i: u64 = 0u64
+    while i < n && (bs[i] == 43u8 || bs[i] == 45u8) {
+        i = i + 1u64
+    }
+    let digits: Vec<u8> = []
+    let k: u64 = i
+    while k < n && bs[k] != 101u8 && bs[k] != 69u8 {
+        if bs[k] >= 48u8 && bs[k] <= 57u8 {
+            digits.push(bs[k])
+        }
+        k = k + 1u64
+    }
+    let dslice: [u8] = digits.view_of()
+    let lead: u64 = 0u64
+    while lead < dslice.len() && dslice[lead] == 48u8 {
+        lead = lead + 1u64
+    }
+    let significant: i64 = (dslice.len() - lead).to_i64()
+    let mag: f64 = match excel_decimal_from_digits(dslice, position - significant) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let val: f64 = if negative { -mag } else { mag }
+    if val == 0.0 || f64_is_subnormal(val) {
+        return .Some(0.0)
+    }
+    if !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(val)
+}

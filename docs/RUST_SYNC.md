@@ -40,14 +40,29 @@ idiomatic Blood architecture inside each package.
 
 | Rust Crate (`DnaCalc`) | BloodCell Package | Design & Sync Map | Campaign | Status |
 |---|---|---|---|---|
-| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Pending |
-| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Pending |
-| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Pending |
+| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
+| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
+| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
 | `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Pending |
 | `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Pending |
 | `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | Pending |
 | `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Pending |
 | `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
+
+## Chunk 1 BloodCell Parity Verification
+
+Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`; explicit `caps: []` on all pure packages; zero `unsafe` in `.blood`):
+
+| Check / Corpus | Mode / Scope | Result |
+|---|---|---|
+| `x87_excel_ground_truth.tsv` (`calc_soft87`) | `Processor::Amd` (0-ULP) | `252 / 252` (`0` diffs) |
+| `x87-hw` hardware shim (`calc_x87_hw`) | `HybridAmd` + CW/SW + ops | `252 / 252` `HybridAmd`, CW/SW `111`, ops `2,201` |
+| `tools/arm-batch/questions.tsv` | `Processor::Amd` (0-ULP) | `224 / 224` (`0` diffs) |
+| `tools/intel-batch/questions.tsv` | `Processor::Amd` (0-ULP) | `558 / 558` (`0` diffs) |
+| `tools/intel-batch/questions.tsv` | `Processor::Intel` vs Rust (0-ULP) | `558 / 558` (`0` diffs) |
+| Gate `syntax-diff` (`calc_syntax` vs Rust) | Differential lex+parse+round-trip | `2,058 / 2,058` (`0` diffs) |
+| Adversarial & full-capture `calc_syntax` vs Rust | All Excel captures + fuzz/pairs/whitespace | `64,715 / 64,715` (`0` diffs); `60,377 / 60,377` round-trip/shape/idempotence |
+| Blood workspace suite (`blood check && blood lint && blood test`) | `calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `parity_driver` | `122 / 122` tests passing (`0` lint warnings/errors) |
 
 ## Ongoing Sync Workflow
 

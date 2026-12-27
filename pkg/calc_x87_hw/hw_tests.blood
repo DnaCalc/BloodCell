@@ -1,0 +1,674 @@
+namespace calc_x87_hw
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn random_f64_diverse(mut rng: u64) -> f64 {
+    let raw: u64 = splitmix64(mut rng)
+    let bucket: u64 = raw & 7u64
+    if bucket == 0u64 {
+        // Subnormals and near-zero
+        let sign: u64 = (raw >> 63u64) << 63u64
+        let frac: u64 = (raw >> 3u64) & 0x000F_FFFF_FFFF_FFFFu64
+        std.f64.from_bits(sign | frac)
+    } else if bucket == 1u64 {
+        // Moderate range [-1024, 1024]
+        let sign: u64 = (raw >> 63u64) << 63u64
+        let exp: u64 = (1013u64 + ((raw >> 52u64) & 31u64)) << 52u64
+        let frac: u64 = raw & 0x000F_FFFF_FFFF_FFFFu64
+        std.f64.from_bits(sign | exp | frac)
+    } else if bucket == 2u64 {
+        // Huge or tiny normal exponents (stress overflow/underflow/prem1 C2 loop)
+        let sign: u64 = (raw >> 63u64) << 63u64
+        let hi_exp: u64 = if ((raw >> 50u64) & 1u64) == 0u64 {
+            1u64 + ((raw >> 52u64) & 63u64)
+        } else {
+            1980u64 + ((raw >> 52u64) & 63u64)
+        }
+        let frac: u64 = raw & 0x000F_FFFF_FFFF_FFFFu64
+        std.f64.from_bits(sign | (hi_exp << 52u64) | frac)
+    } else {
+        // Arbitrary finite binary64 (exclude NaN/Inf exponent 0x7FF)
+        let exp: u64 = (raw >> 52u64) & 0x7FFu64
+        let safe_raw: u64 = if exp == 0x7FFu64 {
+            (raw & 0x800F_FFFF_FFFF_FFFFu64) | (0x400u64 << 52u64)
+        } else {
+            raw
+        }
+        std.f64.from_bits(safe_raw)
+    }
+}
+
+priv fn ext_is_nan(x: calc_soft87.Ext80) -> bool {
+    calc_soft87.unpack(x).class == .Nan
+}
+
+priv fn ext_matches(hw: calc_soft87.Ext80, sw: calc_soft87.Ext80) -> bool {
+    if ext_is_nan(hw) && ext_is_nan(sw) {
+        return true
+    }
+    hw == sw
+}
+
+priv fn f64_bits_match(hw: f64, sw: f64) -> bool {
+    if std.f64.is_nan(hw) && std.f64.is_nan(sw) {
+        return true
+    }
+    std.f64.to_bits(hw) == std.f64.to_bits(sw)
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let bs: [u8] = s
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        let digit: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            0u64
+        }
+        val = (val << 4u64) | digit
+        i = i + 1u64
+    }
+    val
+}
+
+priv fn assert_cw_and_sw_clean(expected_cw: u16) needs { X87Shim, std.r#test.Asserts } {
+    let cw: u16 = X87Shim.read_cw()
+    assert(cw == expected_cw)
+    let sw: u16 = X87Shim.read_sw()
+    // Bits 0..5: sticky exception flags (IE, DE, ZE, OE, UE, PE) must all be cleared by fnclex.
+    assert((sw & 0x003Fu16) == 0u16)
+    // Bits 11..13: TOP of x87 register stack must be 0 (balanced pushes/pops).
+    assert((sw & 0x3800u16) == 0u16)
+}
+
+test "x86_64 availability and cpuid vendor detection" {
+    provide { X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        assert(is_hw_x87_available())
+        assert(X87Shim.is_available() == 1i32)
+
+        // Short buffer rejected safely
+        let short_buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        assert(X87Shim.cpuid_vendor(mut short_buf.view_of_mut()) == 0i32)
+
+        let vendor: str = cpuid_vendor_string()
+        assert(vendor.len() == 12u64)
+        let model: Option<calc_value.ProcessorModel> = host_processor_model()
+        if vendor == "GenuineIntel" {
+            assert(model == .Some(.Intel))
+        } else if vendor == "AuthenticAMD" {
+            assert(model == .Some(.Amd))
+        }
+    }
+}
+
+test "cw and sw save-restore safety stress across all x87 ops and caller CWs" {
+    provide { X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        let orig_cw: u16 = X87Shim.read_cw()
+        let test_cws: [u16; 5] = [0x037Fu16, 0x1F3Fu16, 0x123Fu16, 0x173Fu16, orig_cw]
+        let min_sub: f64 = std.f64.from_bits(1u64)
+        let e_one: calc_soft87.Ext80 = calc_soft87.ext_from_f64(1.0)
+        let e_zero: calc_soft87.Ext80 = calc_soft87.ext_from_f64(0.0)
+        let e_neg1: calc_soft87.Ext80 = calc_soft87.ext_from_f64(-1.0)
+        let e_half: calc_soft87.Ext80 = calc_soft87.ext_from_f64(0.5)
+        let e_three: calc_soft87.Ext80 = calc_soft87.ext_from_f64(3.0)
+        let e_huge: calc_soft87.Ext80 = calc_soft87.ext_from_f64(1.0e200)
+        let e_inf: calc_soft87.Ext80 = calc_soft87.ext_from_f64(std.f64.INFINITY)
+        let e_big_scale: calc_soft87.Ext80 = calc_soft87.ext_from_f64(20000.0)
+        let e_neg_scale: calc_soft87.Ext80 = calc_soft87.ext_from_f64(-20000.0)
+        let e_tan_oom: calc_soft87.Ext80 = calc_soft87.ext_from_f64(1.0e30)
+        let e_ln2: calc_soft87.Ext80 = calc_soft87.FLDLN2
+        let out: calc_soft87.Ext80 = calc_soft87.FLDZ
+
+        let ci: u64 = 0u64
+        while ci < 5u64 {
+            let requested_cw: u16 = test_cws[ci]
+            X87Shim.set_cw(requested_cw)
+            X87Shim.clear_exceptions()
+            // On x86_64 hardware, x87 CW bit 6 (0x0040) is reserved and hardwired to 1.
+            let cw: u16 = X87Shim.read_cw()
+            assert((cw & 0xFFBFu16) == (requested_cw & 0xFFBFu16))
+            assert_cw_and_sw_clean(cw)
+
+            // Fast binary64 ops (normal + overflow + underflow + div0 + invalid)
+            let _ = X87Shim.add_f64(1.0e308, 1.0e308)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.add_f64(std.f64.INFINITY, std.f64.NEG_INFINITY)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.sub_f64(1.0, 1.0e-300)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.mul_f64(1.0e-300, 1.0e-300)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.div_f64(1.0, 0.0)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.div_f64(0.0, 0.0)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.recip_f64(0.0)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.sqrt_f64(-1.0)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.atan_f64(2.0)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.atan_reduced_f64(-5.0)
+            assert_cw_and_sw_clean(cw)
+
+            // Ext80 load/store (including subnormal DE and overflow OE)
+            X87Shim.ext_from_f64(min_sub, mut out)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.ext_to_f64(e_huge, calc_soft87.CW_CHOP)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.ext_to_f64(out, calc_soft87.CW_FLOOR)
+            assert_cw_and_sw_clean(cw)
+
+            // All 13 Ext80 Fpu ops (including invalid/div0/overflow/underflow/C2 loop)
+            X87Shim.ext_add(e_inf, e_neg1, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_sub(e_inf, e_inf, calc_soft87.CW_CHOP, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_mul(e_huge, e_huge, calc_soft87.CW_CEIL, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_div(e_one, e_zero, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_div(e_zero, e_zero, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_sqrt(e_neg1, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_rndint(e_half, calc_soft87.CW_FLOOR, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_scale(e_one, e_big_scale, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_scale(e_one, e_neg_scale, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.ext_prem1_quo(e_huge, e_three, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            let _ = X87Shim.ext_prem1_quo(e_one, e_zero, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_f2xm1(e_half, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_fyl2x(e_ln2, e_three, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_fyl2x(e_one, e_zero, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_fyl2x(e_one, e_neg1, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_fpatan(e_one, e_three, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_tan(e_half, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_tan(e_tan_oom, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+            X87Shim.ext_tan(e_inf, calc_soft87.CW_CORE, mut out)
+            assert_cw_and_sw_clean(cw)
+
+            ci = ci + 1u64
+        }
+
+        // Restore original caller CW cleanly
+        X87Shim.set_cw(orig_cw)
+        X87Shim.clear_exceptions()
+        assert_cw_and_sw_clean(orig_cw)
+    }
+}
+
+test "fast binary64 x87 ops match double-rounding discriminator and SoftFpu" {
+    provide { X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        // Double-rounding discriminator (POWER_LIVE_ROUND1 from Rust x87.rs:693)
+        let p: f64 = std.f64.from_bits(0x3FFF_FFFF_FFFF_FFFFu64)
+        assert(std.f64.to_bits(hw_recip_f64(p)) == std.f64.to_bits(0.5))
+        assert(std.f64.to_bits(1.0 / p) != std.f64.to_bits(0.5))
+
+        // Basic sanity for sub/div/atan_reduced operand order
+        assert(hw_sub_f64(10.0, 3.0) == 7.0)
+        assert(hw_div_f64(10.0, 4.0) == 2.5)
+        assert(hw_add_f64(1.5, 2.25) == 3.75)
+        assert(hw_mul_f64(2.0, 3.0) == 6.0)
+        assert(hw_sqrt_f64(9.0) == 3.0)
+
+        let rng: u64 = 0xD1B5_4A32_D192_ED03u64
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            let a: f64 = random_f64_diverse(mut rng)
+            let b: f64 = random_f64_diverse(mut rng)
+            let sw_add: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_x87_add(a, b) }
+            let sw_sub: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_x87_sub(a, b) }
+            let sw_mul: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_x87_mul(a, b) }
+            let sw_div: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_x87_div(a, b) }
+            let sw_rec: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_x87_recip(a) }
+            let sw_sqt: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.excel_sqrt_staged(a) }
+
+            assert(f64_bits_match(hw_add_f64(a, b), sw_add))
+            assert(f64_bits_match(hw_sub_f64(a, b), sw_sub))
+            assert(f64_bits_match(hw_mul_f64(a, b), sw_mul))
+            assert(f64_bits_match(hw_div_f64(a, b), sw_div))
+            assert(f64_bits_match(hw_recip_f64(a), sw_rec))
+            assert(f64_bits_match(hw_sqrt_f64(a), sw_sqt))
+
+            // Fast atan / atan_reduced match HardFpu chains bit-for-bit
+            let hard_atan: f64 = provide { HardFpu } { calc_soft87.excel_atan(a) }
+            let hard_atan_red: f64 = provide { HardFpu } { calc_soft87.excel_atan_reduced(a) }
+            assert(f64_bits_match(hw_atan_f64(a), hard_atan))
+            assert(f64_bits_match(hw_atan_reduced_f64(a), hard_atan_red))
+
+            i = i + 1u64
+        }
+    }
+}
+
+test "exact-op differential HardFpu vs SoftFpu across PRNG, edge cases, and all rounding/precision modes" {
+    provide { X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        let edges: [f64; 18] = [
+            0.0,
+            std.f64.from_bits(0x8000_0000_0000_0000u64),
+            std.f64.from_bits(1u64),
+            std.f64.from_bits(0x8000_0000_0000_0001u64),
+            std.f64.from_bits(0x000F_FFFF_FFFF_FFFFu64),
+            std.f64.MIN_POSITIVE,
+            -std.f64.MIN_POSITIVE,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.5,
+            -3.5,
+            std.f64.MAX,
+            std.f64.MIN,
+            std.f64.INFINITY,
+            std.f64.NEG_INFINITY,
+            std.f64.NAN,
+        ]
+        let cws: [u16; 6] = [
+            calc_soft87.CW_CORE,
+            calc_soft87.CW_FLOOR,
+            calc_soft87.CW_CEIL,
+            calc_soft87.CW_CHOP,
+            calc_soft87.CW_PC53,
+            calc_soft87.CW_PC24,
+        ]
+
+        // Exhaustive edge-case matrix across all 6 CWs
+        let ei: u64 = 0u64
+        while ei < 18u64 {
+            let a_f: f64 = edges[ei]
+            let hw_a: calc_soft87.Ext80 = hw_ext_from_f64(a_f)
+            let sw_a: calc_soft87.Ext80 = calc_soft87.ext_from_f64(a_f)
+            assert(ext_matches(hw_a, sw_a))
+
+            let ci: u64 = 0u64
+            while ci < 6u64 {
+                let cw: u16 = cws[ci]
+                let hw_st: f64 = provide { HardFpu } { calc_soft87.Fpu.store(sw_a, cw) }
+                let sw_st: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.store(sw_a, cw) }
+                assert(f64_bits_match(hw_st, sw_st))
+
+                let hw_sq: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.sqrt(sw_a, cw) }
+                let sw_sq: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.sqrt(sw_a, cw) }
+                assert(ext_matches(hw_sq, sw_sq))
+
+                let hw_ri: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.rndint(sw_a, cw) }
+                let sw_ri: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.rndint(sw_a, cw) }
+                assert(ext_matches(hw_ri, sw_ri))
+
+                ci = ci + 1u64
+            }
+
+            let ej: u64 = 0u64
+            while ej < 18u64 {
+                let sw_b: calc_soft87.Ext80 = calc_soft87.ext_from_f64(edges[ej])
+                let cw: u16 = cws[(ei + ej) % 6u64]
+
+                let hw_add: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.add(sw_a, sw_b, cw) }
+                let sw_add: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.add(sw_a, sw_b, cw) }
+                assert(ext_matches(hw_add, sw_add))
+
+                let hw_sub: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.sub(sw_a, sw_b, cw) }
+                let sw_sub: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.sub(sw_a, sw_b, cw) }
+                assert(ext_matches(hw_sub, sw_sub))
+
+                let hw_mul: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.mul(sw_a, sw_b, cw) }
+                let sw_mul: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.mul(sw_a, sw_b, cw) }
+                assert(ext_matches(hw_mul, sw_mul))
+
+                let hw_div: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.div(sw_a, sw_b, cw) }
+                let sw_div: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.div(sw_a, sw_b, cw) }
+                assert(ext_matches(hw_div, sw_div))
+
+                if calc_soft87.unpack(sw_a).class == .Finite
+                    && calc_soft87.unpack(sw_b).class == .Finite
+                    && std.f64.abs(edges[ej]) < 1.0e9
+                {
+                    let hw_sc: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.scale(sw_a, sw_b, cw) }
+                    let sw_sc: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.scale(sw_a, sw_b, cw) }
+                    assert(ext_matches(hw_sc, sw_sc))
+                }
+
+                let (hw_rem, hw_q) = provide { HardFpu } { calc_soft87.Fpu.prem1_quo(sw_a, sw_b, cw) }
+                let (sw_rem, sw_q) = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.prem1_quo(sw_a, sw_b, cw) }
+                assert(ext_matches(hw_rem, sw_rem))
+                if !ext_is_nan(sw_rem) && calc_soft87.unpack(sw_b).class == .Finite && calc_soft87.unpack(sw_a).class == .Finite {
+                    assert(hw_q == sw_q)
+                }
+
+                ej = ej + 1u64
+            }
+            ei = ei + 1u64
+        }
+
+        // Deterministic PRNG differential sweep (3,000 iterations x 9 exact ops + load)
+        let rng: u64 = 0xA5A5_1234_5678_9ABCu64
+        let k: u64 = 0u64
+        while k < 3000u64 {
+            let af: f64 = random_f64_diverse(mut rng)
+            let bf: f64 = random_f64_diverse(mut rng)
+            let cw: u16 = cws[k % 6u64]
+
+            let a: calc_soft87.Ext80 = hw_ext_from_f64(af)
+            let b: calc_soft87.Ext80 = hw_ext_from_f64(bf)
+            assert(a == calc_soft87.ext_from_f64(af))
+            assert(b == calc_soft87.ext_from_f64(bf))
+
+            // Create true 64-bit significand intermediates (not just widened 53-bit f64s)
+            let ea: calc_soft87.Ext80 = calc_soft87.ext_div(a, calc_soft87.ext_from_f64(3.0), calc_soft87.CW_CORE)
+            let eb: calc_soft87.Ext80 = calc_soft87.ext_div(b, calc_soft87.ext_from_f64(7.0), calc_soft87.CW_CORE)
+
+            let h_add: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.add(ea, eb, cw) }
+            let s_add: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.add(ea, eb, cw) }
+            assert(ext_matches(h_add, s_add))
+
+            let h_sub: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.sub(ea, eb, cw) }
+            let s_sub: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.sub(ea, eb, cw) }
+            assert(ext_matches(h_sub, s_sub))
+
+            let h_mul: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.mul(ea, eb, cw) }
+            let s_mul: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.mul(ea, eb, cw) }
+            assert(ext_matches(h_mul, s_mul))
+
+            let h_div: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.div(ea, eb, cw) }
+            let s_div: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.div(ea, eb, cw) }
+            assert(ext_matches(h_div, s_div))
+
+            let h_sq: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.sqrt(ea, cw) }
+            let s_sq: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.sqrt(ea, cw) }
+            assert(ext_matches(h_sq, s_sq))
+
+            let h_ri: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.rndint(ea, cw) }
+            let s_ri: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.rndint(ea, cw) }
+            assert(ext_matches(h_ri, s_ri))
+
+            let scale_k: calc_soft87.Ext80 = calc_soft87.ext_from_f64(((splitmix64(mut rng) % 28000u64).to_i64() - 14000i64).to_f64())
+            let h_sc: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.scale(ea, scale_k, cw) }
+            let s_sc: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.scale(ea, scale_k, cw) }
+            assert(ext_matches(h_sc, s_sc))
+
+            let scale_k_ext: calc_soft87.Ext80 = if (k & 1u64) == 0u64 {
+                calc_soft87.ext_from_f64(20000.0)
+            } else {
+                calc_soft87.ext_from_f64(-20000.0)
+            }
+            let h_sc_ext: calc_soft87.Ext80 = provide { HardFpu } { calc_soft87.Fpu.scale(ea, scale_k_ext, calc_soft87.CW_CORE) }
+            let s_sc_ext: calc_soft87.Ext80 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.scale(ea, scale_k_ext, calc_soft87.CW_CORE) }
+            assert(ext_matches(h_sc_ext, s_sc_ext))
+
+            let h_st: f64 = provide { HardFpu } { calc_soft87.Fpu.store(ea, cw) }
+            let s_st: f64 = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.store(ea, cw) }
+            assert(f64_bits_match(h_st, s_st))
+
+            let (h_rem, h_q) = provide { HardFpu } { calc_soft87.Fpu.prem1_quo(ea, eb, cw) }
+            let (s_rem, s_q) = provide { calc_soft87.SoftFpu } { calc_soft87.Fpu.prem1_quo(ea, eb, cw) }
+            assert(ext_matches(h_rem, s_rem))
+            if !ext_is_nan(s_rem) && calc_soft87.unpack(eb).class == .Finite && calc_soft87.unpack(ea).class == .Finite {
+                assert(h_q == s_q)
+            }
+
+            k = k + 1u64
+        }
+    }
+}
+
+priv fn load_ground_truth_text() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rel: str = "crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv"
+    let root: str = match std.sys.Env.var("DNACALC_ROOT") {
+        .Some(v) => v
+        .None => {
+            if (std.sys.Fs.exists(std.path.join("../DnaCalc", rel)) ?? false) {
+                "../DnaCalc"
+            } else {
+                "../../DnaCalc"
+            }
+        }
+    }
+    std.sys.Fs.read_text(std.path.join(root, rel))?
+}
+
+test "HybridAmdFpu matches 252 of 252 x87_excel_ground_truth and SoftAmdFpu 0-ULP" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        let text: str = load_ground_truth_text()?
+        let bytes: [u8] = text
+        let at: u64 = 0u64
+        let exp_count: u64 = 0u64
+        let ln_count: u64 = 0u64
+        let failures: u64 = 0u64
+        while at < bytes.len() {
+            let start: u64 = at
+            let end: u64 = std.bytes.next_line(bytes, mut at)
+            if end > start {
+                let line: str = std.text.from_utf8_slice(bytes[start..end])?
+                let cols: Vec<str> = line.split("\t")
+                if cols.len() >= 3u64 {
+                    let op: str = cols[0u64]
+                    if op == "EXP" || op == "LN" {
+                        let x: f64 = std.f64.from_bits(parse_hex_u64(cols[1u64]))
+                        let want_bits: u64 = parse_hex_u64(cols[2u64])
+                        let got_hybrid: f64 = provide { HybridAmdFpu } {
+                            if op == "EXP" {
+                                exp_count = exp_count + 1u64
+                                calc_soft87.excel_exp(x)
+                            } else {
+                                ln_count = ln_count + 1u64
+                                calc_soft87.excel_log(x)
+                            }
+                        }
+                        let got_soft: f64 = provide { calc_soft87.SoftAmdFpu } {
+                            if op == "EXP" {
+                                calc_soft87.excel_exp(x)
+                            } else {
+                                calc_soft87.excel_log(x)
+                            }
+                        }
+                        if std.f64.to_bits(got_hybrid) != want_bits || std.f64.to_bits(got_hybrid) != std.f64.to_bits(got_soft) {
+                            failures = failures + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        assert(exp_count == 139u64)
+        assert(ln_count == 113u64)
+        assert(exp_count + ln_count == 252u64)
+        assert(failures == 0u64)
+    }
+}
+
+test "HardFpu on host silicon matches vendor model on 252 ground truth and all 14 x87_cpu vendor rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, X87Shim } {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) {
+            assert(!is_hw_x87_available())
+            return
+        }
+        let model: Option<calc_value.ProcessorModel> = host_processor_model()
+        let is_intel: bool = model == .Some(.Intel)
+        let is_amd: bool = model == .Some(.Amd)
+        if !is_intel && !is_amd {
+            assert(cpuid_vendor_string().len() == 12u64)
+            return
+        }
+
+        // 1. All 252 rows of x87_excel_ground_truth.tsv:
+        //    - HardFpu == SoftIntelFpu (on Intel silicon) or SoftAmdFpu (on AMD silicon)
+        //    - HybridIntelFpu == SoftIntelFpu on all 252 rows
+        let text: str = load_ground_truth_text()?
+        let bytes: [u8] = text
+        let at: u64 = 0u64
+        let exp_count: u64 = 0u64
+        let ln_count: u64 = 0u64
+        let hard_vs_model_diffs: u64 = 0u64
+        let hybrid_intel_diffs: u64 = 0u64
+        let intel_vs_amd_ln_diffs: u64 = 0u64
+
+        while at < bytes.len() {
+            let start: u64 = at
+            let end: u64 = std.bytes.next_line(bytes, mut at)
+            if end > start {
+                let line: str = std.text.from_utf8_slice(bytes[start..end])?
+                let cols: Vec<str> = line.split("\t")
+                if cols.len() >= 3u64 {
+                    let op: str = cols[0u64]
+                    if op == "EXP" || op == "LN" {
+                        let x: f64 = std.f64.from_bits(parse_hex_u64(cols[1u64]))
+                        let amd_excel_bits: u64 = parse_hex_u64(cols[2u64])
+                        let got_hard: f64 = provide { HardFpu } {
+                            if op == "EXP" {
+                                exp_count = exp_count + 1u64
+                                calc_soft87.excel_exp(x)
+                            } else {
+                                ln_count = ln_count + 1u64
+                                calc_soft87.excel_log(x)
+                            }
+                        }
+                        let got_soft_intel: f64 = provide { calc_soft87.SoftIntelFpu } {
+                            if op == "EXP" { calc_soft87.excel_exp(x) } else { calc_soft87.excel_log(x) }
+                        }
+                        let got_hybrid_intel: f64 = provide { HybridIntelFpu } {
+                            if op == "EXP" { calc_soft87.excel_exp(x) } else { calc_soft87.excel_log(x) }
+                        }
+                        if std.f64.to_bits(got_hybrid_intel) != std.f64.to_bits(got_soft_intel) {
+                            hybrid_intel_diffs = hybrid_intel_diffs + 1u64
+                        }
+                        let want_bits: u64 = if is_intel {
+                            std.f64.to_bits(got_soft_intel)
+                        } else {
+                            amd_excel_bits
+                        }
+                        if std.f64.to_bits(got_hard) != want_bits {
+                            hard_vs_model_diffs = hard_vs_model_diffs + 1u64
+                        }
+                        if op == "LN" && std.f64.to_bits(got_soft_intel) != amd_excel_bits {
+                            intel_vs_amd_ln_diffs = intel_vs_amd_ln_diffs + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        assert(exp_count == 139u64)
+        assert(ln_count == 113u64)
+        assert(hard_vs_model_diffs == 0u64)
+        assert(hybrid_intel_diffs == 0u64)
+        assert(intel_vs_amd_ln_diffs == 13u64)
+
+        // 2. Explicit pin check of all 13 documented x87_cpu::ROWS LN Intel-vs-AMD differences
+        let ln_inputs: [u64; 13] = [
+            0x11F5_4467_6CF1_BF2Fu64,
+            0x1EB3_93C1_3E56_F40Au64,
+            0x2D20_BADB_B555_6728u64,
+            0x2D36_9390_5C94_1F14u64,
+            0x2E68_258F_B899_1289u64,
+            0x420B_E30A_078F_ED72u64,
+            0x4574_658F_6970_C8B6u64,
+            0x461D_6906_690F_DADBu64,
+            0x4D7D_2F67_E758_5EF8u64,
+            0x4FB4_7421_55E8_CC52u64,
+            0x501B_AF60_A390_4E63u64,
+            0x559D_2EAD_A783_7182u64,
+            0x6FFF_B3B9_0594_A629u64,
+        ]
+        let ln_amd: [u64; 13] = [
+            0xC07F_DDF2_AD7E_124Du64,
+            0xC077_08D7_2444_4078u64,
+            0xC06A_12F7_5473_F581u64,
+            0xC069_F331_DCFE_7F08u64,
+            0xC068_4B9C_09FC_3BA6u64,
+            0x4037_6DEE_BFB7_F46Eu64,
+            0x404E_9EAF_B5CC_42C6u64,
+            0x4051_2261_215C_415Eu64,
+            0x4062_CA44_831B_0C3Au64,
+            0x4065_DD65_AC72_6CEEu64,
+            0x4066_6C2B_3AD7_5615u64,
+            0x406E_0DC1_BC5D_2A56u64,
+            0x4080_A82A_A75E_37F7u64,
+        ]
+        let ln_intel: [u64; 13] = [
+            0xC07F_DDF2_AD7E_124Cu64,
+            0xC077_08D7_2444_4077u64,
+            0xC06A_12F7_5473_F580u64,
+            0xC069_F331_DCFE_7F07u64,
+            0xC068_4B9C_09FC_3BA5u64,
+            0x4037_6DEE_BFB7_F46Du64,
+            0x404E_9EAF_B5CC_42C5u64,
+            0x4051_2261_215C_415Du64,
+            0x4062_CA44_831B_0C39u64,
+            0x4065_DD65_AC72_6CEDu64,
+            0x4066_6C2B_3AD7_5614u64,
+            0x406E_0DC1_BC5D_2A55u64,
+            0x4080_A82A_A75E_37F6u64,
+        ]
+        let ri: u64 = 0u64
+        while ri < 13u64 {
+            let x: f64 = std.f64.from_bits(ln_inputs[ri])
+            let got_hard: u64 = std.f64.to_bits(provide { HardFpu } { calc_soft87.excel_log(x) })
+            let got_hyb_amd: u64 = std.f64.to_bits(provide { HybridAmdFpu } { calc_soft87.excel_log(x) })
+            let got_hyb_intel: u64 = std.f64.to_bits(provide { HybridIntelFpu } { calc_soft87.excel_log(x) })
+            assert(got_hyb_amd == ln_amd[ri])
+            assert(got_hyb_intel == ln_intel[ri])
+            if is_intel {
+                assert(got_hard == ln_intel[ri])
+            } else {
+                assert(got_hard == ln_amd[ri])
+            }
+            ri = ri + 1u64
+        }
+
+        // 3. Explicit pin check of x87_cpu::ROWS COS vendor row (FPTAN)
+        let cos_x: f64 = std.f64.from_bits(0x4062_A6DE_023B_2C9Cu64)
+        let cos_hard: u64 = std.f64.to_bits(provide { HardFpu } { calc_soft87.excel_cos(cos_x) })
+        let cos_hyb_amd: u64 = std.f64.to_bits(provide { HybridAmdFpu } { calc_soft87.excel_cos(cos_x) })
+        let cos_hyb_intel: u64 = std.f64.to_bits(provide { HybridIntelFpu } { calc_soft87.excel_cos(cos_x) })
+        assert(cos_hyb_amd == 0xBF86_A175_ABEF_3A94u64)
+        assert(cos_hyb_intel == 0xBF86_A175_ABEF_3A93u64)
+        if is_intel {
+            assert(cos_hard == 0xBF86_A175_ABEF_3A93u64)
+        } else {
+            assert(cos_hard == 0xBF86_A175_ABEF_3A94u64)
+        }
+    }
+}

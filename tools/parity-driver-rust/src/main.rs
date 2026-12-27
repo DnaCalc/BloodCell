@@ -6,6 +6,7 @@
 mod batch;
 mod captures;
 mod export_model;
+mod parse;
 mod wire;
 mod witnesses;
 mod x87;
@@ -37,6 +38,20 @@ SUBCOMMANDS:
                   --out <PATH>                 (output JSONL path; default: stdout for --capture)
                   --crate func|fml|engine|all  (batch export/verify every capture in crate)
                   --out-dir <DIR>              (output directory for batch --crate export)
+  parse         Lex & parse formulas via calc_fml::syntax and emit canonical JSONL
+                  --input <PATH>               (input JSONL or --plain file; default: stdin)
+                  --plain                      (read one raw formula per line instead of JSONL)
+                  --include-lex                (also emit raw lex_tokens array per formula)
+                  --out <PATH>                 (output JSONL path; default: stdout)
+                  --limit <N>                  (optional max formula count)
+                  --captures                   (alias for parse-captures)
+  parse-captures Lex & parse all formulas from $DNACALC_ROOT .capture.json files
+                  --crate func|fml|engine|all  (default: all)
+                  --filter <SUBSTR>            (optional relative path substring filter)
+                  --dedup                      (emit each distinct formula string once)
+                  --include-lex                (also emit raw lex_tokens array per formula)
+                  --out <PATH>                 (output JSONL path; default: stdout)
+                  --limit <N>                  (optional max formula count)
 
 COMMON OPTIONS:
   --dnacalc-root <PATH>   Path to read-only DnaCalc repo (default: $DNACALC_ROOT or ../DnaCalc)
@@ -118,6 +133,11 @@ fn run_cli() -> Result<bool, String> {
     let mut capture_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut input_path: Option<PathBuf> = None;
+    let mut plain = false;
+    let mut include_lex = false;
+    let mut use_captures = false;
+    let mut dedup = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -165,6 +185,21 @@ fn run_cli() -> Result<bool, String> {
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(take_arg(&args, &mut i, "--out-dir")?));
             }
+            "--input" => {
+                input_path = Some(PathBuf::from(take_arg(&args, &mut i, "--input")?));
+            }
+            "--plain" => {
+                plain = true;
+            }
+            "--include-lex" => {
+                include_lex = true;
+            }
+            "--captures" => {
+                use_captures = true;
+            }
+            "--dedup" => {
+                dedup = true;
+            }
             other => {
                 return Err(format!("unknown argument {other:?} (try --help)"));
             }
@@ -172,7 +207,8 @@ fn run_cli() -> Result<bool, String> {
         i += 1;
     }
 
-    if !dnacalc_root.is_dir() {
+    let needs_dnacalc_root = subcmd != "parse" || use_captures;
+    if needs_dnacalc_root && !dnacalc_root.is_dir() {
         return Err(format!(
             "dnacalc-root does not exist or is not a directory: {}",
             dnacalc_root.display()
@@ -230,6 +266,45 @@ fn run_cli() -> Result<bool, String> {
                 Err("export-model requires either --capture <PATH> or --crate func|fml|engine|all"
                     .to_owned())
             }
+        }
+        "parse" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            if use_captures {
+                let sel = crate_sel.unwrap_or(CaptureCrate::All);
+                parse::run_captures(
+                    &dnacalc_root,
+                    sel,
+                    capture_filter.as_deref(),
+                    limit,
+                    dedup,
+                    include_lex,
+                    effective_out,
+                    summary_json.as_deref(),
+                )
+            } else {
+                parse::run_stream(
+                    input_path.as_deref(),
+                    plain,
+                    include_lex,
+                    limit,
+                    effective_out,
+                    summary_json.as_deref(),
+                )
+            }
+        }
+        "parse-captures" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            let sel = crate_sel.unwrap_or(CaptureCrate::All);
+            parse::run_captures(
+                &dnacalc_root,
+                sel,
+                capture_filter.as_deref(),
+                limit,
+                dedup,
+                include_lex,
+                effective_out,
+                summary_json.as_deref(),
+            )
         }
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
     }
