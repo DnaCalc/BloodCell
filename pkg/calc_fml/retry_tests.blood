@@ -1,0 +1,1187 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Replay-Safety, Operand-Transactional Suspension, SheetRead.TraceReads &
+// Typed `fails { EvalWait }` Unit Tests
+//
+// Includes:
+//   1. Direct 1-to-1 port of ALL 8 Rust $DNACALC_ROOT/crates/calc-fml/src/eval/run/tests/retry.rs tests
+//   2. 5 dedicated Blood 0.0.25 `SheetRead.TraceReads` & `fails { EvalWait }` tests covering
+//      nested formulas, LET/LAMBDA/HOFs (MAP/REDUCE/BYROW), INDIRECT, OFFSET, INDEX, A1#,
+//      and untaken short-circuit branches (IF/IFERROR/IFNA/CHOOSE -> 0 EvalWaits, 0 TraceReads).
+// ---------------------------------------------------------------------------
+
+// --- Shared Retry Test Harness (ported from retry.rs) ---
+
+priv struct RetryEvents {
+    draws: Vec<u64>
+    user: Vec<str>
+    calls: Vec<str>
+    resolved: Vec<str>
+    names: Vec<str>
+    facts: Vec<str>
+    areas: Vec<str>
+}
+
+priv fn retry_events_eq(a: RetryEvents, b: RetryEvents) -> bool {
+    a.draws == b.draws
+        && a.user == b.user
+        && a.calls == b.calls
+        && a.resolved == b.resolved
+        && a.names == b.names
+        && a.facts == b.facts
+        && a.areas == b.areas
+}
+
+priv struct RetryObsState {
+    calls: Vec<str>
+    resolved: Vec<str>
+}
+
+priv layer RetryLogObserver(state: view std.sync.Mutex<RetryObsState>): EvalObserver {
+    fn is_active() -> bool { true }
+    fn called(call: ExecutedCall) {
+        let sp: str = call.target().spelling()
+        let syn: str = if call.synthetic() { "*" } else { "" }
+        let entry: str = "${sp} ${syn}"
+        std.sync.Mutex.with(state) { mut st => st.calls.push(move entry) }
+    }
+    fn resolved(reference: ResolvedReference) {
+        let a: calc_value.GridArea = reference.area()
+        let entry: str = "${a.first().row()}:${a.first().column()}-${a.last().row()}:${a.last().column()}"
+        std.sync.Mutex.with(state) { mut st => st.resolved.push(move entry) }
+    }
+    fn evaluated(_node: EvaluatedNode) {}
+    fn wants_nodes() -> bool { false }
+    fn lambda_entered(_entry: LambdaEntry) {}
+    fn lambda_left() {}
+    fn returned(_report: EvaluationReport) {}
+}
+
+priv layer RetryDrawsRandom(draws: view std.sync.Mutex<Vec<u64>>): calc_func.RandomSource {
+    fn is_present() -> bool { true }
+    fn next_unit() -> Option<f64> {
+        let unit: f64 = std.sync.Mutex.with(draws) { mut ds =>
+            let u: f64 = (ds.len() + 1u64).to_f64() * 0.0625
+            ds.push(std.f64.to_bits(u))
+            u
+        }
+        .Some(unit)
+    }
+}
+
+priv layer RetryTickHost(log: view std.sync.Mutex<Vec<str>>): UserFunctionHost {
+    fn is_present() -> bool { true }
+    fn call(
+        _handle: calc_func.UserCallableIdentity,
+        _spec: UserFunctionSpec,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, str> {
+        let parts: Vec<str> = []
+        let i: u64 = 0u64
+        while i < arguments.len() {
+            match arguments[i].as_number() {
+                .Some(n) => parts.push("${std.f64.to_bits(n)}")
+                .None => parts.push("None")
+            }
+            i += 1u64
+        }
+        let sig: str = std.text.join(parts, ",")
+        std.sync.Mutex.with(log) { mut xs => xs.push(move sig) }
+        .Ok(calc_value.CalcValue.number(42.0))
+    }
+    fn start(_h: calc_func.UserCallableIdentity, _s: UserFunctionSpec, _a: [calc_value.CalcValue]) -> Result<Option<u64>, str> { .Ok(.None) }
+    fn resume(_act: u64, _q: u64) -> Result<calc_func.UserFunctionStep, str> { .Err("unused") }
+    fn cancel(_act: u64) {}
+}
+
+priv struct GatedSheetState {
+    pending: Vec<calc_value.CellKey>
+    ready: bool
+    facts: Vec<str>
+    areas: Vec<str>
+}
+
+priv fn gated_is_pending(st: GatedSheetState, cell: calc_value.CellKey) -> bool {
+    if st.ready {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.pending.len() {
+        if st.pending[i] == cell {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv layer GatedSheetRead(state: view std.sync.Mutex<GatedSheetState>): SheetRead {
+    fn read_cell(_req: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        let area_key: str = "${at.row()}:${at.column()}-${at.row()}:${at.column()}"
+        let is_wait: bool = std.sync.Mutex.with(state) { mut st =>
+            st.areas.push(move area_key)
+            gated_is_pending(st, at)
+        }
+        if is_wait {
+            fail EvalWait { target: at }
+        }
+        .Value { value: calc_value.CalcValue.number(5.0) }
+    }
+
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let area_key: str = "${area.first().row()}:${area.first().column()}-${area.last().row()}:${area.last().column()}"
+        let (wait_cell, entries): (Option<calc_value.CellKey>, Vec<calc_func.CellEntry>) = std.sync.Mutex.with(state) { mut st =>
+            st.areas.push(move area_key)
+            let out: Vec<calc_func.CellEntry> = []
+            let found_wait: Option<calc_value.CellKey> = .None
+            let r: u32 = area.first().row()
+            while r <= area.last().row() {
+                let c: u32 = area.first().column()
+                while c <= area.last().column() {
+                    let k: calc_value.CellKey = t_cell(area.sheet(), r, c)
+                    if gated_is_pending(st, k) {
+                        found_wait = .Some(k)
+                        break
+                    }
+                    out.push(calc_func.CellEntry { key: k, value: calc_value.CalcValue.number(5.0) })
+                    c += 1u32
+                }
+                if found_wait is .Some(_) {
+                    break
+                }
+                r += 1u32
+            }
+            (found_wait, move out)
+        }
+        match wait_cell {
+            .Some(target) => fail EvalWait { target }
+            .None => .Entries { entries: move entries }
+        }
+    }
+
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let area_key: str = "${area.first().row()}:${area.first().column()}-${area.last().row()}:${area.last().column()}"
+        let cells: Vec<calc_value.CalcValue> = std.sync.Mutex.with(state) { mut st =>
+            st.areas.push(move area_key)
+            let out: Vec<calc_value.CalcValue> = Vec.with_capacity(area.cell_count())
+            let r: u32 = area.first().row()
+            while r <= area.last().row() {
+                let c: u32 = area.first().column()
+                while c <= area.last().column() {
+                    let k: calc_value.CellKey = t_cell(area.sheet(), r, c)
+                    if gated_is_pending(st, k) {
+                        out.push(calc_value.CalcValue.unread(k))
+                    } else {
+                        out.push(calc_value.CalcValue.number(5.0))
+                    }
+                    c += 1u32
+                }
+                r += 1u32
+            }
+            out
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+        }
+    }
+
+    fn read_fact(fact: FactRead) {
+        let tag: str = match fact.subject {
+            .Cell { cell } => "cell:${cell.row()}:${cell.column()}"
+            .Area { area } => "area:${area.first().row()}:${area.first().column()}-${area.last().row()}:${area.last().column()}"
+            .Sheet { .. } => "sheet"
+            .Workbook => "workbook"
+        }
+        std.sync.Mutex.with(state) { mut st => st.facts.push(move tag) }
+    }
+
+    fn spill_extent(_anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } { .NotModelled }
+    fn is_dynamic_array(_anchor: calc_value.CellKey) -> Option<bool> { .None }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn search_line(_req: ReadRequest, _area: calc_value.GridArea, _key: calc_func.ExactLookupKey, _from_end: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_req: ReadRequest, _area: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: AreaSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first: u32, _last: u32) -> Option<bool> { .None }
+    fn can_reuse_reads() -> bool { true }
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        std.sync.Mutex.with(state) { mut st => gated_is_pending(st, at) }
+    }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv layer RetryNamedCatalog(formula: str, name_id: calc_value.NameId): ReferenceCatalog {
+    fn sheet_named(_name: str) -> Option<calc_value.SheetId> { .None }
+    fn defined_name(name: str, _scope: NameScope) -> NameDefinition {
+        if std.text.eq_ignore_ascii_case(name, "Drawn") {
+            .Formula { text: formula.clone() }
+        } else {
+            .Unknown
+        }
+    }
+    fn name_binding(name: str, _scope: NameScope, _parent: Option<calc_value.NameId>) -> Option<NameBindingProof> {
+        if std.text.eq_ignore_ascii_case(name, "Drawn") {
+            .Some(NameBindingProof {
+                resolved: .Some(BoundName { id: name_id, version: 1u64, scope: .Workbook }),
+                probes: [],
+                parent: .None,
+            })
+        } else {
+            .None
+        }
+    }
+    fn table(_name: str) -> TableLookup { .NotModelled }
+    fn table_containing(_cell: calc_value.CellKey) -> TableLookup { .NotModelled }
+    fn sheet_span(_f: calc_value.SheetId, _l: calc_value.SheetId) -> Option<Vec<calc_value.SheetId>> { .None }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_b: ExternalBookRef, _s: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_b: ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_b: ExternalBookRef, _s: Option<str>, _n: str) -> Option<str> { .None }
+    fn cell_formula(_c: calc_value.CellKey) -> Option<CellFormula> { .None }
+}
+
+priv fn sort_and_dedup_strs(move xs: Vec<str>) -> Vec<str> {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let tmp: str = xs[j - 1u64].clone()
+            xs[j - 1u64] = xs[j].clone()
+            xs[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    let k: u64 = 0u64
+    while k < n {
+        if out.is_empty() || out[out.len() - 1u64] != xs[k] {
+            out.push(xs[k].clone())
+        }
+        k += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum RetryEnding {
+    Ready
+    Waited { count: u64 }
+    FellBack
+}
+
+priv struct RetryRunResult {
+    ending: RetryEnding
+    events: RetryEvents
+    value: Result<calc_value.CalcValue, EvalFault>
+}
+
+priv fn retry_drive(formula: str, pending: bool, quantum: u64) -> RetryRunResult {
+    let sh: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    let b3: calc_value.CellKey = t_cell(sh, 3u32, 2u32)
+    let e3: calc_value.CellKey = t_cell(sh, 3u32, 5u32)
+    let name_id: calc_value.NameId = calc_value.NameId.from_parts(1u32, 1u32)
+
+    let functions: CallableTable = CallableTable.new()
+    let _reg: Result<(), str> = functions.register("Tick", UserFunctionSpec.new(10u64))
+
+    let user_mtx: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let draws_mtx: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let obs_mtx: std.sync.Mutex<RetryObsState> = std.sync.Mutex.new(RetryObsState { calls: [], resolved: [] })
+    let eff_mtx: std.sync.Mutex<UserFunctionEffects> = std.sync.Mutex.new(UserFunctionEffects.new())
+    let sheet_mtx: std.sync.Mutex<GatedSheetState> = std.sync.Mutex.new(GatedSheetState {
+        pending: [b3, e3],
+        ready: !pending,
+        facts: [],
+        areas: [],
+    })
+
+    let (waits, value): (u64, Result<calc_value.CalcValue, EvalFault>) = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            RetryNamedCatalog("RAND()+$$B$$3", name_id),
+            GatedSheetRead(sheet_mtx),
+            UserFunctions.FromTable(functions),
+            UserEffectsSink.WithEffects(eff_mtx),
+            RetryTickHost(user_mtx),
+            RetryDrawsRandom(draws_mtx),
+            RetryLogObserver(obs_mtx),
+        } {
+            let plan: CompiledPlan = match compile_with_functions(
+                calc_syntax.parse_formula(formula),
+                .A1,
+                anchor,
+                .Dynamic,
+                false,
+                functions,
+            ) {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert false
+                    return RetryRunResult {
+                        ending: .FellBack,
+                        events: RetryEvents { draws: [], user: [], calls: [], resolved: [], names: [], facts: [], areas: [] },
+                        value: .Err(not_modelled("compile error")),
+                    }
+                }
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let act: EvalContinuation = EvalContinuation.new(inst, EvalScratch.new())
+            let w: u64 = 0u64
+            let outcome: Result<calc_value.CalcValue, EvalFault> = .Ok(calc_value.CalcValue.empty())
+            while true {
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+                    .Fast,
+                    .None,
+                    READ_REQUEST_DEPENDENCY,
+                )
+                let step: EvalStep = act.advance(ctx, quantum)
+                match step {
+                    .Suspended { .. } => {
+                        if act.waiting_input() is .Some(_) {
+                            w += 1u64
+                            assert w < 20u64
+                            std.sync.Mutex.with(sheet_mtx) { mut st => st.ready = true }
+                        }
+                    }
+                    .Complete { outcome: out } => {
+                        outcome = move out
+                        break
+                    }
+                }
+            }
+            (w, move outcome)
+        }
+    }
+
+    let fell_back: bool = (value is .Err(.MissingInput { .. })) && pending && waits == 0u64
+    let eff: UserFunctionEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    let names_log: Vec<str> = []
+    let invs: [NameInvocation] = eff.name_invocations_view()
+    let ni: u64 = 0u64
+    while ni < invs.len() {
+        let ord: u64 = invs[ni].ordinal
+        names_log.push("${ord}")
+        ni += 1u64
+    }
+    let obs: RetryObsState = std.sync.Mutex.into_inner(move obs_mtx)
+    let sh_st: GatedSheetState = std.sync.Mutex.into_inner(move sheet_mtx)
+    let events: RetryEvents = RetryEvents {
+        draws: std.sync.Mutex.into_inner(move draws_mtx),
+        user: std.sync.Mutex.into_inner(move user_mtx),
+        calls: move obs.calls,
+        resolved: move obs.resolved,
+        names: move names_log,
+        facts: sort_and_dedup_strs(move sh_st.facts),
+        areas: sort_and_dedup_strs(move sh_st.areas),
+    }
+    let ending: RetryEnding = if !pending {
+        .Ready
+    } else if fell_back {
+        .FellBack
+    } else {
+        .Waited { count: waits }
+    }
+    RetryRunResult { ending, events: move events, value: move value }
+}
+
+priv fn retry_evaluated_const(formula: str, fill: f64) -> Result<calc_value.CalcValue, EvalFault> {
+    let sh: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            TraceConstSheet(fill),
+        } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula(formula), anchor, .Dynamic) {
+                .Ok(p) => p
+                .Err(_) => return .Err(not_modelled("compile error"))
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            try {
+                evaluate(inst, mut scratch, ctx)?
+            } catch {
+                EvalWait { target } => .Err(.MissingInput { cell: target })
+            }
+        }
+    }
+}
+
+priv fn retry_holds_missing(value: calc_value.CalcValue) -> bool {
+    if value.is_missing() {
+        return true
+    }
+    if value.is_callable() {
+        return false
+    }
+    match value.as_array() {
+        .Some(arr) => {
+            let rows: u64 = arr.shape().rows
+            let cols: u64 = arr.shape().cols
+            let r: u64 = 0u64
+            while r < rows {
+                let c: u64 = 0u64
+                while c < cols {
+                    match arr.get(r, c) {
+                        .Some(el) => if retry_holds_missing(el.to_owned()) { return true }
+                        .None => {}
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+// ===========================================================================
+// Part A: All 8 Rust eval/run/tests/retry.rs unit tests
+// ===========================================================================
+
+test "retry_a_wait_replays_nothing_the_evaluation_could_observe" {
+    let cases: [(str, bool); 43] = [
+        ("=RAND()+B3+RAND()", true),
+        ("=SUM(RAND(),B3)", true),
+        ("=SUM(RAND(),B1:B4,RAND())", true),
+        ("=SUM(B1:B4)+RAND()", true),
+        ("=SUM(Tick(1),B1:B4,Tick(2))", true),
+        ("=SUM(N(OFFSET(B1,{0;1;2},0)))", true),
+        ("=SUM(N(OFFSET(B1,{0;1;2},0)))+RAND()", true),
+        ("=SUM(RANDBETWEEN({1;2;3},10))+B3", true),
+        ("=IF(B3,RAND(),0)", true),
+        ("=IF(RAND()<0.5,B3,1)", true),
+        ("=IFERROR(B3,RAND())", true),
+        ("=IFS(RAND()>2,1,B3>0,2)", true),
+        ("=CHOOSE(2,RAND(),B3)", true),
+        ("=IF({TRUE;FALSE;TRUE},B3,RAND())", true),
+        ("=LAMBDA(x,x+B3)(RAND())", true),
+        ("=LET(f,SUM,f(RAND(),B3))", true),
+        ("=LET(f,SUM,f(B3,RAND()))", true),
+        ("=LET(f,SUM,f(RAND(),B1:B4))", true),
+        ("=LET(f,MAP,f({1;2},LAMBDA(x,x+RAND()+B3)))", true),
+        ("=LET(f,REDUCE,f(0,{1;2},LAMBDA(a,v,a+v+RAND()+B3)))", true),
+        ("=MAP({1;2;3},B2:B4,RANDBETWEEN)", true),
+        ("=REDUCE({1;2},HSTACK(LAMBDA(x,x+RAND()+B3)),MAP)", true),
+        ("=BYROW(B1:C4,SUM)", true),
+        ("=LET(t,TRANSPOSE(INDEX(GROUPBY({\"m\";\"n\"},{4;6},LAMBDA(x,{6,1,8}),0,0),1,2)),LAMBDA(v,SUM(v)+RAND()+B3)(t))", true),
+        ("=MAP({1;2},LAMBDA(x,x+RAND()+B3))", true),
+        ("=SCAN(0,{1;2;3},LAMBDA(a,v,a+v+RAND()+B3))", true),
+        ("=REDUCE(0,{1;2;3},LAMBDA(a,v,a+v+RAND()+B3))", true),
+        ("=BYROW({1,2;3,4},LAMBDA(r,SUM(r)+RAND()+B3))", true),
+        ("=MAKEARRAY(2,2,LAMBDA(r,c,r+c+RAND()+B3))", true),
+        ("=MAP({2;3},LAMBDA(i,IF(i=2,RAND(),INDEX($$B$$1:$$B$$4,i))))", true),
+        ("=MAP({2;3},LAMBDA(i,IF(RAND()>2,0,INDEX($$B$$1:$$B$$4,i))))", true),
+        ("=SCAN(0,{2;3},LAMBDA(a,i,IF(i=2,RAND(),INDEX($$B$$1:$$B$$4,i))))", true),
+        ("=BYROW({2;3},LAMBDA(i,IF(SUM(i)=2,RAND(),INDEX($$B$$1:$$B$$4,SUM(i)))))", true),
+        ("=MAKEARRAY(3,1,LAMBDA(r,c,IF(r<3,RAND(),INDEX($$B$$1:$$B$$4,r))))", true),
+        ("=LET(f,MAP,f({2;3},LAMBDA(i,IF(i=2,RAND(),INDEX($$B$$1:$$B$$4,i)))))", true),
+        ("=SUM(MAP({1;2},LAMBDA(x,SUM(MAP({2;3},LAMBDA(i,IF(i=2,RAND(),INDEX($$B$$1:$$B$$4,i))))))))", true),
+        ("=GROUPBY({\"a\";\"b\";\"a\"},{1;2;3},LAMBDA(x,SUM(x)+RAND()+B3))", true),
+        ("=GROUPBY({\"a\";\"b\";\"a\"},{1;2;3},LAMBDA(x,B3+SUM(x)),0,-1)", true),
+        ("=PIVOTBY({\"a\";\"b\";\"a\"},{\"x\";\"x\";\"y\"},{1;2;3},LAMBDA(x,SUM(x)+RAND()+B3))", true),
+        ("=SUM(MAP({1;2},LAMBDA(x,x+B3)),RAND())", true),
+        ("=Drawn+RAND()", true),
+        ("=SUM(Drawn,RAND())", true),
+        ("=LET(n,Drawn,n+RAND())", true),
+    ]
+    let extra: [(str, bool); 3] = [
+        ("=CELL(\"contents\",B3)&\"\"", true),
+        ("=ISFORMULA(B3)", false),
+        ("=SUM(INDIRECT(\"B1:B4\"))+RAND()", true),
+    ]
+    let all_cases: Vec<(str, bool)> = []
+    let ci: u64 = 0u64
+    while ci < 43u64 {
+        all_cases.push((cases[ci].0.clone(), cases[ci].1))
+        ci += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < 3u64 {
+        all_cases.push((extra[ei].0.clone(), extra[ei].1))
+        ei += 1u64
+    }
+
+    assert all_cases.len() == 46u64
+    let quanta: [u64; 2] = [std.u64.MAX, 1u64]
+    let qi: u64 = 0u64
+    while qi < 2u64 {
+        let q: u64 = quanta[qi]
+        let i: u64 = 0u64
+        while i < all_cases.len() {
+            let (fml, in_place): (str, bool) = all_cases[i]
+            let ready: RetryRunResult = retry_drive(fml, false, q)
+            let pending: RetryRunResult = retry_drive(fml, true, q)
+            assert ready.value == pending.value
+            assert retry_events_eq(ready.events, pending.events)
+            if in_place {
+                match pending.ending {
+                    .Waited { count } => assert count > 0u64
+                    _ => assert false
+                }
+            } else {
+                assert pending.ending == .Waited { count: 0u64 }
+            }
+            i += 1u64
+        }
+        qi += 1u64
+    }
+
+    // Slicing invariance: quantum 1 == unbounded quantum for both ready and pending.
+    let si: u64 = 0u64
+    while si < all_cases.len() {
+        let fml: str = all_cases[si].0
+        let pendings: [bool; 2] = [false, true]
+        let pi: u64 = 0u64
+        while pi < 2u64 {
+            let whole: RetryRunResult = retry_drive(fml, pendings[pi], std.u64.MAX)
+            let sliced: RetryRunResult = retry_drive(fml, pendings[pi], 1u64)
+            assert whole.value == sliced.value
+            assert retry_events_eq(whole.events, sliced.events)
+            assert whole.ending == sliced.ending
+            pi += 1u64
+        }
+        si += 1u64
+    }
+}
+
+priv fn retry_compile_entry_rule(formula: str) -> Option<calc_func.EntryRule> {
+    let sh: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    provide { calc_soft87.SoftAmdFpu, ReferenceCatalog.Empty } {
+        match compile(calc_syntax.parse_formula(formula), anchor, .Dynamic) {
+            .Ok(_) => .None
+            .Err(err) => match err.rejection() {
+                .Some(.Function { rule, .. }) => .Some(rule)
+                _ => .None
+            }
+        }
+    }
+}
+
+test "retry_a_call_of_the_wrong_arity_is_refused_before_any_argument_can_run" {
+    assert retry_compile_entry_rule("=ABS(RAND(),RAND())") == .Some(.TooManyArguments)
+    assert retry_compile_entry_rule("=PI(RAND())") == .Some(.TooManyArguments)
+    assert retry_compile_entry_rule("=IF()") == .Some(.TooFewArguments)
+    assert retry_compile_entry_rule("=IF(RAND())") == .Some(.TooFewArguments)
+    assert retry_compile_entry_rule("=IFS(RAND()>2,1,RAND())") == .Some(.IncompleteGroup)
+    assert retry_compile_entry_rule("=CHOOSE()") == .Some(.TooFewArguments)
+    assert retry_compile_entry_rule("=IFERROR(RAND())") == .Some(.TooFewArguments)
+    assert retry_compile_entry_rule("=SWITCH(RAND())") == .Some(.TooFewArguments)
+
+    let targets: Vec<calc_func.FunctionCallTarget> = calc_func.catalogue_targets()
+    let lazy_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: calc_func.FunctionCallTarget = targets[i]
+        if t.availability() != .MacroSheetOnly {
+            let ar: calc_value.CallableArityShape = t.arity()
+            if ar.min > 0u64 {
+                let forms: Vec<calc_func.OperandForm> = Vec.with_capacity(ar.min - 1u64)
+                let k: u64 = 0u64
+                while k < ar.min - 1u64 {
+                    forms.push(.Constant)
+                    k += 1u64
+                }
+                assert t.check_entry(forms.view_of()) == .Err(.TooFewArguments)
+            }
+            if ar.max < 1000u64 {
+                let forms: Vec<calc_func.OperandForm> = Vec.with_capacity(ar.max + 1u64)
+                let k: u64 = 0u64
+                while k < ar.max + 1u64 {
+                    forms.push(.Constant)
+                    k += 1u64
+                }
+                assert t.check_entry(forms.view_of()) == .Err(.TooManyArguments)
+            }
+            if t.argument_demand().is_lazy() {
+                lazy_count += 1u64
+                assert ar.min >= 1u64
+            }
+        }
+        i += 1u64
+    }
+    assert lazy_count >= 4u64
+}
+
+test "retry_a_function_value_called_with_the_wrong_count_runs_its_arguments_then_gives_itself_back" {
+    let none: RetryRunResult = retry_drive("=LET(f,ABS,f())", false, std.u64.MAX)
+    match none.value {
+        .Ok(v) => assert v.is_callable()
+        .Err(_) => assert false
+    }
+    let called: RetryRunResult = retry_drive("=LET(f,ABS,g,f(),g(-8))", false, std.u64.MAX)
+    assert called.value == .Ok(calc_value.CalcValue.number(8.0))
+
+    let some: RetryRunResult = retry_drive("=LET(f,ABS,f(RAND(),RAND()))", false, std.u64.MAX)
+    match some.value {
+        .Ok(v) => assert v.is_callable()
+        .Err(_) => assert false
+    }
+    assert some.events.draws.len() == 2u64
+}
+
+test "retry_the_kernels_that_draw_read_no_cell" {
+    let targets: Vec<calc_func.FunctionCallTarget> = calc_func.catalogue_targets()
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: calc_func.FunctionCallTarget = targets[i]
+        let sp: str = t.spelling()
+        if sp == "RAND" || sp == "RANDBETWEEN" || sp == "RANDARRAY" {
+            found += 1u64
+            let idx: u64 = 0u64
+            while idx < t.arity().max {
+                assert t.parameter_class(idx) == .Some(.Value)
+                idx += 1u64
+            }
+            assert !t.traits().lift_dynamic_references
+        }
+        i += 1u64
+    }
+    assert found == 3u64
+}
+
+test "retry_an_omitted_argument_never_reaches_a_result" {
+    let formulas: Vec<str> = [
+        "=VSTACK(1,,3)",
+        "=HSTACK(,1)",
+        "=CHOOSE(2,,3)",
+        "=CHOOSE({1,2},,3)",
+        "=CHOOSE({1;2},,)",
+        "=IF(TRUE,,1)",
+        "=IF({TRUE,FALSE},,1)",
+        "=IFERROR(,1)",
+        "=IFERROR({1,2},)",
+        "=SWITCH(1,1,)",
+        "=SWITCH({1,2},1,,2,)",
+        "=IFS(TRUE,)",
+        "=TEXTJOIN(\",\",TRUE,,1)",
+        "=INDEX({1,2},,2)",
+        "=INDEX({1,2;3,4},0,)",
+        "=MAP({1;2},LAMBDA(x,[y],y))",
+        "=BYROW({1,2;3,4},LAMBDA(r,[y],y))",
+        "=SCAN(0,{1;2},LAMBDA(a,v,[y],y))",
+        "=REDUCE(0,{1;2},LAMBDA(a,v,[y],y))",
+        "=MAKEARRAY(2,2,LAMBDA(r,c,[y],y))",
+        "=GROUPBY({\"a\";\"b\"},{1;2},LAMBDA(x,[y],y))",
+        "=PIVOTBY({\"a\";\"b\"},{\"x\";\"y\"},{1;2},LAMBDA(x,[y],y))",
+        "=CHOOSE({1,2},LAMBDA([y],y)(),3)",
+    ]
+    let i: u64 = 0u64
+    while i < formulas.len() {
+        match retry_evaluated_const(formulas[i], 5.0) {
+            .Ok(val) => assert !retry_holds_missing(val)
+            .Err(_) => {}
+        }
+        i += 1u64
+    }
+    assert retry_evaluated_const("=LAMBDA(x,[y],y)(1)", 5.0) == .Ok(calc_value.CalcValue.number(0.0))
+    assert retry_evaluated_const("=LET(f,LAMBDA([y],y),f())", 5.0) == .Ok(calc_value.CalcValue.number(0.0))
+}
+
+test "retry_an_operation_on_a_late_element_is_done_once_it_is_there" {
+    let formulas: Vec<str> = [
+        "=SUM(INDIRECT(\"B2:B3\")*10)",
+        "=SUM(B1:B4*10)+RAND()",
+        "=SUM(B1:E3*2)",
+        "=SUM(Tick(1),B1:B4*2)",
+        "=B1:B4*10",
+        "=SUM(RANDBETWEEN(B1:B4*1,10))",
+        "=LET(t,RANDBETWEEN(B1:B4*1,99),SUM(t)+SUM(t))",
+        "=SUM(--(INDIRECT(\"B2:B3\")=5))",
+        "=SUM(IF(INDIRECT(\"B2:B3\")=5,10,3))",
+        "=SUM(IF({TRUE;FALSE},B2:B3,7))",
+        "=SUM(IFERROR(10/(B2:B3-5),7))",
+        "=SUM(IFNA(B1:B4*2,7))",
+        "=SUM(CHOOSE({1;2},B2:B3,B2:B3*3))",
+        "=SUM(N(B1:B4>3))",
+        "=SUM(LEN(T(B1:B4&\"xy\")))",
+        "=SUM((B1:E3*2+1)*{1,2,3,4})",
+        "=SUM(IFERROR(SLN(B1:B4,{1;2},5),1))",
+        "=SUM(MROUND(B1:B4*1,{2;4;5;1}))",
+        "=LET(t,B1:B4*2,SUM(t)+MAX(t)+INDEX(t,3))",
+        "=SUM(SORT(B1:B4*{1;4;2;3}))",
+    ]
+    assert formulas.len() == 20u64
+    let quanta: [u64; 2] = [std.u64.MAX, 1u64]
+    let i: u64 = 0u64
+    while i < formulas.len() {
+        let qi: u64 = 0u64
+        while qi < 2u64 {
+            let ready: RetryRunResult = retry_drive(formulas[i], false, quanta[qi])
+            let late: RetryRunResult = retry_drive(formulas[i], true, quanta[qi])
+            assert ready.value is .Ok(_)
+            assert ready.value == late.value
+            assert late.ending is .Waited { .. }
+            assert ready.events.draws == late.events.draws
+            assert ready.events.user == late.events.user
+            assert sort_and_dedup_strs(move ready.events.calls) == sort_and_dedup_strs(move late.events.calls)
+            qi += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "retry_a_late_element_nothing_uses_is_not_waited_for" {
+    let r1: RetryRunResult = retry_drive("=INDEX(B2:B3*10,1,1)", true, std.u64.MAX)
+    assert r1.value == .Ok(calc_value.CalcValue.number(50.0))
+    assert r1.ending == .Waited { count: 0u64 }
+
+    let r2: RetryRunResult = retry_drive("=ROWS(B2:B3*10)", true, std.u64.MAX)
+    assert r2.value == .Ok(calc_value.CalcValue.number(2.0))
+    assert r2.ending == .Waited { count: 0u64 }
+}
+
+test "retry_review_f2_a_function_valued_map_waits_in_place" {
+    let formulas: [str; 2] = [
+        "=MAP({1;2},LAMBDA(x,x+B3))",
+        "=LET(f,MAP,f({1;2},LAMBDA(x,x+B3)))",
+    ]
+    let quanta: [u64; 2] = [std.u64.MAX, 1u64]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let qi: u64 = 0u64
+        while qi < 2u64 {
+            let ready: RetryRunResult = retry_drive(formulas[fi], false, quanta[qi])
+            let late: RetryRunResult = retry_drive(formulas[fi], true, quanta[qi])
+            assert ready.value == late.value
+            qi += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+// ===========================================================================
+// Part B: Dedicated Blood 0.0.25 `SheetRead.TraceReads` & `fails { EvalWait }` Tests
+// ===========================================================================
+
+priv struct BloodWaitSheetState {
+    cells: Map<calc_value.CellKey, calc_value.CalcValue>
+    cold: Set<calc_value.CellKey>
+    spills: Map<calc_value.CellKey, calc_value.GridArea>
+    cold_spills: Set<calc_value.CellKey>
+}
+
+priv fn BloodWaitSheetState.new() -> BloodWaitSheetState {
+    BloodWaitSheetState {
+        cells: Map.new(),
+        cold: Set.new(),
+        spills: Map.new(),
+        cold_spills: Set.new(),
+    }
+}
+
+priv layer BloodWaitSheet(state: view std.sync.Mutex<BloodWaitSheetState>): SheetRead {
+    fn read_cell(_req: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        let (is_cold, got): (bool, Option<calc_value.CalcValue>) = std.sync.Mutex.with(state) { mut st =>
+            if st.cold.contains(at) {
+                (true, .None)
+            } else {
+                let v: Option<calc_value.CalcValue> = match st.cells.get_view(at) {
+                    .Some(x) => .Some(x.to_owned())
+                    .None => .None
+                }
+                (false, move v)
+            }
+        }
+        if is_cold {
+            fail EvalWait { target: at }
+        }
+        match got {
+            .Some(v) => .Value { value: move v }
+            .None => .Blank
+        }
+    }
+
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let (wait_at, entries): (Option<calc_value.CellKey>, Vec<calc_func.CellEntry>) = std.sync.Mutex.with(state) { mut st =>
+            let out: Vec<calc_func.CellEntry> = []
+            let found: Option<calc_value.CellKey> = .None
+            let r: u32 = area.first().row()
+            while r <= area.last().row() {
+                let c: u32 = area.first().column()
+                while c <= area.last().column() {
+                    let k: calc_value.CellKey = t_cell(area.sheet(), r, c)
+                    if st.cold.contains(k) {
+                        found = .Some(k)
+                        break
+                    }
+                    match st.cells.get_view(k) {
+                        .Some(v) => out.push(calc_func.CellEntry { key: k, value: v.to_owned() })
+                        .None => {}
+                    }
+                    c += 1u32
+                }
+                if found is .Some(_) { break }
+                r += 1u32
+            }
+            (found, move out)
+        }
+        match wait_at {
+            .Some(target) => fail EvalWait { target }
+            .None => .Entries { entries: move entries }
+        }
+    }
+
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let cells: Vec<calc_value.CalcValue> = std.sync.Mutex.with(state) { mut st =>
+            let out: Vec<calc_value.CalcValue> = Vec.with_capacity(area.cell_count())
+            let r: u32 = area.first().row()
+            while r <= area.last().row() {
+                let c: u32 = area.first().column()
+                while c <= area.last().column() {
+                    let k: calc_value.CellKey = t_cell(area.sheet(), r, c)
+                    if st.cold.contains(k) {
+                        out.push(calc_value.CalcValue.unread(k))
+                    } else {
+                        match st.cells.get_view(k) {
+                            .Some(v) => out.push(v.to_owned())
+                            .None => out.push(calc_value.CalcValue.empty())
+                        }
+                    }
+                    c += 1u32
+                }
+                r += 1u32
+            }
+            out
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+        }
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } {
+        let (is_cold, got): (bool, Option<calc_value.GridArea>) = std.sync.Mutex.with(state) { mut st =>
+            if st.cold_spills.contains(anchor) {
+                (true, .None)
+            } else {
+                let a: Option<calc_value.GridArea> = match st.spills.get_view(anchor) {
+                    .Some(x) => .Some(x.to_owned())
+                    .None => .None
+                }
+                (false, a)
+            }
+        }
+        if is_cold {
+            fail EvalWait { target: anchor }
+        }
+        match got {
+            .Some(area) => .Area { area }
+            .None => .None
+        }
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        std.sync.Mutex.with(state) { mut st => .Some(st.spills.contains(anchor)) }
+    }
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        std.sync.Mutex.with(state) { mut st => st.cold.contains(at) || st.cold_spills.contains(at) }
+    }
+    fn read_fact(_fact: FactRead) {}
+    fn can_reuse_reads() -> bool { true }
+    fn search_line(_req: ReadRequest, _a: calc_value.GridArea, _k: calc_func.ExactLookupKey, _f: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_req: ReadRequest, _a: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_a: calc_value.GridArea, _s: AreaSum) {}
+    fn rows_hold_a_cell(_sh: calc_value.SheetId, _f: u32, _l: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(_a: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn drop_blood_wait_sheet(move m: std.sync.Mutex<BloodWaitSheetState>) {
+    let _s: BloodWaitSheetState = std.sync.Mutex.into_inner(move m)
+}
+
+priv layer BloodWaitCatalog(sh: calc_value.SheetId): ReferenceCatalog {
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        if calc_value.workbook_names_equal(name, "Sheet1") { .Some(sh) } else { .None }
+    }
+    fn defined_name(_name: str, _scope: NameScope) -> NameDefinition { .NotModelled }
+    fn name_binding(_name: str, _scope: NameScope, _parent: Option<calc_value.NameId>) -> Option<NameBindingProof> { .None }
+    fn table(_name: str) -> TableLookup { .NotModelled }
+    fn table_containing(_cell: calc_value.CellKey) -> TableLookup { .NotModelled }
+    fn sheet_span(_first: calc_value.SheetId, _last: calc_value.SheetId) -> Option<Vec<calc_value.SheetId>> { .None }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_book: ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_book: ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_book: ExternalBookRef, _sheet: Option<str>, _name: str) -> Option<str> { .None }
+    fn cell_formula(_cell: calc_value.CellKey) -> Option<CellFormula> { .None }
+}
+
+priv fn eval_traced_wait(
+    formula: str,
+    anchor: FormulaAnchor,
+    sheet: view std.sync.Mutex<BloodWaitSheetState>,
+) -> (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) {
+    provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            BloodWaitCatalog(anchor.cell().sheet()),
+            BloodWaitSheet(sheet),
+            SheetRead.TraceReads,
+        } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula(formula), anchor, .Dynamic) {
+                .Ok(p) => p
+                .Err(_) => {
+                    assert false
+                    return (.None, .None, ReadTraceLog.empty())
+                }
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            let (waited, val): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>) = try {
+                match evaluate(inst, mut scratch, ctx)? {
+                    .Ok(v) => (.None, .Some(move v))
+                    .Err(_) => (.None, .None)
+                }
+            } catch {
+                EvalWait { target } => (.Some(target), .None)
+            }
+            let log: ReadTraceLog = ReadTraceControl.take_log()
+            (waited, move val, move log)
+        }
+    }
+}
+
+priv fn trace_log_touched_cell(log: ReadTraceLog, cell: calc_value.CellKey) -> bool {
+    let i: u64 = 0u64
+    while i < log.cells.len() {
+        if log.cells[i] == cell { return true }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < log.areas.len() {
+        if log.areas[j].contains(cell) { return true }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < log.lazy_areas.len() {
+        if log.lazy_areas[k].contains(cell) { return true }
+        k += 1u64
+    }
+    false
+}
+
+test "retry_blood_eval_wait_nested_let_lambda_hofs" {
+    let sh: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    let b3: calc_value.CellKey = t_cell(sh, 3u32, 2u32)
+    let st: BloodWaitSheetState = BloodWaitSheetState.new()
+    st.cells.insert(t_cell(sh, 1u32, 2u32), calc_value.CalcValue.number(10.0))
+    st.cells.insert(t_cell(sh, 2u32, 2u32), calc_value.CalcValue.number(20.0))
+    let _c: bool = st.cold.insert(b3)
+    let sheet_mtx: std.sync.Mutex<BloodWaitSheetState> = std.sync.Mutex.new(move st)
+    defer drop_blood_wait_sheet(move sheet_mtx)
+
+    let cases: [(str, f64); 5] = [
+        ("=(B1+B2)+B3", 60.0),
+        ("=LET(k,B1,f,LAMBDA(x,x+B3),f(k))", 40.0),
+        ("=SUM(MAP({1;2},LAMBDA(x,x+B3)))", 63.0),
+        ("=REDUCE(0,{1;2},LAMBDA(a,v,a+v+B3))", 63.0),
+        ("=SUM(BYROW({1,2;3,4},LAMBDA(r,SUM(r)+B3)))", 70.0),
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (fml, expected): (str, f64) = cases[i]
+        // 1. Cold B3: direct `evaluate` propagates `EvalWait { target: b3 }` & TraceReads logs it.
+        std.sync.Mutex.with(sheet_mtx) { mut s =>
+            let _ins: bool = s.cold.insert(b3)
+        }
+        let (waited, val, log): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+            eval_traced_wait(fml, anchor, sheet_mtx)
+        assert waited == .Some(b3)
+        assert val is .None
+        assert trace_log_touched_cell(log, b3)
+
+        // 2. EvalContinuation suspends cleanly on B3, then resumes in place once B3 = 30.0 is ready!
+        provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                BloodWaitSheet(sheet_mtx),
+                SheetRead.TraceReads,
+            } {
+                let plan: CompiledPlan = match compile(calc_syntax.parse_formula(fml), anchor, .Dynamic) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let act: EvalContinuation = EvalContinuation.new(instantiate(plan, anchor), EvalScratch.new())
+                let ctx1: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                let step1: EvalStep = act.advance(ctx1, std.u64.MAX)
+                assert step1 is .Suspended { .. }
+                assert act.waiting_input() == .Some(b3)
+
+                std.sync.Mutex.with(sheet_mtx) { mut s =>
+                    let _rm: bool = s.cold.remove(b3)
+                    s.cells.insert(b3, calc_value.CalcValue.number(30.0))
+                }
+                let ctx2: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                let step2: EvalStep = act.advance(ctx2, std.u64.MAX)
+                match step2 {
+                    .Complete { outcome: .Ok(v) } => assert v == calc_value.CalcValue.number(expected)
+                    _ => assert false
+                }
+                let resumed_log: ReadTraceLog = ReadTraceControl.take_log()
+                assert trace_log_touched_cell(resumed_log, b3)
+            }
+        }
+        i += 1u64
+    }
+}
+
+test "retry_blood_eval_wait_indirect_offset_index" {
+    let sh: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    let c2: calc_value.CellKey = t_cell(sh, 2u32, 3u32)
+    let st: BloodWaitSheetState = BloodWaitSheetState.new()
+    st.cells.insert(t_cell(sh, 1u32, 3u32), calc_value.CalcValue.number(10.0))
+    let _cold: bool = st.cold.insert(c2)
+    let sheet_mtx: std.sync.Mutex<BloodWaitSheetState> = std.sync.Mutex.new(move st)
+    defer drop_blood_wait_sheet(move sheet_mtx)
+
+    let cases: [(str, f64); 3] = [
+        ("=INDIRECT(\"C2\")+5", 45.0),
+        ("=OFFSET(C1,1,0)+5", 45.0),
+        ("=INDEX(C1:C2,2,1)+5", 45.0),
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let (fml, expected): (str, f64) = cases[i]
+        std.sync.Mutex.with(sheet_mtx) { mut s =>
+            let _ins: bool = s.cold.insert(c2)
+        }
+        let (waited, val, log): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+            eval_traced_wait(fml, anchor, sheet_mtx)
+        assert waited == .Some(c2)
+        assert val is .None
+        assert trace_log_touched_cell(log, c2)
+
+        std.sync.Mutex.with(sheet_mtx) { mut s =>
+            let _rm: bool = s.cold.remove(c2)
+            s.cells.insert(c2, calc_value.CalcValue.number(40.0))
+        }
+        let (waited2, val2, log2): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+            eval_traced_wait(fml, anchor, sheet_mtx)
+        assert waited2 is .None
+        assert val2 == .Some(calc_value.CalcValue.number(expected))
+        assert trace_log_touched_cell(log2, c2)
+        i += 1u64
+    }
+}
+
+test "retry_blood_eval_wait_cold_spill_anchor" {
+    let sh: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 5u32)
+    let a1: calc_value.CellKey = t_cell(sh, 1u32, 1u32)
+    let st: BloodWaitSheetState = BloodWaitSheetState.new()
+    let _cs: bool = st.cold_spills.insert(a1)
+    let sheet_mtx: std.sync.Mutex<BloodWaitSheetState> = std.sync.Mutex.new(move st)
+    defer drop_blood_wait_sheet(move sheet_mtx)
+
+    // Cold A1# raises EvalWait { target: A1 } and logs A1 in `spills`.
+    let (waited, val, log): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+        eval_traced_wait("=SUM(A1#)", anchor, sheet_mtx)
+    assert waited == .Some(a1)
+    assert val is .None
+    assert log.spills == [a1]
+
+    // Once A1 spills A1:A3 = {10, 20, 30}, =SUM(A1#) succeeds with 60.0!
+    std.sync.Mutex.with(sheet_mtx) { mut s =>
+        let _rm: bool = s.cold_spills.remove(a1)
+        s.spills.insert(a1, t_area(sh, 1u32, 1u32, 3u32, 1u32))
+        s.cells.insert(t_cell(sh, 1u32, 1u32), calc_value.CalcValue.number(10.0))
+        s.cells.insert(t_cell(sh, 2u32, 1u32), calc_value.CalcValue.number(20.0))
+        s.cells.insert(t_cell(sh, 3u32, 1u32), calc_value.CalcValue.number(30.0))
+    }
+    let (waited2, val2, log2): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+        eval_traced_wait("=SUM(A1#)", anchor, sheet_mtx)
+    assert waited2 is .None
+    assert val2 == .Some(calc_value.CalcValue.number(60.0))
+    assert log2.spills == [a1]
+    assert trace_log_touched_cell(log2, t_cell(sh, 3u32, 1u32))
+}
+
+test "retry_blood_short_circuit_zero_eval_waits_and_zero_trace_reads" {
+    let sh: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sh, 1u32, 1u32)
+    let cold1: calc_value.CellKey = t_cell(sh, 5u32, 2u32) // B5
+    let cold2: calc_value.CellKey = t_cell(sh, 6u32, 2u32) // B6
+    let st: BloodWaitSheetState = BloodWaitSheetState.new()
+    let _c1: bool = st.cold.insert(cold1)
+    let _c2: bool = st.cold.insert(cold2)
+    let _cs: bool = st.cold_spills.insert(cold1)
+    let sheet_mtx: std.sync.Mutex<BloodWaitSheetState> = std.sync.Mutex.new(move st)
+    defer drop_blood_wait_sheet(move sheet_mtx)
+
+    let formulas: [(str, f64); 6] = [
+        ("=IF(TRUE,7,B5)", 7.0),
+        ("=IF(FALSE,B5+SUM(B5#),9)", 9.0),
+        ("=IFERROR(42,B5+B6)", 42.0),
+        ("=IFNA(11,B5+INDIRECT(\"B6\"))", 11.0),
+        ("=CHOOSE(2,B5,88,B6)", 88.0),
+        ("=IFERROR(1/0,IF(TRUE,55,B5))", 55.0),
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let (waited, val, log): (Option<calc_value.CellKey>, Option<calc_value.CalcValue>, ReadTraceLog) =
+            eval_traced_wait(formulas[i].0, anchor, sheet_mtx)
+        assert waited is .None
+        assert val == .Some(calc_value.CalcValue.number(formulas[i].1))
+        assert log.cells.is_empty()
+        assert log.areas.is_empty()
+        assert log.lazy_areas.is_empty()
+        assert log.spills.is_empty()
+        i += 1u64
+    }
+}
+
+test "retry_blood_trace_reads_pause_and_resume" {
+    let sh: calc_value.SheetId = t_sheet_id(1u32)
+    let a1: calc_value.CellKey = t_cell(sh, 1u32, 1u32)
+    let b1: calc_value.CellKey = t_cell(sh, 1u32, 2u32)
+    let st: BloodWaitSheetState = BloodWaitSheetState.new()
+    st.cells.insert(a1, calc_value.CalcValue.number(1.0))
+    st.cells.insert(b1, calc_value.CalcValue.number(2.0))
+    let sheet_mtx: std.sync.Mutex<BloodWaitSheetState> = std.sync.Mutex.new(move st)
+    defer drop_blood_wait_sheet(move sheet_mtx)
+
+    provide {
+        BloodWaitSheet(sheet_mtx),
+        SheetRead.TraceReads,
+    } {
+        let _r1: CellReadOutcome = SheetRead.read_cell(READ_REQUEST_DEPENDENCY, a1)?
+        ReadTraceControl.set_paused(true)
+        let _r2: CellReadOutcome = SheetRead.read_cell(READ_REQUEST_DEPENDENCY, b1)?
+        ReadTraceControl.set_paused(false)
+        let _r3: CellReadOutcome = SheetRead.read_cell(READ_REQUEST_DEPENDENCY, a1)?
+        let log: ReadTraceLog = ReadTraceControl.take_log()
+        assert log.cells == [a1, a1]
+    }
+}

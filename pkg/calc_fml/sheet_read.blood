@@ -1,0 +1,1224 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// SheetRead Service, EvalWait, TraceReads Wrapping Layer, Read Context & Cell Access
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/{reference/read.rs,eval/context.rs,eval/cells.rs}
+// Reconciled to Blood 0.0.25 per docs/design/calc_fml-audit.md §4.1–§4.2
+// ---------------------------------------------------------------------------
+
+/// The largest range lifted as an array: 2^24 cells (16 whole columns).
+pub const MAX_LIFTED_CELLS: u64 = 1u64 << 24u64
+
+/// Cold dynamic dependency wait: propagated cleanly via `fails { EvalWait }` across
+/// arbitrary evaluator depth, caught in `block_slice` for operand-transactional
+/// `EvalContinuation` suspension OR propagated directly out of `evaluate` to `calc_engine`.
+@derive(Copy, Eq, Hash, Show)
+pub struct EvalWait {
+    pub target: calc_value.CellKey
+}
+
+// ---------------------------------------------------------------------------
+// Read Request, Policy, Purpose, Facets, Facts & Denials (eval/context.rs)
+// ---------------------------------------------------------------------------
+
+/// Authority and freshness requirements for a read.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReadPolicy {
+    /// A dependency read under the active calculation command.
+    DependencyWithinCommand
+    /// An observation of published values by a macro.
+    CachedMacroObservation
+    /// A read on behalf of a registered worksheet function.
+    RegisteredWorksheetCallback
+    /// An inspection of the supplied snapshot for diagnostics.
+    DiagnosticSnapshot
+}
+
+/// The semantic reason an evaluator or host asks for data.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReadPurpose {
+    /// The value consumed by a formula.
+    FormulaValue
+    /// The authored text of a formula.
+    FormulaText
+    /// Whether a cell holds a formula and how it is stored.
+    FormulaKind
+    /// The bounds or shape of a reference.
+    ReferenceShape
+    /// Information about a worksheet.
+    SheetMetadata
+    /// A diagnostic observation of the supplied snapshot.
+    Diagnostic
+}
+
+/// Facets validated independently of the displayed number.
+@derive(Copy, Eq, Hash, Show)
+pub enum ObservableFacets {
+    /// Published or in-flight calculated value, according to the read policy.
+    Value
+    /// Authored formula text.
+    FormulaText
+    /// Cell formula classification.
+    FormulaKind
+    /// Dimensions or extent of a reference.
+    Shape
+    /// Worksheet properties or identity.
+    SheetMetadata
+    /// Whether a destination cell is occupied.
+    Occupancy
+}
+
+/// The reason, authority, and observable aspect of a workbook read.
+@derive(Copy, Eq, Hash, Show)
+pub struct ReadRequest {
+    pub purpose: ReadPurpose
+    pub policy: ReadPolicy
+    pub facets: ObservableFacets
+}
+
+/// An ordinary calculation dependency on another cell value.
+pub const READ_REQUEST_DEPENDENCY: ReadRequest = ReadRequest {
+    purpose: .FormulaValue,
+    policy: .DependencyWithinCommand,
+    facets: .Value,
+}
+
+/// A diagnostic observation of the snapshot value.
+pub const READ_REQUEST_DIAGNOSTIC: ReadRequest = ReadRequest {
+    purpose: .Diagnostic,
+    policy: .DiagnosticSnapshot,
+    facets: .Value,
+}
+
+pub fn ReadRequest.dependency() -> ReadRequest {
+    READ_REQUEST_DEPENDENCY
+}
+
+pub fn ReadRequest.diagnostic() -> ReadRequest {
+    READ_REQUEST_DIAGNOSTIC
+}
+
+/// When an observed fact may invalidate an evaluation.
+@derive(Copy, Eq, Hash, Show)
+pub enum FactInvalidation {
+    /// Invalidate when the observed fact changes.
+    OnChange
+    /// Revisit the fact when another calculation is authorized.
+    OnNextAuthorizedCalculation
+    /// Record the observation without invalidating the evaluation.
+    ObservationOnly
+}
+
+/// A host question, kept apart from reading its cell's numeric value.
+@derive(Copy, Eq, Hash, Show)
+pub enum FactSubject {
+    /// One worksheet cell.
+    Cell { cell: calc_value.CellKey }
+    /// Every cell of an area, asked as one question (`ISFORMULA` / `FORMULATEXT` of a range).
+    Area { area: calc_value.GridArea }
+    /// One worksheet.
+    Sheet { sheet: calc_value.SheetId }
+    /// The workbook as a whole.
+    Workbook
+}
+
+/// An observation of a workbook fact and its invalidation policy.
+@derive(Copy, Eq, Hash, Show)
+pub struct FactRead {
+    pub request: ReadRequest
+    pub subject: FactSubject
+    pub invalidation: FactInvalidation
+}
+
+/// A typed refusal from the reference reader.
+@derive(Eq, Hash, Show)
+pub struct ReadDenial {
+    pub construct: str
+    pub owner: str
+}
+
+/// Stable calculation semantics. Advancing time does not change this identity.
+pub struct SemanticEnvironment {
+    pub date_system: calc_func.DateSystem
+    pub compatibility_version: u32
+    pub excel_version: calc_func.ExcelVersion
+    pub profile: Option<calc_func.FormatProfile>
+}
+
+pub fn SemanticEnvironment.from_calc_environment(env: calc_func.CalcEnvironment) -> SemanticEnvironment {
+    SemanticEnvironment {
+        date_system: env.date_system,
+        compatibility_version: env.compatibility_version,
+        excel_version: env.excel_version,
+        profile: env.profile.clone(),
+    }
+}
+
+/// Combines these stable settings with the clock snapshot for a calculation.
+pub fn SemanticEnvironment.at(s: SemanticEnvironment, clock: Option<f64>) -> calc_func.CalcEnvironment {
+    calc_func.CalcEnvironment {
+        date_system: s.date_system,
+        compatibility_version: s.compatibility_version,
+        excel_version: s.excel_version,
+        profile: s.profile.clone(),
+        now: clock,
+    }
+}
+
+/// Pass-level settings fixed for one pass; a physical retry reuses them.
+/// (Random and WeekState flow through Blood compile-time services `calc_func.RandomSource`
+/// and `calc_func.WeekState`.)
+@derive(Copy, Show)
+pub struct PassServices {
+    pub clock: Option<f64>
+}
+
+pub fn PassServices.empty() -> PassServices {
+    PassServices { clock: .None }
+}
+
+impl std.Default for PassServices {
+    fn default() -> PassServices {
+        PassServices.empty()
+    }
+}
+
+/// Host-owned identity for a user-function invocation frame.
+@derive(Copy, Eq, Show)
+pub struct UserInvocationFrame {
+    pub id: u64
+    pub parent: Option<u64>
+    pub formula_entry: bool
+    pub single_threaded: bool
+    pub full_calculation: Option<u64>
+}
+
+@overflow(wrap)
+priv fn sr_hash_combine(acc: u64, value: u64) -> u64 {
+    (acc ^ value) * std.hash.FNV_PRIME
+}
+
+impl std.Hash for UserInvocationFrame {
+    fn hash(f: UserInvocationFrame) -> u64 {
+        let h: u64 = sr_hash_combine(std.hash.FNV_BASIS, f.id)
+        h = match f.parent {
+            .Some(p) => sr_hash_combine(sr_hash_combine(h, 1u64), p)
+            .None => sr_hash_combine(h, 0u64)
+        }
+        h = sr_hash_combine(h, if f.formula_entry { 1u64 } else { 0u64 })
+        h = sr_hash_combine(h, if f.single_threaded { 1u64 } else { 0u64 })
+        h = match f.full_calculation {
+            .Some(c) => sr_hash_combine(sr_hash_combine(h, 1u64), c)
+            .None => sr_hash_combine(h, 0u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+pub fn UserInvocationFrame.new(parent: Option<u64>) -> UserInvocationFrame {
+    UserInvocationFrame {
+        id: std.sync.next_unique_id(),
+        parent,
+        formula_entry: false,
+        single_threaded: false,
+        full_calculation: .None,
+    }
+}
+
+pub fn UserInvocationFrame.with_formula_entry(f: UserInvocationFrame, entry: bool) -> UserInvocationFrame {
+    UserInvocationFrame {
+        id: f.id,
+        parent: f.parent,
+        formula_entry: entry,
+        single_threaded: f.single_threaded,
+        full_calculation: f.full_calculation,
+    }
+}
+
+pub fn UserInvocationFrame.with_single_threaded(f: UserInvocationFrame, single: bool) -> UserInvocationFrame {
+    UserInvocationFrame {
+        id: f.id,
+        parent: f.parent,
+        formula_entry: f.formula_entry,
+        single_threaded: single,
+        full_calculation: f.full_calculation,
+    }
+}
+
+pub fn UserInvocationFrame.with_full_calculation(
+    f: UserInvocationFrame,
+    calculation: Option<u64>,
+) -> UserInvocationFrame {
+    UserInvocationFrame {
+        id: f.id,
+        parent: f.parent,
+        formula_entry: f.formula_entry,
+        single_threaded: f.single_threaded,
+        full_calculation: calculation,
+    }
+}
+
+/// Whether native calls of this invocation stay on the owner thread.
+pub fn UserInvocationFrame.owner_only(f: UserInvocationFrame) -> bool {
+    f.formula_entry || f.single_threaded
+}
+
+/// Optional destination spill blockage check service for dynamic-array reference results.
+pub service SpillCheck default SpillCheck.None {
+    fn is_present() -> bool
+    fn is_blocked(area: calc_value.GridArea) -> bool
+}
+
+pub layer SpillCheck.None: SpillCheck {
+    fn is_present() -> bool { false }
+    fn is_blocked(_area: calc_value.GridArea) -> bool { false }
+}
+
+/// Pure owned formula evaluation configuration & context.
+/// Workbook reads, host facts, catalog, observer, RTD, random, week state, and UDFs
+/// flow cleanly through Blood compile-time services (`SheetRead`, `calc_func.HostFacts`,
+/// `ReferenceCatalog`, `EvalObserver`, `RtdCut`, `RtdConnector`, `UserFunctionHost`, etc.).
+pub struct FormulaEvaluationContext {
+    pub reference_result: bool
+    pub placed: bool
+    pub fills: Option<(u32, u32)>
+    pub workbookless: bool
+    pub numeric: calc_value.NumericMode
+    pub environment: Option<SemanticEnvironment>
+    pub pass: PassServices
+    pub request: ReadRequest
+    pub invocation: Option<UserInvocationFrame>
+    pub user_view: Option<calc_func.UserView>
+    pub lotus_evaluation: bool
+    pub config: EvalConfig
+}
+
+pub fn FormulaEvaluationContext.new(
+    numeric: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    request: ReadRequest,
+) -> FormulaEvaluationContext {
+    let clock: Option<f64> = match environment {
+        .Some(e) => e.now
+        .None => .None
+    }
+    let sem: Option<SemanticEnvironment> = match environment {
+        .Some(e) => .Some(SemanticEnvironment.from_calc_environment(e))
+        .None => .None
+    }
+    FormulaEvaluationContext {
+        reference_result: false,
+        placed: false,
+        fills: .None,
+        workbookless: false,
+        numeric: numeric.clone(),
+        environment: move sem,
+        pass: PassServices { clock },
+        request,
+        invocation: .None,
+        user_view: .None,
+        lotus_evaluation: false,
+        config: EvalConfig.default(),
+    }
+}
+
+pub fn FormulaEvaluationContext.with_reference_result(move ctx: FormulaEvaluationContext) -> FormulaEvaluationContext {
+    ctx.reference_result = true
+    ctx
+}
+
+pub fn FormulaEvaluationContext.filling(move ctx: FormulaEvaluationContext, rows: u32, columns: u32) -> FormulaEvaluationContext {
+    ctx.fills = .Some((rows, columns))
+    ctx
+}
+
+pub fn FormulaEvaluationContext.placed_in_cell(move ctx: FormulaEvaluationContext) -> FormulaEvaluationContext {
+    ctx.placed = true
+    ctx
+}
+
+pub fn FormulaEvaluationContext.with_lotus_evaluation(move ctx: FormulaEvaluationContext) -> FormulaEvaluationContext {
+    ctx.lotus_evaluation = true
+    ctx
+}
+
+pub fn FormulaEvaluationContext.without_workbook(move ctx: FormulaEvaluationContext) -> FormulaEvaluationContext {
+    ctx.workbookless = true
+    ctx
+}
+
+pub fn FormulaEvaluationContext.with_user_view(
+    move ctx: FormulaEvaluationContext,
+    move view_data: calc_func.UserView,
+) -> FormulaEvaluationContext {
+    ctx.user_view = .Some(move view_data)
+    ctx
+}
+
+pub fn FormulaEvaluationContext.with_invocation(
+    move ctx: FormulaEvaluationContext,
+    invocation: UserInvocationFrame,
+) -> FormulaEvaluationContext {
+    ctx.invocation = .Some(invocation)
+    ctx
+}
+
+pub fn FormulaEvaluationContext.with_call_depth_limit(
+    move ctx: FormulaEvaluationContext,
+    limit: u64,
+) -> FormulaEvaluationContext {
+    ctx.config = ctx.config.with_call_depth_limit(limit)
+    ctx
+}
+
+pub fn FormulaEvaluationContext.calc_environment(ctx: FormulaEvaluationContext) -> Option<calc_func.CalcEnvironment> {
+    match ctx.environment {
+        .Some(sem) => .Some(sem.at(ctx.pass.clock))
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value-Access Types & Sparse-Run Contract Validation (reference/read.rs)
+// ---------------------------------------------------------------------------
+
+/// What SUM came to over a whole area, plus the runs of blank cells `(offset, count)`.
+@derive(Show)
+pub struct AreaSum {
+    pub sum: calc_func.RunningSum
+    pub blanks: Vec<(u64, u64)>
+}
+
+pub fn AreaSum.empty() -> AreaSum {
+    AreaSum {
+        sum: calc_func.RunningSum.zero(),
+        blanks: [],
+    }
+}
+
+impl std.Default for AreaSum {
+    fn default() -> AreaSum {
+        AreaSum.empty()
+    }
+}
+
+/// Answer of `SheetRead.search_line`, with the read count and blank runs.
+@derive(Eq, Show)
+pub struct LineSearch {
+    pub at: Option<u64>
+    pub read: u64
+    pub blanks: Vec<(u64, u64)>
+}
+
+/// What a reader knows of the range spilled from a cell (`A1#`).
+@derive(Copy, Eq, Hash, Show)
+pub enum SpillExtent {
+    Area { area: calc_value.GridArea }
+    None
+    NotModelled
+}
+
+/// Consecutive cells of a read, in row-major order.
+@derive(Eq, Show)
+pub enum CellRun {
+    Values { values: Vec<calc_value.CalcValue> }
+    Blank { count: u64 }
+    Missing { count: u64 }
+}
+
+pub fn CellRun.len(r: CellRun) -> u64 {
+    match r {
+        .Values { values } => values.len()
+        .Blank { count } => count
+        .Missing { count } => count
+    }
+}
+
+pub fn CellRun.is_empty(r: CellRun) -> bool {
+    r.len() == 0u64
+}
+
+/// What one cell holds, as `read_cell_by_area` reports it.
+@derive(Eq, Show)
+pub enum CellRead {
+    Value { value: calc_value.CalcValue }
+    Blank
+    Missing
+}
+
+/// A reader broke its contract for `area`: its runs covered `covered` cells, more than
+/// the area holds, or fewer although the visit never stopped the read.
+@derive(Copy, Eq, Hash, Show)
+pub struct ReadContractError {
+    pub area: calc_value.GridArea
+    pub covered: u64
+}
+
+/// Control flow returned by a run visitor callback.
+@derive(Copy, Eq, Hash, Show)
+pub enum VisitFlow {
+    Continue
+    Break
+}
+
+/// Validates that `runs` cover `area` exactly once in row-major order, calling `visit(start, run)`
+/// for each non-empty run until `runs` end or `visit` returns `.Break`.
+pub fn read_cells_with(
+    runs: [CellRun],
+    area: calc_value.GridArea,
+    _lazily: bool,
+    visit: (calc_value.CellKey, CellRun) -> VisitFlow,
+) -> Result<(), ReadContractError> {
+    let total: u64 = area.cell_count()
+    let width: u64 = area.column_count().to_u64()
+    let first: calc_value.CellKey = area.first()
+    let covered: u64 = 0u64
+    let overrun: bool = false
+    let stopped: bool = false
+
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if stopped || overrun {
+            break
+        }
+        let run: view CellRun = runs[i]
+        let len: u64 = run.len()
+        if len == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if len > total - covered {
+            overrun = true
+            break
+        }
+        let row: u32 = first.row() + (covered / width).to_u32()
+        let col: u32 = first.column() + (covered % width).to_u32()
+        let start: calc_value.CellKey = try {
+            calc_value.CellKey.new(first.sheet(), row, col)?
+        } catch {
+            calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => {
+                overrun = true
+                break
+            }
+        }
+        covered = covered + len
+        let flow: VisitFlow = visit(start, run)
+        if flow == .Break {
+            stopped = true
+            break
+        }
+        i = i + 1u64
+    }
+
+    if overrun || (!stopped && covered != total) {
+        return .Err(ReadContractError { area, covered })
+    }
+    .Ok(())
+}
+
+/// Strict `read_cells` over row-major runs for `area`.
+pub fn read_cells(
+    runs: [CellRun],
+    area: calc_value.GridArea,
+    visit: (calc_value.CellKey, CellRun) -> VisitFlow,
+) -> Result<(), ReadContractError> {
+    read_cells_with(runs, area, false, visit)
+}
+
+/// Validates single-cell runs for `at`, matching Rust's `read_cell_by_area`.
+pub fn read_cell_by_area(
+    runs: [CellRun],
+    at: calc_value.CellKey,
+) -> Result<CellRead, ReadContractError> {
+    let area: calc_value.GridArea = calc_value.GridArea.cell(at)
+    let read: Option<CellRead> = .None
+    let overrun: bool = false
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let run: view CellRun = runs[i]
+        let len: u64 = run.len()
+        if len == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if len > 1u64 {
+            overrun = true
+            break
+        }
+        read = .Some(match run {
+            .Values { values } => .Value { value: values[0u64].clone() }
+            .Blank { .. } => .Blank
+            .Missing { .. } => .Missing
+        })
+        break
+    }
+    match read {
+        .Some(r) => {
+            if !overrun {
+                .Ok(move r)
+            } else {
+                .Err(ReadContractError { area, covered: 2u64 })
+            }
+        }
+        .None => .Err(ReadContractError {
+            area,
+            covered: if overrun { 2u64 } else { 0u64 },
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict & Lazy Read Outcomes, SheetRead Service & TraceReads Layer
+// ---------------------------------------------------------------------------
+
+/// Result of a strict single-cell read (pending producers fail with `EvalWait`).
+@derive(Eq, Show)
+pub enum CellReadOutcome {
+    Value { value: calc_value.CalcValue }
+    Blank
+    /// Terminal missing input (not a pending producer, or under `DiagnosticSnapshot`).
+    Missing
+    Denied { denial: ReadDenial }
+    Contract { error: ReadContractError }
+}
+
+/// Result of a strict row-major area read (pending producers fail with `EvalWait`).
+@derive(Eq, Show)
+pub enum AreaReadOutcome {
+    Entries { entries: Vec<calc_func.CellEntry> }
+    Missing { cell: calc_value.CellKey }
+    Denied { denial: ReadDenial }
+    Contract { error: ReadContractError }
+}
+
+/// Lazy area read outcome: NEVER raises `EvalWait`; missing/pending cells become
+/// `CalcValue.unread(cell)` so lifted ranges never park on self or unused cells.
+@derive(Eq, Show)
+pub enum LazyAreaReadOutcome {
+    Values { array: calc_value.CalcArray }
+    Denied { denial: ReadDenial }
+    Contract { error: ReadContractError }
+}
+
+/// Converts validated row-major `CellRun`s into a `CellReadOutcome` for `at`.
+pub fn cell_outcome_from_runs(
+    runs: [CellRun],
+    at: calc_value.CellKey,
+    denial: Option<ReadDenial>,
+) -> CellReadOutcome {
+    match read_cell_by_area(runs, at) {
+        .Ok(.Value { value }) => .Value { value: move value }
+        .Ok(.Blank) => .Blank
+        .Ok(.Missing) => match denial {
+            .Some(d) => .Denied { denial: d.clone() }
+            .None => .Missing
+        }
+        .Err(error) => .Contract { error }
+    }
+}
+
+/// Converts validated row-major `CellRun`s into a strict `AreaReadOutcome` for `area`.
+pub fn area_outcome_from_runs(
+    runs: [CellRun],
+    area: calc_value.GridArea,
+    denial: Option<ReadDenial>,
+) -> AreaReadOutcome {
+    let entries: Vec<calc_func.CellEntry> = []
+    let missing: Option<calc_value.CellKey> = .None
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let res: Result<(), ReadContractError> = read_cells(runs, area) { start, run =>
+        match run {
+            .Values { values } => {
+                let row: u32 = start.row()
+                let col: u32 = start.column()
+                let k: u64 = 0u64
+                while k < values.len() {
+                    let key: calc_value.CellKey = try {
+                        calc_value.CellKey.new(first.sheet(), row, col)?
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => start
+                    }
+                    entries.push(calc_func.CellEntry {
+                        key,
+                        value: values[k].clone(),
+                    })
+                    if col == last.column() {
+                        col = first.column()
+                        row = row + 1u32
+                    } else {
+                        col = col + 1u32
+                    }
+                    k = k + 1u64
+                }
+                .Continue
+            }
+            .Blank { .. } => .Continue
+            .Missing { .. } => {
+                missing = .Some(start)
+                .Break
+            }
+        }
+    }
+    match res {
+        .Err(error) => .Contract { error }
+        .Ok(()) => match missing {
+            .Some(cell) => match denial {
+                .Some(d) => .Denied { denial: d.clone() }
+                .None => .Missing { cell }
+            }
+            .None => .Entries { entries: move entries }
+        }
+    }
+}
+
+/// Converts validated row-major `CellRun`s into a `LazyAreaReadOutcome` for `area`,
+/// turning `CellRun.Missing` cells into `CalcValue.unread(cell)` without stopping.
+pub fn lazy_area_outcome_from_runs(
+    runs: [CellRun],
+    area: calc_value.GridArea,
+    denial: Option<ReadDenial>,
+) -> LazyAreaReadOutcome {
+    let total: u64 = area.cell_count()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+    let init_i: u64 = 0u64
+    while init_i < total {
+        cells.push(calc_value.CalcValue.empty())
+        init_i = init_i + 1u64
+    }
+    let width: u64 = area.column_count().to_u64()
+    let first: calc_value.CellKey = area.first()
+    let saw_missing: bool = false
+    let res: Result<(), ReadContractError> = read_cells_with(runs, area, true) { start, run =>
+        let offset: u64 = (start.row() - first.row()).to_u64() * width
+            + (start.column() - first.column()).to_u64()
+        match run {
+            .Values { values } => {
+                let k: u64 = 0u64
+                while k < values.len() {
+                    cells[offset + k] = values[k].clone()
+                    k = k + 1u64
+                }
+                .Continue
+            }
+            .Blank { .. } => .Continue
+            .Missing { count } => {
+                saw_missing = true
+                let k: u64 = 0u64
+                while k < count {
+                    let at: u64 = offset + k
+                    let r: u32 = first.row() + (at / width).to_u32()
+                    let c: u32 = first.column() + (at % width).to_u32()
+                    let cell: calc_value.CellKey = try {
+                        calc_value.CellKey.new(first.sheet(), r, c)?
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => start
+                    }
+                    cells[at] = calc_value.CalcValue.unread(cell)
+                    k = k + 1u64
+                }
+                .Continue
+            }
+        }
+    }
+    match res {
+        .Err(error) => return .Contract { error }
+        .Ok(()) => {}
+    }
+    if saw_missing {
+        match denial {
+            .Some(d) => return .Denied { denial: d.clone() }
+            .None => {}
+        }
+    }
+    let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+        rows: area.row_count().to_u64(),
+        cols: area.column_count().to_u64(),
+    }
+    match calc_value.CalcArray.new(shape, move cells) {
+        .Some(array) => .Values { array: move array }
+        .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+    }
+}
+
+/// Primary workbook cell/area/spill read service for `calc_fml`.
+pub service SheetRead {
+    /// Strict single-cell read. Cold/pending producer raises `fail EvalWait { target }`.
+    fn read_cell(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait }
+    /// Strict row-major area read. Cold/pending producer raises `fail EvalWait { target }`.
+    fn read_area(request: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait }
+    /// Lazy area read (`values_of_lazily`): NO `fails { EvalWait }` — never parks on self/unused cells!
+    fn read_area_lazily(request: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome
+    /// Dynamic-array spill extent (`A1#`). Cold spill anchor raises `fail EvalWait { target: anchor }`.
+    fn spill_extent(anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait }
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool>
+    fn pending_producer(at: calc_value.CellKey) -> bool
+    fn read_fact(fact: FactRead)
+    fn can_reuse_reads() -> bool
+    fn search_line(
+        request: ReadRequest,
+        area: calc_value.GridArea,
+        key: calc_func.ExactLookupKey,
+        from_end: bool,
+    ) -> Option<LineSearch>
+    fn shared_sum(request: ReadRequest, area: calc_value.GridArea) -> Option<AreaSum>
+    fn keep_sum(area: calc_value.GridArea, sum: AreaSum)
+    fn rows_hold_a_cell(sheet: calc_value.SheetId, first_row: u32, last_row: u32) -> Option<bool>
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions>
+    fn provisional_argument_pending(reference: calc_value.ReferenceLike) -> bool
+    fn provisional_observation_pending(reference: calc_value.ReferenceLike) -> bool
+}
+
+/// Stateless blank/unmodelled `SheetRead` base layer for standalone formula evaluation.
+pub layer SheetRead.Empty: SheetRead {
+    fn read_cell(_request: ReadRequest, _at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        .Blank
+    }
+    fn read_area(_request: ReadRequest, _area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        .Entries { entries: [] }
+    }
+    fn read_area_lazily(_request: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let total: u64 = area.cell_count()
+        let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+        let i: u64 = 0u64
+        while i < total {
+            cells.push(calc_value.CalcValue.empty())
+            i = i + 1u64
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+        }
+    }
+    fn spill_extent(_anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } {
+        .NotModelled
+    }
+    fn is_dynamic_array(_anchor: calc_value.CellKey) -> Option<bool> { .None }
+    fn pending_producer(_at: calc_value.CellKey) -> bool { false }
+    fn read_fact(_fact: FactRead) {}
+    fn can_reuse_reads() -> bool { false }
+    fn search_line(
+        _request: ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<LineSearch> {
+        .None
+    }
+    fn shared_sum(_request: ReadRequest, _area: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: AreaSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> {
+        .None
+    }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        .None
+    }
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+}
+
+/// Recorded runtime dynamic read footprint captured by `SheetRead.TraceReads`.
+@derive(Default, Eq, Show)
+pub struct ReadTraceLog {
+    pub paused: bool
+    pub cells: Vec<calc_value.CellKey>
+    pub areas: Vec<calc_value.GridArea>
+    pub lazy_areas: Vec<calc_value.GridArea>
+    pub spills: Vec<calc_value.CellKey>
+    pub facts: Vec<FactRead>
+}
+
+pub fn ReadTraceLog.empty() -> ReadTraceLog {
+    ReadTraceLog {
+        paused: false,
+        cells: [],
+        areas: [],
+        lazy_areas: [],
+        spills: [],
+        facts: [],
+    }
+}
+
+/// Control service paired with `SheetRead.TraceReads` (`set_paused` replaces `display_reads`).
+pub service ReadTraceControl default ReadTraceControl.Null {
+    fn set_paused(paused: bool)
+    fn take_log() -> ReadTraceLog
+}
+
+pub layer ReadTraceControl.Null: ReadTraceControl {
+    fn set_paused(_paused: bool) {}
+    fn take_log() -> ReadTraceLog { ReadTraceLog.empty() }
+}
+
+/// Forwarding wrapping layer recording every runtime cell, area, lazy-area, spill, and fact read.
+pub layer SheetRead.TraceReads: SheetRead, ReadTraceControl needs { SheetRead } {
+    let log: std.sync.Shared<std.sync.Mutex<ReadTraceLog>> =
+        std.sync.Shared.new_mutex<ReadTraceLog>(ReadTraceLog.empty())
+
+    fn read_cell(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if !l.paused { l.cells.push(at) }
+        }
+        SheetRead.read_cell(request, at)?
+    }
+
+    fn read_area(request: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if !l.paused { l.areas.push(area) }
+        }
+        SheetRead.read_area(request, area)?
+    }
+
+    fn read_area_lazily(request: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if !l.paused { l.lazy_areas.push(area) }
+        }
+        SheetRead.read_area_lazily(request, area)
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if !l.paused { l.spills.push(anchor) }
+        }
+        SheetRead.spill_extent(anchor)?
+    }
+
+    fn read_fact(fact: FactRead) {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if !l.paused { l.facts.push(fact) }
+        }
+        SheetRead.read_fact(fact)
+    }
+
+    fn set_paused(paused: bool) {
+        std.sync.Shared.with_mutex(log) { mut l => l.paused = paused }
+    }
+
+    fn take_log() -> ReadTraceLog {
+        std.sync.Shared.with_mutex(log) { mut l => std.mem.take<ReadTraceLog>(mut l) }
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        SheetRead.is_dynamic_array(anchor)
+    }
+
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        SheetRead.pending_producer(at)
+    }
+
+    fn can_reuse_reads() -> bool {
+        SheetRead.can_reuse_reads()
+    }
+
+    fn search_line(
+        request: ReadRequest,
+        area: calc_value.GridArea,
+        key: calc_func.ExactLookupKey,
+        from_end: bool,
+    ) -> Option<LineSearch> {
+        SheetRead.search_line(request, area, key, from_end)
+    }
+
+    fn shared_sum(request: ReadRequest, area: calc_value.GridArea) -> Option<AreaSum> {
+        SheetRead.shared_sum(request, area)
+    }
+
+    fn keep_sum(area: calc_value.GridArea, sum: AreaSum) {
+        SheetRead.keep_sum(area, sum)
+    }
+
+    fn rows_hold_a_cell(sheet: calc_value.SheetId, first_row: u32, last_row: u32) -> Option<bool> {
+        SheetRead.rows_hold_a_cell(sheet, first_row, last_row)
+    }
+
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        SheetRead.subtotal_exclusions(area)
+    }
+
+    fn provisional_argument_pending(reference: calc_value.ReferenceLike) -> bool {
+        SheetRead.provisional_argument_pending(reference)
+    }
+
+    fn provisional_observation_pending(reference: calc_value.ReferenceLike) -> bool {
+        SheetRead.provisional_observation_pending(reference)
+    }
+}
+
+/// Single-service forwarding wrapping layer over a caller-owned `Mutex<ReadTraceLog>` using `..`.
+pub layer SheetRead.TraceWith(log: view std.sync.Mutex<ReadTraceLog>): SheetRead needs { SheetRead } {
+    fn read_cell(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused { l.cells.push(at) }
+        }
+        SheetRead.read_cell(request, at)?
+    }
+
+    fn read_area(request: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused { l.areas.push(area) }
+        }
+        SheetRead.read_area(request, area)?
+    }
+
+    fn read_area_lazily(request: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused { l.lazy_areas.push(area) }
+        }
+        SheetRead.read_area_lazily(request, area)
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused { l.spills.push(anchor) }
+        }
+        SheetRead.spill_extent(anchor)?
+    }
+
+    fn read_fact(fact: FactRead) {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused { l.facts.push(fact) }
+        }
+        SheetRead.read_fact(fact)
+    }
+
+    ..
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Value / Area / Spill Read Helpers (eval/cells.rs)
+// ---------------------------------------------------------------------------
+
+/// The refusal of a range of more than `MAX_LIFTED_CELLS` cells.
+pub fn too_large_to_lift() -> EvalFault {
+    .NotModelled {
+        construct: "a range of more than 2^24 cells lifted as an array",
+        owner: "dc-b1l",
+    }
+}
+
+/// Whether `at` has a pending producer under `request.policy`.
+/// Under `ReadPolicy.DiagnosticSnapshot`, this is ALWAYS `false`.
+pub fn is_pending_producer(request: ReadRequest, at: calc_value.CellKey) -> bool needs { SheetRead } {
+    request.policy != .DiagnosticSnapshot && SheetRead.pending_producer(at)
+}
+
+/// Reads a single-cell reference, returning `CalcValue.empty()` for blank cells,
+/// `EvalFault.AreaAsValue` for multi-cell references, and catching `EvalWait` into
+/// terminal `EvalFault.MissingInput` when `request.policy == .DiagnosticSnapshot`.
+pub fn value_of(
+    request: ReadRequest,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 || areas[0u64].cell_count() != 1u64 {
+        return .Err(.AreaAsValue { area: areas[0u64] })
+    }
+    let at: calc_value.CellKey = areas[0u64].first()
+    let outcome: CellReadOutcome = try {
+        SheetRead.read_cell(request, at)?
+    } catch {
+        EvalWait { target } => {
+            if request.policy == .DiagnosticSnapshot {
+                return .Err(.MissingInput { cell: target })
+            }
+            fail EvalWait { target }
+        }
+    }
+    match outcome {
+        .Value { value } => .Ok(move value)
+        .Blank => .Ok(calc_value.CalcValue.empty())
+        .Missing => .Err(.MissingInput { cell: at })
+        .Denied { denial } => .Err(.NotModelled {
+            construct: denial.construct,
+            owner: denial.owner,
+        })
+        .Contract { error } => .Err(.ReadContract { error })
+    }
+}
+
+/// Reads a reference's values as an array (or scalar for 1-cell reference, `#VALUE!` for multi-area).
+pub fn values_of(
+    request: ReadRequest,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, EvalFault> needs { SheetRead } fails { EvalWait } {
+    values_filling(request, reference, .None)?
+}
+
+/// `values_of`, keeping only the first `fills` rows and columns while reading the full area
+/// so dependencies and waits cover every cell of the reference.
+pub fn values_filling(
+    request: ReadRequest,
+    reference: calc_value.ReferenceLike,
+    fills: Option<(u32, u32)>,
+) -> Result<calc_value.CalcValue, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 {
+        return .Ok(calc_value.CalcValue.error(.Value))
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    if area.cell_count() == 1u64 {
+        return value_of(request, reference)?
+    }
+    if area.cell_count() > MAX_LIFTED_CELLS {
+        return .Err(too_large_to_lift())
+    }
+    let outcome: AreaReadOutcome = try {
+        SheetRead.read_area(request, area)?
+    } catch {
+        EvalWait { target } => {
+            if request.policy == .DiagnosticSnapshot {
+                return .Err(.MissingInput { cell: target })
+            }
+            fail EvalWait { target }
+        }
+    }
+    let entries: Vec<calc_func.CellEntry> = match outcome {
+        .Entries { entries } => entries
+        .Missing { cell } => return .Err(.MissingInput { cell })
+        .Denied { denial } => return .Err(.NotModelled {
+            construct: denial.construct,
+            owner: denial.owner,
+        })
+        .Contract { error } => return .Err(.ReadContract { error })
+    }
+    let area_rows: u32 = area.row_count()
+    let area_cols: u32 = area.column_count()
+    let (rows, cols): (u32, u32) = match fills {
+        .Some((fr, fc)) => (
+            if fr < area_rows { fr } else { area_rows },
+            if fc < area_cols { fc } else { area_cols },
+        )
+        .None => (area_rows, area_cols)
+    }
+    let kept_total: u64 = rows.to_u64() * cols.to_u64()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(kept_total)
+    let init_i: u64 = 0u64
+    while init_i < kept_total {
+        cells.push(calc_value.CalcValue.empty())
+        init_i = init_i + 1u64
+    }
+    let first: calc_value.CellKey = area.first()
+    let cols64: u64 = cols.to_u64()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: view calc_func.CellEntry = entries[i]
+        let r_off: u32 = entry.key.row() - first.row()
+        let c_off: u32 = entry.key.column() - first.column()
+        if r_off < rows && c_off < cols {
+            let idx: u64 = r_off.to_u64() * cols64 + c_off.to_u64()
+            cells[idx] = entry.value.clone()
+        }
+        i = i + 1u64
+    }
+    let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+        rows: rows.to_u64(),
+        cols: cols64,
+    }
+    match calc_value.CalcArray.new(shape, move cells) {
+        .Some(array) => .Ok(calc_value.CalcValue.array(move array))
+        .None => .Err(.ReadContract { error: ReadContractError { area, covered: 0u64 } })
+    }
+}
+
+/// Lazy read for lifted multi-cell operands:
+/// - Multi-area reference -> `#VALUE!`
+/// - Single-cell reference (`cell_count == 1`) -> strict `value_of` (may raise `EvalWait`)
+/// - `cell_count > MAX_LIFTED_CELLS` -> `too_large_to_lift()`
+/// - Larger area -> `SheetRead.read_area_lazily` (never raises `EvalWait`; missing/pending
+///   cells become `CalcValue.unread(cell)`).
+pub fn values_of_lazily(
+    request: ReadRequest,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 {
+        return .Ok(calc_value.CalcValue.error(.Value))
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    if area.cell_count() == 1u64 {
+        return value_of(request, reference)?
+    }
+    if area.cell_count() > MAX_LIFTED_CELLS {
+        return .Err(too_large_to_lift())
+    }
+    match SheetRead.read_area_lazily(request, area) {
+        .Values { array } => .Ok(calc_value.CalcValue.array(move array))
+        .Denied { denial } => .Err(.NotModelled {
+            construct: denial.construct,
+            owner: denial.owner,
+        })
+        .Contract { error } => .Err(.ReadContract { error })
+    }
+}
+
+/// Reads the spill extent of `anchor`, converting `EvalWait` to terminal `MissingInput`
+/// under `ReadPolicy.DiagnosticSnapshot`.
+pub fn spill_extent_for(
+    request: ReadRequest,
+    anchor: calc_value.CellKey,
+) -> Result<SpillExtent, EvalFault> needs { SheetRead } fails { EvalWait } {
+    try {
+        .Ok(SheetRead.spill_extent(anchor)?)
+    } catch {
+        EvalWait { target } => {
+            if request.policy == .DiagnosticSnapshot {
+                .Err(.MissingInput { cell: target })
+            } else {
+                fail EvalWait { target }
+            }
+        }
+    }
+}
+
+/// Excel 20625 rule for `INDIRECT("A1#")`: a one-cell spill extent requires a dynamic array
+/// formula (`is_dynamic_array == .Some(true)`), returning `.Invalid` for ordinary scalars
+/// and `.NotModelled` when unknown.
+pub fn text_spill(
+    request: ReadRequest,
+    anchor: calc_value.CellKey,
+) -> Result<calc_func.TextReference, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let ext: SpillExtent = match spill_extent_for(request, anchor)? {
+        .Ok(e) => e
+        .Err(f) => return .Err(f)
+    }
+    match ext {
+        .Area { area } => {
+            if area.cell_count() == 1u64 {
+                match SheetRead.is_dynamic_array(anchor) {
+                    .Some(true) => .Ok(.Area { area })
+                    .Some(false) => .Ok(.Invalid)
+                    .None => .Ok(.NotModelled)
+                }
+            } else {
+                .Ok(.Area { area })
+            }
+        }
+        .None => .Ok(.Invalid)
+        .NotModelled => .Ok(.NotModelled)
+    }
+}
+
+/// An authored formula blocks a spill independently of its result.
+/// Records a `FormulaKind` `FactRead` with `FactInvalidation.OnChange` ONLY when `.Some(true)`.
+pub fn formula_blocks_spill(
+    request: ReadRequest,
+    cell: calc_value.CellKey,
+) -> bool needs { SheetRead, calc_func.HostFacts } {
+    if calc_func.HostFacts.is_formula(cell) != .Some(true) {
+        return false
+    }
+    SheetRead.read_fact(FactRead {
+        request: ReadRequest {
+            purpose: .FormulaKind,
+            policy: request.policy,
+            facets: .FormulaKind,
+        },
+        subject: .Cell { cell },
+        invalidation: .OnChange,
+    })
+    true
+}

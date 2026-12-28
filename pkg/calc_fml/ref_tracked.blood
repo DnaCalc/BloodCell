@@ -1,0 +1,272 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Live Retained Range Identities & Invocation-Time Reference Views
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/reference/tracked.rs
+// ---------------------------------------------------------------------------
+
+/// Dedup key preserving `(ReferenceLike, is_cell)` since `ReferenceLike.Eq` ignores `is_cell`.
+@derive(Eq, Hash, Show)
+priv struct TrackedKey {
+    reference: calc_value.ReferenceLike
+    is_cell: bool
+}
+
+priv fn tracked_key(reference: calc_value.ReferenceLike) -> TrackedKey {
+    TrackedKey {
+        is_cell: reference.is_cell(),
+        reference: reference.clone(),
+    }
+}
+
+/// Tracks live retained `Range` handles within a workbook across structural edits.
+/// Deleted handles never revive.
+pub struct ReferenceTracker {
+    owner: u64
+    next: u64
+    epoch: u64
+    closed: bool
+    entries: Map<u64, calc_value.ReferenceLike>
+    leases: Map<u64, u64>
+    index: Map<TrackedKey, u64>
+    refused: Set<u64>
+}
+
+/// Creates a tracker with the given unique workbook owner identity.
+pub fn ReferenceTracker.with_owner(owner: u64) -> ReferenceTracker {
+    ReferenceTracker {
+        owner,
+        next: 1u64,
+        epoch: 0u64,
+        closed: false,
+        entries: Map.new<u64, calc_value.ReferenceLike>(),
+        leases: Map.new<u64, u64>(),
+        index: Map.new<TrackedKey, u64>(),
+        refused: Set.new<u64>(),
+    }
+}
+
+/// Creates an empty tracker with default owner identity `1`.
+pub fn ReferenceTracker.new() -> ReferenceTracker {
+    ReferenceTracker.with_owner(1u64)
+}
+
+pub fn ReferenceTracker.owner_id(t: ReferenceTracker) -> u64 { t.owner }
+pub fn ReferenceTracker.epoch(t: ReferenceTracker) -> u64 { t.epoch }
+pub fn ReferenceTracker.is_closed(t: ReferenceTracker) -> bool { t.closed }
+pub fn ReferenceTracker.entries_len(t: ReferenceTracker) -> u64 { t.entries.len() }
+pub fn ReferenceTracker.leases_len(t: ReferenceTracker) -> u64 { t.leases.len() }
+pub fn ReferenceTracker.index_len(t: ReferenceTracker) -> u64 { t.index.len() }
+
+/// Invocation-time snapshot view of a workbook's retained references.
+pub struct ReferenceView {
+    owner: u64
+    epoch: u64
+    entries: Map<u64, calc_value.ReferenceLike>
+    refused: Set<u64>
+}
+
+/// Captures the current retained references for a single invocation.
+pub fn ReferenceTracker.pin(t: ReferenceTracker) -> ReferenceView {
+    let entries_copy: Map<u64, calc_value.ReferenceLike> = Map.new<u64, calc_value.ReferenceLike>()
+    t.entries.for_each { slot, r =>
+        entries_copy.insert(move slot, r.clone())
+    }
+    let refused_copy: Set<u64> = Set.new<u64>()
+    let rks: [u64] = t.refused.items_view()
+    let i: u64 = 0u64
+    while i < rks.len() {
+        refused_copy.insert(rks[i])
+        i += 1u64
+    }
+    ReferenceView {
+        owner: t.owner,
+        epoch: t.epoch,
+        entries: move entries_copy,
+        refused: move refused_copy,
+    }
+}
+
+/// Closes the workbook and invalidates every retained handle.
+pub fn ReferenceTracker.close(mut t: ReferenceTracker) {
+    t.closed = true
+    t.entries.clear()
+    t.leases.clear()
+    t.index.clear()
+    t.refused.clear()
+}
+
+priv fn transform_tracked_ref(
+    reference: calc_value.ReferenceLike,
+    edit: StructuralEdit,
+) -> Result<Option<calc_value.ReferenceLike>, calc_func.ReferenceHandleError> {
+    let src_areas: [calc_value.GridArea] = reference.areas()
+    let areas: Vec<calc_value.GridArea> = []
+    let i: u64 = 0u64
+    while i < src_areas.len() {
+        let moved: Vec<calc_value.GridArea> = edit.tracked_areas(src_areas[i])
+        let j: u64 = 0u64
+        while j < moved.len() {
+            areas.push(moved[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if areas.is_empty() {
+        return .Ok(.None)
+    }
+    if areas.len() == 1u64 && reference.is_cell() && areas[0u64].cell_count() == 1u64 {
+        return .Ok(.Some(calc_value.ReferenceLike.cell(areas[0u64].first())))
+    }
+    try {
+        .Ok(.Some(calc_value.ReferenceLike.from_areas(move areas)?))
+    } catch {
+        _ => .Err(.NotModelledEdit)
+    }
+}
+
+/// Transforms live handles to the locations surviving `edit`, bumping `epoch`.
+/// Partial cross-sheet cuts permanently mark the slot as `NotModelledEdit`.
+pub fn ReferenceTracker.apply(mut t: ReferenceTracker, edit: StructuralEdit) {
+    let next_entries: Map<u64, calc_value.ReferenceLike> = Map.new<u64, calc_value.ReferenceLike>()
+    let next_index: Map<TrackedKey, u64> = Map.new<TrackedKey, u64>()
+    let existing: Vec<(u64, calc_value.ReferenceLike)> = t.entries.entries()
+    let i: u64 = 0u64
+    while i < existing.len() {
+        let slot: u64 = existing[i].0
+        let r: calc_value.ReferenceLike = existing[i].1
+        match transform_tracked_ref(r, edit) {
+            .Ok(.Some(next_ref)) => {
+                let k: TrackedKey = tracked_key(next_ref)
+                next_entries.insert(move slot, move next_ref)
+                next_index.insert(move k, move slot)
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                t.refused.insert(slot)
+            }
+        }
+        i += 1u64
+    }
+    t.entries = move next_entries
+    t.index = move next_index
+    t.epoch += 1u64
+}
+
+priv fn tracker_retain_inner(
+    mut t: ReferenceTracker,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError> {
+    if t.closed {
+        return .Err(.ClosedWorkbook)
+    }
+    let key: TrackedKey = tracked_key(reference)
+    match t.index.lookup(key) {
+        .Some(slot) => {
+            let cur: u64 = match t.leases.lookup(slot) {
+                .Some(c) => c
+                .None => 0u64
+            }
+            t.leases.insert(move slot, cur + 1u64)
+            return .Ok(.Tracked { owner: t.owner, slot })
+        }
+        .None => {}
+    }
+    let slot: u64 = t.next
+    t.next += 1u64
+    t.entries.insert(move slot, reference.clone())
+    t.leases.insert(move slot, 1u64)
+    t.index.insert(move key, move slot)
+    .Ok(.Tracked { owner: t.owner, slot })
+}
+
+/// Retains `reference` through `v`, returning `ExpiredView` if `tracker` has advanced since `pin`.
+pub fn ReferenceView.retain(
+    mut v: ReferenceView,
+    mut tracker: ReferenceTracker,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError> {
+    if v.epoch != tracker.epoch {
+        return .Err(.ExpiredView)
+    }
+    let handle: calc_func.StoredReference = match tracker_retain_inner(mut tracker, reference) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    match handle {
+        .Tracked { slot, .. } => {
+            v.entries.insert(move slot, reference.clone())
+        }
+        .Inline { .. } => {}
+    }
+    .Ok(handle)
+}
+
+/// Resolves a retained handle against this pinned view and live tracker state.
+pub fn ReferenceView.resolve(
+    v: ReferenceView,
+    tracker: ReferenceTracker,
+    reference: calc_func.StoredReference,
+) -> Result<calc_value.ReferenceLike, calc_func.ReferenceHandleError> {
+    if tracker.closed {
+        return .Err(.ClosedWorkbook)
+    }
+    match reference {
+        .Tracked { owner, slot } => {
+            if owner != v.owner {
+                return .Err(.ForeignWorkbook)
+            }
+            if v.refused.contains(slot) {
+                return .Err(.NotModelledEdit)
+            }
+            if !tracker.leases.contains(slot) {
+                return .Err(.Deleted)
+            }
+            match v.entries.lookup(slot) {
+                .Some(r) => .Ok(r)
+                .None => .Err(.Deleted)
+            }
+        }
+        .Inline { .. } => .Err(.ForeignWorkbook)
+    }
+}
+
+/// Releases one lease of `reference`, removing the slot from tracker and view when the last lease drops.
+pub fn ReferenceView.release(
+    mut v: ReferenceView,
+    mut tracker: ReferenceTracker,
+    reference: calc_func.StoredReference,
+) {
+    let (owner, slot): (u64, u64) = match reference {
+        .Tracked { owner, slot } => (owner, slot)
+        .Inline { .. } => return
+    }
+    if owner != tracker.owner {
+        return
+    }
+    let count: u64 = match tracker.leases.lookup(slot) {
+        .Some(c) => c
+        .None => return
+    }
+    if count > 1u64 {
+        tracker.leases.insert(move slot, count - 1u64)
+        return
+    }
+    let _rem_l: Option<u64> = tracker.leases.remove(slot)
+    match tracker.entries.remove(slot) {
+        .Some(old_ref) => {
+            let k: TrackedKey = tracked_key(old_ref)
+            match tracker.index.lookup(k) {
+                .Some(idx_slot) => {
+                    if idx_slot == slot {
+                        let _rem_i: Option<u64> = tracker.index.remove(k)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let _rem_r: bool = tracker.refused.remove(slot)
+    let _rem_v: Option<calc_value.ReferenceLike> = v.entries.remove(slot)
+}

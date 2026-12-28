@@ -1,0 +1,3208 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Iterative Task-Stack Formula Compiler (AST -> CompiledPlan)
+// Ported faithfully from $DNACALC_ROOT/crates/calc-fml/src/eval/compile.rs
+// Reconciled to Blood 0.0.25 (zero native recursion on 8,192-char formulas)
+// ---------------------------------------------------------------------------
+
+/// How many defined names deep one name's formula may use another's while lowering.
+pub const MAX_NAME_NESTING: u64 = 32u64
+
+/// Significant digits Excel keeps of a number literal it reads.
+pub const SIGNIFICANT_DIGITS: u64 = 15u64
+
+priv const OWNER: str = "dc-b1l"
+priv const NAMES_OWNER: str = "dc-b1l"
+priv const L3: str = "dc-b1l"
+priv const DB_LABEL_LIMIT: u64 = 255u64
+
+// ---------------------------------------------------------------------------
+// CompileError, Gap, NameAnalysis & BindingCall
+// ---------------------------------------------------------------------------
+
+/// What `CompileError.NotModelled` does not model.
+@derive(Eq, Show)
+pub enum Gap {
+    Construct { construct: str, owner: str }
+    UnknownFunction { spelling: str }
+    NumberLiteral
+}
+
+/// Why a formula did not compile: an Excel entry rejection, a typed compiler gap,
+/// or a reference-binding refusal.
+@derive(Eq, Show)
+pub enum CompileError {
+    Rejected { span: calc_syntax.TextSpan, rule: Rejection }
+    NotModelled { span: calc_syntax.TextSpan, gap: Gap }
+    Reference { span: calc_syntax.TextSpan, error: BindError }
+}
+
+/// The source span named by `e`.
+pub fn CompileError.span(e: CompileError) -> calc_syntax.TextSpan {
+    match e {
+        .Rejected { span, .. }
+        | .NotModelled { span, .. }
+        | .Reference { span, .. } => span
+    }
+}
+
+/// The Excel entry rule that refused the formula, if `e` is a rejection.
+pub fn CompileError.rejection(e: CompileError) -> Option<Rejection> {
+    match e {
+        .Rejected { rule, .. } => .Some(rule)
+        _ => .None
+    }
+}
+
+/// The work package owning an unmodelled construct, if any.
+pub fn CompileError.owner(e: CompileError) -> Option<str> {
+    match e {
+        .NotModelled { gap: .Construct { owner, .. }, .. } => .Some(owner.clone())
+        _ => .None
+    }
+}
+
+priv fn syntax_err(span: calc_syntax.TextSpan) -> CompileError {
+    .Rejected { span, rule: .Grammar { rule: .Syntax } }
+}
+
+priv fn grammar_err(span: calc_syntax.TextSpan, rule: GrammarRule) -> CompileError {
+    .Rejected { span, rule: .Grammar { rule } }
+}
+
+priv fn unknown_err(span: calc_syntax.TextSpan, spelling: str) -> CompileError {
+    .NotModelled { span, gap: .UnknownFunction { spelling: spelling.clone() } }
+}
+
+priv fn unsupported_err(span: calc_syntax.TextSpan, construct: str, owner: str) -> CompileError {
+    .NotModelled { span, gap: .Construct { construct: construct.clone(), owner: owner.clone() } }
+}
+
+/// Name-source evidence from the same lowering pass that produces `CompiledPlan`.
+@derive(Eq, Show)
+pub struct NameAnalysis {
+    pub plan: CompiledPlan
+    pub uses: Vec<NameUse>
+}
+
+/// Optional D-function criterion label table used when resolving bare names
+/// that are neither defined names nor tables.
+priv struct CriterionSpec {
+    sheet: calc_value.SheetId
+    row_offset: i32
+    first_col: u32
+    labels: Vec<Vec<u16>>
+}
+
+// ---------------------------------------------------------------------------
+// Public Compiler Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Compiles an entered formula `tree` at `anchor` in `form` (A1 notation, no UDF bindings).
+pub fn compile(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        false,
+        form,
+        .A1,
+        anchor,
+        .None,
+        false,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles a stored file formula `tree` at `anchor` in `form` (A1 notation, no UDF bindings).
+pub fn compile_loaded(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        true,
+        form,
+        .A1,
+        anchor,
+        .None,
+        false,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles `tree` at `anchor` in `form` with explicit `loaded` mode and `bindings`.
+pub fn compile_with(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    loaded: bool,
+    bindings: CallableBindings,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        loaded,
+        form,
+        .A1,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles a stored file formula `tree` at `anchor` in `form` with `bindings`.
+pub fn compile_loaded_with(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    bindings: CallableBindings,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    compile_with(tree, anchor, form, true, bindings)
+}
+
+/// Compiles `tree` in explicit `notation` (`A1` or `R1C1`), `form`, and `loaded` mode.
+pub fn compile_in(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    loaded: bool,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        loaded,
+        form,
+        notation,
+        anchor,
+        .None,
+        false,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles with a complete caller-owned `CallableTable` (`complete_registry = true`).
+pub fn compile_with_functions(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    loaded: bool,
+    functions: CallableTable,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let bindings: CallableBindings = functions.bindings()
+    match compile_analyzed_as(
+        tree,
+        loaded,
+        form,
+        notation,
+        anchor,
+        .Some(bindings),
+        true,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles with explicit `notation`, `loaded`, and `CallableBindings` (`complete_registry = false`).
+pub fn compile_with_bindings(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    loaded: bool,
+    bindings: CallableBindings,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        loaded,
+        form,
+        notation,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles and interns the resulting `CompiledPlan` into `cache`, returning its `PlanId`.
+pub fn compile_cached(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    mut cache: PlanCache,
+    form: calc_syntax.FormulaForm,
+    loaded: bool,
+    bindings: Option<CallableBindings>,
+    complete_registry: bool,
+) -> Result<PlanId, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        loaded,
+        form,
+        notation,
+        anchor,
+        bindings,
+        complete_registry,
+        false,
+        false,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(cache.share(move analysis.plan))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles an entered formula with `TraceMark`s recorded for `EvalObserver` / `NodeRecorder`.
+pub fn compile_traced(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    functions: Option<CallableTable>,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let (bindings, complete): (Option<CallableBindings>, bool) = match functions {
+        .Some(t) => (.Some(t.bindings()), true)
+        .None => (.None, false)
+    }
+    match compile_analyzed_as(
+        tree,
+        false,
+        form,
+        notation,
+        anchor,
+        bindings,
+        complete,
+        false,
+        true,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles an entered formula with `TraceMark`s against `CallableBindings`.
+pub fn compile_traced_with_bindings(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    bindings: CallableBindings,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        false,
+        form,
+        notation,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        false,
+        true,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles a stored file formula with `TraceMark`s against `CallableBindings`.
+pub fn compile_loaded_traced_with_bindings(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    bindings: CallableBindings,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match compile_analyzed_as(
+        tree,
+        true,
+        form,
+        notation,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        false,
+        true,
+        .None,
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles a stored file formula and collects every resolved/unresolved `NameUse` with spans.
+pub fn analyze_loaded_names(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    form: calc_syntax.FormulaForm,
+    bindings: CallableBindings,
+) -> Result<NameAnalysis, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    compile_analyzed_as(
+        tree,
+        true,
+        form,
+        notation,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        true,
+        false,
+        .None,
+    )
+}
+
+/// Compiles a D-function criterion formula where bare unresolved names are matched against `labels`.
+pub fn compile_criterion(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+    labels: [Vec<u16>],
+    bindings: CallableBindings,
+    _env: calc_func.EvalEnv,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let copied: Vec<Vec<u16>> = Vec.with_capacity(labels.len())
+    let i: u64 = 0u64
+    while i < labels.len() {
+        copied.push(labels[i].clone())
+        i += 1u64
+    }
+    let spec: CriterionSpec = CriterionSpec {
+        sheet: anchor.sheet,
+        row_offset: 0i32,
+        first_col: 1u32,
+        labels: move copied,
+    }
+    match compile_analyzed_as(
+        tree,
+        true,
+        .Legacy,
+        .A1,
+        anchor,
+        .Some(bindings.clone()),
+        false,
+        false,
+        false,
+        .Some(spec),
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Compiles a D-function criterion `CellFormula` against database `records` and `labels`,
+/// placing matched column labels at `(records.sheet(), Relative(records.first.row - cell.row), Absolute(records.first.col + col))`.
+pub fn compile_criterion_for(
+    formula: CellFormula,
+    records: calc_value.GridArea,
+    cell: calc_value.CellKey,
+    labels: [Vec<u16>],
+    bindings: Option<CallableBindings>,
+) -> Result<CompiledPlan, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula.text)
+    let copied: Vec<Vec<u16>> = Vec.with_capacity(labels.len())
+    let i: u64 = 0u64
+    while i < labels.len() {
+        copied.push(labels[i].clone())
+        i += 1u64
+    }
+    let down: i32 = records.first().row().to_i32() - cell.row().to_i32()
+    let spec: CriterionSpec = CriterionSpec {
+        sheet: records.sheet(),
+        row_offset: down,
+        first_col: records.first().column(),
+        labels: move copied,
+    }
+    match compile_analyzed_as(
+        tree,
+        true,
+        formula.form,
+        .A1,
+        formula.anchor,
+        bindings,
+        false,
+        false,
+        false,
+        .Some(spec),
+    ) {
+        .Ok(analysis) => .Ok(analysis.plan)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Lowering State & Task Stack
+// ---------------------------------------------------------------------------
+
+priv struct Site {
+    binding: Result<ReferenceOperand, BindError>
+    this_row: bool
+}
+
+@derive(Copy, Eq)
+priv enum Position {
+    Call
+    Value
+}
+
+priv enum Resolved {
+    BuiltIn { target: calc_func.FunctionCallTarget }
+    Local { slot: u32 }
+    Defined { definition: NameDefinition }
+    Table { lookup: TableLookup }
+    Registered { handle: calc_func.UserCallableIdentity }
+    Reference
+    Unknown
+}
+
+@overflow(wrap)
+priv fn cmp_hash_combine(acc: u64, val: u64) -> u64 {
+    (acc ^ val) * std.hash.FNV_PRIME
+}
+
+@derive(Eq)
+priv struct NameCacheKey {
+    folded: str
+    definition: str
+    name_id: Option<calc_value.NameId>
+    def_sheet: Option<calc_value.SheetId>
+}
+
+impl std.Hash for NameCacheKey {
+    fn hash(k: NameCacheKey) -> u64 {
+        let h: u64 = cmp_hash_combine(std.hash.FNV_BASIS, std.Hash.hash(k.folded))
+        h = cmp_hash_combine(h, std.Hash.hash(k.definition))
+        h = match k.name_id {
+            .Some(id) => cmp_hash_combine(cmp_hash_combine(h, 1u64), std.Hash.hash(id))
+            .None => cmp_hash_combine(h, 0u64)
+        }
+        h = match k.def_sheet {
+            .Some(s) => cmp_hash_combine(cmp_hash_combine(h, 1u64), std.Hash.hash(s))
+            .None => cmp_hash_combine(h, 0u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+priv struct LocalSlot {
+    name: str
+    slot: u32
+}
+
+priv struct Lowering {
+    form: calc_syntax.FormulaForm
+    anchor: FormulaAnchor
+    labels: Option<CriterionSpec>
+    functions: Option<CallableBindings>
+    complete_registry: bool
+    sites: Map<calc_syntax.TextSpan, Site>
+    blocks: Vec<Vec<Instruction>>
+    references: Vec<ReferenceOperand>
+    wrapped: Vec<bool>
+    externals: Vec<ExternalOperand>
+    notation: ReferenceNotation
+    in_name: bool
+    name_ranges: Vec<(u64, u64)>
+    scope: Vec<LocalSlot>
+    floor: u64
+    names: Map<NameCacheKey, NameTarget>
+    name_keys_order: Vec<NameCacheKey>
+    name_bindings: Vec<NameBindingProof>
+    callable_bindings: Vec<CallableBindingProof>
+    name_context: NameEvaluationContext
+    collect_name_uses: bool
+    name_uses: Vec<NameUse>
+    last_name: Option<BoundName>
+    last_name_sheet: Option<calc_value.SheetId>
+    nesting: u64
+    loaded: bool
+    trace_enabled: bool
+    trace: Vec<TraceMark>
+}
+
+priv enum Task {
+    Lower {
+        node_id: calc_syntax.SyntaxNodeId
+        tail: bool
+        block: u64
+        place: Place
+    }
+    Emit {
+        block: u64
+        instruction: Instruction
+    }
+    IndexSource {
+        block: u64
+    }
+    NamedOperand {
+        block: u64
+    }
+    FinalSumCheck {
+        block: u64
+        op_span: calc_syntax.TextSpan
+    }
+    Declare {
+        block: u64
+        name: str
+    }
+    Bind {
+        name: str
+    }
+    Unbind {
+        count: u64
+    }
+    Mark {
+        block: u64
+        start: u64
+        span: calc_syntax.TextSpan
+        kind: calc_syntax.SyntaxKind
+    }
+}
+
+priv enum ThreeD {
+    Arguments { instructions: Vec<Instruction> }
+    CallIs { code: calc_value.WorksheetErrorCode }
+}
+
+priv fn collect_sites(
+    tree: calc_syntax.SyntaxTree,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+) -> Map<calc_syntax.TextSpan, Site> needs { ReferenceCatalog } {
+    let bound: Vec<ReferenceSite> = bind_references(tree, notation, anchor)
+    let out: Map<calc_syntax.TextSpan, Site> = Map.new()
+    let i: u64 = 0u64
+    while i < bound.len() {
+        let s: view ReferenceSite = bound[i]
+        out.insert(
+            s.span,
+            Site {
+                binding: s.binding.clone(),
+                this_row: s.this_row,
+            },
+        )
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_trace_marks_stable(move marks: Vec<TraceMark>) -> Vec<TraceMark> {
+    // Insertion sort is stable and O(n) on nearly-sorted per-block emission order.
+    let i: u64 = 1u64
+    while i < marks.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: view TraceMark = marks[j - 1u64]
+            let cur: view TraceMark = marks[j]
+            let out_of_order: bool = prev.block > cur.block || (prev.block == cur.block && prev.at > cur.at)
+            if !out_of_order {
+                break
+            }
+            let tmp: TraceMark = marks[j].clone()
+            marks[j] = marks[j - 1u64].clone()
+            marks[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    marks
+}
+
+priv fn compile_analyzed_as(
+    tree: calc_syntax.SyntaxTree,
+    loaded: bool,
+    form: calc_syntax.FormulaForm,
+    notation: ReferenceNotation,
+    anchor: FormulaAnchor,
+    functions: Option<CallableBindings>,
+    complete_registry: bool,
+    collect_name_uses: bool,
+    trace: bool,
+    labels: Option<CriterionSpec>,
+) -> Result<NameAnalysis, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match check_entry(tree, loaded) {
+        .Ok(_) => {}
+        .Err(rej) => return .Err(.Rejected { span: rej.span, rule: rej.rejection })
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return .Err(syntax_err(tree.node_view(tree.root_id()).span))
+    }
+    let initial_blocks: Vec<Vec<Instruction>> = [[]]
+    let lowering: Lowering = Lowering {
+        form,
+        anchor,
+        labels: labels.clone(),
+        functions: functions.clone(),
+        complete_registry,
+        sites: Map.new(),
+        blocks: move initial_blocks,
+        references: [],
+        wrapped: [],
+        externals: [],
+        notation,
+        in_name: false,
+        name_ranges: [],
+        scope: [],
+        floor: 0u64,
+        names: Map.new(),
+        name_keys_order: [],
+        name_bindings: [],
+        callable_bindings: [],
+        name_context: NameEvaluationContext.for_formula(anchor),
+        collect_name_uses,
+        name_uses: [],
+        last_name: .None,
+        last_name_sheet: .None,
+        nesting: 0u64,
+        loaded,
+        trace_enabled: trace,
+        trace: [],
+    }
+    let root_sites: Map<calc_syntax.TextSpan, Site> = collect_sites(tree, notation, anchor)
+    match lowering_lower_root(mut lowering, tree, expr_id, move root_sites, 0u64, true, .Value) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let whole: Vec<bool> = match lowering_whole_blocks(lowering, tree, expr_id) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let sorted_trace: Vec<TraceMark> = if lowering.trace_enabled {
+        sort_trace_marks_stable(move lowering.trace)
+    } else {
+        []
+    }
+    let plan: CompiledPlan = CompiledPlan {
+        blocks: move lowering.blocks,
+        references: move lowering.references,
+        wrapped: move lowering.wrapped,
+        externals: move lowering.externals,
+        form,
+        whole: move whole,
+        indirect_spill_anchor: form == .Dynamic,
+        name_bindings: move lowering.name_bindings,
+        callable_bindings: move lowering.callable_bindings,
+        name_ranges: move lowering.name_ranges,
+        trace: move sorted_trace,
+    }
+    let calls: Vec<calc_func.FunctionCallTarget> = plan.calls()
+    let has_offset_or_index: bool = false
+    let ci: u64 = 0u64
+    while ci < calls.len() {
+        let sp: str = calls[ci].spelling()
+        if sp == "OFFSET" || sp == "INDEX" {
+            has_offset_or_index = true
+            break
+        }
+        ci += 1u64
+    }
+    if has_offset_or_index {
+        match indirect_spill_anchor_node(tree, expr_id) {
+            .Some(arr) => plan.indirect_spill_anchor = arr
+            .None => {}
+        }
+    }
+    .Ok(NameAnalysis { plan: move plan, uses: move lowering.name_uses })
+}
+
+// ---------------------------------------------------------------------------
+// Whole-Block Analysis (GROUPBY / PIVOTBY / INDEX / LAMBDA)
+// ---------------------------------------------------------------------------
+
+priv fn plan_has_any_target(
+    blocks: [Vec<Instruction>],
+    check: str -> bool,
+) -> bool {
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        let blk: [Instruction] = blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < blk.len() {
+            let sp_opt: Option<str> = match blk[i] {
+                .Call { target, .. }
+                | .LazyCall { target, .. }
+                | .Function { target } => .Some(target.spelling())
+                _ => .None
+            }
+            match sp_opt {
+                .Some(sp) => if check(sp) { return true }
+                .None => {}
+            }
+            i += 1u64
+        }
+        bi += 1u64
+    }
+    false
+}
+
+priv fn lowering_whole_blocks(
+    l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    expr_id: calc_syntax.SyntaxNodeId,
+) -> Result<Vec<bool>, CompileError> {
+    let has_boxer: bool = plan_has_any_target(l.blocks.view_of()) { sp =>
+        sp == "GROUPBY" || sp == "PIVOTBY" || sp == "INDEX"
+    }
+    if !has_boxer {
+        return .Ok([])
+    }
+    let shows_whole: bool = plan_has_any_target(l.blocks.view_of()) { sp =>
+        calc_func.shows_answer_over_whole(sp)
+    }
+    let everywhere: bool = if shows_whole {
+        true
+    } else if l.form == .Dynamic {
+        let empty_links: Vec<(u32, str)> = []
+        let walked: Walked = match array_form_walk(
+            tree,
+            expr_id,
+            .ReadsWhole,
+            { _sheet, name =>
+                let folded: str = calc_value.fold_workbook_name(name)
+                let ki: u64 = 0u64
+                let found: Option<str> = .None
+                while ki < l.name_keys_order.len() {
+                    if l.name_keys_order[ki].folded == folded {
+                        found = .Some(l.name_keys_order[ki].definition.clone())
+                        break
+                    }
+                    ki += 1u64
+                }
+                found
+            },
+            empty_links.view_of(),
+        ) {
+            .Ok(w) => w
+            .Err(_) => return .Err(unsupported_err(
+                tree.node_view(expr_id).span,
+                "a formula nested more deeply than this package walks",
+                OWNER,
+            ))
+        }
+        walked.inside || walked.several
+    } else {
+        false
+    }
+    let n: u64 = l.blocks.len()
+    let whole: Vec<bool> = Vec.with_capacity(n)
+    let wi: u64 = 0u64
+    while wi < n {
+        whole.push(everywhere)
+        wi += 1u64
+    }
+    let below: Vec<u64> = []
+    let bi: u64 = 0u64
+    while bi < n {
+        let blk: [Instruction] = l.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < blk.len() {
+            match blk[i] {
+                .Lambda { block, .. } => below.push(block)
+                _ => {}
+            }
+            i += 1u64
+        }
+        bi += 1u64
+    }
+    while !below.is_empty() {
+        let block: u64 = try { below.pop()? } catch { NotFound { .. } => break }
+        if block < whole.len() {
+            whole[block] = true
+            let blk: [Instruction] = l.blocks[block].view_of()
+            let i: u64 = 0u64
+            while i < blk.len() {
+                match blk[i] {
+                    .LazyCall { first_block, argc, .. } => {
+                        let k: u64 = 0u64
+                        while k < argc {
+                            below.push(first_block + k)
+                            k += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1u64
+            }
+        }
+    }
+    .Ok(whole)
+}
+
+// ---------------------------------------------------------------------------
+// Name Resolution, Scope & Place Helpers
+// ---------------------------------------------------------------------------
+
+priv fn lowering_depth(l: Lowering) -> u32 {
+    (l.scope.len() - l.floor).to_u32()
+}
+
+priv fn lowering_local(l: Lowering, key: str) -> Option<u32> {
+    let i: u64 = l.scope.len()
+    while i > l.floor {
+        i -= 1u64
+        if l.scope[i].name == key {
+            return .Some(l.scope[i].slot)
+        }
+    }
+    .None
+}
+
+priv fn lowering_admission(l: Lowering, place: Place) -> Admission {
+    place_admission(place, l.form)
+}
+
+/// Computes `value_place` matching `compile.rs:1524`:
+/// `place.argument(spelled, 0, Some(ParameterClass::Value), lazy)`
+priv fn value_place_for_call(
+    place: Place,
+    target: calc_func.FunctionCallTarget,
+    lazy: bool,
+) -> Place {
+    match place {
+        .Unknown | .Lambda => return place
+        .ArrayAggregate => {
+            if lazy {
+                return .Value
+            }
+            return .Value
+        }
+        _ => {}
+    }
+    if lazy {
+        return place_for_lazy(place)
+    }
+    match target.legacy_place(0u64) {
+        .Some(.SingleValue) => .Value
+        _ => place
+    }
+}
+
+priv fn lowering_intersect_name(
+    l: Lowering,
+    place: Place,
+    block: u64,
+    mut tasks: Vec<Task>,
+) {
+    if l.form == .Legacy && place == .Aggregate {
+        tasks.push(.NamedOperand { block })
+    }
+}
+
+priv fn lowering_watch_callable(
+    mut l: Lowering,
+    provider: Option<str>,
+    name: str,
+) {
+    let bound: Option<calc_func.UserCallableIdentity> = match l.functions {
+        .Some(f) => f.bind(provider, name)
+        .None => .None
+    }
+    let non_function: bool = (provider is .None) && match l.functions {
+        .Some(f) => f.is_non_function(name)
+        .None => false
+    }
+    let proof: CallableBindingProof = CallableBindingProof {
+        provider: provider.clone(),
+        name: calc_value.fold_workbook_name(name),
+        bound,
+        non_function,
+    }
+    let i: u64 = 0u64
+    while i < l.callable_bindings.len() {
+        if l.callable_bindings[i] == proof {
+            return
+        }
+        i += 1u64
+    }
+    l.callable_bindings.push(move proof)
+}
+
+priv fn lowering_lookup_name(
+    mut l: Lowering,
+    name: str,
+    scope: NameScope,
+    span: calc_syntax.TextSpan,
+) -> NameDefinition needs { ReferenceCatalog } {
+    let proof_opt: Option<NameBindingProof> =
+        ReferenceCatalog.name_binding(name, scope, l.name_context.definition)
+    l.last_name = match proof_opt {
+        .Some(p) => p.resolved
+        .None => .None
+    }
+    if l.collect_name_uses {
+        l.name_uses.push(NameUse {
+            span,
+            context: l.name_context,
+            resolved: l.last_name,
+        })
+    }
+    l.last_name_sheet = match l.last_name {
+        .Some(bn) => match bn.scope {
+            .Sheet { sheet } => .Some(sheet)
+            .Workbook => l.name_context.definition_sheet
+        }
+        .None => {
+            if proof_opt is .None {
+                match scope {
+                    .Sheet { sheet } => .Some(sheet)
+                    .Formula { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    match proof_opt {
+        .Some(proof) => {
+            let updated: NameBindingProof = NameBindingProof {
+                resolved: proof.resolved,
+                probes: proof.probes,
+                parent: l.name_context.definition,
+            }
+            let exists: bool = false
+            let i: u64 = 0u64
+            while i < l.name_bindings.len() {
+                if l.name_bindings[i] == updated {
+                    exists = true
+                    break
+                }
+                i += 1u64
+            }
+            if !exists {
+                l.name_bindings.push(move updated)
+            }
+        }
+        .None => {}
+    }
+    ReferenceCatalog.defined_name(name, scope)
+}
+
+/// Resolves `text` in `position` following Excel's exact precedence (`compile.rs:754-798`).
+priv fn lowering_resolve(
+    mut l: Lowering,
+    text: str,
+    position: Position,
+    span: calc_syntax.TextSpan,
+) -> Resolved needs { ReferenceCatalog } {
+    let func_opt: Option<calc_func.FunctionCallTarget> =
+        match calc_func.catalogue_resolve_surface(.Call, file_function(text)) {
+            .Ok(t) => .Some(t)
+            .Err(_) => .None
+        }
+    if position == .Call {
+        match func_opt {
+            .Some(target) => return .BuiltIn { target }
+            .None => {}
+        }
+        if file_unprefixed(text).len() != text.len() {
+            return .Unknown
+        }
+        if l.sites.contains(span) {
+            return .Reference
+        }
+    }
+    match lowering_local(l, parameter_key(text)) {
+        .Some(slot) => return .Local { slot }
+        .None => {}
+    }
+    let scope: NameScope = .Formula { sheet: l.name_context.lookup_sheet() }
+    let definition: NameDefinition = lowering_lookup_name(mut l, text, scope, span)
+    if !(definition is .Unknown) {
+        return .Defined { definition }
+    }
+    if position == .Value {
+        let tbl: TableLookup = ReferenceCatalog.table(text)
+        if tbl is .Found { .. } {
+            return .Table { lookup: tbl }
+        }
+    }
+    if position == .Call {
+        lowering_watch_callable(mut l, .None, text)
+    }
+    match l.functions {
+        .Some(f) => match f.bind(.None, text) {
+            .Some(handle) => return .Registered { handle }
+            .None => {}
+        }
+        .None => {}
+    }
+    if position == .Value && !l.loaded {
+        match func_opt {
+            .Some(target) => return .BuiltIn { target }
+            .None => {}
+        }
+    }
+    .Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Iterative Root Lowering Loop
+// ---------------------------------------------------------------------------
+
+priv fn lowering_lower_root(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    expr_id: calc_syntax.SyntaxNodeId,
+    move new_sites: Map<calc_syntax.TextSpan, Site>,
+    block: u64,
+    tail: bool,
+    place: Place,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let outer: Map<calc_syntax.TextSpan, Site> =
+        std.mem.replace<Map<calc_syntax.TextSpan, Site>>(mut l.sites, move new_sites)
+    let tasks: Vec<Task> = [
+        .Lower { node_id: expr_id, tail, block, place },
+    ]
+    let outcome: Result<(), CompileError> = .Ok(())
+    while !tasks.is_empty() {
+        let task: Task = try { tasks.pop()? } catch { NotFound { .. } => break }
+        let step: Result<(), CompileError> = match task {
+            .Lower { node_id, tail: t_tail, block: t_block, place: t_place } => {
+                if l.trace_enabled && l.nesting == 0u64 {
+                    let nv: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+                    tasks.push(.Mark {
+                        block: t_block,
+                        start: l.blocks[t_block].len(),
+                        span: nv.span,
+                        kind: nv.kind,
+                    })
+                }
+                lowering_expression(mut l, tree, node_id, t_tail, t_block, t_place, mut tasks)
+            }
+            .Mark { block: m_block, start, span, kind } => {
+                let len: u64 = l.blocks[m_block].len()
+                if len > start && l.trace_enabled {
+                    l.trace.push(TraceMark {
+                        block: m_block,
+                        at: len - 1u64,
+                        span,
+                        kind,
+                        binding: .None,
+                    })
+                }
+                .Ok(())
+            }
+            .Emit { block: e_block, instruction } => {
+                l.blocks[e_block].push(move instruction)
+                .Ok(())
+            }
+            .NamedOperand { block: n_block } => {
+                let blen: u64 = l.blocks[n_block].len()
+                if blen > 0u64 {
+                    if l.blocks[n_block][blen - 1u64] is .Name { .. } {
+                        l.blocks[n_block].push(.ImplicitName)
+                    }
+                }
+                .Ok(())
+            }
+            .IndexSource { block: idx_block } => {
+                let blen: u64 = l.blocks[idx_block].len()
+                if blen > 0u64 {
+                    let last_idx: u64 = blen - 1u64
+                    match l.blocks[idx_block][last_idx] {
+                        .FormulaTextSource { boxed: _, own_cell } => {
+                            l.blocks[idx_block][last_idx] = .FormulaTextSource {
+                                boxed: true,
+                                own_cell,
+                            }
+                        }
+                        .Call { target, argc, retain: _, synthetic, admission } => {
+                            if argc == 1u64 && target.id() == calc_func.HF201_FORMULATEXT {
+                                l.blocks[idx_block][last_idx] = .Call {
+                                    target,
+                                    argc,
+                                    retain: true,
+                                    synthetic,
+                                    admission,
+                                }
+                                l.blocks[idx_block].push(.FormulaTextSource {
+                                    boxed: true,
+                                    own_cell: false,
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Ok(())
+            }
+            .FinalSumCheck { block: f_block, op_span } => {
+                final_sum_check(op_span, mut l, f_block)
+            }
+            .Declare { block: d_block, name } => {
+                let blen: u64 = l.blocks[d_block].len()
+                if blen > 0u64 && l.trace_enabled {
+                    let last: u64 = blen - 1u64
+                    let mi: u64 = l.trace.len()
+                    while mi > 0u64 {
+                        mi -= 1u64
+                        if l.trace[mi].block == d_block {
+                            if l.trace[mi].at == last && (l.trace[mi].binding is .None) {
+                                l.trace[mi].binding = .Some(name.clone())
+                            }
+                            break
+                        }
+                    }
+                }
+                let slot: u32 = lowering_depth(l)
+                l.blocks[d_block].push(.Store { slot })
+                l.scope.push(LocalSlot { name: move name, slot })
+                .Ok(())
+            }
+            .Bind { name } => {
+                let slot: u32 = lowering_depth(l)
+                l.scope.push(LocalSlot { name: move name, slot })
+                .Ok(())
+            }
+            .Unbind { count } => {
+                let keep: u64 = l.scope.len() - count
+                l.scope.truncate(keep)
+                .Ok(())
+            }
+        }
+        match step {
+            .Ok(_) => {}
+            .Err(err) => {
+                outcome = .Err(err)
+                break
+            }
+        }
+    }
+    l.sites = move outer
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Expression Lowering (All 23 SyntaxKind Variants)
+// ---------------------------------------------------------------------------
+
+priv fn lowering_expression(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    tail: bool,
+    block: u64,
+    place: Place,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let nv: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    let span: calc_syntax.TextSpan = nv.span
+    let kind: calc_syntax.SyntaxKind = nv.kind
+    match kind {
+        .NumberLiteralExpr => {
+            match lowering_reference(mut l, tree, node_id, block) {
+                .Ok(true) => {}
+                .Ok(false) => {
+                    let lit: Literal = match number_lit(tree, node_id) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    l.blocks[block].push(.Literal { value: move lit })
+                }
+                .Err(e) => return .Err(e.clone())
+            }
+        }
+        .IdentifierExpr => {
+            match lowering_reference(mut l, tree, node_id, block) {
+                .Ok(true) => return .Ok(())
+                .Ok(false) => {}
+                .Err(e) => return .Err(e.clone())
+            }
+            let text: str = match only_token(tree, node_id) {
+                .Some(tid) => tree.token_view(tid).text.clone()
+                .None => ""
+            }
+            if std.text.contains(text, "[") {
+                l.blocks[block].push(.Literal { value: .Error { code: .Ref } })
+                return .Ok(())
+            }
+            if std.text.eq_ignore_ascii_case(text, "TRUE") {
+                l.blocks[block].push(.Literal { value: .Logical { value: true } })
+            } else if std.text.eq_ignore_ascii_case(text, "FALSE") {
+                l.blocks[block].push(.Literal { value: .Logical { value: false } })
+            } else {
+                match lowering_local(l, parameter_key(text)) {
+                    .Some(slot) => {
+                        l.blocks[block].push(.Local { slot })
+                        return .Ok(())
+                    }
+                    .None => {}
+                }
+                match without_prefix(text, calc_func.FUNCTION_VALUE_PREFIX) {
+                    .Some(func_name) => {
+                        let target: calc_func.FunctionCallTarget =
+                            match calc_func.catalogue_resolve_surface(.Call, file_function(func_name)) {
+                                .Ok(t) => t
+                                .Err(_) => return .Err(unknown_err(span, text))
+                            }
+                        l.blocks[block].push(.Function { target })
+                        return .Ok(())
+                    }
+                    .None => {}
+                }
+                let scope: NameScope = .Formula { sheet: l.name_context.lookup_sheet() }
+                let has_xll_reg_id: bool = match l.functions {
+                    .Some(f) => match f.bind(.None, text) {
+                        .Some(h) => f.register_id(h) is .Some(_)
+                        .None => false
+                    }
+                    .None => false
+                }
+                if has_xll_reg_id {
+                    match lowering_resolve(mut l, text, .Value, span) {
+                        .Registered { handle } => {
+                            let id_opt: Option<u64> = match l.functions {
+                                .Some(f) => f.register_id(handle)
+                                .None => .None
+                            }
+                            match id_opt {
+                                .Some(id) => {
+                                    lowering_watch_callable(mut l, .None, text)
+                                    l.blocks[block].push(.Literal {
+                                        value: .Number { bits: std.f64.to_bits(id.to_f64()) },
+                                    })
+                                    return .Ok(())
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !l.loaded {
+                    match lowering_resolve(mut l, text, .Value, span) {
+                        .Registered { .. } => {
+                            l.blocks[block].push(.Literal { value: .Error { code: .Value } })
+                            return .Ok(())
+                        }
+                        .BuiltIn { target } => {
+                            l.blocks[block].push(.Function { target })
+                            return .Ok(())
+                        }
+                        .Table { .. } => {}
+                        _ => {}
+                    }
+                }
+                match lowering_defined_name(mut l, text, scope, span, block) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => {
+            match qualified_call(tree, node_id) {
+                .Some((book, call_id)) => {
+                    let sheet: Option<calc_value.SheetId> = match qualified_sheet_call(tree, node_id) {
+                        .Some((sname, _)) => ReferenceCatalog.sheet_named(sname)
+                        .None => .None
+                    }
+                    return lowering_qualified_user_call(
+                        mut l,
+                        tree,
+                        book,
+                        call_id,
+                        sheet,
+                        span,
+                        block,
+                        mut tasks,
+                    )
+                }
+                .None => {}
+            }
+            match lowering_reference(mut l, tree, node_id, block) {
+                .Ok(true) => return .Ok(())
+                .Ok(false) => {}
+                .Err(e) => return .Err(e.clone())
+            }
+            match own_workbook_name(tree, node_id) {
+                .Some(name_tid) => {
+                    let scope: NameScope = .Formula { sheet: l.name_context.lookup_sheet() }
+                    let ntext: str = tree.token_view(name_tid).text.clone()
+                    return lowering_defined_name(mut l, ntext, scope, span, block)
+                }
+                .None => {}
+            }
+            match external_name_parts(tree, node_id) {
+                .Some((book, sheet_opt, name)) => {
+                    return lowering_external_name(mut l, book, sheet_opt, name, span, block)
+                }
+                .None => {}
+            }
+            let (sheet_str, name_tid): (str, calc_syntax.TokenId) = match qualified_name(tree, node_id) {
+                .Some(p) => p
+                .None => return .Err(unsupported_err(span, "a sheet-qualified name", OWNER))
+            }
+            let raw_name: str = tree.token_view(name_tid).text.clone()
+            if std.text.contains(raw_name, "[") {
+                return .Err(unsupported_err(span, "a sheet-qualified structured reference", L3))
+            }
+            let sheet_id: calc_value.SheetId = match ReferenceCatalog.sheet_named(sheet_str) {
+                .Some(s) => s
+                .None => return .Err(.Reference { span, error: .UnknownSheet { name: sheet_str } })
+            }
+            let unquoted: str = unquote_single_if_quoted(raw_name)
+            match lowering_defined_name(mut l, unquoted, .Sheet { sheet: sheet_id }, span, block) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        .RangeExpr => {
+            match lowering_reference(mut l, tree, node_id, block) {
+                .Ok(true) => return .Ok(())
+                .Ok(false) => {}
+                .Err(e) => return .Err(e.clone())
+            }
+            let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, node_id)
+            if ops.len() < 2u64 {
+                return .Err(syntax_err(span))
+            }
+            tasks.push(.Emit { block, instruction: .Range })
+            lowering_reference_operand(mut l, tree, ops[1u64], block, place, mut tasks)
+            lowering_reference_operand(mut l, tree, ops[0u64], block, place, mut tasks)
+        }
+        .TrimRangeExpr => {
+            let op_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ch_len: u64 = tree.node_view(node_id).children.len()
+            let ci: u64 = 0u64
+            while ci < ch_len {
+                match tree.node_view(node_id).children[ci] {
+                    .Token(tid) => op_bytes.push_str(tree.token_view(tid).text)
+                    .Node(_) => {}
+                }
+                ci += 1u64
+            }
+            let operator: str = std.bytes.Bytes.into_str_lossy(move op_bytes)
+            let mode_u8: u8 = match calc_func.trim_reference_mode(operator) {
+                .Some(m) => m
+                .None => return .Err(syntax_err(span))
+            }
+            let mode_bits: u64 = std.f64.to_bits(mode_u8.to_f64())
+            let target: calc_func.FunctionCallTarget =
+                match calc_func.catalogue_resolve_surface(.Call, "TRIMRANGE") {
+                    .Ok(t) => t
+                    .Err(_) => return .Err(syntax_err(span))
+                }
+            tasks.push(.Emit {
+                block,
+                instruction: .Call {
+                    target,
+                    argc: 3u64,
+                    retain: false,
+                    synthetic: false,
+                    admission: lowering_admission(l, place),
+                },
+            })
+            tasks.push(.Emit { block, instruction: .Literal { value: .Number { bits: mode_bits } } })
+            tasks.push(.Emit { block, instruction: .Literal { value: .Number { bits: mode_bits } } })
+            match lowering_reference(mut l, tree, node_id, block) {
+                .Ok(true) => return .Ok(())
+                .Ok(false) => {}
+                .Err(e) => return .Err(e.clone())
+            }
+            let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, node_id)
+            if ops.len() < 2u64 {
+                return .Err(syntax_err(span))
+            }
+            tasks.push(.Emit { block, instruction: .Range })
+            lowering_reference_operand(mut l, tree, ops[1u64], block, place, mut tasks)
+            lowering_reference_operand(mut l, tree, ops[0u64], block, place, mut tasks)
+        }
+        .IntersectionExpr => {
+            let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, node_id)
+            if ops.len() < 2u64 {
+                return .Err(syntax_err(span))
+            }
+            tasks.push(.Emit { block, instruction: .Intersect })
+            lowering_reference_operand(mut l, tree, ops[1u64], block, place, mut tasks)
+            lowering_reference_operand(mut l, tree, ops[0u64], block, place, mut tasks)
+        }
+        .UnionExpr => {
+            let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, node_id)
+            tasks.push(.Emit { block, instruction: .Union { count: ops.len() } })
+            let i: u64 = ops.len()
+            while i > 0u64 {
+                i -= 1u64
+                lowering_reference_operand(mut l, tree, ops[i], block, place, mut tasks)
+            }
+        }
+        .QuotedIdentifierExpr => {
+            let quoted: str = match only_token(tree, node_id) {
+                .Some(tid) => tree.token_view(tid).text.clone()
+                .None => ""
+            }
+            let inner: str = match strip_single_quotes(quoted) {
+                .Some(s) => s
+                .None => return .Err(syntax_err(span))
+            }
+            let scope: NameScope = .Formula { sheet: l.name_context.lookup_sheet() }
+            match lowering_defined_name(mut l, std.text.replace(inner, "''", "'"), scope, span, block) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        .StringLiteralExpr => {
+            let lit: Literal = match text_lit(tree, node_id) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            l.blocks[block].push(.Literal { value: move lit })
+        }
+        .ErrorLiteralExpr => {
+            let code_opt: Option<calc_value.WorksheetErrorCode> = match only_token(tree, node_id) {
+                .Some(tid) => tree.token_view(tid).error_code()
+                .None => .None
+            }
+            let code: calc_value.WorksheetErrorCode = match code_opt {
+                .Some(c) => c
+                .None => return .Err(syntax_err(span))
+            }
+            l.blocks[block].push(.Literal { value: .Error { code } })
+        }
+        .ArrayLiteralExpr => {
+            let lit: Literal = match array_lit(tree, node_id) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            l.blocks[block].push(.Literal { value: move lit })
+        }
+        .OmittedArgExpr => {
+            l.blocks[block].push(.Omitted)
+        }
+        .GroupingExpr => {
+            let inner: calc_syntax.SyntaxNodeId = match tree.first_child_node(node_id) {
+                .Some(id) => id
+                .None => return .Err(syntax_err(span))
+            }
+            tasks.push(.Lower { node_id: inner, tail: false, block, place })
+        }
+        .BinaryExpr => {
+            let ch_len: u64 = tree.node_view(node_id).children.len()
+            if ch_len != 3u64 {
+                return .Err(syntax_err(span))
+            }
+            let left_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[0u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let op_tid: calc_syntax.TokenId = match tree.node_view(node_id).children[1u64] {
+                .Token(tid) => tid
+                .Node(_) => return .Err(syntax_err(span))
+            }
+            let right_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[2u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let op_kind: calc_syntax.TokenKind = tree.token_view(op_tid).kind
+            let op_span: calc_syntax.TextSpan = tree.token_view(op_tid).span
+            let target: calc_func.FunctionCallTarget = match op_target(.Infix, tree, op_tid) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            let final_sum: bool = tail && (op_kind == .Plus || op_kind == .Minus)
+            if final_sum {
+                tasks.push(.FinalSumCheck { block, op_span })
+            }
+            tasks.push(.Emit {
+                block,
+                instruction: .Call {
+                    target,
+                    argc: 2u64,
+                    retain: final_sum,
+                    synthetic: false,
+                    admission: lowering_admission(l, place),
+                },
+            })
+            let op_place: Place = place_for_operator(place)
+            lowering_intersect_name(l, place, block, mut tasks)
+            tasks.push(.Lower { node_id: right_id, tail: false, block, place: op_place })
+            lowering_intersect_name(l, place, block, mut tasks)
+            tasks.push(.Lower { node_id: left_id, tail: false, block, place: op_place })
+        }
+        .PrefixExpr => {
+            let ch_len: u64 = tree.node_view(node_id).children.len()
+            if ch_len != 2u64 {
+                return .Err(syntax_err(span))
+            }
+            let op_tid: calc_syntax.TokenId = match tree.node_view(node_id).children[0u64] {
+                .Token(tid) => tid
+                .Node(_) => return .Err(syntax_err(span))
+            }
+            let operand_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[1u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            if tree.token_view(op_tid).kind == .At {
+                tasks.push(.Emit { block, instruction: .Implicit })
+                tasks.push(.Lower { node_id: operand_id, tail: false, block, place: .Unknown })
+                return .Ok(())
+            }
+            let target: calc_func.FunctionCallTarget = match op_target(.Prefix, tree, op_tid) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            tasks.push(.Emit {
+                block,
+                instruction: .Call {
+                    target,
+                    argc: 1u64,
+                    retain: false,
+                    synthetic: false,
+                    admission: lowering_admission(l, place),
+                },
+            })
+            lowering_intersect_name(l, place, block, mut tasks)
+            tasks.push(.Lower {
+                node_id: operand_id,
+                tail: false,
+                block,
+                place: place_for_operator(place),
+            })
+        }
+        .PostfixExpr => {
+            let ch_len: u64 = tree.node_view(node_id).children.len()
+            if ch_len != 2u64 {
+                return .Err(syntax_err(span))
+            }
+            let operand_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[0u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let op_tid: calc_syntax.TokenId = match tree.node_view(node_id).children[1u64] {
+                .Token(tid) => tid
+                .Node(_) => return .Err(syntax_err(span))
+            }
+            if tree.token_view(op_tid).kind == .Hash {
+                tasks.push(.Emit { block, instruction: .Spill })
+                tasks.push(.Lower { node_id: operand_id, tail: false, block, place: .Unknown })
+                return .Ok(())
+            }
+            let target: calc_func.FunctionCallTarget = match op_target(.Postfix, tree, op_tid) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            tasks.push(.Emit {
+                block,
+                instruction: .Call {
+                    target,
+                    argc: 1u64,
+                    retain: false,
+                    synthetic: false,
+                    admission: lowering_admission(l, place),
+                },
+            })
+            tasks.push(.Lower {
+                node_id: operand_id,
+                tail: false,
+                block,
+                place: place_for_operator(place),
+            })
+        }
+        .CallExpr => {
+            return lowering_call(mut l, tree, node_id, tail, block, place, mut tasks)
+        }
+        .InvokeExpr => {
+            let ch_len: u64 = tree.node_view(node_id).children.len()
+            if ch_len != 2u64 {
+                return .Err(syntax_err(span))
+            }
+            let callee_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[0u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let list_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[1u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let args: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, list_id)
+            tasks.push(.Emit { block, instruction: .Invoke { argc: args.len() } })
+            let i: u64 = args.len()
+            while i > 0u64 {
+                i -= 1u64
+                lowering_given_value(mut l, tree, args[i], block, .Unknown, mut tasks)
+            }
+            tasks.push(.Lower { node_id: callee_id, tail: false, block, place: .Unknown })
+        }
+        .MissingExpr | .UnsupportedExpr | .FormulaRoot | .ArgumentList => {
+            return .Err(syntax_err(span))
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Call, Forced User Call, Named Call, Qualified User Call, LET & LAMBDA
+// ---------------------------------------------------------------------------
+
+priv fn lowering_call(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    tail: bool,
+    block: u64,
+    place: Place,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let ch_len: u64 = tree.node_view(node_id).children.len()
+    if ch_len != 2u64 {
+        return .Err(syntax_err(span))
+    }
+    let name_tid: calc_syntax.TokenId = match tree.node_view(node_id).children[0u64] {
+        .Token(tid) => tid
+        .Node(_) => return .Err(syntax_err(span))
+    }
+    let list_id: calc_syntax.SyntaxNodeId = match tree.node_view(node_id).children[1u64] {
+        .Node(id) => id
+        .Token(_) => return .Err(syntax_err(span))
+    }
+    let name_text: str = tree.token_view(name_tid).text.clone()
+    let name_span: calc_syntax.TextSpan = tree.token_view(name_tid).span
+    let args: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, list_id)
+    let argc: u64 = args.len()
+
+    // 1. Forced user call `_xludf.<procedure>(...)`
+    match without_prefix(name_text, calc_func.USER_DEFINED_FUNCTION_PREFIX) {
+        .Some(procedure) => {
+            return lowering_forced_user_call(
+                mut l,
+                name_text,
+                name_span,
+                procedure,
+                args.view_of(),
+                block,
+                mut tasks,
+            )
+        }
+        .None => {}
+    }
+
+    let spelling: str = file_unprefixed(name_text)
+    let prefixed: bool = spelling.len() != name_text.len()
+
+    // 2. LET / LAMBDA special forms
+    match binding_call(spelling) {
+        .Some(.Let) => {
+            return lowering_let_call(mut l, tree, span, args.view_of(), tail, block, place, mut tasks)
+        }
+        .Some(.Lambda) => {
+            return lowering_lambda(mut l, tree, span, args.view_of(), block, place, mut tasks)
+        }
+        .None => {}
+    }
+
+    // 3. Operator file aliases (`SINGLE`, `ANCHORARRAY`)
+    match calc_func.catalogue_resolve_operator_alias(spelling) {
+        .Some(op) => {
+            if argc != 1u64 {
+                return .Err(syntax_err(span))
+            }
+            let insn: Instruction = match op.notation() {
+                .Prefix => .Implicit
+                .Postfix => .Spill
+                _ => return .Err(syntax_err(span))
+            }
+            tasks.push(.Emit { block, instruction: move insn })
+            tasks.push(.Lower { node_id: args[0u64], tail: false, block, place: .Unknown })
+            return .Ok(())
+        }
+        .None => {}
+    }
+
+    // 4. Trim reference file aliases (`_xlfn._TRO_LEADING`, `_TRO_TRAILING`, `_TRO_ALL`)
+    if prefixed {
+        match calc_func.trim_reference_file_mode(spelling) {
+            .Some(mode_u8) => {
+                if argc != 1u64 {
+                    return .Err(syntax_err(span))
+                }
+                let trim_target: calc_func.FunctionCallTarget =
+                    match calc_func.catalogue_resolve_surface(.Call, "TRIMRANGE") {
+                        .Ok(t) => t
+                        .Err(_) => return .Err(syntax_err(span))
+                    }
+                let mode_bits: u64 = std.f64.to_bits(mode_u8.to_f64())
+                tasks.push(.Emit {
+                    block,
+                    instruction: .Call {
+                        target: trim_target,
+                        argc: 3u64,
+                        retain: false,
+                        synthetic: false,
+                        admission: lowering_admission(l, place),
+                    },
+                })
+                tasks.push(.Emit { block, instruction: .Literal { value: .Number { bits: mode_bits } } })
+                tasks.push(.Emit { block, instruction: .Literal { value: .Number { bits: mode_bits } } })
+                tasks.push(.Lower {
+                    node_id: args[0u64],
+                    tail: false,
+                    block,
+                    place: place_for_argument(place, trim_target, 0u64),
+                })
+                return .Ok(())
+            }
+            .None => {}
+        }
+    }
+
+    // 5. Full name resolution in Call position (built-ins shadow locals)
+    let resolved: Resolved = lowering_resolve(mut l, name_text, .Call, name_span)
+    let target0: calc_func.FunctionCallTarget = match resolved {
+        .BuiltIn { target } => target
+        other => {
+            let unk: CompileError = unknown_err(name_span, name_text)
+            return lowering_named_call(
+                mut l,
+                tree,
+                name_text,
+                name_span,
+                move unk,
+                other,
+                args.view_of(),
+                block,
+                mut tasks,
+            )
+        }
+    }
+
+    // 6. Lists-in-Cells deferred functions & loaded missing `_xlfn.` -> `#NAME?` without compiling args
+    let unheld_list: bool = target0.implementation() is .Deferred { class: .ListsInCells }
+    if unheld_list || (l.loaded && unknown_on_load(name_text, target0)) {
+        l.blocks[block].push(.Literal { value: .Error { code: .Name } })
+        return .Ok(())
+    }
+
+    // 7. Function entry signature check (also covers defined-name bodies)
+    let forms: Vec<calc_func.OperandForm> = Vec.with_capacity(argc)
+    let fi: u64 = 0u64
+    while fi < argc {
+        forms.push(operand_form(tree, args[fi], l.loaded))
+        fi += 1u64
+    }
+    match target0.check_entry(forms.view_of()) {
+        .Ok(_) => {}
+        .Err(rule) => {
+            return .Err(.Rejected {
+                span,
+                rule: .Function { function: target0.id(), rule },
+            })
+        }
+    }
+
+    // 8. Host-routed functions (`RTD`, `FETCH*`, `IMPORT*`) -> `UserCall` when provider registered
+    let spelled: str = target0.spelling()
+    match target0.kind() {
+        .HostRoute { provider, route } => {
+            if route != .Rtd || !prefixed {
+                lowering_watch_callable(mut l, .Some(provider.clone()), spelled)
+                let has_route: bool = match l.functions {
+                    .Some(f) => f.contains_for(.Some(provider.clone()), spelled)
+                    .None => false
+                }
+                if has_route {
+                    lowering_user_call(
+                        mut l,
+                        spelled,
+                        .Some(UserFunctionSource {
+                            book: .Number { index: 0u32 },
+                            target: .Some(provider.clone()),
+                        }),
+                        args.view_of(),
+                        block,
+                        mut tasks,
+                    )
+                    return .Ok(())
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 9. Refusal check for NotHeld / Deferred built-ins
+    let target: calc_func.FunctionCallTarget = match call_target(name_text, name_span) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+
+    let lazy: bool = target.argument_demand().is_lazy()
+    let value_place: Place = value_place_for_call(place, target, lazy)
+    let admission: Admission = lowering_admission(l, value_place)
+
+    // 10. 3-D reference argument handling
+    let three_d: Vec<Option<Vec<Instruction>>> = Vec.with_capacity(argc)
+    let ti: u64 = 0u64
+    while ti < argc {
+        match lowering_three_d_argument(mut l, tree, args[ti], target, ti, argc, !lazy) {
+            .None => three_d.push(.None)
+            .Some(.Err(e)) => return .Err(e)
+            .Some(.Ok(.CallIs { code })) => {
+                l.blocks[block].push(.Literal { value: .Error { code } })
+                return .Ok(())
+            }
+            .Some(.Ok(.Arguments { instructions })) => three_d.push(.Some(instructions.clone()))
+        }
+        ti += 1u64
+    }
+
+    // 11. Eager call lowering
+    if !lazy {
+        if l.form == .Legacy
+            && place != .Array
+            && place != .Lambda
+            && target.traits().intersect_legacy_result
+        {
+            tasks.push(.Emit { block, instruction: .ImplicitResult })
+        }
+        let spread: u64 = 0u64
+        let si: u64 = 0u64
+        while si < three_d.len() {
+            match three_d[si] {
+                .Some(insns) => spread += insns.len() - 1u64
+                .None => {}
+            }
+            si += 1u64
+        }
+        let cells_shaped: bool =
+            place == .Array && argc <= 1u64 && spread == 0u64 && target.traits().shaped_by_reference
+        if cells_shaped {
+            tasks.push(.Emit {
+                block,
+                instruction: .FormulaTextSource {
+                    boxed: false,
+                    own_cell: argc == 0u64,
+                },
+            })
+        }
+        tasks.push(.Emit {
+            block,
+            instruction: .Call {
+                target,
+                argc: argc + spread,
+                retain: cells_shaped && argc == 1u64,
+                synthetic: false,
+                admission,
+            },
+        })
+        let is_index: bool = target.spelling() == "INDEX"
+        let ai: u64 = argc
+        while ai > 0u64 {
+            ai -= 1u64
+            match three_d[ai] {
+                .Some(insns) => {
+                    let k: u64 = insns.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        tasks.push(.Emit { block, instruction: insns[k].clone() })
+                    }
+                    continue
+                }
+                .None => {}
+            }
+            if ai == 0u64 && is_index {
+                tasks.push(.IndexSource { block })
+            }
+            let arg_id: calc_syntax.SyntaxNodeId = args[ai]
+            let needs_implicit_ref: bool = place != .Lambda
+                && !gives_a_value(tree, arg_id)
+                && match target.legacy_place(ai) {
+                    .Some(lp) => lp.intersects_reference(place == .Array)
+                    .None => false
+                }
+            if needs_implicit_ref {
+                tasks.push(.Emit { block, instruction: .ImplicitReference })
+            }
+            let class: Option<calc_func.ParameterClass> = target.parameter_class(ai)
+            let under: Place = place_for_argument(place, target, ai)
+            if class == .Some(.Value) {
+                lowering_intersect_name(l, under, block, mut tasks)
+            }
+            tasks.push(.Lower { node_id: arg_id, tail: false, block, place: under })
+        }
+        return .Ok(())
+    }
+
+    // 12. Lazy call lowering (`IF`, `IFERROR`, `IFNA`, `CHOOSE`)
+    let first_block: u64 = l.blocks.len()
+    let bi: u64 = 0u64
+    while bi < argc {
+        l.blocks.push([])
+        bi += 1u64
+    }
+    tasks.push(.Emit {
+        block,
+        instruction: .LazyCall {
+            target,
+            first_block,
+            argc,
+            admission,
+            lifted_admission: lowering_admission(l, place),
+        },
+    })
+    let lazy_under: Place = match place {
+        .ArrayAggregate => .Value
+        _ => place_for_lazy(place)
+    }
+    let li: u64 = argc
+    while li > 0u64 {
+        li -= 1u64
+        let arg_block: u64 = first_block + li
+        match three_d[li] {
+            .Some(insns) => {
+                let k: u64 = insns.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    tasks.push(.Emit { block: arg_block, instruction: insns[k].clone() })
+                }
+                continue
+            }
+            .None => {}
+        }
+        let class: Option<calc_func.ParameterClass> = target.parameter_class(li)
+        if class == .Some(.Value) {
+            lowering_intersect_name(l, lazy_under, arg_block, mut tasks)
+        }
+        tasks.push(.Lower { node_id: args[li], tail: false, block: arg_block, place: lazy_under })
+    }
+    .Ok(())
+}
+
+priv fn lowering_forced_user_call(
+    mut l: Lowering,
+    name_text: str,
+    name_span: calc_syntax.TextSpan,
+    procedure: str,
+    arguments: [calc_syntax.SyntaxNodeId],
+    block: u64,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> needs { ReferenceCatalog } {
+    if l.loaded {
+        lowering_watch_callable(mut l, .None, procedure)
+        let has_proc: bool = match l.functions {
+            .Some(f) => f.contains_for(.None, procedure)
+            .None => false
+        }
+        if has_proc {
+            lowering_user_call(mut l, procedure, .None, arguments, block, mut tasks)
+            return .Ok(())
+        }
+    }
+    let known_non_fn_or_proj: bool = match l.functions {
+        .Some(f) => f.is_non_function(procedure) || f.holds_workbook_project()
+        .None => false
+    }
+    if !l.loaded
+        || l.complete_registry
+        || ReferenceCatalog.unknown_calls_are_names()
+        || known_non_fn_or_proj
+    {
+        l.blocks[block].push(.Literal { value: .Error { code: .Name } })
+        return .Ok(())
+    }
+    .Err(unknown_err(name_span, name_text))
+}
+
+priv fn lowering_named_call(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    name_text: str,
+    name_span: calc_syntax.TextSpan,
+    move unknown: CompileError,
+    resolved: Resolved,
+    arguments: [calc_syntax.SyntaxNodeId],
+    block: u64,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let spelling: str = file_unprefixed(name_text)
+    if spelling.len() != name_text.len() {
+        let has_reserved_prefix: bool = false
+        let pi: u64 = 0u64
+        while pi < calc_func.FILE_NAME_PREFIXES.len() {
+            if without_prefix(spelling, calc_func.FILE_NAME_PREFIXES[pi]) is .Some(_) {
+                has_reserved_prefix = true
+                break
+            }
+            pi += 1u64
+        }
+        let in_file_table: bool =
+            calc_func.file_prefix(std.text.ascii_upper_str(spelling)) is .Some(_)
+        if !l.loaded || has_reserved_prefix || in_file_table {
+            return .Err(unknown)
+        }
+    }
+
+    match resolved {
+        .Reference => {
+            let site: Site = match l.sites.remove(name_span) {
+                .Some(s) => s
+                .None => return .Err(unknown)
+            }
+            let operand: ReferenceOperand = match site.binding {
+                .Ok(op) => op
+                .Err(error) => return .Err(.Reference { span: name_span, error })
+            }
+            lowering_push_reference(mut l, operand, site.this_row, block)
+        }
+        .Local { slot } => {
+            l.blocks[block].push(.Local { slot })
+        }
+        .Defined { definition: .Formula { text: def_text } } => {
+            let name_target: NameTarget = match lowering_name_block(mut l, name_text, def_text, name_span) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            l.blocks[block].push(.Name { target: name_target })
+        }
+        .Registered { .. } => {
+            lowering_user_call(mut l, spelling, .None, arguments, block, mut tasks)
+            return .Ok(())
+        }
+        .Unknown => {
+            if l.in_name {
+                lowering_watch_callable(mut l, .Some(MACRO_FUNCTIONS), spelling)
+                let has_macro: bool = match l.functions {
+                    .Some(f) => f.contains_for(.Some(MACRO_FUNCTIONS), spelling)
+                    .None => false
+                }
+                if has_macro {
+                    let src: UserFunctionSource = UserFunctionSource {
+                        book: .Number { index: 0u32 },
+                        target: .Some(MACRO_FUNCTIONS),
+                    }
+                    lowering_user_call(mut l, spelling, .Some(move src), arguments, block, mut tasks)
+                    return .Ok(())
+                }
+            }
+            let known_non_fn_or_proj: bool = match l.functions {
+                .Some(f) => f.is_non_function(spelling) || f.holds_workbook_project()
+                .None => false
+            }
+            if l.complete_registry
+                || ReferenceCatalog.unknown_calls_are_names()
+                || known_non_fn_or_proj
+            {
+                l.blocks[block].push(.Literal { value: .Error { code: .Name } })
+                return .Ok(())
+            }
+            return .Err(unknown)
+        }
+        _ => return .Err(unknown)
+    }
+
+    tasks.push(.Emit { block, instruction: .Invoke { argc: arguments.len() } })
+    let i: u64 = arguments.len()
+    while i > 0u64 {
+        i -= 1u64
+        lowering_given_value(mut l, tree, arguments[i], block, .Unknown, mut tasks)
+    }
+    .Ok(())
+}
+
+/// Lowers an argument to a LAMBDA/Invoke or LET's body; a 3-D reference becomes `#VALUE!`.
+priv fn lowering_given_value(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    block: u64,
+    place: Place,
+    mut tasks: Vec<Task>,
+) {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let is_span: bool = match l.sites.get_view(span) {
+        .Some(site) => match site.binding {
+            .Ok(bound) => bound.sheet is .Span { .. }
+            .Err(_) => false
+        }
+        .None => false
+    }
+    if is_span {
+        let _rm: Option<Site> = l.sites.remove(span)
+        tasks.push(.Emit { block, instruction: .Literal { value: .Error { code: .Value } } })
+        return
+    }
+    tasks.push(.Lower { node_id, tail: false, block, place })
+}
+
+priv fn lowering_user_call(
+    mut l: Lowering,
+    name: str,
+    source: Option<UserFunctionSource>,
+    arguments: [calc_syntax.SyntaxNodeId],
+    block: u64,
+    mut tasks: Vec<Task>,
+) {
+    let target_opt: Option<str> = match source {
+        .Some(src) => src.target.clone()
+        .None => .None
+    }
+    let binding: Option<calc_func.UserCallableIdentity> = match l.functions {
+        .Some(f) => f.bind(target_opt, name)
+        .None => .None
+    }
+    tasks.push(.Emit {
+        block,
+        instruction: .UserCall {
+            name: calc_value.fold_workbook_name(name),
+            binding,
+            source: source.clone(),
+            argc: arguments.len(),
+        },
+    })
+    let i: u64 = arguments.len()
+    while i > 0u64 {
+        i -= 1u64
+        tasks.push(.Lower { node_id: arguments[i], tail: false, block, place: .Unknown })
+    }
+}
+
+priv fn lowering_qualified_user_call(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    book: ExternalBookRef,
+    call_id: calc_syntax.SyntaxNodeId,
+    sheet: Option<calc_value.SheetId>,
+    qualified_span: calc_syntax.TextSpan,
+    block: u64,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let span: calc_syntax.TextSpan = tree.node_view(call_id).span
+    let toks: Vec<calc_syntax.TokenId> = tree.node_token_ids(call_id)
+    if toks.is_empty() {
+        return .Err(syntax_err(span))
+    }
+    let name_tid: calc_syntax.TokenId = toks[0u64]
+    let name_text: str = tree.token_view(name_tid).text.clone()
+    let name_tok_span: calc_syntax.TextSpan = tree.token_view(name_tid).span
+    let name_span: calc_syntax.TextSpan = calc_syntax.TextSpan.covering(qualified_span, name_tok_span)
+    let list_id: calc_syntax.SyntaxNodeId = match tree.first_child_node(call_id) {
+        .Some(id) => id
+        .None => return .Err(syntax_err(span))
+    }
+    let args: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, list_id)
+    let own: bool = match book {
+        .Number { index: 0u32 } => true
+        .File { name: bn } => match ReferenceCatalog.workbook_name() {
+            .Some(held) => calc_value.workbook_names_equal(held, bn)
+            .None => false
+        }
+        _ => false
+    }
+    if (sheet is .Some(_)) && (own || (ReferenceCatalog.external_function_target(book) is .Some(_))) {
+        return .Err(unsupported_err(
+            span,
+            "a call qualifier naming both a sheet and a workbook provider",
+            "dc-hsa5.6",
+        ))
+    }
+    let target: Option<str> = if own || (sheet is .Some(_)) {
+        .None
+    } else {
+        match ReferenceCatalog.external_function_target(book) {
+            .Some(t) => .Some(t)
+            .None => return .Err(unsupported_err(
+                span,
+                "a user function whose provider link is unresolved",
+                "dc-snz.9",
+            ))
+        }
+    }
+    if own || (sheet is .Some(_)) {
+        let scope: NameScope = match sheet {
+            .Some(s) => .Sheet { sheet: s }
+            .None => .Formula { sheet: l.name_context.lookup_sheet() }
+        }
+        match lowering_lookup_name(mut l, name_text, scope, name_span) {
+            .Formula { text: def_text } => {
+                let name_target: NameTarget = match lowering_name_block(mut l, name_text, def_text, name_span) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                l.blocks[block].push(.Name { target: name_target })
+                tasks.push(.Emit { block, instruction: .Invoke { argc: args.len() } })
+                let i: u64 = args.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    tasks.push(.Lower { node_id: args[i], tail: false, block, place: .Unknown })
+                }
+                return .Ok(())
+            }
+            .NotModelled => {
+                let own_owner: str = if sheet is .Some(_) { "dc-hsa5.6" } else { "dc-snz.9" }
+                return .Err(unsupported_err(span, "a qualified function name", own_owner))
+            }
+            .Unknown => {
+                if sheet is .Some(_) {
+                    return .Err(unsupported_err(
+                        span,
+                        "a sheet-qualified callee without a defined name",
+                        "dc-hsa5.6",
+                    ))
+                }
+            }
+        }
+    }
+    match target {
+        .Some(library) => match calc_func.catalogue_resolve_addin(library, name_text) {
+            .Some(addin) => {
+                tasks.push(.Emit {
+                    block,
+                    instruction: .Call {
+                        target: addin,
+                        argc: args.len(),
+                        retain: false,
+                        synthetic: false,
+                        admission: lowering_admission(l, .Unknown),
+                    },
+                })
+                let i: u64 = args.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    tasks.push(.Lower { node_id: args[i], tail: false, block, place: .Unknown })
+                }
+                return .Ok(())
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    lowering_watch_callable(mut l, target, name_text)
+    let has_fn: bool = match l.functions {
+        .Some(f) => f.contains_for(target, name_text)
+        .None => false
+    }
+    if has_fn {
+        lowering_user_call(
+            mut l,
+            name_text,
+            .Some(UserFunctionSource { book: book.clone(), target: move target }),
+            args.view_of(),
+            block,
+            mut tasks,
+        )
+        return .Ok(())
+    }
+    let own_proj: bool = match l.functions {
+        .Some(f) => f.holds_workbook_project()
+        .None => false
+    }
+    let open_books: bool = match l.functions {
+        .Some(f) => f.holds_open_workbooks()
+        .None => false
+    }
+    if l.complete_registry
+        || (own && (ReferenceCatalog.unknown_calls_are_names() || own_proj))
+        || ((target is .Some(_)) && open_books)
+    {
+        l.blocks[block].push(.Literal { value: .Error { code: .Name } })
+        return .Ok(())
+    }
+    if l.functions is .Some(_) {
+        return .Err(unknown_err(name_tok_span, name_text))
+    }
+    .Err(unsupported_err(
+        span,
+        "a workbook-qualified user function without a registry",
+        "dc-snz.6",
+    ))
+}
+
+priv fn lowering_let_call(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    span: calc_syntax.TextSpan,
+    arguments: [calc_syntax.SyntaxNodeId],
+    _tail: bool,
+    block: u64,
+    place: Place,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> {
+    let argc: u64 = arguments.len()
+    if argc < 3u64 || (argc % 2u64) == 0u64 {
+        return .Err(grammar_err(span, .BindingArguments))
+    }
+    let body_place: Place = match (l.form, place) {
+        (.Legacy, _) => .Unknown
+        (.Dynamic, .Lambda) => .Lambda
+        (.Dynamic, _) => .Value
+    }
+    let pairs: u64 = argc / 2u64
+    tasks.push(.Unbind { count: pairs })
+    tasks.push(.Emit { block, instruction: .HandOn })
+    lowering_given_value(mut l, tree, arguments[argc - 1u64], block, body_place, mut tasks)
+    let pair: u64 = pairs
+    while pair > 0u64 {
+        pair -= 1u64
+        let name_node: calc_syntax.SyntaxNodeId = arguments[2u64 * pair]
+        let (decl_name, optional): (str, bool) = match lowering_declared_name(mut l, tree, name_node) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        if optional {
+            return .Err(syntax_err(tree.node_view(name_node).span))
+        }
+        tasks.push(.Declare { block, name: move decl_name })
+        tasks.push(.Lower {
+            node_id: arguments[2u64 * pair + 1u64],
+            tail: false,
+            block,
+            place: .Unknown,
+        })
+    }
+    .Ok(())
+}
+
+priv fn lowering_lambda(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    span: calc_syntax.TextSpan,
+    arguments: [calc_syntax.SyntaxNodeId],
+    block: u64,
+    _place: Place,
+    mut tasks: Vec<Task>,
+) -> Result<(), CompileError> {
+    if arguments.is_empty() {
+        return .Err(grammar_err(span, .BindingArguments))
+    }
+    let body_id: calc_syntax.SyntaxNodeId = arguments[arguments.len() - 1u64]
+    if tree.node_view(body_id).kind == .OmittedArgExpr {
+        return .Err(syntax_err(tree.node_view(body_id).span))
+    }
+    let param_count: u64 = arguments.len() - 1u64
+    let names: Vec<str> = Vec.with_capacity(param_count)
+    let required: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < param_count {
+        let param_node: calc_syntax.SyntaxNodeId = arguments[pi]
+        let (decl_name, optional): (str, bool) = match lowering_declared_name(mut l, tree, param_node) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let dup: bool = false
+        let di: u64 = 0u64
+        while di < names.len() {
+            if names[di] == decl_name {
+                dup = true
+                break
+            }
+            di += 1u64
+        }
+        if dup {
+            return .Err(grammar_err(
+                tree.node_view(param_node).span,
+                .DuplicateLambdaParameter,
+            ))
+        }
+        if optional {
+            // Trailing optional parameters do not increment required.
+        } else if required == names.len() {
+            required += 1u64
+        } else {
+            return .Err(syntax_err(tree.node_view(param_node).span))
+        }
+        names.push(move decl_name)
+        pi += 1u64
+    }
+    let body_block: u64 = l.blocks.len()
+    l.blocks.push([])
+    let captured: u32 = lowering_depth(l)
+    l.blocks[block].push(.Lambda {
+        block: body_block,
+        params: names.len().to_u32(),
+        required: required.to_u32(),
+        captured,
+    })
+    tasks.push(.Unbind { count: names.len() })
+    tasks.push(.Lower { node_id: body_id, tail: false, block: body_block, place: .Lambda })
+    let bi: u64 = names.len()
+    while bi > 0u64 {
+        bi -= 1u64
+        tasks.push(.Bind { name: names[bi].clone() })
+    }
+    .Ok(())
+}
+
+priv fn lowering_declared_name(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Result<(str, bool), CompileError> {
+    let nv: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    let span: calc_syntax.TextSpan = nv.span
+    if nv.kind != .IdentifierExpr {
+        return .Err(syntax_err(span))
+    }
+    let tid: calc_syntax.TokenId = match only_token(tree, node_id) {
+        .Some(t) => t
+        .None => return .Err(syntax_err(span))
+    }
+    let text: str = tree.token_view(tid).text.clone()
+    let (name, optional): (str, bool) = declared_spelling(text)
+    if optional {
+        let _rm: Option<Site> = l.sites.remove(span)
+    } else if l.sites.contains(span) {
+        return .Err(syntax_err(span))
+    }
+    if !declarable(name) {
+        return .Err(syntax_err(span))
+    }
+    .Ok((parameter_key(name), optional))
+}
+
+// ---------------------------------------------------------------------------
+// Defined Names, External Names, Criterion Labels & Reference Lowering
+// ---------------------------------------------------------------------------
+
+priv fn lowering_external_name(
+    mut l: Lowering,
+    book: ExternalBookRef,
+    sheet: Option<str>,
+    name: str,
+    span: calc_syntax.TextSpan,
+    block: u64,
+) -> Result<(), CompileError> needs { ReferenceCatalog } {
+    let refers_raw: str = match ReferenceCatalog.external_name(book, sheet, name) {
+        .Some(r) => r
+        .None => return .Err(unsupported_err(span, "a defined name of another workbook", OWNER))
+    }
+    let refers: str = try { std.text.strip_prefix(refers_raw, "=")? } catch { NotFound { .. } => refers_raw }
+    if std.text.eq_ignore_ascii_case(refers, "#REF!") {
+        l.blocks[block].push(.Literal { value: .Error { code: .Ref } })
+        return .Ok(())
+    }
+    let spelled: str = match book {
+        .Number { index } => "$index"
+        .File { name: f } => f
+    }
+    let text: str = try {
+        let rest: str = std.text.strip_prefix(refers, "'")?
+        "='[$spelled]$rest"
+    } catch {
+        NotFound { .. } => "=[$spelled]$refers"
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics_view().is_empty() {
+        return .Err(unsupported_err(span, "a defined name of another workbook", OWNER))
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return .Err(unsupported_err(span, "a defined name of another workbook", OWNER))
+    }
+    let a1: FormulaAnchor = FormulaAnchor.new(l.name_context.lookup_sheet(), 1u32, 1u32)
+    match external_operand(tree, expr_id, .A1, a1) {
+        .Some(operand) => {
+            let idx: u64 = l.externals.len()
+            l.blocks[block].push(.External { index: idx })
+            l.externals.push(operand.clone())
+            .Ok(())
+        }
+        .None => .Err(unsupported_err(span, "a defined name of another workbook", OWNER))
+    }
+}
+
+priv fn match_criterion_label(
+    spec: CriterionSpec,
+    name: str,
+) -> Result<Option<ReferenceOperand>, ()> {
+    let name_units: Vec<u16> = std.utf16.utf8_to_utf16(name)
+    if name_units.len() > DB_LABEL_LIMIT {
+        return .Ok(.None)
+    }
+    let found_col: Option<u64> = provide { calc_func.Collation.Default } {
+        let i: u64 = 0u64
+        let matched: Option<u64> = .None
+        while i < spec.labels.len() {
+            let hdr: [u16] = spec.labels[i].view_of()
+            if hdr.len() > 0u64 && hdr.len() <= DB_LABEL_LIMIT {
+                match calc_func.compare_texts(hdr, name_units.view_of(), .Equality) {
+                    .Ok(.Equal) => {
+                        matched = .Some(i)
+                        break
+                    }
+                    .Ok(_) => {}
+                    .Err(_) => return .Err(())
+                }
+            }
+            i += 1u64
+        }
+        matched
+    }
+    match found_col {
+        .Some(col) => .Ok(.Some(ReferenceOperand {
+            sheet: .Sheet { id: spec.sheet },
+            shape: .Cell {
+                cell: CellRef {
+                    row: .Relative { offset: spec.row_offset },
+                    column: .Absolute { index: spec.first_col + col.to_u32() },
+                },
+            },
+        }))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn lowering_defined_name(
+    mut l: Lowering,
+    name: str,
+    scope: NameScope,
+    span: calc_syntax.TextSpan,
+    block: u64,
+) -> Result<(), CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    match lowering_lookup_name(mut l, name, scope, span) {
+        .Formula { text: definition } => {
+            let target: NameTarget = match lowering_name_block(mut l, name, definition, span) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            l.blocks[block].push(.Name { target })
+        }
+        .Unknown => {
+            let tbl: TableLookup = match scope {
+                .Formula { .. } => ReferenceCatalog.table(name)
+                .Sheet { .. } => .Unknown
+            }
+            match tbl {
+                .Found { table } => {
+                    lowering_push_reference(mut l, table.data_body(), false, block)
+                }
+                .Unknown | .NotModelled => {
+                    let label_op: Option<ReferenceOperand> = match scope {
+                        .Formula { .. } => match l.labels {
+                            .Some(spec) => match match_criterion_label(spec, name) {
+                                .Ok(op) => op
+                                .Err(_) => return .Err(unsupported_err(
+                                    span,
+                                    "a name compared with a list's label",
+                                    "dc-bto1m",
+                                ))
+                            }
+                            .None => .None
+                        }
+                        .Sheet { .. } => .None
+                    }
+                    match label_op {
+                        .Some(cell_op) => lowering_push_reference(mut l, cell_op, false, block)
+                        .None => l.blocks[block].push(.Literal { value: .Error { code: .Name } })
+                    }
+                }
+            }
+        }
+        .NotModelled => {
+            return .Err(unsupported_err(span, "a defined name", NAMES_OWNER))
+        }
+    }
+    .Ok(())
+}
+
+priv fn lowering_name_block(
+    mut l: Lowering,
+    name: str,
+    definition: str,
+    span: calc_syntax.TextSpan,
+) -> Result<NameTarget, CompileError> needs { ReferenceCatalog, calc_soft87.Fpu } {
+    let key: NameCacheKey = NameCacheKey {
+        folded: calc_value.fold_workbook_name(name),
+        definition: definition.clone(),
+        name_id: match l.last_name { .Some(bn) => .Some(bn.id), .None => .None },
+        def_sheet: l.last_name_sheet,
+    }
+    match l.names.lookup(key) {
+        .Some(existing) => return .Ok(existing)
+        .None => {}
+    }
+    if l.nesting >= MAX_NAME_NESTING {
+        return .Err(unsupported_err(
+            span,
+            "defined names nested more deeply than this package lowers",
+            OWNER,
+        ))
+    }
+    let bound: Option<BoundName> = l.last_name
+    let definition_sheet: Option<calc_value.SheetId> = l.last_name_sheet
+    let text: str = if std.text.starts_with(definition, "=") {
+        definition.clone()
+    } else {
+        "=$definition"
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics_view().is_empty() {
+        return .Err(unsupported_err(span, "a defined name whose formula does not compile", OWNER))
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return .Err(unsupported_err(span, "a defined name whose formula does not compile", OWNER))
+    }
+    let sheet_for_a1: calc_value.SheetId = definition_sheet ?? l.anchor.sheet
+    let a1: FormulaAnchor = FormulaAnchor.new(sheet_for_a1, 1u32, 1u32)
+    let name_sites: Map<calc_syntax.TextSpan, Site> = collect_sites(tree, .A1, a1)
+    let block: u64 = l.blocks.len()
+    l.blocks.push([])
+    let target: NameTarget = NameTarget {
+        block,
+        binding: bound,
+        definition_sheet,
+    }
+    l.name_keys_order.push(NameCacheKey {
+        folded: key.folded.clone(),
+        definition: key.definition.clone(),
+        name_id: key.name_id,
+        def_sheet: key.def_sheet,
+    })
+    l.names.insert(move key, target)
+
+    let child_def_id: Option<calc_value.NameId> = match bound {
+        .Some(bn) => .Some(bn.id)
+        .None => .None
+    }
+    let saved_ctx: NameEvaluationContext = l.name_context
+    l.name_context = saved_ctx.child(child_def_id, definition_sheet)
+    let saved_floor: u64 = l.floor
+    l.floor = l.scope.len()
+    let saved_in_name: bool = l.in_name
+    l.in_name = true
+    l.nesting += 1u64
+    let saved_form: calc_syntax.FormulaForm = l.form
+    l.form = .Dynamic
+
+    let lowered: Result<(), CompileError> =
+        lowering_lower_root(mut l, tree, expr_id, move name_sites, block, false, .Unknown)
+
+    l.form = saved_form
+    l.nesting -= 1u64
+    l.name_ranges.push((block, l.blocks.len()))
+    l.in_name = saved_in_name
+    l.floor = saved_floor
+    l.name_context = saved_ctx
+
+    match lowered {
+        .Ok(_) => .Ok(target)
+        .Err(.NotModelled { span: s, gap }) => .Err(.NotModelled { span: s, gap })
+        .Err(_) => .Err(unsupported_err(span, "a defined name whose formula does not compile", OWNER))
+    }
+}
+
+priv fn lowering_reference(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    block: u64,
+) -> Result<bool, CompileError> {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let site: Site = match l.sites.remove(span) {
+        .Some(s) => s
+        .None => return .Ok(false)
+    }
+    match site.binding {
+        .Err(.ExternalWorkbook) => {
+            let (notn, anc): (ReferenceNotation, FormulaAnchor) = if l.in_name {
+                (.A1, FormulaAnchor.new(l.name_context.lookup_sheet(), 1u32, 1u32))
+            } else {
+                (l.notation, l.anchor)
+            }
+            match external_operand(tree, node_id, notn, anc) {
+                .Some(op) => {
+                    let ext: ExternalOperand = ExternalOperand {
+                        book: op.book,
+                        sheet: op.sheet,
+                        shape: op.shape,
+                        wrapped: l.in_name,
+                    }
+                    let idx: u64 = l.externals.len()
+                    l.blocks[block].push(.External { index: idx })
+                    l.externals.push(move ext)
+                    .Ok(true)
+                }
+                .None => .Err(.Reference { span, error: .ExternalWorkbook })
+            }
+        }
+        .Err(error) => .Err(.Reference { span, error })
+        .Ok(operand) => {
+            if operand.sheet is .Span { .. } {
+                l.blocks[block].push(.Literal { value: .Error { code: .Ref } })
+                return .Ok(true)
+            }
+            lowering_push_reference(mut l, operand, site.this_row, block)
+            .Ok(true)
+        }
+    }
+}
+
+priv fn lowering_reference_operand(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    operand_id: calc_syntax.SyntaxNodeId,
+    block: u64,
+    place: Place,
+    mut tasks: Vec<Task>,
+) {
+    let span: calc_syntax.TextSpan = tree.node_view(operand_id).span
+    let is_span: bool = match l.sites.get_view(span) {
+        .Some(site) => match site.binding {
+            .Ok(bound) => bound.sheet is .Span { .. }
+            .Err(_) => false
+        }
+        .None => false
+    }
+    if is_span {
+        let _rm: Option<Site> = l.sites.remove(span)
+        tasks.push(.Emit { block, instruction: .Literal { value: .Error { code: .Value } } })
+        return
+    }
+    tasks.push(.Lower { node_id: operand_id, tail: false, block, place })
+}
+
+priv fn lowering_push_reference(
+    mut l: Lowering,
+    operand: ReferenceOperand,
+    this_row: bool,
+    block: u64,
+) {
+    let op: ReferenceOperand = operand
+    if l.in_name && op.sheet == .Anchor {
+        match l.name_context.definition_sheet {
+            .Some(sheet) => op.sheet = .Sheet { id: sheet }
+            .None => {}
+        }
+    }
+    let across: bool = match op.shape {
+        .Area { first, last } => first.column != last.column
+        _ => false
+    }
+    let idx: u64 = l.references.len()
+    l.blocks[block].push(.Reference { index: idx })
+    l.references.push(op)
+    l.wrapped.push(l.in_name)
+    if this_row {
+        l.blocks[block].push(if across { .ThisRow } else { .Implicit })
+    }
+}
+
+priv fn lowering_three_d_argument(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    target: calc_func.FunctionCallTarget,
+    index: u64,
+    argc: u64,
+    may_spread: bool,
+) -> Option<Result<ThreeD, CompileError>> needs { ReferenceCatalog } {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let span_info: Option<(calc_value.SheetId, calc_value.SheetId, ReferenceShape)> =
+        match l.sites.get_view(span) {
+            .Some(site) => match site.binding {
+                .Ok(op) => match op.sheet {
+                    .Span { first, last } => .Some((first, last, op.shape))
+                    _ => .None
+                }
+                .Err(_) => .None
+            }
+            .None => .None
+        }
+    let (first, last, shape): (calc_value.SheetId, calc_value.SheetId, ReferenceShape) =
+        match span_info {
+            .Some(info) => info
+            .None => return .None
+        }
+    let _rm: Option<Site> = l.sites.remove(span)
+    let td_place: calc_func.ThreeDPlace = target.three_d_place(index, argc)
+    match td_place {
+        .ValueError => return .Some(.Ok(.CallIs { code: .Value }))
+        .ReferenceError => {
+            return .Some(.Ok(.Arguments {
+                instructions: [.Literal { value: .Error { code: .Ref } }],
+            }))
+        }
+        .ArgumentValueError => {
+            return .Some(.Ok(.Arguments {
+                instructions: [.Literal { value: .Error { code: .Value } }],
+            }))
+        }
+        .Unknown => {
+            return .Some(.Err(unsupported_err(
+                span,
+                "a 3-D reference given to a function whose handling of it is not measured",
+                L3,
+            )))
+        }
+        .Take | .Spread => {}
+    }
+    let sheets: Vec<calc_value.SheetId> = match ReferenceCatalog.sheet_span(first, last) {
+        .Some(s) => s
+        .None => return .Some(.Err(.Reference { span, error: .SheetSpan }))
+    }
+    let start: u64 = l.references.len()
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        l.references.push(ReferenceOperand {
+            sheet: .Sheet { id: sheets[si] },
+            shape,
+        })
+        l.wrapped.push(l.in_name)
+        si += 1u64
+    }
+    let spreads: bool = may_spread && td_place == .Spread
+    if spreads {
+        let insns: Vec<Instruction> = Vec.with_capacity(sheets.len())
+        let k: u64 = 0u64
+        while k < sheets.len() {
+            insns.push(.Reference { index: start + k })
+            k += 1u64
+        }
+        .Some(.Ok(.Arguments { instructions: move insns }))
+    } else {
+        .Some(.Ok(.Arguments {
+            instructions: [.Reference3D { first: start, count: sheets.len() }],
+        }))
+    }
+}
+
+/// Compatibility alias for `is_declarable_name` (defined in `entry.blood`).
+pub fn declarable(name: str) -> bool {
+    is_declarable_name(name)
+}
+
+// ---------------------------------------------------------------------------
+// Literal, Operator, Final-Sum & Operand-Form Helpers
+// ---------------------------------------------------------------------------
+
+priv fn strip_single_quotes(s: str) -> Option<str> {
+    try {
+        let a: str = std.text.strip_prefix(s, "'")?
+        let b: str = std.text.strip_suffix(a, "'")?
+        .Some(b)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn unquote_single_if_quoted(s: str) -> str {
+    match strip_single_quotes(s) {
+        .Some(inner) => std.text.replace(inner, "''", "'")
+        .None => s.clone()
+    }
+}
+
+priv fn own_workbook_name(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.TokenId> {
+    let nv: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    if nv.kind != .QualifiedReferenceExpr || nv.children.is_empty() {
+        return .None
+    }
+    let qual_tid: calc_syntax.TokenId = match nv.children[0u64] {
+        .Token(tid) => tid
+        .Node(_) => return .None
+    }
+    let qtext: str = tree.token_view(qual_tid).text
+    if qtext != "[0]" && qtext != "[0]!" {
+        return .None
+    }
+    let target_id: calc_syntax.SyntaxNodeId = match tree.first_child_node(node_id) {
+        .Some(id) => id
+        .None => return .None
+    }
+    if tree.node_view(target_id).kind != .IdentifierExpr {
+        return .None
+    }
+    only_token(tree, target_id)
+}
+
+priv fn op_target(
+    notation: calc_func.Notation,
+    tree: calc_syntax.SyntaxTree,
+    tok_id: calc_syntax.TokenId,
+) -> Result<calc_func.FunctionCallTarget, CompileError> {
+    let tv: view calc_syntax.Token = tree.token_view(tok_id)
+    match calc_func.catalogue_resolve_surface(notation, tv.text) {
+        .Ok(t) => .Ok(t)
+        .Err(_) => .Err(unknown_err(tv.span, tv.text.clone()))
+    }
+}
+
+priv fn gives_a_value(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> bool {
+    let cur: calc_syntax.SyntaxNodeId = node_id
+    while tree.node_view(cur).kind == .GroupingExpr {
+        match tree.first_child_node(cur) {
+            .Some(inner) => cur = inner
+            .None => break
+        }
+    }
+    if tree.node_view(cur).kind != .CallExpr {
+        return false
+    }
+    let toks: Vec<calc_syntax.TokenId> = tree.node_token_ids(cur)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tv: view calc_syntax.Token = tree.token_view(toks[i])
+        if !tv.kind.is_trivia() {
+            let upper: str = std.text.ascii_upper_str(file_function(tv.text))
+            return match calc_func.named(upper) {
+                .Some(d) => {
+                    let r: calc_func.ResultForm = d.result()
+                    r.may_be_reference_or_callable()
+                        && r != .Unknown
+                        && !r.is_reference_operand()
+                }
+                .None => false
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn call_target(
+    name_text: str,
+    name_span: calc_syntax.TextSpan,
+) -> Result<calc_func.FunctionCallTarget, CompileError> {
+    let target: calc_func.FunctionCallTarget =
+        match calc_func.catalogue_resolve_surface(.Call, file_function(name_text)) {
+            .Ok(t) => t
+            .Err(_) => return .Err(unknown_err(name_span, name_text))
+        }
+    match target.implementation() {
+        .NotHeld { owner } => .Err(.NotModelled {
+            span: name_span,
+            gap: .Construct { construct: "an unheld built-in function", owner },
+        })
+        .Deferred { class } => .Err(.NotModelled {
+            span: name_span,
+            gap: .Construct { construct: "a deferred built-in function", owner: class.owner() },
+        })
+        .Held | .Binding => .Ok(target)
+    }
+}
+
+priv fn final_sum_check(
+    op_span: calc_syntax.TextSpan,
+    mut l: Lowering,
+    block: u64,
+) -> Result<(), CompileError> {
+    let negate: calc_func.FunctionCallTarget =
+        match calc_func.catalogue_resolve_surface(.Prefix, "-") {
+            .Ok(t) => t
+            .Err(_) => return .Err(unknown_err(op_span, "-"))
+        }
+    let neg1: Instruction = .Call {
+        target: negate,
+        argc: 1u64,
+        retain: false,
+        synthetic: true,
+        admission: .Lift,
+    }
+    let neg2: Instruction = .Call {
+        target: negate,
+        argc: 1u64,
+        retain: false,
+        synthetic: true,
+        admission: .Lift,
+    }
+    l.blocks[block].push(.NearZeroGuard { skip: 5u64 })
+    l.blocks[block].push(.Copy { depth: 2u64 })
+    l.blocks[block].push(move neg1)
+    l.blocks[block].push(.Copy { depth: 2u64 })
+    l.blocks[block].push(move neg2)
+    l.blocks[block].push(.NearZeroCheck)
+    .Ok(())
+}
+
+priv fn number_lit(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Result<Literal, CompileError> needs { calc_soft87.Fpu } {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let val_opt: Option<f64> = match only_token(tree, node_id) {
+        .Some(tid) => calc_func.number_literal(tree.token_view(tid).text)
+        .None => .None
+    }
+    match val_opt {
+        .Some(v) => .Ok(.Number { bits: std.f64.to_bits(v) })
+        .None => .Err(.NotModelled { span, gap: .NumberLiteral })
+    }
+}
+
+priv fn text_lit(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Result<Literal, CompileError> {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let tid: calc_syntax.TokenId = match only_token(tree, node_id) {
+        .Some(t) => t
+        .None => return .Err(syntax_err(span))
+    }
+    let quoted: str = tree.token_view(tid).text
+    let inner: str = try {
+        let a: str = std.text.strip_prefix(quoted, "\"")?
+        std.text.strip_suffix(a, "\"")?
+    } catch {
+        NotFound { .. } => return .Err(syntax_err(span))
+    }
+    let unescaped: str = std.text.replace(inner, "\"\"", "\"")
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(unescaped)
+    .Ok(.Text { value: calc_value.ExcelText.from_utf16_code_units(move units) })
+}
+
+priv fn array_element(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Result<Literal, CompileError> needs { calc_soft87.Fpu } {
+    let nv: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    let span: calc_syntax.TextSpan = nv.span
+    match nv.kind {
+        .NumberLiteralExpr => number_lit(tree, node_id)
+        .StringLiteralExpr => text_lit(tree, node_id)
+        .ErrorLiteralExpr => {
+            let code_opt: Option<calc_value.WorksheetErrorCode> = match only_token(tree, node_id) {
+                .Some(tid) => tree.token_view(tid).error_code()
+                .None => .None
+            }
+            match code_opt {
+                .Some(code) => .Ok(.Error { code })
+                .None => .Err(syntax_err(span))
+            }
+        }
+        .IdentifierExpr => {
+            let t: str = match only_token(tree, node_id) {
+                .Some(tid) => tree.token_view(tid).text
+                .None => ""
+            }
+            if std.text.eq_ignore_ascii_case(t, "TRUE") {
+                .Ok(.Logical { value: true })
+            } else if std.text.eq_ignore_ascii_case(t, "FALSE") {
+                .Ok(.Logical { value: false })
+            } else {
+                .Err(syntax_err(span))
+            }
+        }
+        .PrefixExpr => {
+            if nv.children.len() != 2u64 {
+                return .Err(syntax_err(span))
+            }
+            let sign_tid: calc_syntax.TokenId = match nv.children[0u64] {
+                .Token(tid) => tid
+                .Node(_) => return .Err(syntax_err(span))
+            }
+            let operand_id: calc_syntax.SyntaxNodeId = match nv.children[1u64] {
+                .Node(id) => id
+                .Token(_) => return .Err(syntax_err(span))
+            }
+            let sign_kind: calc_syntax.TokenKind = tree.token_view(sign_tid).kind
+            if tree.node_view(operand_id).kind != .NumberLiteralExpr
+                || (sign_kind != .Minus && sign_kind != .Plus)
+            {
+                return .Err(syntax_err(span))
+            }
+            let bits: u64 = match number_lit(tree, operand_id) {
+                .Ok(.Number { bits: b }) => b
+                .Ok(_) => return .Err(syntax_err(span))
+                .Err(e) => return .Err(e.clone())
+            }
+            let value: f64 = std.f64.from_bits(bits)
+            let signed: f64 = if sign_kind == .Minus && value != 0.0 {
+                -value
+            } else {
+                value
+            }
+            .Ok(.Number { bits: std.f64.to_bits(signed) })
+        }
+        _ => .Err(syntax_err(span))
+    }
+}
+
+priv fn array_lit(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Result<Literal, CompileError> needs { calc_soft87.Fpu } {
+    let span: calc_syntax.TextSpan = tree.node_view(node_id).span
+    let rows: Vec<Vec<Literal>> = [[]]
+    let awaiting_element: bool = false
+    let ch_len: u64 = tree.node_view(node_id).children.len()
+    let ci: u64 = 0u64
+    while ci < ch_len {
+        match tree.node_view(node_id).children[ci] {
+            .Token(tid) => {
+                let tv: view calc_syntax.Token = tree.token_view(tid)
+                let k: calc_syntax.TokenKind = tv.kind
+                if (k == .Comma || k == .Semicolon || k == .RBrace) && awaiting_element {
+                    return .Err(syntax_err(tv.span))
+                }
+                match k {
+                    .LBrace | .Comma => awaiting_element = true
+                    .Semicolon => {
+                        rows.push([])
+                        awaiting_element = true
+                    }
+                    .RBrace => {}
+                    _ => return .Err(syntax_err(tv.span))
+                }
+            }
+            .Node(elem_id) => {
+                let lit: Literal = match array_element(tree, elem_id) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let last_row: u64 = rows.len() - 1u64
+                rows[last_row].push(move lit)
+                awaiting_element = false
+            }
+        }
+        ci += 1u64
+    }
+    let cols: u64 = rows[0u64].len()
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows[ri].len() != cols {
+            return .Err(syntax_err(span))
+        }
+        ri += 1u64
+    }
+    let count: u64 = rows.len()
+    let cells: Vec<Literal> = Vec.with_capacity(count * cols)
+    let r: u64 = 0u64
+    while r < count {
+        let c: u64 = 0u64
+        while c < cols {
+            cells.push(rows[r][c].clone())
+            c += 1u64
+        }
+        r += 1u64
+    }
+    .Ok(.Array { rows: count, cols, cells: move cells })
+}

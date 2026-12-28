@@ -1,0 +1,2583 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Test Suite for calc_fml Compiler, Lifting, RefOps,
+// Cell Access & Block VM Evaluator (55 Rust unit tests, 1-to-1).
+//
+// Ported 1-to-1 from:
+//   - $DNACALC_ROOT/crates/calc-fml/src/eval/cells.rs   (4 tests)
+//   - $DNACALC_ROOT/crates/calc-fml/src/eval/lift.rs    (1 test)
+//   - $DNACALC_ROOT/crates/calc-fml/src/eval/refops.rs  (3 tests)
+//   - $DNACALC_ROOT/crates/calc-fml/src/eval/compile.rs (13 tests)
+//   - $DNACALC_ROOT/crates/calc-fml/src/eval/run.rs     (34 tests)
+// ---------------------------------------------------------------------------
+
+// --- Reusable Eval Test Layers & Helpers ---
+
+priv struct EvalEverywhereState {
+    value: calc_value.CalcValue
+    asked: u64
+    facts: Vec<FactRead>
+}
+
+priv layer EvalEverywhereSheet(state: view std.sync.Mutex<EvalEverywhereState>): SheetRead {
+    fn read_cell(_req: ReadRequest, _at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        let v: calc_value.CalcValue = std.sync.Mutex.with(state) { mut st =>
+            st.asked += 1u64
+            st.value.clone()
+        }
+        if v.is_empty() { .Blank } else { .Value { value: move v } }
+    }
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let v: calc_value.CalcValue = std.sync.Mutex.with(state) { mut st =>
+            st.asked += 1u64
+            st.value.clone()
+        }
+        if v.is_empty() {
+            return .Entries { entries: [] }
+        }
+        let entries: Vec<calc_func.CellEntry> = Vec.with_capacity(area.cell_count())
+        let r: u32 = area.first().row()
+        while r <= area.last().row() {
+            let c: u32 = area.first().column()
+            while c <= area.last().column() {
+                entries.push(calc_func.CellEntry { key: t_cell(area.sheet(), r, c), value: v.clone() })
+                c += 1u32
+            }
+            r += 1u32
+        }
+        .Entries { entries: move entries }
+    }
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let v: calc_value.CalcValue = std.sync.Mutex.with(state) { mut st =>
+            st.asked += 1u64
+            st.value.clone()
+        }
+        let n: u64 = area.cell_count()
+        let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            cells.push(v.clone())
+            i += 1u64
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+        }
+    }
+    fn read_fact(fact: FactRead) {
+        std.sync.Mutex.with(state) { mut st => st.facts.push(fact) }
+    }
+    fn spill_extent(_anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } { .NotModelled }
+    fn is_dynamic_array(_anchor: calc_value.CellKey) -> Option<bool> { .None }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn search_line(_req: ReadRequest, _a: calc_value.GridArea, _k: calc_func.ExactLookupKey, _f: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_req: ReadRequest, _a: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_a: calc_value.GridArea, _s: AreaSum) {}
+    fn rows_hold_a_cell(_sh: calc_value.SheetId, _f: u32, _l: u32) -> Option<bool> { .None }
+    fn can_reuse_reads() -> bool { true }
+    fn pending_producer(_at: calc_value.CellKey) -> bool { false }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn eval_drop_everywhere(move m: std.sync.Mutex<EvalEverywhereState>) {
+    let _s: EvalEverywhereState = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn eval_observed_anchor() -> FormulaAnchor {
+    FormulaAnchor.new(t_sheet_id(1u32), 5u32, 5u32)
+}
+
+priv fn eval_text(s: str) -> calc_value.CalcValue {
+    calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment(s))
+}
+
+priv fn eval_exact_mode() -> calc_value.NumericMode {
+    match calc_value.NumericTargetId.new("test", "test", "test", "test") {
+        .Some(t) => .Exact { target: move t }
+        .None => {
+            assert false
+            .Fast
+        }
+    }
+}
+
+priv fn eval_in_form_with(
+    mode: calc_value.NumericMode,
+    formula: str,
+    fill: calc_value.CalcValue,
+    form: calc_syntax.FormulaForm,
+    env: Option<calc_func.CalcEnvironment>,
+) -> Result<calc_value.CalcValue, EvalFault> {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: fill.clone(),
+        asked: 0u64,
+        facts: [],
+    })
+    defer eval_drop_everywhere(move st_mtx)
+    provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            EvalEverywhereSheet(st_mtx),
+        } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula(formula), anchor, form) {
+                .Ok(p) => p
+                .Err(_) => return .Err(not_modelled("compile error"))
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(mode, env, READ_REQUEST_DEPENDENCY)
+            try {
+                evaluate(inst, mut scratch, ctx)?
+            } catch {
+                EvalWait { target } => .Err(.MissingInput { cell: target })
+            }
+        }
+    }
+}
+
+priv fn eval_legacy(formula: str, fill: calc_value.CalcValue) -> Result<calc_value.CalcValue, EvalFault> {
+    eval_in_form_with(.Fast, formula, fill, .Legacy, .None)
+}
+
+priv fn eval_dynamic(formula: str, fill: calc_value.CalcValue) -> Result<calc_value.CalcValue, EvalFault> {
+    eval_in_form_with(.Fast, formula, fill, .Dynamic, .None)
+}
+
+priv struct EvalShownState {
+    calls: Vec<str>
+    reports: Vec<(FormulaAnchor, calc_value.NumericMode)>
+    outcomes: Vec<Result<calc_value.CalcValue, EvalFault>>
+}
+
+priv fn notation_tag(n: calc_func.Notation) -> str {
+    match n {
+        .Call => "Call"
+        .Prefix => "Prefix"
+        .Postfix => "Postfix"
+        .Infix => "Infix"
+    }
+}
+
+priv layer EvalShownObserver(state: view std.sync.Mutex<EvalShownState>): EvalObserver {
+    fn is_active() -> bool { true }
+    fn called(call: ExecutedCall) {
+        let t: calc_func.FunctionCallTarget = call.target()
+        let syn: str = if call.synthetic() { " *" } else { "" }
+        let line: str = "${notation_tag(t.notation())} ${t.spelling()}${syn}"
+        std.sync.Mutex.with(state) { mut st => st.calls.push(move line) }
+    }
+    fn resolved(_r: ResolvedReference) {}
+    fn evaluated(_n: EvaluatedNode) {}
+    fn wants_nodes() -> bool { false }
+    fn lambda_entered(_e: LambdaEntry) {}
+    fn lambda_left() {}
+    fn returned(report: EvaluationReport) {
+        let anc: FormulaAnchor = report.anchor()
+        let mode: calc_value.NumericMode = report.numeric_mode().to_owned()
+        let out: Result<calc_value.CalcValue, EvalFault> = report.outcome().to_owned()
+        std.sync.Mutex.with(state) { mut st =>
+            st.reports.push((anc, move mode))
+            st.outcomes.push(move out)
+        }
+    }
+}
+
+priv fn eval_observed(formula: str, fill: calc_value.CalcValue) -> (Result<calc_value.CalcValue, EvalFault>, EvalShownState) {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: fill.clone(),
+        asked: 0u64,
+        facts: [],
+    })
+    defer eval_drop_everywhere(move st_mtx)
+    let shown_mtx: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState {
+        calls: [],
+        reports: [],
+        outcomes: [],
+    })
+    let outcome: Result<calc_value.CalcValue, EvalFault> = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            EvalEverywhereSheet(st_mtx),
+            EvalShownObserver(shown_mtx),
+        } {
+            match compile(calc_syntax.parse_formula(formula), anchor, .Legacy) {
+                .Ok(plan) => {
+                    let inst: FormulaInstance = instantiate(plan, anchor)
+                    let scratch: EvalScratch = EvalScratch.new()
+                    let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                    try {
+                        evaluate(inst, mut scratch, ctx)?
+                    } catch {
+                        EvalWait { target } => .Err(.MissingInput { cell: target })
+                    }
+                }
+                .Err(_) => .Err(not_modelled("compile error"))
+            }
+        }
+    }
+    let shown: EvalShownState = std.sync.Mutex.into_inner(move shown_mtx)
+    (move outcome, move shown)
+}
+
+priv layer NoSheetsCatalog: ReferenceCatalog {
+    fn sheet_named(_name: str) -> Option<calc_value.SheetId> { .None }
+    fn defined_name(_name: str, _scope: NameScope) -> NameDefinition { .Unknown }
+    fn name_binding(_n: str, _s: NameScope, _p: Option<calc_value.NameId>) -> Option<NameBindingProof> { .None }
+    fn table(_name: str) -> TableLookup { .NotModelled }
+    fn table_containing(_cell: calc_value.CellKey) -> TableLookup { .NotModelled }
+    fn sheet_span(_f: calc_value.SheetId, _l: calc_value.SheetId) -> Option<Vec<calc_value.SheetId>> { .None }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_b: ExternalBookRef, _s: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_b: ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_b: ExternalBookRef, _s: Option<str>, _n: str) -> Option<str> { .None }
+    fn cell_formula(_c: calc_value.CellKey) -> Option<CellFormula> { .None }
+}
+
+priv layer NoFormulasHost(own: Option<calc_value.CellKey>): calc_func.HostFacts needs { calc_func.HostFacts } {
+    fn is_present() -> bool { true }
+    fn caller() -> Option<calc_value.CellKey> { own }
+    fn is_formula(_cell: calc_value.CellKey) -> Option<bool> { .Some(false) }
+    fn formula_text(_cell: calc_value.CellKey) -> Option<Option<str>> { .Some(.None) }
+    ..
+}
+
+// ===========================================================================
+// 1. eval/cells.rs (4 tests)
+// ===========================================================================
+
+priv struct ReplayRunsState {
+    runs: Vec<CellRun>
+    asked: u64
+    facts: Vec<FactRead>
+}
+
+priv layer ReplayRunsSheet(state: view std.sync.Mutex<ReplayRunsState>): SheetRead {
+    fn read_cell(_req: ReadRequest, _at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } { .Blank }
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let runs: Vec<CellRun> = std.sync.Mutex.with(state) { mut st =>
+            st.asked += 1u64
+            st.runs.clone()
+        }
+        area_outcome_from_runs(runs.view_of(), area, .None)
+    }
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let runs: Vec<CellRun> = std.sync.Mutex.with(state) { mut st =>
+            st.asked += 1u64
+            st.runs.clone()
+        }
+        lazy_area_outcome_from_runs(runs.view_of(), area, .None)
+    }
+    fn read_fact(fact: FactRead) {
+        std.sync.Mutex.with(state) { mut st => st.facts.push(fact) }
+    }
+    fn spill_extent(_a: calc_value.CellKey) -> SpillExtent fails { EvalWait } { .NotModelled }
+    fn is_dynamic_array(_a: calc_value.CellKey) -> Option<bool> { .None }
+    fn pending_producer(_a: calc_value.CellKey) -> bool { false }
+    fn can_reuse_reads() -> bool { false }
+    fn search_line(_r: ReadRequest, _a: calc_value.GridArea, _k: calc_func.ExactLookupKey, _f: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_r: ReadRequest, _a: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_a: calc_value.GridArea, _s: AreaSum) {}
+    fn rows_hold_a_cell(_sh: calc_value.SheetId, _f: u32, _l: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(_a: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+test "eval_cells_values_are_visited_cell_by_cell_and_blanks_skipped" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let area: calc_value.GridArea = t_area(s1, 2u32, 2u32, 4u32, 3u32)
+    let two: Vec<calc_value.CalcValue> = [calc_value.CalcValue.logical(true), calc_value.CalcValue.logical(false)]
+    let runs: Vec<CellRun> = [
+        .Blank { count: 1u64 },
+        .Values { values: two.clone() },
+        .Blank { count: 1u64 },
+        .Values { values: move two },
+    ]
+    let out: AreaReadOutcome = area_outcome_from_runs(runs.view_of(), area, .None)
+    match out {
+        .Entries { entries } => {
+            assert entries.len() == 4u64
+            assert entries[0u64].key == t_cell(s1, 2u32, 3u32) && entries[0u64].value.as_logical() == .Some(true)
+            assert entries[1u64].key == t_cell(s1, 3u32, 2u32) && entries[1u64].value.as_logical() == .Some(false)
+            assert entries[2u64].key == t_cell(s1, 4u32, 2u32) && entries[2u64].value.as_logical() == .Some(true)
+            assert entries[3u64].key == t_cell(s1, 4u32, 3u32) && entries[3u64].value.as_logical() == .Some(false)
+        }
+        _ => assert false
+    }
+}
+
+test "eval_cells_missing_cells_are_unreadable" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let area: calc_value.GridArea = t_area(s1, 2u32, 2u32, 4u32, 3u32)
+    let two: Vec<calc_value.CalcValue> = [calc_value.CalcValue.logical(true), calc_value.CalcValue.logical(false)]
+    let runs: Vec<CellRun> = [
+        .Values { values: move two },
+        .Missing { count: 1u64 },
+        .Blank { count: 3u64 },
+    ]
+    let out: AreaReadOutcome = area_outcome_from_runs(runs.view_of(), area, .None)
+    assert out == .Missing { cell: t_cell(s1, 3u32, 2u32) }
+
+    // Stopping early via visit `.Break` is NOT a contract refusal.
+    let visits: u64 = 0u64
+    let stopped: Result<(), ReadContractError> = read_cells(runs.view_of(), area, { _start, _run =>
+        visits += 1u64
+        .Break
+    })
+    assert stopped == .Ok(())
+    assert visits == 1u64
+}
+
+test "eval_cells_a_short_read_breaks_the_contract" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let area: calc_value.GridArea = t_area(s1, 2u32, 2u32, 4u32, 3u32)
+    let runs: Vec<CellRun> = [.Blank { count: 5u64 }]
+    let out: AreaReadOutcome = area_outcome_from_runs(runs.view_of(), area, .None)
+    assert out == .Contract { error: ReadContractError { area, covered: 5u64 } }
+}
+
+test "eval_cells_metadata_questions_keep_their_facets_without_reading_values" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let at: calc_value.CellKey = t_cell(s1, 2u32, 2u32)
+    let replay_mtx: std.sync.Mutex<ReplayRunsState> = std.sync.Mutex.new(ReplayRunsState {
+        runs: [],
+        asked: 0u64,
+        facts: [],
+    })
+    let bridge_mtx: std.sync.Mutex<EvalBridgeState> = std.sync.Mutex.new(EvalBridgeState.new(
+        READ_REQUEST_DEPENDENCY,
+        .Some(at),
+        FormulaAnchor.new(s1, 2u32, 2u32),
+        ElementWeek { lifting: false, start: .None, read_fresh: false, history: false },
+    ))
+    provide {
+        calc_func.HostFacts.Null,
+        ReplayRunsSheet(replay_mtx),
+        FmlBridgeControl.Live(bridge_mtx),
+        FmlHostFacts(bridge_mtx),
+    } {
+        assert calc_func.HostFacts.formula_text(at) == .None
+        assert calc_func.HostFacts.is_formula(at) == .None
+        assert calc_func.HostFacts.caller() == .Some(at)
+    }
+    let _b: EvalBridgeState = std.sync.Mutex.into_inner(move bridge_mtx)
+    let st: ReplayRunsState = std.sync.Mutex.into_inner(move replay_mtx)
+    assert st.asked == 0u64
+    assert st.facts.len() == 2u64
+    assert st.facts[0u64].subject == .Cell { cell: at }
+    assert st.facts[0u64].request.facets == .FormulaText
+    assert st.facts[1u64].request.facets == .FormulaKind
+    assert st.facts[0u64].invalidation == .OnChange
+}
+
+// ===========================================================================
+// 2. eval/lift.rs (1 test)
+// ===========================================================================
+
+test "eval_lift_rows_and_columns_broadcast_and_short_arrays_leave_gaps" {
+    let sq_cells: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.number(1.0), calc_value.CalcValue.number(2.0),
+        calc_value.CalcValue.number(3.0), calc_value.CalcValue.number(4.0),
+    ]
+    let square: calc_value.CalcArray = match calc_value.CalcArray.new(calc_value.ArrayShape { rows: 2u64, cols: 2u64 }, move sq_cells) {
+        .Some(a) => a
+        .None => { assert false; return }
+    }
+    let row_cells: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.number(10.0), calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(30.0),
+    ]
+    let row: calc_value.CalcArray = match calc_value.CalcArray.new(calc_value.ArrayShape { rows: 1u64, cols: 3u64 }, move row_cells) {
+        .Some(a) => a
+        .None => { assert false; return }
+    }
+    let shapes: [calc_value.ArrayShape; 2] = [square.shape(), row.shape()]
+    assert lift_shape_of_shapes(shapes) == calc_value.ArrayShape { rows: 2u64, cols: 3u64 }
+    let e1: Option<calc_value.CalcValue> = match lift_element(row, 1u64, 2u64) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    assert e1 == .Some(calc_value.CalcValue.number(30.0))
+    assert lift_element(square, 1u64, 2u64) is .None
+    let e2: Option<calc_value.CalcValue> = match lift_element(square, 1u64, 1u64) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    assert e2 == .Some(calc_value.CalcValue.number(4.0))
+}
+
+// ===========================================================================
+// 3. eval/refops.rs (3 tests)
+// ===========================================================================
+
+priv fn refop_t_ref(sh: calc_value.SheetId, r1: u32, c1: u32, r2: u32, c2: u32) -> calc_value.CalcValue {
+    calc_value.CalcValue.reference(calc_value.ReferenceLike.area(t_area(sh, r1, c1, r2, c2)))
+}
+
+test "eval_refops_reference_operators" {
+    let one: calc_value.SheetId = t_sheet_id(1u32)
+    let two: calc_value.SheetId = t_sheet_id(2u32)
+    assert ref_range(refop_t_ref(one, 1u32, 1u32, 2u32, 2u32), refop_t_ref(one, 4u32, 3u32, 4u32, 3u32))
+        == refop_t_ref(one, 1u32, 1u32, 4u32, 3u32)
+    assert ref_intersect(refop_t_ref(one, 1u32, 1u32, 2u32, 1u32), refop_t_ref(one, 1u32, 2u32, 2u32, 2u32))
+        == calc_value.CalcValue.error(.Null)
+    assert ref_intersect(refop_t_ref(one, 1u32, 1u32, 2u32, 2u32), refop_t_ref(one, 2u32, 2u32, 3u32, 3u32))
+        == refop_t_ref(one, 2u32, 2u32, 2u32, 2u32)
+    assert ref_union([refop_t_ref(one, 1u32, 1u32, 1u32, 1u32), refop_t_ref(two, 1u32, 1u32, 1u32, 1u32)])
+        == calc_value.CalcValue.error(.Value)
+    assert ref_range(calc_value.CalcValue.error(.Ref), refop_t_ref(one, 1u32, 1u32, 1u32, 1u32))
+        == calc_value.CalcValue.error(.Ref)
+    assert ref_intersect(calc_value.CalcValue.number(1.0), refop_t_ref(one, 1u32, 1u32, 1u32, 1u32))
+        == calc_value.CalcValue.error(.Value)
+    let joined: calc_value.CalcValue = ref_union([
+        refop_t_ref(one, 1u32, 1u32, 2u32, 1u32),
+        refop_t_ref(one, 2u32, 2u32, 2u32, 2u32),
+    ])
+    match joined.as_reference() {
+        .Some(r) => assert r.areas().len() == 2u64
+        .None => assert false
+    }
+}
+
+test "eval_refops_the_cells_of_this_row" {
+    let one: calc_value.SheetId = t_sheet_id(1u32)
+    let c2_e10: calc_value.CalcValue = refop_t_ref(one, 2u32, 3u32, 10u32, 5u32)
+    let cols: [u32; 3] = [1u32, 4u32, 9u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert ref_this_row(c2_e10, t_cell(one, 5u32, cols[i])) == refop_t_ref(one, 5u32, 3u32, 5u32, 5u32)
+        i += 1u64
+    }
+    assert ref_this_row(c2_e10, t_cell(one, 1u32, 4u32)) == calc_value.CalcValue.error(.Value)
+    assert ref_this_row(c2_e10, t_cell(one, 11u32, 4u32)) == calc_value.CalcValue.error(.Value)
+}
+
+test "eval_refops_implicit_intersection" {
+    let one: calc_value.SheetId = t_sheet_id(1u32)
+    let two: calc_value.SheetId = t_sheet_id(2u32)
+    let c1_e10: calc_value.CalcValue = refop_t_ref(one, 1u32, 3u32, 10u32, 5u32)
+    assert ref_implicit(c1_e10, t_cell(two, 5u32, 4u32))
+        == calc_value.CalcValue.reference(calc_value.ReferenceLike.cell(t_cell(one, 5u32, 4u32)))
+    assert ref_implicit(c1_e10, t_cell(two, 5u32, 6u32)) == calc_value.CalcValue.error(.Value)
+    assert ref_implicit(c1_e10, t_cell(two, 11u32, 4u32)) == calc_value.CalcValue.error(.Value)
+    let col: calc_value.CalcValue = refop_t_ref(one, 1u32, 1u32, 10u32, 1u32)
+    assert ref_implicit(col, t_cell(two, 5u32, 9u32))
+        == calc_value.CalcValue.reference(calc_value.ReferenceLike.cell(t_cell(one, 5u32, 1u32)))
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 1u64, cols: 2u64 },
+        [calc_value.CalcValue.number(7.0), calc_value.CalcValue.number(8.0)],
+    ) {
+        .Some(a) => a
+        .None => { assert false; return }
+    }
+    assert ref_implicit(calc_value.CalcValue.array(move arr), t_cell(one, 1u32, 1u32)) == calc_value.CalcValue.number(7.0)
+    assert ref_implicit(calc_value.CalcValue.number(3.0), t_cell(one, 1u32, 1u32)) == calc_value.CalcValue.number(3.0)
+}
+
+// ===========================================================================
+// 4. eval/compile.rs (13 tests)
+// ===========================================================================
+
+priv fn compile_t_legacy(formula: str) -> Result<CompiledPlan, CompileError> {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let s2: calc_value.SheetId = t_sheet_id(2u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 5u32, 3u32)
+    provide { calc_soft87.SoftAmdFpu, TwoSheetsCatalog(s1, s2) } {
+        compile(calc_syntax.parse_formula(formula), anchor, .Legacy)
+    }
+}
+
+test "eval_compile_an_array_constant_holds_an_element_after_every_separator" {
+    let refused: Vec<str> = [
+        "=COLUMNS({1,})", "=COLUMNS({,1})", "=COLUMNS({1,,2})", "=ROWS({1;})", "=ROWS({;1})",
+        "=ROWS({1;;2})", "=COLUMNS({})", "=COLUMNS({,})", "=ROWS({;})", "=ROWS({1,2;})",
+        "=ROWS({1,2;3,})", "=ROWS({1,2;,3})", "=COLUMNS({1,2,})", "=COLUMNS({1, })",
+        "=COLUMNS({ ,1})", "=COLUMNS({ })", "=ROWS({1;2,3})", "=COLUMNS({TRUE,})",
+        "=COLUMNS({\"a\",})", "=COLUMNS({#N/A,})", "=MEDIAN({\"ignored\",})", "=MEDIAN({,\"x\"})",
+        "=SUM({1,})", "=SUM({2;})", "=COUNTA({1,,})", "=COLUMNS({1%})", "=COLUMNS({--1})",
+        "=COLUMNS({(1)})", "=ROWS({1,2;3,4;})", "=COLUMNS({1,2;3,4,})", "=ROWS({\"x\";})",
+        "=ROWS({1;2;})", "=ROWS({TRUE;FALSE,})", "=COLUMNS({-1,})", "=COLUMNS({#DIV/0!,})",
+        "=SUM({1}+{2,})", "=SUM(IF(TRUE,{1,}))", "=INDEX({1,2,},1)", "=COUNT({1,2,3,})",
+        "=ROWS({1;2;3;})", "=SUM({1,2},{3,})", "=COLUMNS({ 1 , 2 , })", "=COLUMNS({\"\",})",
+        "=MAX({3,9;})", "=MIN({;3,9})", "=SUM({4,,5})", "=LEN({\"\",})", "=ROWS({5;6; })",
+        "=COLUMNS({ ,})",
+    ]
+    let i: u64 = 0u64
+    while i < refused.len() {
+        match compile_t_legacy(refused[i]) {
+            .Err(.Rejected { rule: .Grammar { rule: .Syntax }, .. }) => {}
+            _ => assert false
+        }
+        i += 1u64
+    }
+    assert i == refused.len() && i > 0u64
+    let taken: Vec<str> = [
+        "=COLUMNS({1 , 2})", "=COLUMNS({ 1,2 })", "=COLUMNS({1})", "=COLUMNS({-1,+2})",
+        "=COLUMNS({1.})", "=COLUMNS({.5,1E3})", "=COLUMNS({\"a\"\"b\",1})", "=COUNTA({\"\"})",
+        "=COUNTA({\"\",\"\"})", "=SUM({1,2},)", "=SUM(,{1,2})", "=SUM({1,2;3,4})",
+        "=ROWS({ 1 ; 2 })", "=AVERAGE({4,5})", "=COLUMNS({1;2})", "=SUM({7, 8})",
+        "=COUNTA({\"a\",\"\"})", "=COLUMNS({1,2,3})", "=ROWS({1;2;3})", "=COLUMNS({1,\"\",TRUE})",
+        "=SUM({ 5 })",
+    ]
+    let j: u64 = 0u64
+    while j < taken.len() {
+        assert compile_t_legacy(taken[j]) is .Ok(_)
+        j += 1u64
+    }
+}
+
+test "eval_compile_plan_cache_does_not_own_unused_plans_even_when_cloned" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 1u32, 1u32)
+    let cache: PlanCache = PlanCache.new()
+    provide { calc_soft87.SoftAmdFpu, TwoSheetsCatalog(s1, s1) } {
+        let id1: PlanId = match compile_cached(calc_syntax.parse_formula("=1+2"), .A1, anchor, mut cache, .Legacy, false, .None, false) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        let id2: PlanId = match compile_cached(calc_syntax.parse_formula("=1+2"), .A1, anchor, mut cache, .Legacy, false, .None, false) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        assert id1 == id2
+        assert cache.stats().live == 1u64
+        cache.release_plan(id1)
+        assert cache.get_view(id1) is .Some(_)
+        cache.release_plan(id2)
+        assert cache.stats().live == 0u64
+        assert cache.get_view(id1) is .None
+    }
+}
+
+test "eval_compile_plan_cache_collects_expired_metadata_while_preserving_live_identity" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 1u32, 1u32)
+    let cache: PlanCache = PlanCache.new()
+    provide { calc_soft87.SoftAmdFpu, TwoSheetsCatalog(s1, s1) } {
+        let held: PlanId = match compile_cached(calc_syntax.parse_formula("=1+2"), .A1, anchor, mut cache, .Legacy, false, .None, false) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        let n: u64 = 0u64
+        while n < 256u64 {
+            let tmp: PlanId = match compile_cached(calc_syntax.parse_formula("=${n}+3"), .A1, anchor, mut cache, .Legacy, false, .None, false) {
+                .Ok(id) => id
+                .Err(_) => { assert false; return }
+            }
+            cache.release_plan(tmp)
+            n += 1u64
+        }
+        assert cache.stats().live == 1u64
+        let _ev: u64 = cache.evict_expired()
+        assert cache.stats().entries == 1u64
+        let same: PlanId = match compile_cached(calc_syntax.parse_formula("=1+2"), .A1, anchor, mut cache, .Legacy, false, .None, false) {
+            .Ok(id) => id
+            .Err(_) => { assert false; return }
+        }
+        assert held == same
+        cache.release_plan(same)
+        cache.release_plan(held)
+        assert cache.evict_expired() == 1u64
+        assert cache.stats().entries == 0u64
+    }
+}
+
+test "eval_compile_unsupported_constructs_name_their_owner" {
+    match compile_t_legacy("=TaxRate*2") {
+        .Err(.NotModelled { gap: .Construct { owner, .. }, .. }) => assert owner == "dc-b1l"
+        _ => assert false
+    }
+    match compile_t_legacy("=Sheet2!TaxRate") {
+        .Err(.NotModelled { gap: .Construct { owner, .. }, .. }) => assert owner == "dc-b1l"
+        _ => assert false
+    }
+    let ok_cases: [str; 9] = [
+        "=(A1):B2", "=SUM(A1 B2)", "=SUM((A1,B2))", "=@A1:A3", "=A1#",
+        "=SUM({1,2})", "=(A1)(2)", "=LET(x,1,x)", "=LAMBDA(x,x)(1)",
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert compile_t_legacy(ok_cases[i]) is .Ok(_)
+        i += 1u64
+    }
+}
+
+test "eval_compile_refusals_are_typed" {
+    match compile_t_legacy("=1+") {
+        .Err(e) => assert e.rejection() == .Some(.Grammar { rule: .Syntax })
+        .Ok(_) => assert false
+    }
+    assert compile_t_legacy("=Nope!A1") is .Ok(_)
+    match compile_t_legacy("='S 1:S 2'!A1") {
+        .Err(.Reference { error: .UnknownSheet { .. }, .. }) => {}
+        _ => assert false
+    }
+    match compile_t_legacy("=$$XFE$$1") {
+        .Err(.Reference { error: .OutsideGrid, .. }) => {}
+        _ => assert false
+    }
+    match compile_t_legacy("=NOSUCH(1)") {
+        .Err(.NotModelled { span, gap: .UnknownFunction { spelling } }) => {
+            assert span == calc_syntax.TextSpan.new(1u64, 6u64)
+            assert spelling == "NOSUCH"
+        }
+        _ => assert false
+    }
+    let if_id: calc_func.FunctionId = match calc_func.catalogue_resolve_surface(.Call, "IF") {
+        .Ok(t) => t.id()
+        .Err(_) => { assert false; return }
+    }
+    match compile_t_legacy("=IF(1)") {
+        .Err(e) => assert e.rejection() == .Some(.Function { function: if_id, rule: .TooFewArguments })
+        .Ok(_) => assert false
+    }
+    let sum_id: calc_func.FunctionId = match calc_func.catalogue_resolve_surface(.Call, "SUM") {
+        .Ok(t) => t.id()
+        .Err(_) => { assert false; return }
+    }
+    match compile_t_legacy("=SUM()") {
+        .Err(e) => assert e.rejection() == .Some(.Function { function: sum_id, rule: .TooFewArguments })
+        .Ok(_) => assert false
+    }
+    let cb_id: calc_func.FunctionId = match calc_func.catalogue_resolve_surface(.Call, "COUNTBLANK") {
+        .Ok(t) => t.id()
+        .Err(_) => { assert false; return }
+    }
+    match compile_t_legacy("=COUNTBLANK(2)") {
+        .Err(e) => assert e.rejection() == .Some(.Function { function: cb_id, rule: .ReferenceRequired { index: 0u64 } })
+        .Ok(_) => assert false
+    }
+    let bad_lits: [str; 6] = ["=1E400", "=1E-310", "=1E-400", "=1E308", "=0E-309", "=0.0E-308"]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        match compile_t_legacy(bad_lits[i]) {
+            .Err(e) => assert e.rejection() == .Some(.Grammar { rule: .NumberLiteral })
+            .Ok(_) => assert false
+        }
+        i += 1u64
+    }
+}
+
+test "eval_compile_a_literal_below_the_normal_range_is_zero" {
+    let ok_lits: [str; 8] = [
+        "=1E-308", "=1E-309", "=0.1E-307", "=2.2250738585072014E-308",
+        "=1E-308+1E-308", "=-1E-309", "=2E-308-1E-308", "=2.3E-308",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert compile_t_legacy(ok_lits[i]) is .Ok(_)
+        i += 1u64
+    }
+    assert compile_t_legacy("=1E-310") is .Err(_)
+    assert compile_t_legacy("=1E-308") == compile_t_legacy("=0")
+}
+
+test "eval_compile_file_prefixes" {
+    let pairs: [(str, str); 16] = [
+        ("_xlfn.MAXIFS", "MAXIFS"),
+        ("_XlFn.MAXIFS", "MAXIFS"),
+        ("_xlfn._xlws.FILTER", "FILTER"),
+        ("_xLfN._xLwS.FILTER", "FILTER"),
+        ("_xlfn.STDEV.P", "STDEV.P"),
+        ("_xlfn.", ""),
+        ("_xlfn._xlws.", ""),
+        ("_xlfn._xlfn.MAXIFS", "_xlfn.MAXIFS"),
+        ("_xlfn._xlws._xlws.FILTER", "_xlws.FILTER"),
+        ("_xlws.FILTER", "_xlws.FILTER"),
+        ("_xlws._xlfn.MAXIFS", "_xlws._xlfn.MAXIFS"),
+        ("MAXIFS", "MAXIFS"),
+        ("_xlfnMAXIFS", "_xlfnMAXIFS"),
+        ("_xlf", "_xlf"),
+        ("_xlf€.SUM", "_xlf€.SUM"),
+        ("_xlfn._xl€.SUM", "_xl€.SUM"),
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert file_unprefixed(pairs[i].0) == pairs[i].1
+        i += 1u64
+    }
+    match compile_t_legacy("=_xlfn.NOSUCH(1)") {
+        .Err(.NotModelled { span, gap: .UnknownFunction { spelling } }) => {
+            assert span == calc_syntax.TextSpan.new(1u64, 12u64)
+            assert spelling == "_xlfn.NOSUCH"
+        }
+        _ => assert false
+    }
+}
+
+test "eval_compile_field_access_file_alias_uses_the_shared_id" {
+    assert file_function("_fV") == "FIELDVALUE"
+    let tgt: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Call, file_function("_FV")) {
+        .Ok(t) => t
+        .Err(_) => { assert false; return }
+    }
+    assert tgt.id() == calc_func.FIELD_ACCESS_ID
+}
+
+test "eval_compile_loaded_unprefixed_calls" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let s2: calc_value.SheetId = t_sheet_id(2u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 5u32, 3u32)
+    provide { calc_soft87.SoftAmdFpu, TwoSheetsCatalog(s1, s2) } {
+        let missing_prefix: [str; 6] = [
+            "=MAXIFS(A1:A3,B1:B3,\"x\")",
+            "=maxifs(A1:A3,B1:B3,\"x\")",
+            "=IFNA(1,2)",
+            "=XMATCH(1,A1:A3)",
+            "=MAXIFS(A1)",
+            "=MAXIFS({1,2},A1:A2,1)",
+        ]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let plan: CompiledPlan = match compile_loaded(calc_syntax.parse_formula(missing_prefix[i]), anchor, .Legacy) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            assert plan.blocks.len() == 1u64
+            assert plan.references.is_empty()
+            assert plan.blocks[0u64] == [.Literal { value: .Error { code: .Name } }]
+            i += 1u64
+        }
+        let eq_pairs: [(str, str); 4] = [
+            ("=_xlfn.MAXIFS(A1:A3,B1:B3,\"x\")", "=MAXIFS(A1:A3,B1:B3,\"x\")"),
+            ("=_xlfn._xlws.IFNA(1,2)", "=IFNA(1,2)"),
+            ("=SUM(A1:A3)+1", "=SUM(A1:A3)+1"),
+            ("=_xlfn.SUM(A1:A3)", "=SUM(A1:A3)"),
+        ]
+        let j: u64 = 0u64
+        while j < 4u64 {
+            assert compile_loaded(calc_syntax.parse_formula(eq_pairs[j].0), anchor, .Legacy)
+                == compile(calc_syntax.parse_formula(eq_pairs[j].1), anchor, .Legacy)
+            j += 1u64
+        }
+        let maxifs_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=MAXIFS(A1:A3,B1:B3,\"x\")"), anchor, .Legacy) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert maxifs_plan.blocks[0u64].len() == 5u64
+        let maxifs_id: calc_func.FunctionId = match calc_func.catalogue_resolve_surface(.Call, "MAXIFS") {
+            .Ok(t) => t.id()
+            .Err(_) => { assert false; return }
+        }
+        assert compile_loaded(calc_syntax.parse_formula("=_xlfn.MAXIFS(A1)"), anchor, .Legacy) == .Err(.Rejected {
+            span: calc_syntax.TextSpan.new(1u64, 16u64),
+            rule: .Function { function: maxifs_id, rule: .TooFewArguments },
+        })
+        assert compile_loaded(calc_syntax.parse_formula("=NOSUCH(1)"), anchor, .Legacy) == .Err(.NotModelled {
+            span: calc_syntax.TextSpan.new(1u64, 6u64),
+            gap: .UnknownFunction { spelling: "NOSUCH" },
+        })
+    }
+}
+
+priv fn compile_pushed_number(formula: str) -> f64 {
+    let plan: CompiledPlan = match compile_t_legacy(formula) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return 0.0 }
+    }
+    assert plan.blocks[0u64].len() == 1u64
+    match plan.blocks[0u64][0u64] {
+        .Literal { value: .Number { bits } } => std.f64.from_bits(bits)
+        _ => { assert false; 0.0 }
+    }
+}
+
+test "eval_compile_number_literals" {
+    assert compile_pushed_number("=0.1") == 0.1
+    assert compile_pushed_number("=.5") == 0.5
+    assert compile_pushed_number("=5.") == 5.0
+    assert compile_pushed_number("=1E3") == 1000.0
+    assert compile_pushed_number("=123456789012345") == 123_456_789_012_345.0
+    assert compile_pushed_number("=1234567890123450000") == 1.23456789012345e18
+    assert compile_pushed_number("=0.000000000000000000001") == 1e-21
+    assert std.f64.to_bits(compile_pushed_number("=0e5")) == std.f64.to_bits(0.0)
+    assert std.f64.to_bits(compile_pushed_number("=9.99999999999999E307")) == 0x7fe1_ccf3_85eb_c89bu64
+    assert std.f64.to_bits(compile_pushed_number("=9.999999999999999E307")) == 0x7fe1_ccf3_85eb_c89bu64
+    match compile_t_legacy("=1E308") {
+        .Err(e) => assert e.rejection() == .Some(.Grammar { rule: .NumberLiteral })
+        .Ok(_) => assert false
+    }
+}
+
+test "eval_compile_string_and_logical_literals" {
+    let plan: CompiledPlan = match compile_t_legacy("=\"a\"\"b\"&TRUE&false") {
+        .Ok(p) => p
+        .Err(_) => { assert false; return }
+    }
+    let lits: Vec<Literal> = []
+    let i: u64 = 0u64
+    while i < plan.blocks[0u64].len() {
+        match plan.blocks[0u64][i] {
+            .Literal { value } => lits.push(value.clone())
+            _ => {}
+        }
+        i += 1u64
+    }
+    assert lits == [
+        .Text { value: calc_value.ExcelText.from_interop_assignment("a\"b") },
+        .Logical { value: true },
+        .Logical { value: false },
+    ]
+}
+
+priv fn count_near_zero_checks(formula: str) -> u64 {
+    let plan: CompiledPlan = match compile_t_legacy(formula) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return 999u64 }
+    }
+    let n: u64 = 0u64
+    let b: u64 = 0u64
+    while b < plan.blocks.len() {
+        let i: u64 = 0u64
+        while i < plan.blocks[b].len() {
+            if plan.blocks[b][i] == .NearZeroCheck {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        b += 1u64
+    }
+    n
+}
+
+test "eval_compile_final_sums_are_marked" {
+    assert count_near_zero_checks("=0.5-0.4-0.1") == 1u64
+    assert count_near_zero_checks("=(0.5-0.4-0.1)") == 0u64
+    assert count_near_zero_checks("=+(1+2)") == 0u64
+    assert count_near_zero_checks("=+(1+2)-1") == 1u64
+    assert count_near_zero_checks("=IF(1+1,2-1,3+4)") == 0u64
+    assert count_near_zero_checks("=LET(a,1,2-a)") == 0u64
+    assert count_near_zero_checks("=IFERROR(0.5-0.4-0.1,1)") == 0u64
+    assert count_near_zero_checks("=IFNA(#N/A,2-1)") == 0u64
+    assert count_near_zero_checks("=IFERROR(IF(TRUE,2-1),1)") == 0u64
+    assert count_near_zero_checks("=IF(TRUE,IFERROR(1,2-1))") == 0u64
+    assert count_near_zero_checks("=1*(0.5-0.4-0.1)") == 0u64
+    assert count_near_zero_checks("=-(1+2)") == 0u64
+    assert count_near_zero_checks("=2*-(1+2)") == 0u64
+    assert count_near_zero_checks("=SUM(1+2)") == 0u64
+    assert count_near_zero_checks("=(1+2)%") == 0u64
+    assert count_near_zero_checks("=1+2=3") == 0u64
+}
+
+test "eval_compile_final_sum_check_instructions" {
+    let minus: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Infix, "-") { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let plus: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Infix, "+") { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let mul: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Infix, "*") { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let neg: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Prefix, "-") { .Ok(t) => t, .Err(_) => { assert false; return } }
+
+    let p1: CompiledPlan = match compile_t_legacy("=0.5-0.4-0.1") { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert p1.blocks.len() == 1u64
+    assert p1.blocks[0u64] == [
+        .Literal { value: .Number { bits: std.f64.to_bits(0.5) } },
+        .Literal { value: .Number { bits: std.f64.to_bits(0.4) } },
+        .Call { target: minus, argc: 2u64, retain: false, synthetic: false, admission: .IntersectAll },
+        .Literal { value: .Number { bits: std.f64.to_bits(0.1) } },
+        .Call { target: minus, argc: 2u64, retain: true, synthetic: false, admission: .IntersectAll },
+        .NearZeroGuard { skip: 5u64 },
+        .Copy { depth: 2u64 },
+        .Call { target: neg, argc: 1u64, retain: false, synthetic: true, admission: .Lift },
+        .Copy { depth: 2u64 },
+        .Call { target: neg, argc: 1u64, retain: false, synthetic: true, admission: .Lift },
+        .NearZeroCheck,
+    ]
+
+    let p2: CompiledPlan = match compile_t_legacy("=-0.5+1") { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert p2.blocks.len() == 1u64
+    assert p2.blocks[0u64] == [
+        .Literal { value: .Number { bits: std.f64.to_bits(0.5) } },
+        .Call { target: neg, argc: 1u64, retain: false, synthetic: false, admission: .IntersectAll },
+        .Literal { value: .Number { bits: std.f64.to_bits(1.0) } },
+        .Call { target: plus, argc: 2u64, retain: true, synthetic: false, admission: .IntersectAll },
+        .NearZeroGuard { skip: 5u64 },
+        .Copy { depth: 2u64 },
+        .Call { target: neg, argc: 1u64, retain: false, synthetic: true, admission: .Lift },
+        .Copy { depth: 2u64 },
+        .Call { target: neg, argc: 1u64, retain: false, synthetic: true, admission: .Lift },
+        .NearZeroCheck,
+    ]
+
+    let p3: CompiledPlan = match compile_t_legacy("=1*(0.5-0.4)") { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert p3.blocks.len() == 1u64
+    assert p3.blocks[0u64] == [
+        .Literal { value: .Number { bits: std.f64.to_bits(1.0) } },
+        .Literal { value: .Number { bits: std.f64.to_bits(0.5) } },
+        .Literal { value: .Number { bits: std.f64.to_bits(0.4) } },
+        .Call { target: minus, argc: 2u64, retain: false, synthetic: false, admission: .IntersectAll },
+        .Call { target: mul, argc: 2u64, retain: false, synthetic: false, admission: .IntersectAll },
+    ]
+}
+
+// ===========================================================================
+// 5. eval/run.rs (34 tests)
+// ===========================================================================
+
+test "eval_run_an_order_statistic_reads_its_selector_before_its_array" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let e2: calc_value.CellKey = t_cell(s1, 2u32, 5u32)
+    let one: calc_value.CalcValue = calc_value.CalcValue.number(1.0)
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 1u64, cols: 4u64 },
+        [one.clone(), one.clone(), one, calc_value.CalcValue.unread(e2)],
+    ) {
+        .Some(a) => a
+        .None => { assert false; return }
+    }
+    let na: calc_value.CalcValue = calc_value.CalcValue.error(.NA)
+    let args: [calc_value.CalcValue; 2] = [calc_value.CalcValue.array(move arr), na.clone()]
+    match first_error_plan(args, true) {
+        .Ok(.Some(.Run { arguments: given, .. })) => {
+            let held: view calc_value.CalcArray = match given[0u64].as_array() { .Some(a) => a, .None => { assert false; return } }
+            let got_el: Option<calc_value.CalcValue> = match held.get(0u64, 3u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+            assert got_el == .Some(na.clone())
+            assert given[1u64] == na
+        }
+        _ => assert false
+    }
+    match first_error_plan(args, false) {
+        .Err(.MissingInput { cell }) => assert cell == e2
+        _ => assert false
+    }
+}
+
+test "eval_run_catalogue_lifting_matches_argument_preparation" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let at: calc_value.CellKey = anchor.cell()
+    let next: calc_value.CellKey = t_cell(at.sheet(), at.row() + 1u32, at.column())
+    let range: calc_value.ReferenceLike = calc_value.ReferenceLike.area(t_area(at.sheet(), at.row(), at.column(), next.row(), next.column()))
+    let a_nums: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 2u64, cols: 1u64 },
+        [calc_value.CalcValue.number(1.0), calc_value.CalcValue.number(2.0)],
+    ) { .Some(a) => a, .None => { assert false; return } }
+    let arr_nums: calc_value.CalcValue = calc_value.CalcValue.array(move a_nums)
+    let a_refs: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 2u64, cols: 1u64 },
+        [calc_value.CalcValue.reference(calc_value.ReferenceLike.cell(at)), calc_value.CalcValue.reference(calc_value.ReferenceLike.cell(next))],
+    ) { .Some(a) => a, .None => { assert false; return } }
+    let arr_refs: calc_value.CalcValue = calc_value.CalcValue.array(move a_refs)
+    let origins: [(calc_func.LiftingOrigin, calc_value.CalcValue); 3] = [
+        (.Array, move arr_nums),
+        (.Range, calc_value.CalcValue.reference(move range)),
+        (.ReferenceArray, move arr_refs),
+    ]
+    let modes: [(calc_func.LiftingMode, calc_syntax.FormulaForm, Place); 6] = [
+        (.Dynamic, .Dynamic, .Value),
+        (.Legacy { context: .Value }, .Legacy, .Value),
+        (.Legacy { context: .Aggregate }, .Legacy, .Aggregate),
+        (.Legacy { context: .Array }, .Legacy, .Array),
+        (.Legacy { context: .ArrayAggregate }, .Legacy, .ArrayAggregate),
+        (.Legacy { context: .Unknown }, .Legacy, .Unknown),
+    ]
+    let targets: Vec<calc_func.FunctionCallTarget> = calc_func.catalogue_targets()
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: calc_value.CalcValue.number(99.0),
+        asked: 0u64,
+        facts: [],
+    })
+    defer eval_drop_everywhere(move st_mtx)
+    let count: u64 = 0u64
+    provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            EvalEverywhereSheet(st_mtx),
+        } {
+            let mi: u64 = 0u64
+            while mi < 6u64 {
+                let (mode, form, place): (calc_func.LiftingMode, calc_syntax.FormulaForm, Place) = modes[mi]
+                let plan: CompiledPlan = match compile(calc_syntax.parse_formula("=1"), anchor, form) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let run: EvalRun = EvalRun {
+                    instance: instantiate(plan, anchor),
+                    scratch: EvalScratch.new(),
+                    arena: CursorArena.new(),
+                    base: 0u64,
+                    depth: 0u64,
+                    budget: 0u64,
+                    block_base: 0u64,
+                    call_depth_limit: MAX_CALL_DEPTH,
+                    numeric: .Fast,
+                    environment: .None,
+                    lotus_evaluation: false,
+                    request: READ_REQUEST_DEPENDENCY,
+                    workbookless: false,
+                    caller: .Some(at),
+                    invocation: .None,
+                    user_view: .None,
+                    current_name: .None,
+                    name_blocks: [],
+                    held: .None,
+                    criterion: false,
+                    criterion_status: .None,
+                    whole: false,
+                }
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    let target: calc_func.FunctionCallTarget = targets[ti]
+                    let entry: calc_func.DeclarationRef = match calc_func.declaration(target.id()) {
+                        .Some(d) => d
+                        .None => { ti += 1u64; continue }
+                    }
+                    if !(entry.implementation() is .Held) {
+                        ti += 1u64
+                        continue
+                    }
+                    let demand: calc_func.ArgumentDemand = target.argument_demand()
+                    let lazy: bool = demand.is_lazy()
+                    let lifted_adm: Admission = if form == .Dynamic { .Lift } else { place.admission() }
+                    let adm: Admission = match (form, entry.notation()) {
+                        (.Legacy, .Call) => place.argument(entry.spelling(), 0u64, .Some(.Value), lazy).admission()
+                        _ => lifted_adm
+                    }
+                    let sel_lifts: bool = if demand == .BranchOnCondition {
+                        let r0: Result<calc_value.CalcValue, EvalFault> = try {
+                            run.admit(target, 0u64, origins[0u64].1.clone(), adm)?
+                        } catch { EvalWait { target: wt } => .Err(.MissingInput { cell: wt }) }
+                        match r0 {
+                            .Ok(v) => is_lifted(target, form, 0u64, v)
+                            .Err(_) => false
+                        }
+                    } else {
+                        false
+                    }
+                    // Check parameter slots up to arity.max (bounded for variadic fns to 4 distinct positions).
+                    let admitted: Vec<calc_value.CalcValue> = []
+                    let max_idx: u64 = entry.arity().max
+                    let check_limit: u64 = if max_idx > 10u64 { 6u64 } else { max_idx }
+                    let index: u64 = 0u64
+                    while index < check_limit {
+                        while run.scratch.stack.len() <= index {
+                            run.scratch.stack.push(calc_value.CalcValue.number(0.0))
+                        }
+                        run.scratch.stack.truncate(index + 1u64)
+                        let oi: u64 = 0u64
+                        while oi < 3u64 {
+                            let origin: calc_func.LiftingOrigin = origins[oi].0
+                            let raw: view calc_value.CalcValue = origins[oi].1
+                            let implicit: bool = !lazy && form == .Legacy && origin == .Range
+                                && intersects_reference(place, entry.spelling(), index)
+                            run.scratch.stack[index] = if implicit { ref_implicit(raw, at) } else { raw.to_owned() }
+                            let actual_res: Result<calc_func.Lifting, EvalFault> = if lazy {
+                                let av: Result<calc_value.CalcValue, EvalFault> = try {
+                                    run.admit(target, index, raw.to_owned(), adm)?
+                                } catch { EvalWait { target: wt } => .Err(.MissingInput { cell: wt }) }
+                                match av {
+                                    .Err(e) => .Err(e)
+                                    .Ok(val) => {
+                                        if index == 0u64 || demand == .FallbackOnError {
+                                            let lifted: bool = is_lifted(target, form, index, val)
+                                            .Ok(classify_lifting(lifted, val, origin, implicit, lazy, target, form, index))
+                                        } else if sel_lifts {
+                                            let lo: Result<calc_value.CalcValue, EvalFault> = try {
+                                                run.lift_operand(move val, lifted_adm)?
+                                            } catch { EvalWait { target: wt } => .Err(.MissingInput { cell: wt }) }
+                                            match lo {
+                                                .Ok(lv) => {
+                                                    assert lifted_array(lv) is .Some(_)
+                                                    .Ok(.ElementwiseWhenLifted)
+                                                }
+                                                .Err(e) => .Err(e)
+                                            }
+                                        } else {
+                                            .Ok(.Whole)
+                                        }
+                                    }
+                                }
+                            } else if entry.traits().paired_result != .None {
+                                let opv: calc_value.CalcValue = run.operand(target, index)
+                                let av: Result<calc_value.CalcValue, EvalFault> = try {
+                                    run.admit(target, index, move opv, adm)?
+                                } catch { EvalWait { target: wt } => .Err(.MissingInput { cell: wt }) }
+                                match av {
+                                    .Err(e) => .Err(e)
+                                    .Ok(val) => .Ok(classify_lifting(is_lifted(target, form, index, val), val, origin, implicit, lazy, target, form, index))
+                                }
+                            } else {
+                                admitted.clear()
+                                let av: Result<(bool, Vec<u64>), EvalFault> = try {
+                                    run.admit_arguments(target, 0u64, index + 1u64, adm, mut admitted)?
+                                } catch { EvalWait { target: wt } => .Err(.MissingInput { cell: wt }) }
+                                match av {
+                                    .Err(e) => .Err(e)
+                                    .Ok((lifted, _)) => .Ok(classify_lifting(lifted, admitted[index], origin, implicit, lazy, target, form, index))
+                                }
+                            }
+                            let actual: calc_func.Lifting = match actual_res {
+                                .Ok(a) => a
+                                .Err(.AreaAsValue { .. } | .NotModelled { .. }) => .Unmeasured
+                                .Err(_) => { assert false; .Unmeasured }
+                            }
+                            let expected: calc_func.Lifting = if entry.kernel_lifts_raw(index) && actual == .Whole {
+                                match (mode, origin) {
+                                    (.Dynamic, .Array | .Range) => .Elementwise
+                                    (.Legacy { context: .Array }, .Array | .Range) => .Elementwise
+                                    (.Legacy { context: .Aggregate }, .Array) => .Elementwise
+                                    (.Dynamic, .ReferenceArray) => {
+                                        if target.held_references(index) != .Refuse { .Elementwise } else { .Unmeasured }
+                                    }
+                                    _ => .Unmeasured
+                                }
+                            } else {
+                                actual
+                            }
+                            assert calc_func.parameter_lifting(entry, index, mode, origin) == .Some(expected)
+                            count += 1u64
+                            run.scratch.stack[index] = calc_value.CalcValue.number(0.0)
+                            oi += 1u64
+                        }
+                        index += 1u64
+                    }
+                    ti += 1u64
+                }
+                mi += 1u64
+            }
+        }
+    }
+    assert count > 10_000u64
+}
+
+priv fn classify_lifting(
+    lifted: bool,
+    value: calc_value.CalcValue,
+    origin: calc_func.LiftingOrigin,
+    implicit: bool,
+    lazy: bool,
+    target: calc_func.FunctionCallTarget,
+    form: calc_syntax.FormulaForm,
+    index: u64,
+) -> calc_func.Lifting {
+    if lifted {
+        let uses_ref: bool = !lazy && origin == .ReferenceArray
+            && (target.parameter_class(index) != .Some(.Value) || lifts_over_references(target, form))
+        return if uses_ref { .PerReference } else { .Elementwise }
+    }
+    if implicit {
+        return .Intersect
+    }
+    match (origin, value.core()) {
+        (.Range, .Error { .. }) => .Rejected
+        (.Range | .Array, .Number { .. }) => .Intersect
+        (.ReferenceArray, .Reference { .. } | .Number { .. }) => .FirstReference
+        _ => .Whole
+    }
+}
+
+priv layer SheetGridRead(cells: view Map<(u32, u32), calc_value.CalcValue>): SheetRead {
+    fn read_cell(_req: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        match cells.get_view((at.row(), at.column())) {
+            .Some(v) => .Value { value: v.to_owned() }
+            .None => .Blank
+        }
+    }
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let entries: Vec<calc_func.CellEntry> = []
+        let r: u32 = area.first().row()
+        while r <= area.last().row() {
+            let c: u32 = area.first().column()
+            while c <= area.last().column() {
+                match cells.get_view((r, c)) {
+                    .Some(v) => entries.push(calc_func.CellEntry { key: t_cell(area.sheet(), r, c), value: v.to_owned() })
+                    .None => {}
+                }
+                c += 1u32
+            }
+            r += 1u32
+        }
+        .Entries { entries: move entries }
+    }
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        let out: Vec<calc_value.CalcValue> = Vec.with_capacity(area.cell_count())
+        let r: u32 = area.first().row()
+        while r <= area.last().row() {
+            let c: u32 = area.first().column()
+            while c <= area.last().column() {
+                match cells.get_view((r, c)) {
+                    .Some(v) => out.push(v.to_owned())
+                    .None => out.push(calc_value.CalcValue.empty())
+                }
+                c += 1u32
+            }
+            r += 1u32
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape { rows: area.row_count().to_u64(), cols: area.column_count().to_u64() }
+        match calc_value.CalcArray.new(shape, move out) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+        }
+    }
+    fn read_fact(_f: FactRead) {}
+    fn spill_extent(_a: calc_value.CellKey) -> SpillExtent fails { EvalWait } { .NotModelled }
+    fn is_dynamic_array(_a: calc_value.CellKey) -> Option<bool> { .None }
+    fn pending_producer(_a: calc_value.CellKey) -> bool { false }
+    fn can_reuse_reads() -> bool { true }
+    fn search_line(_r: ReadRequest, _a: calc_value.GridArea, _k: calc_func.ExactLookupKey, _f: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_r: ReadRequest, _a: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_a: calc_value.GridArea, _s: AreaSum) {}
+    fn rows_hold_a_cell(_sh: calc_value.SheetId, _f: u32, _l: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(_a: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn mk_row_arr(vals: Vec<calc_value.CalcValue>) -> calc_value.CalcValue {
+    let cols: u64 = vals.len()
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.new(calc_value.ArrayShape { rows: 1u64, cols }, vals.clone()) {
+        .Some(a) => a
+        .None => { assert false; return calc_value.CalcValue.error(.Value) }
+    }
+    calc_value.CalcValue.array(move arr)
+}
+
+priv fn mk_col_arr(vals: Vec<calc_value.CalcValue>) -> calc_value.CalcValue {
+    let rows: u64 = vals.len()
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.new(calc_value.ArrayShape { rows, cols: 1u64 }, vals.clone()) {
+        .Some(a) => a
+        .None => { assert false; return calc_value.CalcValue.error(.Value) }
+    }
+    calc_value.CalcValue.array(move arr)
+}
+
+priv fn eval_grid_helper(
+    cells: view Map<(u32, u32), calc_value.CalcValue>,
+    anchor: FormulaAnchor,
+    fml: str,
+    form: calc_syntax.FormulaForm,
+) -> calc_value.CalcValue {
+    provide { calc_soft87.SoftAmdFpu, DefaultEvalServices } {
+        provide { SheetGridRead(cells) } {
+            let p: CompiledPlan = match compile(calc_syntax.parse_formula(fml), anchor, form) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return calc_value.CalcValue.error(.Value) }
+            }
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            try {
+                match evaluate(instantiate(p, anchor), mut scratch, ctx)? {
+                    .Ok(v) => v
+                    .Err(_) => { assert false; calc_value.CalcValue.error(.Value) }
+                }
+            } catch { EvalWait { .. } => { assert false; calc_value.CalcValue.error(.Value) } }
+        }
+    }
+}
+
+test "eval_run_catalogue_lifting_tracks_kernel_lifted_parameters" {
+    let cells: Map<(u32, u32), calc_value.CalcValue> = Map.new()
+    let rows: [(u32, f64, str, f64, str); 4] = [
+        (1u32, 10.0, "a", 1.0, "x"),
+        (2u32, 20.0, "b", 1.0, "x"),
+        (3u32, 30.0, "a", 2.0, "x"),
+        (4u32, 40.0, "b", 2.0, "y"),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (r, a, b, c, d): (u32, f64, str, f64, str) = rows[i]
+        cells.insert((r, 1u32), calc_value.CalcValue.number(a))
+        cells.insert((r, 2u32), eval_text(b))
+        cells.insert((r, 3u32), calc_value.CalcValue.number(c))
+        cells.insert((r, 4u32), eval_text(d))
+        i += 1u64
+    }
+    cells.insert((1u32, 5u32), eval_text("a"))
+    cells.insert((2u32, 5u32), eval_text("b"))
+    cells.insert((1u32, 6u32), calc_value.CalcValue.number(1.0))
+    cells.insert((1u32, 7u32), calc_value.CalcValue.number(2.0))
+
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 10u32, 10u32)
+    let div0: calc_value.CalcValue = calc_value.CalcValue.error(.Div0)
+
+    assert eval_grid_helper(cells, anchor, "=COUNTIF(A1:A4,{\">15\",\"<25\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(3.0), calc_value.CalcValue.number(2.0)])
+    assert eval_grid_helper(cells, anchor, "=COUNTIF(B1:B4,E1:E2)", .Dynamic) == mk_col_arr([calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(2.0)])
+    assert eval_grid_helper(cells, anchor, "=SUMIF(B1:B4,{\"a\",\"b\"},A1:A4)", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(40.0), calc_value.CalcValue.number(60.0)])
+    assert eval_grid_helper(cells, anchor, "=SUMIF(B1:B4,E1:E2,A1:A4)", .Dynamic) == mk_col_arr([calc_value.CalcValue.number(40.0), calc_value.CalcValue.number(60.0)])
+    assert eval_grid_helper(cells, anchor, "=AVERAGEIF(B1:B4,{\"a\",\"z\"},A1:A4)", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(20.0), div0.clone()])
+    assert eval_grid_helper(cells, anchor, "=AVERAGEIF(B1:B4,E1:E2,A1:A4)", .Dynamic) == mk_col_arr([calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(30.0)])
+    assert eval_grid_helper(cells, anchor, "=COUNTIFS(B1:B4,\"a\",C1:C4,1,D1:D4,{\"x\",\"y\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(1.0), calc_value.CalcValue.number(0.0)])
+    assert eval_grid_helper(cells, anchor, "=SUMIFS(A1:A4,B1:B4,\"b\",C1:C4,\">0\",D1:D4,{\"x\",\"y\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(40.0)])
+    assert eval_grid_helper(cells, anchor, "=AVERAGEIFS(A1:A4,B1:B4,\"a\",C1:C4,\">0\",D1:D4,{\"x\",\"y\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(20.0), div0])
+    assert eval_grid_helper(cells, anchor, "=MAXIFS(A1:A4,B1:B4,\"b\",C1:C4,\">0\",D1:D4,{\"x\",\"y\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(40.0)])
+    assert eval_grid_helper(cells, anchor, "=MINIFS(A1:A4,B1:B4,\"b\",C1:C4,\">0\",D1:D4,{\"x\",\"y\"})", .Dynamic) == mk_row_arr([calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(40.0)])
+
+    let tbl2d: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 2u64, cols: 2u64 },
+        [calc_value.CalcValue.number(10.0), calc_value.CalcValue.number(30.0), calc_value.CalcValue.number(20.0), calc_value.CalcValue.number(40.0)],
+    ) { .Some(a) => a, .None => { assert false; return } }
+    assert eval_grid_helper(cells, anchor, "=SUMIFS(A1:A4,B1:B4,E1:E2,C1:C4,F1:G1)", .Dynamic) == calc_value.CalcValue.array(move tbl2d)
+
+    assert eval_grid_helper(cells, anchor, "=SUM(COUNTIF(A1:A4,{\">15\",\"<25\"}))", .Legacy) == calc_value.CalcValue.number(5.0)
+    assert eval_grid_helper(cells, anchor, "=SUMPRODUCT(COUNTIF(A1:A4,{\">15\",\"<25\"}))", .Legacy) == calc_value.CalcValue.number(5.0)
+    assert eval_grid_helper(cells, anchor, "=SUMPRODUCT(SUMIF(B1:B4,E1:E2,A1:A4))", .Legacy) == calc_value.CalcValue.number(100.0)
+
+    // Verify catalogue parameter_lifting table across all 8 functions & 6 modes.
+    let specs: [(str, Vec<u64>, Vec<u64>, bool); 8] = [
+        ("COUNTIF", [0u64], [1u64], true),
+        ("SUMIF", [0u64, 2u64], [1u64], true),
+        ("AVERAGEIF", [0u64, 2u64], [1u64], false),
+        ("COUNTIFS", [0u64, 2u64, 4u64, 6u64], [1u64, 3u64, 5u64, 7u64], false),
+        ("SUMIFS", [0u64, 1u64, 3u64, 5u64], [2u64, 4u64, 6u64, 8u64], false),
+        ("AVERAGEIFS", [0u64, 1u64, 3u64, 5u64], [2u64, 4u64, 6u64, 8u64], false),
+        ("MAXIFS", [0u64, 1u64, 3u64, 5u64], [2u64, 4u64, 6u64, 8u64], false),
+        ("MINIFS", [0u64, 1u64, 3u64, 5u64], [2u64, 4u64, 6u64, 8u64], false),
+    ]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let entry: calc_func.DeclarationRef = match calc_func.named(specs[si].0) { .Some(d) => d, .None => { assert false; return } }
+        let leg_ref: calc_func.Lifting = if specs[si].3 { .PerReference } else { .FirstReference }
+        let modes: [(calc_func.LiftingMode, calc_func.Lifting, calc_func.Lifting, calc_func.Lifting); 6] = [
+            (.Dynamic, .Elementwise, .Elementwise, .PerReference),
+            (.Legacy { context: .Value }, .Unmeasured, .Intersect, leg_ref),
+            (.Legacy { context: .Aggregate }, .Elementwise, .Intersect, leg_ref),
+            (.Legacy { context: .Array }, .Elementwise, .Elementwise, leg_ref),
+            (.Legacy { context: .ArrayAggregate }, .Unmeasured, .Intersect, leg_ref),
+            (.Legacy { context: .Unknown }, .Unmeasured, .Intersect, leg_ref),
+        ]
+        let mi: u64 = 0u64
+        while mi < 6u64 {
+            let (mode, crit_arr, crit_rng, ref_arr): (calc_func.LiftingMode, calc_func.Lifting, calc_func.Lifting, calc_func.Lifting) = modes[mi]
+            let ri: u64 = 0u64
+            while ri < specs[si].1.len() {
+                let idx: u64 = specs[si].1[ri]
+                assert calc_func.parameter_lifting(entry, idx, mode, .Array) == .Some(.Elementwise)
+                assert calc_func.parameter_lifting(entry, idx, mode, .Range) == .Some(.Whole)
+                assert calc_func.parameter_lifting(entry, idx, mode, .ReferenceArray) == .Some(ref_arr)
+                ri += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < specs[si].2.len() {
+                let idx: u64 = specs[si].2[ci]
+                assert calc_func.parameter_lifting(entry, idx, mode, .Array) == .Some(crit_arr)
+                assert calc_func.parameter_lifting(entry, idx, mode, .Range) == .Some(crit_rng)
+                assert calc_func.parameter_lifting(entry, idx, mode, .ReferenceArray) == .Some(ref_arr)
+                ci += 1u64
+            }
+            mi += 1u64
+        }
+        si += 1u64
+    }
+}
+
+test "eval_run_catalogue_lifting_tracks_lazy_selectors" {
+    let cases: [(str, u64, calc_func.Lifting); 7] = [
+        ("IF", 0u64, .Elementwise),
+        ("IF", 1u64, .ElementwiseWhenLifted),
+        ("IF", 2u64, .ElementwiseWhenLifted),
+        ("CHOOSE", 0u64, .Elementwise),
+        ("CHOOSE", 254u64, .ElementwiseWhenLifted),
+        ("IFERROR", 1u64, .Elementwise),
+        ("IFNA", 1u64, .Elementwise),
+    ]
+    let origins: [calc_func.LiftingOrigin; 3] = [.Array, .Range, .ReferenceArray]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let entry: calc_func.DeclarationRef = match calc_func.named(cases[i].0) { .Some(d) => d, .None => { assert false; return } }
+        let oi: u64 = 0u64
+        while oi < 3u64 {
+            assert calc_func.parameter_lifting(entry, cases[i].1, .Dynamic, origins[oi]) == .Some(cases[i].2)
+            oi += 1u64
+        }
+        i += 1u64
+    }
+    let sp_cases: [(str, u64); 5] = [
+        ("=IF(TRUE,{1;2},{4;5;6})", 2u64),
+        ("=IF({TRUE;FALSE},{1;2},{4;5;6})", 3u64),
+        ("=CHOOSE({1;2},{1;2},{4;5;6})", 3u64),
+        ("=IFERROR(1/0,{4;5;6})", 3u64),
+        ("=IFNA(NA(),{4;5;6})", 3u64),
+    ]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        match eval_dynamic(sp_cases[si].0, calc_value.CalcValue.empty()) {
+            .Ok(v) => match v.as_array() {
+                .Some(a) => assert a.cell_count() == sp_cases[si].1
+                .None => assert false
+            }
+            .Err(_) => assert false
+        }
+        si += 1u64
+    }
+    assert eval_dynamic("=IFERROR(1,{4;5;6})", calc_value.CalcValue.empty()) == .Ok(calc_value.CalcValue.number(1.0))
+}
+
+test "eval_run_a_cell_is_picked_only_by_what_the_formula_writes" {
+    let na: calc_value.CalcValue = calc_value.CalcValue.error(.NA)
+    let one: calc_value.CalcValue = calc_value.CalcValue.number(1.0)
+    let cases: [(str, calc_value.CalcValue); 9] = [
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,B1:B2,A1:A2)))", one.clone()),
+        ("=ROWS(-FORMULATEXT(INDEX(A1:A2,1,1)))", one),
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,{1;2},A1:A2)))", na.clone()),
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,IF(TRUE,B1:B2),A1:A2)))", na.clone()),
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,B1:B2,IF(TRUE,A1:A2))))", na.clone()),
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,LET(r,B1:B2,r),A1:A2)))", na.clone()),
+        ("=ROWS(-FORMULATEXT(XLOOKUP(2,B1:B2*1,A1:A2)))", na.clone()),
+        ("=ROWS(-FORMULATEXT(LAMBDA(r,XLOOKUP(2,r,A1:A2))(B1:B2)))", na.clone()),
+        ("=ROWS(-FORMULATEXT(INDEX(A1:A2,1+0,1)))", na),
+    ]
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+            value: calc_value.CalcValue.number(2.0),
+            asked: 0u64,
+            facts: [],
+        })
+        let got: Result<calc_value.CalcValue, EvalFault> = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                EvalEverywhereSheet(st_mtx),
+                NoFormulasHost(.None),
+            } {
+                let plan: CompiledPlan = match compile(calc_syntax.parse_formula(cases[i].0), anchor, .Dynamic) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let scratch: EvalScratch = EvalScratch.new()
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                try { evaluate(instantiate(plan, anchor), mut scratch, ctx)? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            }
+        }
+        eval_drop_everywhere(move st_mtx)
+        assert got == .Ok(cases[i].1.clone())
+        i += 1u64
+    }
+}
+
+test "eval_run_row_and_column_of_the_own_cell_keep_its_shape_at_an_array_place" {
+    let one: calc_value.CalcValue = calc_value.CalcValue.number(1.0)
+    let div0: calc_value.CalcValue = calc_value.CalcValue.error(.Div0)
+    let cases: [(str, calc_value.CalcValue); 9] = [
+        ("=ROWS(-ROW()/0)", one.clone()),
+        ("=ROWS(-COLUMN()/0)", one.clone()),
+        ("=COLUMNS(ROW()/0)", one.clone()),
+        ("=COLUMNS(COLUMN()/0)", one.clone()),
+        ("=COLUMNS(LEN(ROW())/0)", one.clone()),
+        ("=ROWS(-ROW(E2)/0)", one),
+        ("=ROWS(-ROW(E2:E2)/0)", div0),
+        ("=ROW()", calc_value.CalcValue.number(5.0)),
+        ("=COLUMN()+0", calc_value.CalcValue.number(5.0)),
+    ]
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+            value: calc_value.CalcValue.number(5.0),
+            asked: 0u64,
+            facts: [],
+        })
+        let got: Result<calc_value.CalcValue, EvalFault> = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                EvalEverywhereSheet(st_mtx),
+                NoFormulasHost(.Some(anchor.cell())),
+            } {
+                let plan: CompiledPlan = match compile(calc_syntax.parse_formula(cases[i].0), anchor, .Dynamic) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let scratch: EvalScratch = EvalScratch.new()
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                try { evaluate(instantiate(plan, anchor), mut scratch, ctx)? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            }
+        }
+        eval_drop_everywhere(move st_mtx)
+        assert got == .Ok(cases[i].1.clone())
+        i += 1u64
+    }
+}
+
+test "eval_run_iseven_and_isodd_over_a_box_have_no_one_value" {
+    let err_v: calc_value.CalcValue = calc_value.CalcValue.error(.Value)
+    let box_cases: [str; 3] = [
+        "=ISEVEN(INDEX(GROUPBY({\"a\";\"a\";\"b\"},{1;2;3},LAMBDA(x,x),0,0),1,2))",
+        "=ISODD(INDEX(GROUPBY({\"a\";\"a\";\"b\"},{1;2;3},LAMBDA(x,x),0,0),1,2))",
+        "=N(INDEX(GROUPBY({\"a\";\"a\";\"b\"},{6;1;3},LAMBDA(x,x),0,0),1,2))",
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert eval_dynamic(box_cases[i], calc_value.CalcValue.empty()) == .Ok(err_v.clone())
+        i += 1u64
+    }
+    let f: calc_value.CalcValue = calc_value.CalcValue.logical(false)
+    let t: calc_value.CalcValue = calc_value.CalcValue.logical(true)
+    match eval_dynamic("=ISEVEN(GROUPBY({\"a\";\"a\";\"b\"},{1;2;3},LAMBDA(x,x),0,0))", calc_value.CalcValue.empty()) {
+        .Ok(v) => match v.as_array() {
+            .Some(a) => assert a.cells_view() == [err_v.clone(), f.clone(), err_v.clone(), f]
+            .None => assert false
+        }
+        .Err(_) => assert false
+    }
+    match eval_dynamic("=ISODD(GROUPBY({\"a\";\"a\";\"b\"},{1;2;3},LAMBDA(x,x),0,0))", calc_value.CalcValue.empty()) {
+        .Ok(v) => match v.as_array() {
+            .Some(a) => assert a.cells_view() == [err_v.clone(), t.clone(), err_v, t]
+            .None => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "eval_run_a_legacy_formula_gives_the_first_element_of_an_array_over_a_box" {
+    let env: calc_func.CalcEnvironment = calc_func.CalcEnvironment.dates(.System1900)
+    let box7: str = "INDEX(GROUPBY({\"a\";\"a\";\"b\"},{7;2;3},LAMBDA(x,x),0,0),1,2)"
+    let box9: str = "INDEX(GROUPBY({\"a\";\"a\";\"b\"},{9;8;2},LAMBDA(x,x),0,0),1,2)"
+    let cases: [(str, calc_value.CalcValue); 6] = [
+        ("=N(INDEX(5,0,0))", calc_value.CalcValue.number(5.0)),
+        ("=ISODD(INDEX(3,0,0))", calc_value.CalcValue.logical(true)),
+        ("=QUOTIENT(${box9},2)", calc_value.CalcValue.number(4.0)),
+        ("=EOMONTH(${box7},0)", calc_value.CalcValue.number(31.0)),
+        ("=MROUND(${box7},1)", calc_value.CalcValue.number(7.0)),
+        ("=ISERROR(QUOTIENT(${box9},2))", calc_value.CalcValue.logical(false)),
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert eval_in_form_with(.Fast, cases[i].0, calc_value.CalcValue.empty(), .Legacy, .Some(env.clone())) == .Ok(cases[i].1.clone())
+        assert eval_in_form_with(.Fast, cases[i].0, calc_value.CalcValue.empty(), .Dynamic, .Some(env.clone())) == .Ok(calc_value.CalcValue.error(.Value))
+        i += 1u64
+    }
+}
+
+test "eval_run_a_legacy_result_over_a_box_is_its_first_element" {
+    let env: calc_func.CalcEnvironment = calc_func.CalcEnvironment.dates(.System1900)
+    let cases: [(str, calc_value.CalcValue); 5] = [
+        ("=EDATE(INDEX(1,0,0),0)", calc_value.CalcValue.number(1.0)),
+        ("=QUOTIENT(INDEX(7,0,0),2)", calc_value.CalcValue.number(3.0)),
+        ("=N(INDEX(5,0,0))", calc_value.CalcValue.number(5.0)),
+        ("=ISERROR(N(INDEX(5,0,0)))", calc_value.CalcValue.logical(false)),
+        ("=MROUND(INDEX(GROUPBY({\"a\";\"a\";\"b\"},{7;2;3},LAMBDA(x,x),0,0),1,2),1)", calc_value.CalcValue.number(7.0)),
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert eval_in_form_with(.Fast, cases[i].0, calc_value.CalcValue.empty(), .Legacy, .Some(env.clone())) == .Ok(cases[i].1.clone())
+        assert eval_in_form_with(.Fast, cases[i].0, calc_value.CalcValue.empty(), .Dynamic, .Some(env.clone())) == .Ok(calc_value.CalcValue.error(.Value))
+        i += 1u64
+    }
+    assert eval_in_form_with(.Fast, "=TYPE(N(INDEX(5,0,0)))", calc_value.CalcValue.empty(), .Legacy, .Some(env.clone())) == .Ok(calc_value.CalcValue.number(64.0))
+    assert eval_in_form_with(.Fast, "=ABS(N(INDEX(5,0,0)))", calc_value.CalcValue.empty(), .Legacy, .Some(env.clone())) == .Ok(calc_value.CalcValue.number(5.0))
+    assert eval_in_form_with(.Fast, "=DELTA(INDEX(2,0,0),3)", calc_value.CalcValue.empty(), .Legacy, .Some(env)) == .Ok(calc_value.CalcValue.number(0.0))
+}
+
+test "eval_run_placed_formula_information_checks_the_first_area_before_reading_cells" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, calc_value.MAX_ROWS, calc_value.MAX_COLUMNS)
+    let formulas: [str; 3] = ["=ISFORMULA(A:E)", "=FORMULATEXT(1:300)", "=ISFORMULA((A5:B6,B1))"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+            value: calc_value.CalcValue.empty(),
+            asked: 0u64,
+            facts: [],
+        })
+        let res: Result<calc_value.CalcValue, EvalFault> = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide { EvalEverywhereSheet(st_mtx) } {
+                let p: CompiledPlan = match compile(calc_syntax.parse_formula(formulas[i]), anchor, .Dynamic) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let scratch: EvalScratch = EvalScratch.new()
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY).placed_in_cell()
+                try { evaluate(instantiate(p, anchor), mut scratch, ctx)? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            }
+        }
+        eval_drop_everywhere(move st_mtx)
+        assert res == .Ok(calc_value.CalcValue.error(.Spill))
+        i += 1u64
+    }
+}
+
+test "eval_run_plain_formula_keeps_the_extent_of_a_nonformula_cell" {
+    let formulas: [str; 7] = [
+        "=ROWS(FORMULATEXT(B1))",
+        "=COLUMNS(FORMULATEXT(INDEX(B1:B3,1)))",
+        "=ROWS(FORMULATEXT(OFFSET(B1,0,0)))",
+        "=COLUMNS(FORMULATEXT(B1:B1))",
+        "=COLUMNS(ISFORMULA(B1:B1))",
+        "=COLUMNS(FORMULATEXT(SWITCH(1,1,B1)))",
+        "=COLUMNS(FORMULATEXT(IFS(TRUE,B1)))",
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert eval_legacy(formulas[i], calc_value.CalcValue.number(10.0)) == .Ok(calc_value.CalcValue.number(1.0))
+        i += 1u64
+    }
+}
+
+test "eval_run_formula_information_dimensions_use_the_first_reference_area" {
+    let cases: [(str, f64); 4] = [
+        ("=ROWS(FORMULATEXT(B1))", 1.0),
+        ("=COLUMNS(FORMULATEXT((B1,A5:B6)))", 1.0),
+        ("=ROWS(ISFORMULA(A:E))", 1_048_576.0),
+        ("=COLUMNS(FORMULATEXT((A:E,B1)))", 5.0),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert eval_dynamic(cases[i].0, calc_value.CalcValue.empty()) == .Ok(calc_value.CalcValue.number(cases[i].1))
+        i += 1u64
+    }
+    assert eval_dynamic("=ROWS(FORMULATEXT(INDEX(B1:B5,99)))", calc_value.CalcValue.empty())
+        == .Ok(calc_value.CalcValue.error(.Ref))
+}
+
+test "eval_run_lambda_value_owns_its_plan_after_the_evaluation_ends" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 1u32, 1u32)
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: calc_value.CalcValue.empty(),
+        asked: 0u64,
+        facts: [],
+    })
+    defer eval_drop_everywhere(move st_mtx)
+    let scratch: EvalScratch = EvalScratch.new()
+    let val: calc_value.CalcValue = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide { EvalEverywhereSheet(st_mtx) } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula("=LAMBDA(x,x+1)"), anchor, .Dynamic) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            try {
+                match evaluate(inst, mut scratch, ctx)? {
+                    .Ok(v) => v
+                    .Err(_) => { assert false; calc_value.CalcValue.error(.Value) }
+                }
+            } catch { EvalWait { .. } => { assert false; calc_value.CalcValue.error(.Value) } }
+        }
+    }
+    // BloodCell zero-Any dense closure table: returned callable handle resolves cleanly in scratch.closures.
+    assert val.is_callable()
+    match val.callable_value() {
+        .Some(cv) => {
+            let hid: u64 = cv.handle().id
+            assert (hid & FUNCTION_VALUE_TAG) == 0u64
+            assert hid < scratch.closures.len()
+        }
+        .None => assert false
+    }
+}
+
+priv fn eval_lotus_helper(anchor: FormulaAnchor, fml: str, lotus: bool) -> Result<calc_value.CalcValue, EvalFault> {
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: eval_text("abc"),
+        asked: 0u64,
+        facts: [],
+    })
+    defer eval_drop_everywhere(move st_mtx)
+    provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide { EvalEverywhereSheet(st_mtx) } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula(fml), anchor, .Legacy) {
+                .Ok(p) => p
+                .Err(_) => return .Err(not_modelled("compile error"))
+            }
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            let ctx2: FormulaEvaluationContext = if lotus { ctx.with_lotus_evaluation() } else { ctx }
+            try { evaluate(instantiate(plan, anchor), mut scratch, ctx2)? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+        }
+    }
+}
+
+test "eval_run_lotus_evaluation_option_reaches_the_infix_plus_kernel" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let err_v: calc_value.CalcValue = calc_value.CalcValue.error(.Value)
+    assert eval_lotus_helper(anchor, "=A1+5", true) == .Ok(calc_value.CalcValue.number(5.0))
+    assert eval_lotus_helper(anchor, "=5+A1", true) == .Ok(calc_value.CalcValue.number(5.0))
+    assert eval_lotus_helper(anchor, "=\"x\"+5", true) == .Ok(calc_value.CalcValue.number(5.0))
+    assert eval_lotus_helper(anchor, "=A1+5", false) == .Ok(err_v.clone())
+
+    let arith: [(str, f64); 8] = [
+        ("=A1-1", -1.0), ("=A1*2", 0.0), ("=A1/2", 0.0), ("=A1^2", 0.0),
+        ("=-A1", 0.0), ("=A1%", 0.0), ("=--A1", 0.0), ("=A1+A1", 0.0),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert eval_lotus_helper(anchor, arith[i].0, true) == .Ok(calc_value.CalcValue.number(arith[i].1))
+        assert eval_lotus_helper(anchor, arith[i].0, false) == .Ok(err_v.clone())
+        i += 1u64
+    }
+    let cmp: [(str, bool); 7] = [
+        ("=A1=0", true), ("=A1<>0", false), ("=A1<1", true), ("=A1>1", false),
+        ("=A1<=0", true), ("=A1=\"ABC\"", true), ("=5<A1", false),
+    ]
+    let j: u64 = 0u64
+    while j < 7u64 {
+        assert eval_lotus_helper(anchor, cmp[j].0, true) == .Ok(calc_value.CalcValue.logical(cmp[j].1))
+        j += 1u64
+    }
+    assert eval_lotus_helper(anchor, "=IF(A1,1,2)", true) == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_lotus_helper(anchor, "=IF(\"5\",1,2)", true) == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_lotus_helper(anchor, "=IF(A1,1,2)", false) == .Ok(err_v.clone())
+    assert eval_lotus_helper(anchor, "=NOT(A1)", true) == .Ok(calc_value.CalcValue.logical(true))
+    assert eval_lotus_helper(anchor, "=AND(A1,TRUE)", true) == .Ok(calc_value.CalcValue.logical(false))
+    assert eval_lotus_helper(anchor, "=OR(A1,A2)", true) == .Ok(calc_value.CalcValue.logical(false))
+    assert eval_lotus_helper(anchor, "=OR(A1,A2)", false) == .Ok(err_v.clone())
+
+    let aggs: [(str, f64); 5] = [
+        ("=SUM(\"5\",5)", 5.0), ("=PRODUCT(\"abc\",2)", 0.0), ("=MAX(\"abc\",1)", 1.0),
+        ("=COUNT(\"abc\")", 1.0), ("=AVERAGE(\"abc\",3)", 1.5),
+    ]
+    let k: u64 = 0u64
+    while k < 5u64 {
+        assert eval_lotus_helper(anchor, aggs[k].0, true) == .Ok(calc_value.CalcValue.number(aggs[k].1))
+        k += 1u64
+    }
+    assert eval_lotus_helper(anchor, "=SUM(\"5\",5)", false) == .Ok(calc_value.CalcValue.number(10.0))
+    assert eval_lotus_helper(anchor, "=SUM(\"abc\",5)", false) == .Ok(err_v.clone())
+    assert eval_lotus_helper(anchor, "=A1&A1", true) == .Ok(eval_text("abcabc"))
+    assert eval_lotus_helper(anchor, "=1&A1", true) == .Ok(err_v.clone())
+    assert eval_lotus_helper(anchor, "=A1&5", true) == .Ok(err_v)
+}
+
+test "eval_run_constant_expression_callbacks_keep_values_arrays_and_formula_faults" {
+    let s1: calc_value.SheetId = t_sheet_id(1u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(s1, 3u32, 2u32)
+    let cases: [(str, Option<f64>); 9] = [
+        ("1+1", .Some(2.0)),
+        ("=SUM(3,4)*2", .Some(14.0)),
+        ("{1,2;3,4}", .Some(10.0)),
+        ("LET(x,5,x^2)", .Some(25.0)),
+        ("IF(FALSE,1/0,42)", .Some(42.0)),
+        ("LAMBDA(x,x+1)(8)", .Some(9.0)),
+        ("A1", .None),
+        ("RAND()", .None),
+        ("HSTACK(LAMBDA(x,x+1),LAMBDA(x,x+2))", .None),
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let (expr, expected): (str, Option<f64>) = cases[i]
+        let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+            value: calc_value.CalcValue.number(7.0),
+            asked: 0u64,
+            facts: [],
+        })
+        let bridge_mtx: std.sync.Mutex<EvalBridgeState> = std.sync.Mutex.new(EvalBridgeState.new(
+            READ_REQUEST_DEPENDENCY,
+            .Some(anchor.cell()),
+            anchor,
+            ElementWeek { lifting: false, start: .None, read_fresh: false, history: false },
+        ))
+        let (res, fault): (Result<calc_value.CalcValue, str>, Option<EvalFault>) = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                EvalEverywhereSheet(st_mtx),
+                FmlBridgeControl.Live(bridge_mtx),
+                FmlCellReader(bridge_mtx),
+                FmlHostFacts(bridge_mtx),
+                FmlReferenceText(bridge_mtx),
+            } {
+                let dummy_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=0"), anchor, .Dynamic) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let run: EvalRun = EvalRun {
+                    instance: instantiate(dummy_plan, anchor),
+                    scratch: EvalScratch.new(),
+                    arena: CursorArena.new(),
+                    base: 0u64,
+                    depth: 0u64,
+                    budget: 0u64,
+                    block_base: 0u64,
+                    call_depth_limit: MAX_CALL_DEPTH,
+                    numeric: .Fast,
+                    environment: .None,
+                    lotus_evaluation: false,
+                    request: READ_REQUEST_DEPENDENCY,
+                    workbookless: false,
+                    caller: .Some(anchor.cell()),
+                    invocation: .None,
+                    user_view: .None,
+                    current_name: .None,
+                    name_blocks: [],
+                    held: .None,
+                    criterion: false,
+                    criterion_status: .None,
+                    whole: false,
+                }
+                let uctx: UserCallContext = UserCallContext.new(
+                    calc_func.UserCallableIdentity { table: 1u64, slot: 0u32, generation: 0u64 },
+                    [],
+                    .None,
+                    false,
+                    .None,
+                    .None,
+                )
+                let r: Result<calc_value.CalcValue, str> = uctx.evaluate_constant_expression(run, expr, "dc-snz.2")
+                (move r, uctx.fault)
+            }
+        }
+        let _b: EvalBridgeState = std.sync.Mutex.into_inner(move bridge_mtx)
+        let asked: u64 = std.sync.Mutex.into_inner(move st_mtx).asked
+        assert asked == 0u64
+        match expected {
+            .Some(want) => {
+                assert fault is .None
+                match res {
+                    .Ok(v) => {
+                        if expr == "{1,2;3,4}" {
+                            match v.as_array() {
+                                .Some(a) => {
+                                    let sum: f64 = 0.0
+                                    let cells: [calc_value.CalcValue] = a.cells_view()
+                                    let k: u64 = 0u64
+                                    while k < cells.len() {
+                                        sum = sum + (cells[k].as_number() ?? 0.0)
+                                        k += 1u64
+                                    }
+                                    assert sum == want
+                                }
+                                .None => assert false
+                            }
+                        } else {
+                            assert v == calc_value.CalcValue.number(want)
+                        }
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .None => {
+                match fault {
+                    .Some(.NotModelled { owner, .. }) => assert owner == "dc-snz.2"
+                    _ => assert false
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv layer VolTestHost: UserFunctionHost needs { UserEffectsSink } {
+    fn is_present() -> bool { true }
+    fn call(
+        _handle: calc_func.UserCallableIdentity,
+        spec: UserFunctionSpec,
+        _args: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, str> {
+        // host_token encoding: 1=TurnOn, 2=TurnOff, 3=Plain, 4=LastWins, 5=VolFailure
+        if spec.host_token == 1u64 {
+            UserEffectsSink.set_volatility(.Set { volatile: true }, false)
+            .Ok(calc_value.CalcValue.number(1.0))
+        } else if spec.host_token == 2u64 {
+            UserEffectsSink.set_volatility(.Set { volatile: false }, false)
+            .Ok(calc_value.CalcValue.number(1.0))
+        } else if spec.host_token == 3u64 {
+            .Ok(calc_value.CalcValue.number(1.0))
+        } else if spec.host_token == 4u64 {
+            UserEffectsSink.set_volatility(.Set { volatile: true }, false)
+            UserEffectsSink.set_volatility(.Set { volatile: false }, false)
+            .Ok(calc_value.CalcValue.number(1.0))
+        } else {
+            UserEffectsSink.set_volatility(.Set { volatile: true }, false)
+            .Err("measured error path")
+        }
+    }
+    fn start(_h: calc_func.UserCallableIdentity, _s: UserFunctionSpec, _a: [calc_value.CalcValue]) -> Result<Option<u64>, str> { .Ok(.None) }
+    fn resume(_act: u64, _q: u64) -> Result<calc_func.UserFunctionStep, str> { .Err("unused") }
+    fn cancel(_act: u64) {}
+}
+
+test "eval_run_user_volatility_is_an_executed_formula_effect" {
+    let functions: CallableTable = CallableTable.new()
+    assert functions.register("TurnOn", UserFunctionSpec.new(1u64)) is .Ok(())
+    assert functions.register("TurnOff", UserFunctionSpec.new(2u64)) is .Ok(())
+    assert functions.register("Plain", UserFunctionSpec.new(3u64)) is .Ok(())
+    assert functions.register("LastWins", UserFunctionSpec.new(4u64)) is .Ok(())
+    assert functions.register("VolFailure", UserFunctionSpec.new(5u64)) is .Ok(())
+
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let cases: [(str, u64, bool, bool, UdfVolatility); 12] = [
+        ("=TurnOn()+TurnOff()", 2u64, false, false, .Set { volatile: false }),
+        ("=TurnOff()+TurnOn()", 2u64, true, false, .Set { volatile: true }),
+        ("=TurnOn()+Plain()", 2u64, true, false, .Set { volatile: true }),
+        ("=Plain()", 1u64, false, false, .NoRequest),
+        ("=LastWins()", 1u64, false, false, .Set { volatile: false }),
+        ("=IF(TRUE,Plain(),TurnOn())", 1u64, false, false, .NoRequest),
+        ("=IF(FALSE,Plain(),TurnOn())", 1u64, true, false, .Set { volatile: true }),
+        ("=IFERROR(VolFailure(),7)", 1u64, true, false, .Set { volatile: true }),
+        ("=IF(TRUE,Plain(),RAND())", 1u64, false, true, .NoRequest),
+        ("=Plain()+IF(TRUE,1,LET(f,RAND,f()))", 1u64, false, true, .NoRequest),
+        ("=Plain()+LET(f,ABS,f(1))", 1u64, false, false, .NoRequest),
+        ("=1", 0u64, false, false, .NoRequest),
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let (fml, calls, volatile, builtin, req): (str, u64, bool, bool, UdfVolatility) = cases[i]
+        let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+            value: calc_value.CalcValue.empty(),
+            asked: 0u64,
+            facts: [],
+        })
+        let eff_mtx: std.sync.Mutex<UserFunctionEffects> = std.sync.Mutex.new(UserFunctionEffects.new())
+        let (plan_vol, val): (bool, calc_value.CalcValue) = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                NoSheetsCatalog,
+                EvalEverywhereSheet(st_mtx),
+                UserFunctions.FromTable(functions),
+                UserEffectsSink.WithEffects(eff_mtx),
+            } {
+                provide { VolTestHost } {
+                    let plan: CompiledPlan = match compile_with_functions(calc_syntax.parse_formula(fml), .A1, anchor, .Dynamic, false, functions) {
+                        .Ok(p) => p
+                        .Err(_) => { assert false; return }
+                    }
+                    let pv: bool = plan.volatile()
+                    let scratch: EvalScratch = EvalScratch.new()
+                    let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                    let out: calc_value.CalcValue = try {
+                        match evaluate(instantiate(plan, anchor), mut scratch, ctx)? {
+                            .Ok(v) => v
+                            .Err(_) => { assert false; calc_value.CalcValue.error(.Value) }
+                        }
+                    } catch { EvalWait { .. } => { assert false; calc_value.CalcValue.error(.Value) } }
+                    (pv, move out)
+                }
+            }
+        }
+        eval_drop_everywhere(move st_mtx)
+        let eff: UserFunctionEffects = std.sync.Mutex.into_inner(move eff_mtx)
+        assert plan_vol == builtin
+        assert val.as_number() is .Some(_)
+        assert eff.call_count() == calls
+        assert eff.volatile() == volatile
+        assert eff.volatility_state() == req
+        assert req.requests_volatile() == volatile
+        i += 1u64
+    }
+}
+
+test "eval_run_unavailable_read_policy_reports_one_refusal_without_executing" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: calc_value.CalcValue.number(9.0),
+        asked: 0u64,
+        facts: [],
+    })
+    let shown_mtx: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState {
+        calls: [],
+        reports: [],
+        outcomes: [],
+    })
+    let req: ReadRequest = ReadRequest {
+        purpose: .FormulaValue,
+        policy: .CachedMacroObservation,
+        facets: .Value,
+    }
+    let res: Result<calc_value.CalcValue, EvalFault> = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            EvalEverywhereSheet(st_mtx),
+            EvalShownObserver(shown_mtx),
+        } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula("=A1+1"), anchor, .Legacy) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, req)
+            try { evaluate(instantiate(plan, anchor), mut scratch, ctx)? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+        }
+    }
+    let asked: u64 = std.sync.Mutex.into_inner(move st_mtx).asked
+    let shown: EvalShownState = std.sync.Mutex.into_inner(move shown_mtx)
+    match res {
+        .Err(.NotModelled { owner, .. }) => assert owner == "dc-hsa5"
+        _ => assert false
+    }
+    assert shown.calls.is_empty()
+    assert asked == 0u64
+    assert shown.outcomes == [res]
+    assert shown.reports == [(anchor, .Fast)]
+}
+
+priv layer CounterUdfHost(counter: view std.sync.Mutex<u64>): UserFunctionHost {
+    fn is_present() -> bool { true }
+    fn call(_h: calc_func.UserCallableIdentity, _s: UserFunctionSpec, _a: [calc_value.CalcValue]) -> Result<calc_value.CalcValue, str> {
+        std.sync.Mutex.with(counter) { mut n => n = n + 1u64 }
+        .Ok(calc_value.CalcValue.number(42.0))
+    }
+    fn start(_h: calc_func.UserCallableIdentity, _s: UserFunctionSpec, _a: [calc_value.CalcValue]) -> Result<Option<u64>, str> { .Ok(.None) }
+    fn resume(_act: u64, _q: u64) -> Result<calc_func.UserFunctionStep, str> { .Err("unused") }
+    fn cancel(_act: u64) {}
+}
+
+test "eval_run_diagnostic_snapshot_never_enters_a_user_function" {
+    let functions: CallableTable = CallableTable.new()
+    assert functions.register("CounterUdf", UserFunctionSpec.new(1u64)) is .Ok(())
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let count_mtx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: calc_value.CalcValue.empty(),
+        asked: 0u64,
+        facts: [],
+    })
+    let (refused, calc_res): (Result<calc_value.CalcValue, EvalFault>, Result<calc_value.CalcValue, EvalFault>) = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            NoSheetsCatalog,
+            EvalEverywhereSheet(st_mtx),
+            UserFunctions.FromTable(functions),
+            CounterUdfHost(count_mtx),
+        } {
+            let plan: CompiledPlan = match compile_with_functions(calc_syntax.parse_formula("=CounterUdf()"), .A1, anchor, .Legacy, false, functions) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let scratch: EvalScratch = EvalScratch.new()
+            let r1: Result<calc_value.CalcValue, EvalFault> = try {
+                evaluate(inst.clone(), mut scratch, FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DIAGNOSTIC))?
+            } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            assert std.sync.Mutex.with(count_mtx) { mut n => n } == 0u64
+            let r2: Result<calc_value.CalcValue, EvalFault> = try {
+                evaluate(inst, mut scratch, FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY))?
+            } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            (move r1, move r2)
+        }
+    }
+    eval_drop_everywhere(move st_mtx)
+    let calls: u64 = std.sync.Mutex.into_inner(move count_mtx)
+    match refused {
+        .Err(.NotModelled { owner, .. }) => assert owner == "dc-hsa5"
+        _ => assert false
+    }
+    assert calc_res == .Ok(calc_value.CalcValue.number(42.0))
+    assert calls == 1u64
+}
+
+test "eval_run_lifted_exact_match_reuses_the_previous_probe" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+        value: calc_value.CalcValue.number(7.0),
+        asked: 0u64,
+        facts: [],
+    })
+    let shown_mtx: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState {
+        calls: [],
+        reports: [],
+        outcomes: [],
+    })
+    let val: calc_value.CalcValue = provide {
+        calc_soft87.SoftAmdFpu,
+        DefaultEvalServices,
+    } {
+        provide {
+            EvalEverywhereSheet(st_mtx),
+            EvalShownObserver(shown_mtx),
+        } {
+            let plan: CompiledPlan = match compile(calc_syntax.parse_formula("=MATCH({7;7;0;0;7},A1:A8,0)"), anchor, .Dynamic) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            let scratch: EvalScratch = EvalScratch.new()
+            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+            try {
+                match evaluate(instantiate(plan, anchor), mut scratch, ctx)? {
+                    .Ok(v) => v
+                    .Err(_) => { assert false; calc_value.CalcValue.error(.Value) }
+                }
+            } catch { EvalWait { .. } => { assert false; calc_value.CalcValue.error(.Value) } }
+        }
+    }
+    let asked: u64 = std.sync.Mutex.into_inner(move st_mtx).asked
+    let shown: EvalShownState = std.sync.Mutex.into_inner(move shown_mtx)
+    let one: calc_value.CalcValue = calc_value.CalcValue.number(1.0)
+    let na: calc_value.CalcValue = calc_value.CalcValue.error(.NA)
+    match val.as_array() {
+        .Some(a) => assert a.cells_view() == [one.clone(), one.clone(), na.clone(), na, one]
+        .None => assert false
+    }
+    assert shown.calls.len() == 5u64
+    assert asked == 3u64
+}
+
+test "eval_run_the_observer_is_shown_calls_and_the_outcome" {
+    let three: calc_value.CalcValue = calc_value.CalcValue.number(3.0)
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    let sub_prod: Result<calc_value.CalcValue, EvalFault> = eval_legacy("=1E-300*1E-10", blank.clone())
+    assert sub_prod == .Ok(calc_value.CalcValue.number(0.0))
+    assert compile_t_legacy("=COUNTIFS(A1:A2+1,1)") is .Err(.Rejected { .. })
+
+    let cases: [(str, calc_value.CalcValue, Vec<str>, Result<calc_value.CalcValue, EvalFault>); 9] = [
+        ("=A1", three.clone(), [], .Ok(calc_value.CalcValue.number(3.0))),
+        ("=A1", blank.clone(), [], .Ok(calc_value.CalcValue.number(0.0))),
+        ("=IF(TRUE,A1,0)", three.clone(), ["Call IF"], .Ok(calc_value.CalcValue.number(3.0))),
+        ("=-A1+10", three.clone(), ["Prefix -", "Infix +", "Prefix - *", "Prefix - *"], .Ok(calc_value.CalcValue.number(7.0))),
+        ("=A1*4", three.clone(), ["Infix *"], .Ok(calc_value.CalcValue.number(12.0))),
+        ("=0.5-0.4-0.1", blank.clone(), ["Infix -", "Infix -", "Prefix - *", "Prefix - *"], .Ok(calc_value.CalcValue.number(0.0))),
+        ("=\"a\"-1", blank.clone(), ["Infix -"], .Ok(calc_value.CalcValue.error(.Value))),
+        ("=IF(TRUE,A1+1,A1*2)", three, ["Infix +", "Call IF"], .Ok(calc_value.CalcValue.number(4.0))),
+        ("=1E-300*1E-10", blank, ["Infix *"], move sub_prod),
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let (outcome, shown): (Result<calc_value.CalcValue, EvalFault>, EvalShownState) = eval_observed(cases[i].0, cases[i].1.clone())
+        assert outcome == cases[i].3
+        assert shown.calls == cases[i].2
+        assert shown.outcomes == [cases[i].3.clone()]
+        assert shown.reports == [(eval_observed_anchor(), .Fast)]
+        assert eval_legacy(cases[i].0, cases[i].1.clone()) == outcome
+        i += 1u64
+    }
+}
+
+test "eval_run_a_final_sum_near_zero_is_adjusted_as_excel_adjusts_it" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    assert eval_legacy("=0.5-0.4-0.1", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=1.333+1.225-1.333-1.225", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=0.1+0.2-0.3", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=1+1E-15-1", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=1E15+1-1E15", blank.clone()) == .Ok(calc_value.CalcValue.number(1.0))
+    assert eval_legacy("=1*(0.5-0.4-0.1)", blank.clone()) == .Ok(calc_value.CalcValue.number(-2.7755575615628914e-17))
+    assert eval_legacy("=(0.5-0.4-0.1)", blank.clone()) == .Ok(calc_value.CalcValue.number(-2.7755575615628914e-17))
+    assert eval_legacy("=-(0.5-0.4-0.1)", blank.clone()) == .Ok(calc_value.CalcValue.number(2.7755575615628914e-17))
+    assert eval_legacy("=IF(TRUE,0.5-0.4-0.1)", blank.clone()) == .Ok(calc_value.CalcValue.number(-2.7755575615628914e-17))
+    assert eval_legacy("=(2+7*POWER(2,-51))-(2-POWER(2,-52))", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=(2-POWER(2,-52))-(2+4*POWER(2,-51))", blank.clone()) == .Ok(calc_value.CalcValue.number(-9.0 * std.f64.from_bits(0x3cb0_0000_0000_0000u64)))
+    assert eval_legacy("=1-0.9999999", blank.clone()) == .Ok(calc_value.CalcValue.number(1.0 - 0.9999999))
+    assert eval_legacy("=0.5-0.5", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=0.1+0.2-\"0.3\"", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=\"3\"-\"1\"", blank.clone()) == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_legacy("=\"a\"-1", blank.clone()) == .Ok(calc_value.CalcValue.error(.Value))
+
+    let exact: calc_value.NumericMode = eval_exact_mode()
+    assert eval_in_form_with(exact.clone(), "=#N/A+\"1\"", blank.clone(), .Legacy, .None) == .Ok(calc_value.CalcValue.error(.NA))
+    match eval_in_form_with(exact, "=-\"1\"", blank, .Legacy, .None) {
+        .Err(.Function { fault: .ExactUnavailable { .. } }) => {}
+        _ => assert false
+    }
+}
+
+test "eval_run_references_where_values_are_needed" {
+    assert eval_legacy("=A1", eval_text("a")) == .Ok(eval_text("a"))
+    assert eval_legacy("=A1", calc_value.CalcValue.empty()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=A1&\"x\"", calc_value.CalcValue.empty()) == .Ok(eval_text("x"))
+    assert eval_legacy("=IF(TRUE,A1)", calc_value.CalcValue.empty()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=A1:A2+1", calc_value.CalcValue.number(1.0)) == .Ok(calc_value.CalcValue.error(.Value))
+    assert eval_legacy("=A1:A9+1", calc_value.CalcValue.number(1.0)) == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_legacy("=A1:A2", calc_value.CalcValue.number(1.0)) == .Ok(calc_value.CalcValue.error(.Value))
+    assert eval_legacy("=SUM(A1:B2)", calc_value.CalcValue.number(1.5)) == .Ok(calc_value.CalcValue.number(6.0))
+}
+
+test "eval_run_iferror_runs_its_fallback_only_on_an_error" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    let sub_p: Result<calc_value.CalcValue, EvalFault> = eval_legacy("=1E-300*1E-10", blank.clone())
+    let cases: [(str, Vec<str>, Result<calc_value.CalcValue, EvalFault>); 4] = [
+        ("=IFERROR(1/0,5)", ["Infix /", "Call IFERROR"], .Ok(calc_value.CalcValue.number(5.0))),
+        ("=IFERROR(2,1/0)", ["Call IFERROR"], .Ok(calc_value.CalcValue.number(2.0))),
+        ("=IFERROR(1E-300*1E-10,1/0)", ["Infix *", "Call IFERROR"], move sub_p),
+        ("=IFNA(1/0,1/0)", ["Infix /", "Call IFNA"], .Ok(calc_value.CalcValue.error(.Div0))),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (out, shown): (Result<calc_value.CalcValue, EvalFault>, EvalShownState) = eval_observed(cases[i].0, blank)
+        assert out == cases[i].2
+        assert shown.calls == cases[i].1
+        i += 1u64
+    }
+    assert eval_legacy("=IFERROR(A1,\"x\")", blank.clone()) == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=IFERROR(A1,1)&\"|\"", blank.clone()) == .Ok(eval_text("|"))
+    assert eval_legacy("=IFERROR(A1:A2,1)", blank) == .Ok(calc_value.CalcValue.number(1.0))
+}
+
+test "eval_run_function_faults_pass_through" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    assert eval_legacy("=POWER(2,-1022)*(1+POWER(2,-52))-POWER(2,-1022)", blank.clone())
+        == .Ok(calc_value.CalcValue.number(std.f64.from_bits(1u64)))
+    assert eval_legacy("=-EXP(-745)", blank.clone()) == .Ok(calc_value.CalcValue.number(std.f64.from_bits(1u64)))
+    assert eval_legacy("=SIN(EXP(-745))", blank.clone()) == .Ok(calc_value.CalcValue.number(std.f64.from_bits(1u64)))
+    assert eval_legacy("=LN(EXP(-745))", blank) == .Ok(calc_value.CalcValue.number(std.f64.from_bits(0xc087_4385_446d_71c3u64)))
+}
+
+test "eval_run_a_field_access_is_fieldvalue" {
+    assert eval_legacy("=_FV(1,\"Price\")", calc_value.CalcValue.empty()) == .Ok(calc_value.CalcValue.error(.Field))
+}
+
+test "eval_run_row_and_column_are_intersected_in_a_legacy_formula" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    assert eval_legacy("=ROW(B3:B5)", blank.clone()) == .Ok(calc_value.CalcValue.number(3.0))
+    assert eval_legacy("=SUM(ROW(B3:B5))", blank.clone()) == .Ok(calc_value.CalcValue.number(3.0))
+    assert eval_legacy("=SUMPRODUCT(ROW(B3:B5))", blank.clone()) == .Ok(calc_value.CalcValue.number(12.0))
+    assert eval_legacy("=ROWS(ROW(B3:B5))", blank.clone()) == .Ok(calc_value.CalcValue.number(3.0))
+    assert eval_legacy("=MATCH(4,ROW(B3:B5),0)", blank.clone()) == .Ok(calc_value.CalcValue.error(.NA))
+    assert eval_legacy("=COLUMN(B3:D3)", blank.clone()) == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_legacy("=SUM(COLUMN(B3:D3))", blank) == .Ok(calc_value.CalcValue.number(2.0))
+}
+
+test "eval_run_legacy_n_intersects_range_expressions" {
+    let one: calc_value.CalcValue = calc_value.CalcValue.number(1.0)
+    assert eval_legacy("=N(A1:A3)", one.clone()) == .Ok(one.clone())
+    assert eval_legacy("=N(A1:A3*1)", one.clone()) == .Ok(calc_value.CalcValue.error(.Value))
+    assert eval_legacy("=SUM(N(OFFSET(A1,{0;1;2},0)))", one.clone()) == .Ok(calc_value.CalcValue.number(3.0))
+    assert eval_legacy("=SUMPRODUCT(N(OFFSET(A1,{0;1;2},0)))", one) == .Ok(calc_value.CalcValue.number(3.0))
+}
+
+test "eval_run_legacy_filterxml_intersects_its_result_outside_array_places" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    assert eval_legacy("=SUM(FILTERXML(\"<a><b>1</b><b>2</b><b>3</b></a>\",\"//b\"))", blank.clone())
+        == .Ok(calc_value.CalcValue.number(1.0))
+    assert eval_legacy("=SUMPRODUCT(FILTERXML(\"<a><b>1</b><b>2</b><b>3</b></a>\",\"//b\"))", blank)
+        == .Ok(calc_value.CalcValue.number(6.0))
+}
+
+test "eval_run_regression_removes_exactly_proportional_predictors" {
+    let blank: calc_value.CalcValue = calc_value.CalcValue.empty()
+    assert eval_legacy("=INDEX(LINEST({1;2;4;7},{1,2;2,4;5,10;4,8},TRUE,TRUE),1,2)", blank.clone())
+        == .Ok(calc_value.CalcValue.number(0.0))
+    assert eval_legacy("=INDEX(LINEST({1;2;4;7},{1,2;2,4;5,10;4,8},TRUE,TRUE),4,2)", blank.clone())
+        == .Ok(calc_value.CalcValue.number(2.0))
+    assert eval_legacy("=INDEX(LOGEST({1;2;4;7},{1,2;2,4;5,10;4,8},TRUE,TRUE),1,2)", blank.clone())
+        == .Ok(calc_value.CalcValue.number(1.0))
+    match eval_legacy("=INDEX(LINEST({1;2;4;7},{1,2;2,4;5,10;4,8.0001},TRUE,TRUE),1,2)", blank.clone()) {
+        .Ok(v) => match v.as_number() {
+            .Some(x) => assert x.is_finite() && x != 0.0
+            .None => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert eval_legacy("=INDEX(LINEST({1;2;4;7},{3,6;3,6;3,6;3,6},TRUE,TRUE),4,2)", blank)
+        == .Ok(calc_value.CalcValue.number(1.0))
+}
+
+test "eval_run_suspended_sequence_keeps_prefix_effects_operands_and_one_terminal_report" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let cases: [(str, u64); 2] = [
+        ("=CounterUdf()+SUM(SEQUENCE(10000))+CounterUdf()", 2u64),
+        ("=LET(x,CounterUdf(),x+SUM(SEQUENCE(10000))+x)", 1u64),
+    ]
+    let quanta: [u64; 3] = [1u64, 7u64, 512u64]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let (fml, expected_calls): (str, u64) = cases[ci]
+        let qi: u64 = 0u64
+        while qi < 3u64 {
+            let q: u64 = quanta[qi]
+            let functions: CallableTable = CallableTable.new()
+            assert functions.register("CounterUdf", UserFunctionSpec.new(1u64)) is .Ok(())
+            let count_mtx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+            let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+                value: calc_value.CalcValue.empty(),
+                asked: 0u64,
+                facts: [],
+            })
+            let shown_mtx: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState {
+                calls: [],
+                reports: [],
+                outcomes: [],
+            })
+            let eff_mtx: std.sync.Mutex<UserFunctionEffects> = std.sync.Mutex.new(UserFunctionEffects.new())
+            let (slices, saw_progress, outcome): (u64, bool, Result<calc_value.CalcValue, EvalFault>) = provide {
+                calc_soft87.SoftAmdFpu,
+                DefaultEvalServices,
+            } {
+                provide {
+                    NoSheetsCatalog,
+                    EvalEverywhereSheet(st_mtx),
+                    UserFunctions.FromTable(functions),
+                    UserEffectsSink.WithEffects(eff_mtx),
+                    CounterUdfHost(count_mtx),
+                    EvalShownObserver(shown_mtx),
+                } {
+                    let plan: CompiledPlan = match compile_with_functions(calc_syntax.parse_formula(fml), .A1, anchor, .Dynamic, false, functions) {
+                        .Ok(p) => p
+                        .Err(_) => { assert false; return }
+                    }
+                    let act: EvalContinuation = EvalContinuation.new(instantiate(plan, anchor), EvalScratch.new())
+                    let last: Option<ContinuationProgress> = .None
+                    let sl: u64 = 0u64
+                    let out: Result<calc_value.CalcValue, EvalFault> = .Ok(calc_value.CalcValue.empty())
+                    while true {
+                        sl += 1u64
+                        assert sl < 20000u64
+                        let step: EvalStep = act.advance(FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY), q)
+                        match step {
+                            .Suspended { progress } => {
+                                assert std.sync.Mutex.with(shown_mtx) { mut sh => sh.outcomes.is_empty() }
+                                let c_now: u64 = std.sync.Mutex.with(count_mtx) { mut n => n }
+                                assert c_now <= expected_calls
+                                if progress.completed_elements > 0u64 {
+                                    assert c_now == 1u64
+                                    match last {
+                                        .Some(prev) => {
+                                            assert progress.next_instruction == prev.next_instruction
+                                            assert progress.completed_elements > prev.completed_elements
+                                        }
+                                        .None => {}
+                                    }
+                                    last = .Some(progress)
+                                }
+                            }
+                            .Complete { outcome: o } => {
+                                out = move o
+                                break
+                            }
+                        }
+                    }
+                    (sl, last is .Some(_), move out)
+                }
+            }
+            eval_drop_everywhere(move st_mtx)
+            let calls: u64 = std.sync.Mutex.into_inner(move count_mtx)
+            let eff: UserFunctionEffects = std.sync.Mutex.into_inner(move eff_mtx)
+            let shown: EvalShownState = std.sync.Mutex.into_inner(move shown_mtx)
+            assert slices > 2u64 && saw_progress
+            assert outcome == .Ok(calc_value.CalcValue.number(50_005_084.0))
+            assert calls == expected_calls
+            assert eff.call_count() == expected_calls
+            assert shown.outcomes == [outcome]
+            let seq_calls: u64 = 0u64
+            let k: u64 = 0u64
+            while k < shown.calls.len() {
+                if shown.calls[k] == "Call SEQUENCE" { seq_calls += 1u64 }
+                k += 1u64
+            }
+            assert seq_calls == 1u64
+            qi += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "eval_run_a_whole_row_times_a_whole_column_is_refused_and_takes_no_memory" {
+    let formulas: [str; 2] = ["=A:A*1:1", "=IF(A:A,1:1,1)"]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        match eval_dynamic(formulas[i], calc_value.CalcValue.number(1.0)) {
+            .Err(.NotModelled { construct, .. }) => assert std.text.contains(construct, "an array too large for memory")
+            _ => assert false
+        }
+        i += 1u64
+    }
+}
+
+test "eval_run_sequence_slices_preserve_admission_errors_and_exact_refusals" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let formulas: [str; 4] = ["=SEQUENCE(0)", "=SEQUENCE(-1)", "=SEQUENCE(3,2,7,0.25)", "=SUM(SEQUENCE(3))+1"]
+    let modes: [calc_value.NumericMode; 2] = [.Fast, eval_exact_mode()]
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        let mi: u64 = 0u64
+        while mi < 2u64 {
+            let mode: calc_value.NumericMode = modes[mi].clone()
+            let expected: Result<calc_value.CalcValue, EvalFault> = eval_in_form_with(mode.clone(), formulas[fi], calc_value.CalcValue.empty(), .Dynamic, .None)
+            let st_mtx: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState {
+                value: calc_value.CalcValue.empty(),
+                asked: 0u64,
+                facts: [],
+            })
+            let actual: Result<calc_value.CalcValue, EvalFault> = provide {
+                calc_soft87.SoftAmdFpu,
+                DefaultEvalServices,
+            } {
+                provide { EvalEverywhereSheet(st_mtx) } {
+                    let plan: CompiledPlan = match compile(calc_syntax.parse_formula(formulas[fi]), anchor, .Dynamic) {
+                        .Ok(p) => p
+                        .Err(_) => { assert false; return }
+                    }
+                    let act: EvalContinuation = EvalContinuation.new(instantiate(plan, anchor), EvalScratch.new())
+                    let out: Result<calc_value.CalcValue, EvalFault> = .Ok(calc_value.CalcValue.empty())
+                    while true {
+                        match act.advance(FormulaEvaluationContext.new(mode, .None, READ_REQUEST_DEPENDENCY), 1u64) {
+                            .Suspended { .. } => {}
+                            .Complete { outcome } => {
+                                out = move outcome
+                                break
+                            }
+                        }
+                    }
+                    out
+                }
+            }
+            eval_drop_everywhere(move st_mtx)
+            assert actual == expected
+            mi += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+priv layer EvalSteppingRandom(count: view std.sync.Mutex<u64>, fixed: Option<f64>): calc_func.RandomSource {
+    fn is_present() -> bool { true }
+    fn next_unit() -> Option<f64> {
+        let n: u64 = std.sync.Mutex.with(count) { mut c =>
+            c = c + 1u64
+            c
+        }
+        match fixed {
+            .Some(v) => .Some(v)
+            .None => .Some(n.to_f64() * 0.125)
+        }
+    }
+}
+
+test "eval_run_kernel_suspension_preserves_random_occurrences_and_let_reuse" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let cases: [(str, u64); 4] = [
+        ("=RAND()+SUM(SEQUENCE(10000))+RAND()", 2u64),
+        ("=LET(r,RAND(),r+SUM(SEQUENCE(10000))+r)", 1u64),
+        ("=LET(r,RAND(),IF(TRUE,r+SUM(SEQUENCE(10000))+r,RAND()))", 1u64),
+        ("=LAMBDA(r,IF(TRUE,r+SUM(SEQUENCE(10000))+r,RAND()))(RAND())", 1u64),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (fml, expected_draws): (str, u64) = cases[i]
+        let st1: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState { value: calc_value.CalcValue.empty(), asked: 0u64, facts: [] })
+        let d1: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+        let sh1: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState { calls: [], reports: [], outcomes: [] })
+        let direct: Result<calc_value.CalcValue, EvalFault> = provide { calc_soft87.SoftAmdFpu, DefaultEvalServices } {
+            provide { EvalEverywhereSheet(st1), EvalSteppingRandom(d1, .None), EvalShownObserver(sh1) } {
+                let p: CompiledPlan = match compile(calc_syntax.parse_formula(fml), anchor, .Dynamic) { .Ok(p) => p, .Err(_) => { assert false; return } }
+                let scratch: EvalScratch = EvalScratch.new()
+                try { evaluate(instantiate(p, anchor), mut scratch, FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY))? } catch { EvalWait { target } => .Err(.MissingInput { cell: target }) }
+            }
+        }
+        eval_drop_everywhere(move st1)
+        assert std.sync.Mutex.into_inner(move d1) == expected_draws
+        let direct_shown: EvalShownState = std.sync.Mutex.into_inner(move sh1)
+
+        let st2: std.sync.Mutex<EvalEverywhereState> = std.sync.Mutex.new(EvalEverywhereState { value: calc_value.CalcValue.empty(), asked: 0u64, facts: [] })
+        let d2: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+        let sh2: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState { calls: [], reports: [], outcomes: [] })
+        let sliced: Result<calc_value.CalcValue, EvalFault> = provide { calc_soft87.SoftAmdFpu, DefaultEvalServices } {
+            provide { EvalEverywhereSheet(st2), EvalSteppingRandom(d2, .None), EvalShownObserver(sh2) } {
+                let p: CompiledPlan = match compile(calc_syntax.parse_formula(fml), anchor, .Dynamic) { .Ok(p) => p, .Err(_) => { assert false; return } }
+                let act: EvalContinuation = EvalContinuation.new(instantiate(p, anchor), EvalScratch.new())
+                let out: Result<calc_value.CalcValue, EvalFault> = .Ok(calc_value.CalcValue.empty())
+                while true {
+                    match act.advance(FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY), 17u64) {
+                        .Suspended { progress } => {
+                            if progress.completed_elements > 0u64 {
+                                assert std.sync.Mutex.with(d2) { mut n => n } == 1u64
+                            }
+                        }
+                        .Complete { outcome } => {
+                            out = move outcome
+                            break
+                        }
+                    }
+                }
+                out
+            }
+        }
+        eval_drop_everywhere(move st2)
+        assert std.sync.Mutex.into_inner(move d2) == expected_draws
+        let sliced_shown: EvalShownState = std.sync.Mutex.into_inner(move sh2)
+        assert sliced == direct
+        assert sliced_shown.calls == direct_shown.calls
+        assert sliced_shown.outcomes == direct_shown.outcomes
+        i += 1u64
+    }
+}
+
+test "eval_run_a_pending_producer_suspends_the_reading_instruction_and_keeps_its_prefix" {
+    let anchor: FormulaAnchor = eval_observed_anchor()
+    let pending: calc_value.CellKey = t_cell(anchor.cell().sheet(), 3u32, 2u32)
+    let cases: [(str, u64, u64, u64, f64); 7] = [
+        ("=CounterUdf()+B3+CounterUdf()", 1u64, 2u64, 0u64, 89.0),
+        ("=SUM(CounterUdf(),B3,CounterUdf())", 2u64, 2u64, 0u64, 89.0),
+        ("=IF(CounterUdf()>0,B3,0)+CounterUdf()", 2u64, 2u64, 0u64, 47.0),
+        ("=LET(x,CounterUdf(),x+B3+CounterUdf())", 1u64, 2u64, 0u64, 89.0),
+        ("=LET(f,SUM,f(CounterUdf(),B3)+CounterUdf())", 1u64, 2u64, 0u64, 89.0),
+        ("=B3-CounterUdf()", 1u64, 1u64, 0u64, -37.0),
+        ("=RAND()+B3+RAND()", 0u64, 0u64, 2u64, 5.5),
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let (fml, before, total_calls, total_draws, expected): (str, u64, u64, u64, f64) = cases[i]
+        let functions: CallableTable = CallableTable.new()
+        assert functions.register("CounterUdf", UserFunctionSpec.new(1u64)) is .Ok(())
+        let count_mtx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+        let draw_mtx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+        let eff_mtx: std.sync.Mutex<UserFunctionEffects> = std.sync.Mutex.new(UserFunctionEffects.new())
+        let shown_mtx: std.sync.Mutex<EvalShownState> = std.sync.Mutex.new(EvalShownState { calls: [], reports: [], outcomes: [] })
+        let gate_mtx: std.sync.Mutex<GatedSheetState> = std.sync.Mutex.new(GatedSheetState {
+            pending: [pending],
+            ready: false,
+            facts: [],
+            areas: [],
+        })
+        let outcome: Result<calc_value.CalcValue, EvalFault> = provide {
+            calc_soft87.SoftAmdFpu,
+            DefaultEvalServices,
+        } {
+            provide {
+                NoSheetsCatalog,
+                GatedSheetRead(gate_mtx),
+                UserFunctions.FromTable(functions),
+                UserEffectsSink.WithEffects(eff_mtx),
+                CounterUdfHost(count_mtx),
+                EvalSteppingRandom(draw_mtx, .Some(0.25)),
+                EvalShownObserver(shown_mtx),
+            } {
+                let plan: CompiledPlan = match compile_with_functions(calc_syntax.parse_formula(fml), .A1, anchor, .Dynamic, false, functions) {
+                    .Ok(p) => p
+                    .Err(_) => { assert false; return }
+                }
+                let act: EvalContinuation = EvalContinuation.new(instantiate(plan, anchor), EvalScratch.new())
+                let step1: EvalStep = act.advance(FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY), std.u64.MAX)
+                assert step1 is .Suspended { .. }
+                assert act.waiting_input() == .Some(pending)
+                assert std.sync.Mutex.with(count_mtx) { mut n => n } == before
+                assert std.sync.Mutex.with(shown_mtx) { mut sh => sh.outcomes.is_empty() }
+
+                std.sync.Mutex.with(gate_mtx) { mut g => g.ready = true }
+                match act.advance(FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY), std.u64.MAX) {
+                    .Complete { outcome: o } => o
+                    .Suspended { .. } => { assert false; .Err(not_modelled("still suspended")) }
+                }
+            }
+        }
+        let _g: GatedSheetState = std.sync.Mutex.into_inner(move gate_mtx)
+        assert outcome == .Ok(calc_value.CalcValue.number(expected))
+        assert std.sync.Mutex.into_inner(move count_mtx) == total_calls
+        assert std.sync.Mutex.into_inner(move eff_mtx).call_count() == total_calls
+        assert std.sync.Mutex.into_inner(move draw_mtx) == total_draws
+        assert std.sync.Mutex.into_inner(move shown_mtx).outcomes.len() == 1u64
+        i += 1u64
+    }
+}
+
+test "eval_run_getpivotdata_preserves_function_not_implemented_fault" {
+    let ten: calc_value.CalcValue = calc_value.CalcValue.number(10.0)
+    match eval_dynamic("=GETPIVOTDATA(\"Sales\", A1)", ten.clone()) {
+        .Err(.Function { fault: .NotImplemented { id, argument } }) => {
+            assert id.family() == 204u16 && id.member() == 7u8
+            assert argument == .Some(1u64)
+        }
+        _ => assert false
+    }
+    match eval_legacy("=GETPIVOTDATA(\"Sales\", A1)", ten) {
+        .Err(.Function { fault: .NotImplemented { id, argument } }) => {
+            assert id.family() == 204u16 && id.member() == 7u8
+            assert argument == .Some(1u64)
+        }
+        _ => assert false
+    }
+}
+

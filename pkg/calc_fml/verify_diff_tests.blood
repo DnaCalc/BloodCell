@@ -1,0 +1,1326 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Blood-Native Differential & Property Verification Suite (`pkg/verify` + `std.Tape`)
+// Covers:
+//   1. `vdiff_a1_r1c1_roundtrip`: `verify.compare` A1 -> R1C1 -> A1 vs `written_references`
+//   2. `vdiff_relocator_matches_relocated`: `verify.compare` fast `Relocator` vs full `relocated`
+//   3. `vdiff_eval_wait_delay_invariance`: `verify.compare` ready-grid vs stepwise cold-`EvalWait`
+//      suspension & resume (`EvalContinuation` + `evaluate` retry) + `SheetRead.TraceReads` soundness
+//   4. `vdiff_plan_cache_equivalence`: `verify.compare` `PlanCache` shared plan vs fresh compile+eval
+//   5. `vdiff_tape_expression_invariants`: runner-rooted `(seed: u64, mut t: std.Tape)` invariants
+//      (short-circuit non-eval, `@` implicit intersection vs direct read, `LET`/`LAMBDA` alpha-renaming)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Shared Helpers: Bit-Exact 0-ULP Value Fingerprint, Coordinates & Layers
+// ---------------------------------------------------------------------------
+
+priv fn vdiff_hex_u64(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_str("0x")
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nib: u64 = (v >> shift) & 0xFu64
+        b.push_byte(digits[nib])
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn vdiff_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => calc_value.GridArea.full_sheet(sheet).first()
+    }
+}
+
+priv fn vdiff_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.GridArea {
+    try {
+        calc_value.GridArea.new(vdiff_cell(sheet, r1, c1), vdiff_cell(sheet, r2, c2))?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => calc_value.GridArea.full_sheet(sheet)
+    }
+}
+
+priv fn vdiff_sheet(idx: u32) -> calc_value.SheetId {
+    calc_value.SheetId.from_parts(idx, 1u32)
+}
+
+/// Bit-exact 0-ULP canonical string encoding of a `CalcValue` (preserves `-0.0` & signed subnormals).
+priv fn vdiff_encode_value(v: calc_value.CalcValue) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    vdiff_encode_value_into(v, mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn vdiff_encode_value_into(v: calc_value.CalcValue, mut b: std.bytes.Bytes) {
+    match v.core() {
+        .Number { value } => {
+            b.push_str("N:")
+            b.push_str(vdiff_hex_u64(std.f64.to_bits(value)))
+        }
+        .Logical { value } => {
+            if value { b.push_str("B:true") } else { b.push_str("B:false") }
+        }
+        .Text { value } => {
+            b.push_str("S:")
+            let units: [u16] = value.utf16_code_units()
+            b.push_u64(units.len())
+            b.push_byte(0x3Au8)
+            let i: u64 = 0u64
+            while i < units.len() {
+                if i > 0u64 {
+                    b.push_byte(0x2Cu8)
+                }
+                b.push_u64(units[i].to_u64())
+                i += 1u64
+            }
+        }
+        .Error { code } => {
+            b.push_str("E:")
+            b.push_str(code.excel_spelling())
+        }
+        .Empty => b.push_str("Empty")
+        .Missing => b.push_str("Missing")
+        .Array { value: array } => {
+            let sh: calc_value.ArrayShape = array.shape()
+            b.push_str("Arr(")
+            b.push_u64(sh.rows)
+            b.push_byte(0x78u8)
+            b.push_u64(sh.cols)
+            b.push_str(")[")
+            let cells: [calc_value.CalcValue] = array.cells_view()
+            let i: u64 = 0u64
+            while i < cells.len() {
+                if i > 0u64 {
+                    b.push_byte(0x3Bu8)
+                }
+                vdiff_encode_value_into(cells[i], mut b)
+                i += 1u64
+            }
+            b.push_byte(0x5Du8)
+        }
+        .Reference { value: reference } => {
+            b.push_str("Ref(")
+            b.push_str("${reference}")
+            b.push_byte(0x29u8)
+        }
+    }
+}
+
+priv fn vdiff_encode_outcome(res: Result<calc_value.CalcValue, EvalFault>) -> str {
+    match res {
+        .Ok(v) => "Ok(${vdiff_encode_value(v)})"
+        .Err(f) => "Err(${f})"
+    }
+}
+
+/// Multi-sheet catalog for A1/R1C1, Relocator, and eval tests.
+priv layer VdiffCatalog: ReferenceCatalog {
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        if std.text.eq_ignore_ascii_case(name, "Data") {
+            .Some(vdiff_sheet(0u32))
+        } else if std.text.eq_ignore_ascii_case(name, "My Sheet") {
+            .Some(vdiff_sheet(1u32))
+        } else if std.text.eq_ignore_ascii_case(name, "S1") {
+            .Some(vdiff_sheet(2u32))
+        } else if std.text.eq_ignore_ascii_case(name, "O'Brien") {
+            .Some(vdiff_sheet(3u32))
+        } else if std.text.eq_ignore_ascii_case(name, "Sheet1") {
+            .Some(vdiff_sheet(0u32))
+        } else {
+            .None
+        }
+    }
+    fn defined_name(_name: str, _scope: NameScope) -> NameDefinition { .Unknown }
+    fn name_binding(_name: str, _scope: NameScope, _parent: Option<calc_value.NameId>) -> Option<NameBindingProof> { .None }
+    fn table(_name: str) -> TableLookup { .NotModelled }
+    fn table_containing(_cell: calc_value.CellKey) -> TableLookup { .NotModelled }
+    fn sheet_span(_first: calc_value.SheetId, _last: calc_value.SheetId) -> Option<Vec<calc_value.SheetId>> { .None }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_book: ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_book: ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_book: ExternalBookRef, _sheet: Option<str>, _name: str) -> Option<str> { .None }
+    fn cell_formula(_cell: calc_value.CellKey) -> Option<CellFormula> { .None }
+}
+
+priv fn vdiff_sheet_canonical_name(name: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(name, "Data") {
+        .Some("Data")
+    } else if std.text.eq_ignore_ascii_case(name, "My Sheet") {
+        .Some("My Sheet")
+    } else if std.text.eq_ignore_ascii_case(name, "S1") {
+        .Some("S1")
+    } else if std.text.eq_ignore_ascii_case(name, "O'Brien") {
+        .Some("O'Brien")
+    } else if std.text.eq_ignore_ascii_case(name, "Sheet1") {
+        .Some("Sheet1")
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `vdiff_a1_r1c1_roundtrip`: A1 -> R1C1 -> A1 vs canonical `written_references`
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv struct A1RoundtripCase {
+    anchor_row: u32
+    anchor_col: u32
+    formula: str
+}
+
+priv fn draw_col_letters(mut t: std.Tape, allow_lower: bool) -> str {
+    let col: u64 = t.uint_span(1u64, 40u64)
+    let letters: str = calc_func.column_letters_from_index(col)
+    if allow_lower && t.bool() {
+        std.text.ascii_lower_str(letters)
+    } else {
+        letters
+    }
+}
+
+priv fn draw_a1_cell_token(mut t: std.Tape, allow_lower: bool) -> str {
+    let col_abs: str = if t.bool() { "$$" } else { "" }
+    let row_abs: str = if t.bool() { "$$" } else { "" }
+    let col: str = draw_col_letters(mut t, allow_lower)
+    let row: u64 = t.uint_span(1u64, 80u64)
+    "${col_abs}${col}${row_abs}${row}"
+}
+
+priv fn draw_a1_qualifier(mut t: std.Tape, canonical_only: bool) -> str {
+    let pick: u64 = t.pick(if canonical_only { 5u64 } else { 8u64 })
+    match pick {
+        0u64 => ""
+        1u64 => "Data!"
+        2u64 => "'My Sheet'!"
+        3u64 => "'S1'!"
+        4u64 => "'O''Brien'!"
+        5u64 => "data!"
+        6u64 => "'data'!"
+        _ => "'my sheet'!"
+    }
+}
+
+priv fn draw_a1_term(mut t: std.Tape, canonical_qual: bool) -> str {
+    let kind: u64 = t.pick(5u64)
+    let q: str = draw_a1_qualifier(mut t, canonical_qual)
+    match kind {
+        // Single cell with mixed $ and casing
+        0u64 => {
+            let c: str = draw_a1_cell_token(mut t, true)
+            "${q}${c}"
+        }
+        // Cell range (possibly reversed, mixed $)
+        1u64 => {
+            let c1: str = draw_a1_cell_token(mut t, true)
+            let c2: str = draw_a1_cell_token(mut t, true)
+            "SUM(${q}${c1}:${c2})"
+        }
+        // Trim range (.:, :., .:.)
+        2u64 => {
+            let c1: str = draw_a1_cell_token(mut t, true)
+            let c2: str = draw_a1_cell_token(mut t, true)
+            let op: str = match t.pick(3u64) {
+                0u64 => ".:"
+                1u64 => ":."
+                _ => ".:."
+            }
+            "ROWS(${q}${c1}${op}${c2})"
+        }
+        // Whole column range
+        3u64 => {
+            let abs1: str = if t.bool() { "$$" } else { "" }
+            let abs2: str = if t.bool() { "$$" } else { "" }
+            let col1: str = draw_col_letters(mut t, true)
+            let col2: str = draw_col_letters(mut t, true)
+            "COLUMNS(${q}${abs1}${col1}:${abs2}${col2})"
+        }
+        // Whole row range
+        _ => {
+            let abs1: str = if t.bool() { "$$" } else { "" }
+            let abs2: str = if t.bool() { "$$" } else { "" }
+            let r1: u64 = t.uint_span(1u64, 60u64)
+            let r2: u64 = t.uint_span(1u64, 60u64)
+            "ROWS(${q}${abs1}${r1}:${abs2}${r2})"
+        }
+    }
+}
+
+priv fn draw_a1_roundtrip_case(mut t: std.Tape) -> A1RoundtripCase {
+    let anchor_row: u32 = t.uint_span(1u64, 50u64).to_u32()
+    let anchor_col: u32 = t.uint_span(1u64, 30u64).to_u32()
+    let count: u64 = t.uint_span(1u64, 3u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            let op: str = match t.pick(3u64) {
+                0u64 => "+"
+                1u64 => "-"
+                _ => "*"
+            }
+            b.push_str(op)
+        }
+        b.push_str(draw_a1_term(mut t, true))
+        i += 1u64
+    }
+    A1RoundtripCase {
+        anchor_row,
+        anchor_col,
+        formula: std.bytes.Bytes.into_str_lossy(move b),
+    }
+}
+
+test "vdiff_a1_r1c1_roundtrip" {
+    verify.compare<A1RoundtripCase, str>(
+        .{ name: "vdiff_a1_r1c1_roundtrip", seed: 0xA1C1_0001u64, trials: 200u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => draw_a1_roundtrip_case(mut t) },
+        { c: A1RoundtripCase =>
+            provide { VdiffCatalog } {
+                let anchor: calc_value.CellKey = vdiff_cell(vdiff_sheet(0u32), c.anchor_row, c.anchor_col)
+                match convert_notation(c.formula, anchor, .A1, .R1C1) {
+                    .None => "FAIL_TO_R1C1"
+                    .Some(r1c1) => match convert_notation(r1c1, anchor, .R1C1, .A1) {
+                        .None => "FAIL_TO_A1(${r1c1})"
+                        .Some(a1_back) => "=${a1_back}"
+                    }
+                }
+            }
+        },
+        { c: A1RoundtripCase =>
+            let eq: str = "=${c.formula}"
+            match written_references(eq, { nm => vdiff_sheet_canonical_name(nm) }) {
+                .Some(canon) => canon
+                .None => eq
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. `vdiff_relocator_matches_relocated`: fast `Relocator` vs full `relocated`
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv struct RelocatorCase {
+    formula: str
+    from_row: u32
+    from_col: u32
+    targets: Vec<(u32, u32)>
+}
+
+priv fn draw_upper_cell_at(mut t: std.Tape, base_r: u32, base_c: u32) -> str {
+    let col_abs: str = if t.bool() { "$$" } else { "" }
+    let row_abs: str = if t.bool() { "$$" } else { "" }
+    let dr: i64 = t.int_span(-3i64, 5i64)
+    let dc: i64 = t.int_span(-3i64, 5i64)
+    let rr: i64 = base_r.to_i64() + dr
+    let cc: i64 = base_c.to_i64() + dc
+    let r: u64 = if rr < 1i64 { 1u64 } else { rr.to_u64() }
+    let c: u64 = if cc < 1i64 { 1u64 } else { cc.to_u64() }
+    "${col_abs}${calc_func.column_letters_from_index(c)}${row_abs}${r}"
+}
+
+priv fn draw_relocator_case(mut t: std.Tape) -> RelocatorCase {
+    let from_row: u32 = t.uint_span(5u64, 30u64).to_u32()
+    let from_col: u32 = t.uint_span(5u64, 20u64).to_u32()
+    let kind: u64 = t.pick(6u64)
+    let c1: str = draw_upper_cell_at(mut t, from_row, from_col)
+    let c2: str = draw_upper_cell_at(mut t, from_row, from_col)
+    let c3: str = draw_upper_cell_at(mut t, from_row, from_col)
+    let formula: str = match kind {
+        0u64 => "${c1}+${c2}*2"
+        1u64 => "SUM(${c1}:${c2})+${c3}"
+        2u64 => "Data!${c1}:${c2}+${c3}"
+        3u64 => "IF(${c1}>0,${c2},\"${c3}\")"
+        4u64 => "LOG10(${c1})+${c2}"
+        _ => "SUM(${c1}:${c2})-${c1}:${c3}"
+    }
+    let n_targets: u64 = t.uint_span(3u64, 6u64)
+    let targets: Vec<(u32, u32)> = Vec.with_capacity(n_targets)
+    let i: u64 = 0u64
+    while i < n_targets {
+        // Include near-origin targets to also test grid-edge #REF! fallback paths.
+        let tr: u32 = t.uint_span(1u64, 40u64).to_u32()
+        let tc: u32 = t.uint_span(1u64, 28u64).to_u32()
+        targets.push((tr, tc))
+        i += 1u64
+    }
+    RelocatorCase { formula, from_row, from_col, targets: move targets }
+}
+
+priv fn encode_opt_str_list(xs: Vec<Option<str>>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            b.push_str(" | ")
+        }
+        match xs[i] {
+            .Some(s) => {
+                b.push_str("Some(")
+                b.push_str(s)
+                b.push_byte(0x29u8)
+            }
+            .None => b.push_str("None")
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "vdiff_relocator_matches_relocated" {
+    verify.compare<RelocatorCase, str>(
+        .{ name: "vdiff_relocator_matches_relocated", seed: 0xBE10_C002u64, trials: 200u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => draw_relocator_case(mut t) },
+        { c: RelocatorCase =>
+            provide { VdiffCatalog } {
+                let s0: calc_value.SheetId = vdiff_sheet(0u32)
+                let from: calc_value.CellKey = vdiff_cell(s0, c.from_row, c.from_col)
+                let reloc: Relocator = Relocator.new()
+                let out: Vec<Option<str>> = Vec.with_capacity(c.targets.len())
+                let i: u64 = 0u64
+                while i < c.targets.len() {
+                    let to: calc_value.CellKey = vdiff_cell(s0, c.targets[i].0, c.targets[i].1)
+                    let res: Option<str> = reloc.relocated(c.formula, from, to) {
+                        relocated(c.formula, from, to)
+                    }
+                    out.push(move res)
+                    i += 1u64
+                }
+                encode_opt_str_list(out)
+            }
+        },
+        { c: RelocatorCase =>
+            provide { VdiffCatalog } {
+                let s0: calc_value.SheetId = vdiff_sheet(0u32)
+                let from: calc_value.CellKey = vdiff_cell(s0, c.from_row, c.from_col)
+                let out: Vec<Option<str>> = Vec.with_capacity(c.targets.len())
+                let i: u64 = 0u64
+                while i < c.targets.len() {
+                    let to: calc_value.CellKey = vdiff_cell(s0, c.targets[i].0, c.targets[i].1)
+                    out.push(relocated(c.formula, from, to))
+                    i += 1u64
+                }
+                encode_opt_str_list(out)
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. `vdiff_eval_wait_delay_invariance`: Ready Grid vs Stepwise Cold-EvalWait
+//    Suspension & Resume (`EvalContinuation` + `evaluate` retry) + `TraceReads`
+// ---------------------------------------------------------------------------
+
+priv struct PendingGridState {
+    cells: Map<calc_value.CellKey, calc_value.CalcValue>
+    spills: Map<calc_value.CellKey, calc_value.GridArea>
+    pending: Set<calc_value.CellKey>
+}
+
+priv fn build_vdiff_grid(sheet: calc_value.SheetId, pending_mask: u32) -> PendingGridState {
+    let cells: Map<calc_value.CellKey, calc_value.CalcValue> = Map.new<calc_value.CellKey, calc_value.CalcValue>()
+    let spills: Map<calc_value.CellKey, calc_value.GridArea> = Map.new<calc_value.CellKey, calc_value.GridArea>()
+    let pending: Set<calc_value.CellKey> = Set.new<calc_value.CellKey>()
+
+    // 16 trackable grid cells:
+    //   0..11: A1..C4 (numbers, including negative, zero, fractional, subnormal)
+    //   12: D1 = #DIV/0! (for IFERROR tests)
+    //   13..15: E1..E3 = spill array [11, 22, 33] with E1# = E1:E3
+    let keys: Vec<calc_value.CellKey> = [
+        vdiff_cell(sheet, 1u32, 1u32), // 0: A1
+        vdiff_cell(sheet, 2u32, 1u32), // 1: A2
+        vdiff_cell(sheet, 3u32, 1u32), // 2: A3
+        vdiff_cell(sheet, 4u32, 1u32), // 3: A4
+        vdiff_cell(sheet, 1u32, 2u32), // 4: B1
+        vdiff_cell(sheet, 2u32, 2u32), // 5: B2
+        vdiff_cell(sheet, 3u32, 2u32), // 6: B3
+        vdiff_cell(sheet, 4u32, 2u32), // 7: B4
+        vdiff_cell(sheet, 1u32, 3u32), // 8: C1
+        vdiff_cell(sheet, 2u32, 3u32), // 9: C2
+        vdiff_cell(sheet, 3u32, 3u32), // 10: C3
+        vdiff_cell(sheet, 4u32, 3u32), // 11: C4
+        vdiff_cell(sheet, 1u32, 4u32), // 12: D1 (#DIV/0!)
+        vdiff_cell(sheet, 1u32, 5u32), // 13: E1 (spill anchor E1:E3)
+        vdiff_cell(sheet, 2u32, 5u32), // 14: E2
+        vdiff_cell(sheet, 3u32, 5u32), // 15: E3
+    ]
+    let vals: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.number(3.5),
+        calc_value.CalcValue.number(-2.25),
+        calc_value.CalcValue.number(7.0),
+        calc_value.CalcValue.number(std.f64.from_bits(0x0000_0000_0000_0001u64)),
+        calc_value.CalcValue.number(2.0),
+        calc_value.CalcValue.number(5.0),
+        calc_value.CalcValue.number(0.0),
+        calc_value.CalcValue.number(-4.5),
+        calc_value.CalcValue.number(10.0),
+        calc_value.CalcValue.number(1.25),
+        calc_value.CalcValue.number(6.0),
+        calc_value.CalcValue.number(8.0),
+        calc_value.CalcValue.error(.Div0),
+        calc_value.CalcValue.number(11.0),
+        calc_value.CalcValue.number(22.0),
+        calc_value.CalcValue.number(33.0),
+    ]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: calc_value.CellKey = keys[i]
+        cells.insert(k, vals[i].clone())
+        if ((pending_mask >> i.to_u32()) & 1u32) != 0u32 {
+            pending.insert(k)
+        }
+        i += 1u64
+    }
+    // Text cells F1="B2", F2="A1:B2" for dynamic INDIRECT tests
+    cells.insert(
+        vdiff_cell(sheet, 1u32, 6u32),
+        calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment("B2")),
+    )
+    cells.insert(
+        vdiff_cell(sheet, 2u32, 6u32),
+        calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment("A1:B2")),
+    )
+    spills.insert(vdiff_cell(sheet, 1u32, 5u32), vdiff_area(sheet, 1u32, 5u32, 3u32, 5u32))
+    PendingGridState { cells: move cells, spills: move spills, pending: move pending }
+}
+
+priv layer PendingSheetRead(state_mtx: view std.sync.Mutex<PendingGridState>): SheetRead {
+    fn read_cell(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        let wait: bool = false
+        let out: CellReadOutcome = std.sync.Mutex.with(state_mtx) { st =>
+            if st.pending.contains(at) {
+                if request.policy == .DiagnosticSnapshot {
+                    .Missing
+                } else {
+                    wait = true
+                    .Missing
+                }
+            } else {
+                match st.cells.lookup(at) {
+                    .Some(v) => if v.is_empty() { .Blank } else { .Value { value: move v } }
+                    .None => .Blank
+                }
+            }
+        }
+        if wait {
+            fail EvalWait { target: at }
+        }
+        out
+    }
+
+    fn read_area(request: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let wait_cell: Option<calc_value.CellKey> = .None
+        let out: AreaReadOutcome = std.sync.Mutex.with(state_mtx) { st =>
+            let entries: Vec<calc_func.CellEntry> = []
+            let missing_cell: Option<calc_value.CellKey> = .None
+            let r: u32 = area.first().row()
+            let last_r: u32 = area.last().row()
+            let first_c: u32 = area.first().column()
+            let last_c: u32 = area.last().column()
+            let sheet: calc_value.SheetId = area.sheet()
+            let stopped: bool = false
+            while r <= last_r && !stopped {
+                let c: u32 = first_c
+                while c <= last_c {
+                    let key: calc_value.CellKey = vdiff_cell(sheet, r, c)
+                    if st.pending.contains(key) {
+                        if request.policy == .DiagnosticSnapshot {
+                            missing_cell = .Some(key)
+                        } else {
+                            wait_cell = .Some(key)
+                        }
+                        stopped = true
+                        break
+                    }
+                    match st.cells.lookup(key) {
+                        .Some(v) => {
+                            if !v.is_empty() {
+                                entries.push(calc_func.CellEntry { key, value: move v })
+                            }
+                        }
+                        .None => {}
+                    }
+                    c += 1u32
+                }
+                r += 1u32
+            }
+            match missing_cell {
+                .Some(cell) => .Missing { cell }
+                .None => .Entries { entries: move entries }
+            }
+        }
+        match wait_cell {
+            .Some(target) => fail EvalWait { target }
+            .None => out
+        }
+    }
+
+    fn read_area_lazily(_request: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        std.sync.Mutex.with(state_mtx) { st =>
+            let total: u64 = area.cell_count()
+            let out: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+            let r: u32 = area.first().row()
+            let last_r: u32 = area.last().row()
+            let first_c: u32 = area.first().column()
+            let last_c: u32 = area.last().column()
+            let sheet: calc_value.SheetId = area.sheet()
+            while r <= last_r {
+                let c: u32 = first_c
+                while c <= last_c {
+                    let key: calc_value.CellKey = vdiff_cell(sheet, r, c)
+                    if st.pending.contains(key) {
+                        out.push(calc_value.CalcValue.unread(key))
+                    } else {
+                        match st.cells.lookup(key) {
+                            .Some(v) => out.push(move v)
+                            .None => out.push(calc_value.CalcValue.empty())
+                        }
+                    }
+                    c += 1u32
+                }
+                r += 1u32
+            }
+            let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+                rows: area.row_count().to_u64(),
+                cols: area.column_count().to_u64(),
+            }
+            match calc_value.CalcArray.new(shape, move out) {
+                .Some(array) => .Values { array: move array }
+                .None => .Contract { error: ReadContractError { area, covered: 0u64 } }
+            }
+        }
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } {
+        let wait: bool = false
+        let out: SpillExtent = std.sync.Mutex.with(state_mtx) { st =>
+            if st.pending.contains(anchor) {
+                wait = true
+                .None
+            } else {
+                match st.spills.lookup(anchor) {
+                    .Some(area) => .Area { area }
+                    .None => .None
+                }
+            }
+        }
+        if wait {
+            fail EvalWait { target: anchor }
+        }
+        out
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        std.sync.Mutex.with(state_mtx) { st =>
+            .Some(st.spills.lookup(anchor) is .Some(_))
+        }
+    }
+
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        std.sync.Mutex.with(state_mtx) { st => st.pending.contains(at) }
+    }
+
+    fn read_fact(_fact: FactRead) {}
+    fn can_reuse_reads() -> bool { true }
+    fn search_line(
+        _request: ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<LineSearch> { .None }
+    fn shared_sum(_request: ReadRequest, _area: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: AreaSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn trace_log_mentions(log: ReadTraceLog, cell: calc_value.CellKey) -> bool {
+    let i: u64 = 0u64
+    while i < log.cells.len() {
+        if log.cells[i] == cell { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < log.spills.len() {
+        if log.spills[i] == cell { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < log.areas.len() {
+        if log.areas[i].contains(cell) { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < log.lazy_areas.len() {
+        if log.lazy_areas[i].contains(cell) { return true }
+        i += 1u64
+    }
+    false
+}
+
+@derive(Show)
+priv struct WaitInvarianceCase {
+    formula: str
+    pending_mask: u32
+    use_continuation: bool
+    quantum: u64
+}
+
+priv fn draw_wait_cell_ref(mut t: std.Tape) -> str {
+    let idx: u64 = t.pick(12u64)
+    let col_idx: u64 = (idx / 4u64) + 1u64
+    let row_idx: u64 = (idx % 4u64) + 1u64
+    "${calc_func.column_letters_from_index(col_idx)}${row_idx}"
+}
+
+priv fn draw_wait_invariance_case(mut t: std.Tape) -> WaitInvarianceCase {
+    let family: u64 = t.pick(10u64)
+    let c1: str = draw_wait_cell_ref(mut t)
+    let c2: str = draw_wait_cell_ref(mut t)
+    let c3: str = draw_wait_cell_ref(mut t)
+    let formula: str = match family {
+        // 0: Arithmetic
+        0u64 => "=(${c1}+${c2})*${c3}-A4"
+        // 1: IF short-circuit
+        1u64 => "=IF(${c1}>${c2}, ${c3}+B2, A1*C1)"
+        // 2: IFERROR with error cell D1 or safe cell
+        2u64 => {
+            if t.bool() {
+                "=IFERROR(D1+${c1}, ${c2}+${c3})"
+            } else {
+                "=IFERROR(${c1}/${c2}, ${c3}+1)"
+            }
+        }
+        // 3: CHOOSE lazy branch selection
+        3u64 => {
+            let k: u64 = t.uint_span(1u64, 3u64)
+            "=CHOOSE(${k}, ${c1}+1, ${c2}*2, ${c3}-3)"
+        }
+        // 4: LET + LAMBDA
+        4u64 => "=LET(x, ${c1}+${c2}, f, LAMBDA(u, v, u*2+v), f(x, ${c3}))"
+        // 5: MAP over range + scalar capture
+        5u64 => "=SUM(MAP(A1:A3, B1:B3, LAMBDA(x, y, x+y+${c1})))"
+        // 6: INDIRECT (cell and range)
+        6u64 => {
+            if t.bool() {
+                "=INDIRECT(\"${c1}\")+INDIRECT(F1)+${c2}"
+            } else {
+                "=SUM(INDIRECT(F2))+${c3}"
+            }
+        }
+        // 7: OFFSET (single cell and area)
+        7u64 => {
+            let dr: u64 = t.pick(3u64)
+            let dc: u64 = t.pick(3u64)
+            if t.bool() {
+                "=OFFSET(A1, ${dr}, ${dc})+${c1}"
+            } else {
+                "=SUM(OFFSET(A1, 0, 0, 2, 2))+${c2}"
+            }
+        }
+        // 8: INDEX (cell and slice)
+        8u64 => {
+            let r: u64 = t.uint_span(1u64, 3u64)
+            let col: u64 = t.uint_span(1u64, 3u64)
+            "=INDEX(A1:C3, ${r}, ${col})+${c1}"
+        }
+        // 9: Spill A1# (`E1#`) combined with INDIRECT/INDEX/IF
+        _ => {
+            let sub: u64 = t.pick(3u64)
+            match sub {
+                0u64 => "=SUM(E1#)+${c1}"
+                1u64 => "=INDEX(E1#, 2)+${c2}"
+                _ => "=IF(${c1}>0, SUM(E1#)+INDIRECT(\"${c2}\"), OFFSET(A1, 1, 1))"
+            }
+        }
+    }
+    let pending_mask: u32 = (t.draw<u32>() & 0xFFFFu32) | (1u32 << t.pick(16u64).to_u32())
+    let use_continuation: bool = t.bool()
+    let quantum: u64 = match t.pick(4u64) {
+        0u64 => 1u64
+        1u64 => 4u64
+        2u64 => 16u64
+        _ => std.u64.MAX
+    }
+    WaitInvarianceCase { formula, pending_mask, use_continuation, quantum }
+}
+
+priv fn eval_ready_grid(formula: str) -> str {
+    let sheet: calc_value.SheetId = vdiff_sheet(0u32)
+    let anchor: FormulaAnchor = FormulaAnchor.from_cell(vdiff_cell(sheet, 1u32, 10u32))
+    let state_mtx: std.sync.Mutex<PendingGridState> = std.sync.Mutex.new(build_vdiff_grid(sheet, 0u32))
+    let out: str = provide {
+        calc_soft87.SoftAmdFpu,
+        VdiffCatalog,
+        PendingSheetRead(state_mtx),
+        SheetRead.TraceReads,
+        SpillCheck.None,
+        EvalObserver.Null,
+        RtdCut.Null,
+        RtdConnector.Null,
+        UserFunctionHost.Null,
+        UserFunctions.Null,
+        UserEffectsSink.Null,
+        ReferenceHandlesService.Null,
+        CachedSheetRead.None,
+        calc_func.HostFacts.Null,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.Collation.Default,
+        calc_func.CubeProvider.Null,
+    } {
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+        match compile(tree, anchor, .Dynamic) {
+            .Err(e) => "COMPILE_ERR(${e})"
+            .Ok(plan) => {
+                let instance: FormulaInstance = instantiate(plan, anchor)
+                let scratch: EvalScratch = EvalScratch.new()
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+                    .Fast,
+                    .None,
+                    READ_REQUEST_DEPENDENCY,
+                )
+                let res_str: str = try {
+                    vdiff_encode_outcome(evaluate(instance, mut scratch, ctx)?)
+                } catch {
+                    EvalWait { target } => "UNEXPECTED_READY_WAIT(${target})"
+                }
+                let _log: ReadTraceLog = ReadTraceControl.take_log()
+                res_str
+            }
+        }
+    }
+    let _final_state: PendingGridState = std.sync.Mutex.into_inner(move state_mtx)
+    out
+}
+
+priv fn eval_stepwise_wait_grid(c: WaitInvarianceCase) -> str {
+    let sheet: calc_value.SheetId = vdiff_sheet(0u32)
+    let anchor: FormulaAnchor = FormulaAnchor.from_cell(vdiff_cell(sheet, 1u32, 10u32))
+    let state_mtx: std.sync.Mutex<PendingGridState> =
+        std.sync.Mutex.new(build_vdiff_grid(sheet, c.pending_mask))
+    let out: str = provide {
+        calc_soft87.SoftAmdFpu,
+        VdiffCatalog,
+        PendingSheetRead(state_mtx),
+        SheetRead.TraceReads,
+        SpillCheck.None,
+        EvalObserver.Null,
+        RtdCut.Null,
+        RtdConnector.Null,
+        UserFunctionHost.Null,
+        UserFunctions.Null,
+        UserEffectsSink.Null,
+        ReferenceHandlesService.Null,
+        CachedSheetRead.None,
+        calc_func.HostFacts.Null,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.Collation.Default,
+        calc_func.CubeProvider.Null,
+    } {
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(c.formula)
+        match compile(tree, anchor, .Dynamic) {
+            .Err(e) => "COMPILE_ERR(${e})"
+            .Ok(plan) => {
+                let instance: FormulaInstance = instantiate(plan, anchor)
+                let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+                    .Fast,
+                    .None,
+                    READ_REQUEST_DEPENDENCY,
+                )
+                let unlocks: u64 = 0u64
+                let steps: u64 = 0u64
+                let result_str: str = "UNFINISHED"
+                let finished: bool = false
+                if c.use_continuation {
+                    let cont: EvalContinuation = EvalContinuation.new(instance, EvalScratch.new())
+                    while steps < 20_000u64 && !finished {
+                        steps += 1u64
+                        match cont.advance(ctx, c.quantum) {
+                            .Complete { outcome } => {
+                                let _tail_log: ReadTraceLog = ReadTraceControl.take_log()
+                                result_str = vdiff_encode_outcome(outcome)
+                                finished = true
+                            }
+                            .Suspended { .. } => {
+                                match cont.waiting_input() {
+                                    .Some(target) => {
+                                        let log: ReadTraceLog = ReadTraceControl.take_log()
+                                        if !trace_log_mentions(log, target) {
+                                            result_str = "FOOTPRINT_MISS(${target})"
+                                            finished = true
+                                        } else {
+                                            let was_pending: bool = std.sync.Mutex.with(state_mtx) { mut st =>
+                                                st.pending.remove(target)
+                                            }
+                                            if !was_pending {
+                                                result_str = "SPURIOUS_WAIT(${target})"
+                                                finished = true
+                                            } else {
+                                                unlocks += 1u64
+                                                if unlocks > 32u64 {
+                                                    result_str = "TOO_MANY_UNLOCKS"
+                                                    finished = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    if !finished {
+                        result_str = "STEP_LIMIT_EXCEEDED"
+                    }
+                } else {
+                    let scratch: EvalScratch = EvalScratch.new()
+                    while unlocks <= 32u64 && !finished {
+                        let waited: Option<calc_value.CellKey> = .None
+                        let done: Option<Result<calc_value.CalcValue, EvalFault>> = try {
+                            .Some(evaluate(instance, mut scratch, ctx)?)
+                        } catch {
+                            EvalWait { target } => {
+                                waited = .Some(target)
+                                .None
+                            }
+                        }
+                        match done {
+                            .Some(res) => {
+                                let _tail_log: ReadTraceLog = ReadTraceControl.take_log()
+                                result_str = vdiff_encode_outcome(res)
+                                finished = true
+                            }
+                            .None => match waited {
+                                .Some(target) => {
+                                    let log: ReadTraceLog = ReadTraceControl.take_log()
+                                    if !trace_log_mentions(log, target) {
+                                        result_str = "FOOTPRINT_MISS(${target})"
+                                        finished = true
+                                    } else {
+                                        let was_pending: bool = std.sync.Mutex.with(state_mtx) { mut st =>
+                                            st.pending.remove(target)
+                                        }
+                                        if !was_pending {
+                                            result_str = "SPURIOUS_WAIT(${target})"
+                                            finished = true
+                                        } else {
+                                            unlocks += 1u64
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    result_str = "INTERNAL_NO_WAIT"
+                                    finished = true
+                                }
+                            }
+                        }
+                    }
+                    if !finished {
+                        result_str = "TOO_MANY_UNLOCKS"
+                    }
+                }
+                result_str
+            }
+        }
+    }
+    let _final_state: PendingGridState = std.sync.Mutex.into_inner(move state_mtx)
+    out
+}
+
+test "vdiff_eval_wait_delay_invariance" {
+    verify.compare<WaitInvarianceCase, str>(
+        .{ name: "vdiff_eval_wait_delay_invariance", seed: 0x0A17_0003u64, trials: 150u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => draw_wait_invariance_case(mut t) },
+        { c: WaitInvarianceCase => eval_stepwise_wait_grid(c) },
+        { c: WaitInvarianceCase => eval_ready_grid(c.formula) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. `vdiff_plan_cache_equivalence`: Shared `PlanCache` vs Fresh Single-Anchor
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv struct PlanCacheCase {
+    formula_a: str
+    anchor_a: (u32, u32)
+    anchor_b: (u32, u32)
+}
+
+priv fn build_plan_cache_grid(sheet: calc_value.SheetId) -> PendingGridState {
+    let cells: Map<calc_value.CellKey, calc_value.CalcValue> = Map.new<calc_value.CellKey, calc_value.CalcValue>()
+    let r: u32 = 1u32
+    while r <= 18u32 {
+        let c: u32 = 1u32
+        while c <= 12u32 {
+            // Distinct non-trivial values across every cell (including negative & fractional)
+            let v: f64 = ((r * 13u32 + c * 7u32).to_f64() - 80.0) * 0.25
+            cells.insert(vdiff_cell(sheet, r, c), calc_value.CalcValue.number(v))
+            c += 1u32
+        }
+        r += 1u32
+    }
+    PendingGridState {
+        cells: move cells,
+        spills: Map.new<calc_value.CellKey, calc_value.GridArea>(),
+        pending: Set.new<calc_value.CellKey>(),
+    }
+}
+
+priv fn draw_plan_cache_case(mut t: std.Tape) -> PlanCacheCase {
+    let ar: u32 = t.uint_span(3u64, 10u64).to_u32()
+    let ac: u32 = t.uint_span(3u64, 7u64).to_u32()
+    let br: u32 = t.uint_span(3u64, 10u64).to_u32()
+    let bc: u32 = t.uint_span(3u64, 7u64).to_u32()
+    let rel_c1: str = "${calc_func.column_letters_from_index((ac - 1u32).to_u64())}${ar - 1u32}"
+    let rel_c2: str = "${calc_func.column_letters_from_index((ac + 1u32).to_u64())}${ar + 1u32}"
+    let mix_c1: str = "$$${calc_func.column_letters_from_index(2u64)}${ar}"
+    let mix_c2: str = "${calc_func.column_letters_from_index(ac.to_u64())}$$2"
+    let kind: u64 = t.pick(7u64)
+    let formula_a: str = match kind {
+        0u64 => "${rel_c1}+${mix_c1}*${mix_c2}-$$A$$1"
+        1u64 => "SUM(${rel_c1}:${rel_c2})+$$B$$2"
+        2u64 => "IF(${rel_c1}>${mix_c1}, ${rel_c2}*2, ${mix_c2}-1)"
+        3u64 => "LET(a, ${rel_c1}, b, ${mix_c2}, a*a+b+ROW()-COLUMN())"
+        4u64 => "INDEX($$A$$1:$$H$$12, ROW(), COLUMN())+${rel_c1}"
+        5u64 => "OFFSET(${rel_c1}, 1, 1)+${mix_c1}"
+        _ => "AVERAGE(${rel_c1}:${rel_c2})+MIN(${mix_c1}, ${mix_c2})"
+    }
+    PlanCacheCase { formula_a, anchor_a: (ar, ac), anchor_b: (br, bc) }
+}
+
+priv fn eval_plan_cache_shared(c: PlanCacheCase) -> str {
+    let sheet: calc_value.SheetId = vdiff_sheet(0u32)
+    let cell_a: calc_value.CellKey = vdiff_cell(sheet, c.anchor_a.0, c.anchor_a.1)
+    let cell_b: calc_value.CellKey = vdiff_cell(sheet, c.anchor_b.0, c.anchor_b.1)
+    let anchor_a: FormulaAnchor = FormulaAnchor.from_cell(cell_a)
+    let anchor_b: FormulaAnchor = FormulaAnchor.from_cell(cell_b)
+    let state_mtx: std.sync.Mutex<PendingGridState> = std.sync.Mutex.new(build_plan_cache_grid(sheet))
+    let out: str = provide {
+        calc_soft87.SoftAmdFpu,
+        VdiffCatalog,
+        PendingSheetRead(state_mtx),
+        ReadTraceControl.Null,
+        SpillCheck.None,
+        EvalObserver.Null,
+        RtdCut.Null,
+        RtdConnector.Null,
+        UserFunctionHost.Null,
+        UserFunctions.Null,
+        UserEffectsSink.Null,
+        ReferenceHandlesService.Null,
+        CachedSheetRead.None,
+        calc_func.HostFacts.Null,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.Collation.Default,
+        calc_func.CubeProvider.Null,
+    } {
+        match relocated(c.formula_a, cell_a, cell_b) {
+            .None => "RELOCATE_NONE"
+            .Some(formula_b) => {
+                let cache: PlanCache = PlanCache.new()
+                let tree_a: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${c.formula_a}")
+                match compile_cached(tree_a, .A1, anchor_a, mut cache, .Dynamic, false, .None, false) {
+                    .Err(e) => "COMPILE_A_ERR(${e})"
+                    .Ok(id_a) => {
+                        let tree_b: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${formula_b}")
+                        match compile_cached(tree_b, .A1, anchor_b, mut cache, .Dynamic, false, .None, false) {
+                            .Err(e) => "COMPILE_B_ERR(${e})"
+                            .Ok(id_b) => {
+                                if id_a != id_b {
+                                    "PLAN_CACHE_NOT_SHARED(a=${id_a}, b=${id_b}, live=${cache.stats().live})"
+                                } else {
+                                    match cache.get(id_a) {
+                                        .None => "PLAN_CACHE_MISSING"
+                                        .Some(shared_plan) => {
+                                            let inst: FormulaInstance = instantiate_plan(shared_plan, id_a, anchor_b)
+                                            let scratch: EvalScratch = EvalScratch.new()
+                                            let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+                                                .Fast,
+                                                .None,
+                                                READ_REQUEST_DEPENDENCY,
+                                            )
+                                            try {
+                                                vdiff_encode_outcome(evaluate(inst, mut scratch, ctx)?)
+                                            } catch {
+                                                EvalWait { target } => "UNEXPECTED_WAIT(${target})"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _final_state: PendingGridState = std.sync.Mutex.into_inner(move state_mtx)
+    out
+}
+
+priv fn eval_plan_cache_fresh(c: PlanCacheCase) -> str {
+    let sheet: calc_value.SheetId = vdiff_sheet(0u32)
+    let cell_a: calc_value.CellKey = vdiff_cell(sheet, c.anchor_a.0, c.anchor_a.1)
+    let cell_b: calc_value.CellKey = vdiff_cell(sheet, c.anchor_b.0, c.anchor_b.1)
+    let anchor_b: FormulaAnchor = FormulaAnchor.from_cell(cell_b)
+    let state_mtx: std.sync.Mutex<PendingGridState> = std.sync.Mutex.new(build_plan_cache_grid(sheet))
+    let out: str = provide {
+        calc_soft87.SoftAmdFpu,
+        VdiffCatalog,
+        PendingSheetRead(state_mtx),
+        ReadTraceControl.Null,
+        SpillCheck.None,
+        EvalObserver.Null,
+        RtdCut.Null,
+        RtdConnector.Null,
+        UserFunctionHost.Null,
+        UserFunctions.Null,
+        UserEffectsSink.Null,
+        ReferenceHandlesService.Null,
+        CachedSheetRead.None,
+        calc_func.HostFacts.Null,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.Collation.Default,
+        calc_func.CubeProvider.Null,
+    } {
+        match relocated(c.formula_a, cell_a, cell_b) {
+            .None => "RELOCATE_NONE"
+            .Some(formula_b) => {
+                let tree_b: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${formula_b}")
+                match compile(tree_b, anchor_b, .Dynamic) {
+                    .Err(e) => "COMPILE_B_ERR(${e})"
+                    .Ok(fresh_plan) => {
+                        let inst: FormulaInstance = instantiate(fresh_plan, anchor_b)
+                        let scratch: EvalScratch = EvalScratch.new()
+                        let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+                            .Fast,
+                            .None,
+                            READ_REQUEST_DEPENDENCY,
+                        )
+                        try {
+                            vdiff_encode_outcome(evaluate(inst, mut scratch, ctx)?)
+                        } catch {
+                            EvalWait { target } => "UNEXPECTED_WAIT(${target})"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _final_state: PendingGridState = std.sync.Mutex.into_inner(move state_mtx)
+    out
+}
+
+test "vdiff_plan_cache_equivalence" {
+    verify.compare<PlanCacheCase, str>(
+        .{ name: "vdiff_plan_cache_equivalence", seed: 0xCA0E_0004u64, trials: 200u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => draw_plan_cache_case(mut t) },
+        { c: PlanCacheCase => eval_plan_cache_shared(c) },
+        { c: PlanCacheCase => eval_plan_cache_fresh(c) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. `vdiff_tape_expression_invariants`: Runner-Rooted `(seed: u64, mut t: std.Tape)`
+//    Covers:
+//      (a) Short-circuit non-evaluation (`IF`, `IFERROR`, `IFNA`, `CHOOSE`)
+//      (b) `@` implicit intersection vs direct cell read & out-of-range `#VALUE!`
+//      (c) `LET` / `LAMBDA` alpha-renaming invariance (incl. lexical shadowing)
+// ---------------------------------------------------------------------------
+
+priv fn tape_eval_at(
+    formula: str,
+    sheet: calc_value.SheetId,
+    anchor_row: u32,
+    anchor_col: u32,
+    state_mtx: view std.sync.Mutex<PendingGridState>,
+) -> (str, ReadTraceLog) {
+    let anchor: FormulaAnchor = FormulaAnchor.from_cell(vdiff_cell(sheet, anchor_row, anchor_col))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        VdiffCatalog,
+        PendingSheetRead(state_mtx),
+        SheetRead.TraceReads,
+        SpillCheck.None,
+        EvalObserver.Null,
+        RtdCut.Null,
+        RtdConnector.Null,
+        UserFunctionHost.Null,
+        UserFunctions.Null,
+        UserEffectsSink.Null,
+        ReferenceHandlesService.Null,
+        CachedSheetRead.None,
+        calc_func.HostFacts.Null,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.Collation.Default,
+        calc_func.CubeProvider.Null,
+    } {
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+        let plan: CompiledPlan = match compile(tree, anchor, .Dynamic) {
+            .Ok(p) => p
+            .Err(e) => return ("COMPILE_ERR(${e})", ReadTraceLog.empty())
+        }
+        let inst: FormulaInstance = instantiate(plan, anchor)
+        let scratch: EvalScratch = EvalScratch.new()
+        let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(
+            .Fast,
+            .None,
+            READ_REQUEST_DEPENDENCY,
+        )
+        let out: str = try {
+            vdiff_encode_outcome(evaluate(inst, mut scratch, ctx)?)
+        } catch {
+            EvalWait { target } => "EVAL_WAIT(${target})"
+        }
+        let log: ReadTraceLog = ReadTraceControl.take_log()
+        (out, log)
+    }
+}
+
+test "vdiff_tape_expression_invariants" (seed: u64, mut t: std.Tape) {
+    let _seed_used: u64 = seed
+    let sheet: calc_value.SheetId = vdiff_sheet(0u32)
+
+    // --- (a) Short-circuit non-evaluation ---
+    // Mark cell Z9 (row 9, col 26) as a COLD PENDING PRODUCER.
+    // Untaken branches referencing Z9 MUST NEVER read Z9 or trigger EvalWait!
+    let poison: calc_value.CellKey = vdiff_cell(sheet, 9u32, 26u32)
+    let sc_state: PendingGridState = build_vdiff_grid(sheet, 0u32)
+    sc_state.pending.insert(poison)
+    let sc_mtx: std.sync.Mutex<PendingGridState> = std.sync.Mutex.new(move sc_state)
+
+    let cond: bool = t.bool()
+    let a: i64 = t.int_span(-20i64, 20i64)
+    let b: i64 = t.int_span(-20i64, 20i64)
+    let if_fml: str = if cond {
+        "=IF(TRUE, ${a}+${b}, Z9+1)"
+    } else {
+        "=IF(FALSE, Z9+1, ${a}-${b})"
+    }
+    let (if_out, if_log): (str, ReadTraceLog) = tape_eval_at(if_fml, sheet, 1u32, 10u32, sc_mtx)
+    let expected_if_val: f64 = if cond { (a + b).to_f64() } else { (a - b).to_f64() }
+    let expected_if: str = "Ok(${vdiff_encode_value(calc_value.CalcValue.number(expected_if_val))})"
+    std.r#test.assert_eq_str("short-circuit IF value (${if_fml})", if_out, expected_if)
+    std.r#test.assert_msg(!trace_log_mentions(if_log, poison), "IF untaken branch must not read poison cell Z9")
+
+    // IFERROR with non-error primary must NOT evaluate fallback Z9.
+    let (ife_out, ife_log): (str, ReadTraceLog) =
+        tape_eval_at("=IFERROR(${a}*2, Z9+1)", sheet, 1u32, 10u32, sc_mtx)
+    let expected_ife: str = "Ok(${vdiff_encode_value(calc_value.CalcValue.number((a * 2i64).to_f64()))})"
+    std.r#test.assert_eq_str("short-circuit IFERROR value", ife_out, expected_ife)
+    std.r#test.assert_msg(!trace_log_mentions(ife_log, poison), "IFERROR fallback must not read Z9")
+
+    // IFNA with non-#N/A primary (#DIV/0!) must NOT evaluate fallback Z9.
+    let (ifna_out, ifna_log): (str, ReadTraceLog) =
+        tape_eval_at("=IFNA(D1, Z9+1)", sheet, 1u32, 10u32, sc_mtx)
+    std.r#test.assert_eq_str("short-circuit IFNA propagates #DIV/0!", ifna_out, "Ok(E:#DIV/0!)")
+    std.r#test.assert_msg(!trace_log_mentions(ifna_log, poison), "IFNA fallback must not read Z9 on #DIV/0!")
+
+    // CHOOSE(k, ...) must ONLY evaluate branch k; other branches hold Z9.
+    let k: u64 = t.uint_span(1u64, 3u64)
+    let choose_fml: str = match k {
+        1u64 => "=CHOOSE(1, ${a}, Z9, Z9+1)"
+        2u64 => "=CHOOSE(2, Z9, ${b}, Z9+1)"
+        _ => "=CHOOSE(3, Z9, Z9+1, ${a}+${b})"
+    }
+    let expected_ch_val: f64 = match k {
+        1u64 => a.to_f64()
+        2u64 => b.to_f64()
+        _ => (a + b).to_f64()
+    }
+    let (ch_out, ch_log): (str, ReadTraceLog) = tape_eval_at(choose_fml, sheet, 1u32, 10u32, sc_mtx)
+    let expected_ch: str = "Ok(${vdiff_encode_value(calc_value.CalcValue.number(expected_ch_val))})"
+    std.r#test.assert_eq_str("short-circuit CHOOSE value (${choose_fml})", ch_out, expected_ch)
+    std.r#test.assert_msg(!trace_log_mentions(ch_log, poison), "CHOOSE untaken branch must not read Z9")
+
+    // --- (b) `@` implicit intersection vs direct cell read ---
+    let row_in: u32 = t.uint_span(1u64, 4u64).to_u32()
+    let col_other: u32 = t.uint_span(5u64, 10u64).to_u32()
+    let (at_col_res, _): (str, ReadTraceLog) = tape_eval_at("=@A1:A4", sheet, row_in, col_other, sc_mtx)
+    let (direct_col_res, _): (str, ReadTraceLog) = tape_eval_at("=A${row_in}", sheet, row_in, col_other, sc_mtx)
+    std.r#test.assert_eq_str("@A1:A4 at row ${row_in} == A${row_in}", at_col_res, direct_col_res)
+
+    let col_in: u32 = t.uint_span(1u64, 3u64).to_u32()
+    let row_other: u32 = t.uint_span(6u64, 10u64).to_u32()
+    let col_let: str = calc_func.column_letters_from_index(col_in.to_u64())
+    let (at_row_res, _): (str, ReadTraceLog) = tape_eval_at("=@A1:C1", sheet, row_other, col_in, sc_mtx)
+    let (direct_row_res, _): (str, ReadTraceLog) = tape_eval_at("=${col_let}1", sheet, row_other, col_in, sc_mtx)
+    std.r#test.assert_eq_str("@A1:C1 at col ${col_let} == ${col_let}1", at_row_res, direct_row_res)
+
+    // Out-of-row `@` and 2-D `@` outside either axis MUST return `#VALUE!`, while inside matches the cell.
+    let (at_oob_res, _): (str, ReadTraceLog) = tape_eval_at("=@A1:A4", sheet, 8u32, col_other, sc_mtx)
+    std.r#test.assert_eq_str("@A1:A4 outside rows 1..4 == #VALUE!", at_oob_res, "Ok(E:#VALUE!)")
+    let (at_2d_in, _): (str, ReadTraceLog) = tape_eval_at("=@A1:C4", sheet, row_in, col_in, sc_mtx)
+    let (direct_2d_in, _): (str, ReadTraceLog) = tape_eval_at("=${col_let}${row_in}", sheet, row_in, col_in, sc_mtx)
+    std.r#test.assert_eq_str("@A1:C4 inside at (${row_in},${col_in}) == ${col_let}${row_in}", at_2d_in, direct_2d_in)
+    let (at_2d_row_only, _): (str, ReadTraceLog) = tape_eval_at("=@A1:C4", sheet, row_in, col_other, sc_mtx)
+    std.r#test.assert_eq_str("@A1:C4 out of cols == #VALUE!", at_2d_row_only, "Ok(E:#VALUE!)")
+    let (at_2d_col_only, _): (str, ReadTraceLog) = tape_eval_at("=@A1:C4", sheet, row_other, col_in, sc_mtx)
+    std.r#test.assert_eq_str("@A1:C4 out of rows == #VALUE!", at_2d_col_only, "Ok(E:#VALUE!)")
+
+    // --- (c) `LET` / `LAMBDA` alpha-renaming invariance (including shadowing) ---
+    let x1: i64 = t.int_span(-15i64, 15i64)
+    let x2: i64 = t.int_span(-15i64, 15i64)
+    let x3: i64 = t.int_span(1i64, 10i64)
+    let n1_pair: (str, str) = match t.pick(3u64) {
+        0u64 => ("x", "alpha_var")
+        1u64 => ("u", "first_val")
+        _ => ("p", "lhs_num")
+    }
+    let n2_pair: (str, str) = match t.pick(3u64) {
+        0u64 => ("y", "beta_var")
+        1u64 => ("v", "second_val")
+        _ => ("q", "rhs_num")
+    }
+    let n3_pair: (str, str) = match t.pick(3u64) {
+        0u64 => ("f", "fn_combine")
+        1u64 => ("g", "inner_lam")
+        _ => ("h", "helper_op")
+    }
+    let (a1, b1): (str, str) = n1_pair
+    let (a2, b2): (str, str) = n2_pair
+    let (af, bf): (str, str) = n3_pair
+
+    // Test both flat LET + LAMBDA and shadowed inner LAMBDA parameter with same name as outer LET!
+    let fml_orig: str =
+        "=LET(${a1}, ${x1}+A1, ${a2}, ${x2}+B1, ${af}, LAMBDA(${a1}, z, (${a1}*z)+${a2}), ${af}(${x3}, ${a1})+${a2})"
+    let fml_alpha: str =
+        "=LET(${b1}, ${x1}+A1, ${b2}, ${x2}+B1, ${bf}, LAMBDA(${b1}, w_inner, (${b1}*w_inner)+${b2}), ${bf}(${x3}, ${b1})+${b2})"
+
+    let (orig_res, _): (str, ReadTraceLog) = tape_eval_at(fml_orig, sheet, 1u32, 10u32, sc_mtx)
+    let (alpha_res, _): (str, ReadTraceLog) = tape_eval_at(fml_alpha, sheet, 1u32, 10u32, sc_mtx)
+    std.r#test.assert_eq_str("LET/LAMBDA alpha-renaming invariance", orig_res, alpha_res)
+
+    let _cleanup: PendingGridState = std.sync.Mutex.into_inner(move sc_mtx)
+}

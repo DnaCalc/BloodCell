@@ -1,0 +1,1338 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Structured Table References (ListObject) & Rewrites
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/reference/structured.rs
+// ---------------------------------------------------------------------------
+
+/// A table (ListObject) as `ReferenceCatalog` supplies it.
+@derive(Eq, Hash, Show)
+pub struct TableInfo {
+    pub name: str
+    pub sheet: calc_value.SheetId
+    pub area: calc_value.GridArea
+    pub header_rows: u32
+    pub totals_rows: u32
+    pub columns: Vec<str>
+}
+
+/// What a catalogue knows of a table.
+@derive(Eq, Hash, Show)
+pub enum TableLookup {
+    Found { table: TableInfo }
+    Unknown
+    NotModelled
+}
+
+/// The parts of a table.
+@derive(Copy, Eq, Hash, Show)
+pub enum TableSection {
+    All
+    Data
+    Headers
+    Totals
+    ThisRow
+}
+
+/// The table an unqualified selector can name at this authored formula's locus.
+@derive(Eq, Show)
+pub enum TableColumnContext {
+    Cell { table: Option<str> }
+    Name
+}
+
+/// A structured reference bound: its operand and whether it uses `#This Row`.
+@derive(Copy, Eq, Hash, Show)
+pub struct BoundStructured {
+    pub operand: ReferenceOperand
+    pub this_row: bool
+}
+
+/// Excel matches table and column names under the full Unicode case fold.
+pub fn same_table_name(a: str, b: str) -> bool {
+    a == b || calc_value.workbook_names_equal(a, b)
+}
+
+priv fn table_column_index(columns: [str], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < columns.len() {
+        if same_table_name(columns[i], name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let trimmed: str = std.text.trim(name)
+    let j: u64 = 0u64
+    while j < columns.len() {
+        if same_table_name(columns[j], trimmed) {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// The data rows of `t`: below header row and above totals row, or `.None` when empty.
+pub fn TableInfo.data_rows(t: TableInfo) -> Option<(u32, u32)> {
+    let top: u32 = t.area.first().row() + t.header_rows
+    let last_row: u32 = t.area.last().row()
+    if last_row < t.totals_rows {
+        return .None
+    }
+    let bottom: u32 = last_row - t.totals_rows
+    if top <= bottom {
+        .Some((top, bottom))
+    } else {
+        .None
+    }
+}
+
+priv fn structured_operand(
+    sheet: calc_value.SheetId,
+    top: u32,
+    left: u32,
+    bottom: u32,
+    right: u32,
+) -> ReferenceOperand {
+    let shape: ReferenceShape = if top == bottom && left == right {
+        .Cell {
+            cell: CellRef {
+                row: .Absolute { index: top },
+                column: .Absolute { index: left },
+            },
+        }
+    } else {
+        .Area {
+            first: CellRef {
+                row: .Absolute { index: top },
+                column: .Absolute { index: left },
+            },
+            last: CellRef {
+                row: .Absolute { index: bottom },
+                column: .Absolute { index: right },
+            },
+        }
+    }
+    ReferenceOperand {
+        sheet: .Sheet { id: sheet },
+        shape,
+    }
+}
+
+priv fn structured_deleted(sheet: calc_value.SheetId) -> ReferenceOperand {
+    ReferenceOperand {
+        sheet: .Sheet { id: sheet },
+        shape: .Deleted,
+    }
+}
+
+/// The reference the table's name alone names (`Sales`, stored `Sales[]`): its data rows.
+pub fn TableInfo.data_body(t: TableInfo) -> ReferenceOperand {
+    match t.data_rows() {
+        .Some((top, bottom)) => structured_operand(
+            t.sheet,
+            top,
+            t.area.first().column(),
+            bottom,
+            t.area.last().column(),
+        )
+        .None => structured_deleted(t.sheet)
+    }
+}
+
+pub fn TableInfo.column_index(t: TableInfo, name: str) -> Option<u32> {
+    match table_column_index(t.columns.view_of(), name) {
+        .Some(idx) => .Some(idx.to_u32())
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structured Reference Bracket Grammar Parser & Unescaper
+// ---------------------------------------------------------------------------
+
+priv struct ParsedStructured {
+    table: Option<str>
+    sections: Vec<TableSection>
+    columns: Vec<str>
+}
+
+priv fn is_escapable_byte(b: u8) -> bool {
+    b == 0x23u8 || b == 0x5Bu8 || b == 0x5Du8 || b == 0x40u8 || b == 0x27u8
+}
+
+priv fn escape_at_byte(bytes: [u8], idx: u64) -> bool {
+    idx + 1u64 < bytes.len() && is_escapable_byte(bytes[idx + 1u64])
+}
+
+priv fn contains_escape(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0x27u8 && escape_at_byte(bytes, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unescape_structured(text: str) -> str {
+    let bytes: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0x27u8 && escape_at_byte(bytes, i) {
+            out.push_byte(bytes[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Escape a column name inside a structured selector (`#`, `[`, `]`, `@`, `'`).
+pub fn quote_table_column(name: str) -> str {
+    let bytes: [u8] = name
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if is_escapable_byte(b) {
+            out.push_byte(0x27u8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn matching_outer_bracket_end(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0x27u8 && escape_at_byte(bytes, i) {
+            i += 2u64
+            continue
+        }
+        if b == 0x5Bu8 {
+            depth += 1u64
+        } else if b == 0x5Du8 {
+            if depth == 0u64 {
+                return .None
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn split_top_level(text: str, delim: u8) -> Vec<str> {
+    let bytes: [u8] = text
+    let result: Vec<str> = []
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0x27u8 && escape_at_byte(bytes, i) {
+            i += 2u64
+            continue
+        }
+        if b == 0x5Bu8 {
+            depth += 1u64
+        } else if b == 0x5Du8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        } else if b == delim && depth == 0u64 {
+            let part: str = std.text.from_utf8_lossy(bytes[start..i])
+            result.push(std.text.trim(part))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail: str = std.text.from_utf8_lossy(bytes[start..bytes.len()])
+    result.push(std.text.trim(tail))
+    result
+}
+
+priv fn split_top_level_once(text: str, delim: u8) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0x27u8 && escape_at_byte(bytes, i) {
+            i += 2u64
+            continue
+        }
+        if b == 0x5Bu8 {
+            depth += 1u64
+        } else if b == 0x5Du8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        } else if b == delim && depth == 0u64 {
+            let left: str = std.text.trim(std.text.from_utf8_lossy(bytes[0u64..i]))
+            let right: str = std.text.trim(std.text.from_utf8_lossy(bytes[i + 1u64..bytes.len()]))
+            return .Some((left, right))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn strip_brackets_raw(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    if n >= 2u64 && bytes[0u64] == 0x5Bu8 && bytes[n - 1u64] == 0x5Du8 {
+        .Some(std.text.from_utf8_lossy(bytes[1u64..n - 1u64]))
+    } else if n > 0u64 {
+        .Some(text.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_brackets(text: str) -> Option<str> {
+    match strip_brackets_raw(text) {
+        .Some(raw) => .Some(unescape_structured(raw))
+        .None => .None
+    }
+}
+
+priv fn parse_section_keyword(text: str) -> Option<TableSection> {
+    let bytes: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b != 0x20u8 {
+            out.push_byte(std.text.ascii_upper(b))
+        }
+        i += 1u64
+    }
+    let norm: str = std.bytes.Bytes.into_str_lossy(move out)
+    if norm == "#ALL" {
+        .Some(.All)
+    } else if norm == "#DATA" {
+        .Some(.Data)
+    } else if norm == "#HEADERS" {
+        .Some(.Headers)
+    } else if norm == "#TOTALS" || norm == "#TOTALROW" {
+        .Some(.Totals)
+    } else if norm == "#THISROW" {
+        .Some(.ThisRow)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_column_segment(segment: str) -> Option<Vec<str>> {
+    match split_top_level_once(segment, 0x3Au8) {
+        .Some((left, right)) => {
+            let a: str = match strip_brackets(left) { .Some(s) => s, .None => return .None }
+            let b: str = match strip_brackets(right) { .Some(s) => s, .None => return .None }
+            .Some([a, b])
+        }
+        .None => {
+            let a: str = match strip_brackets(segment) { .Some(s) => s, .None => return .None }
+            .Some([a])
+        }
+    }
+}
+
+priv fn parse_structured(text: str) -> Option<ParsedStructured> {
+    let bytes: [u8] = text
+    if bytes.is_empty() {
+        return .None
+    }
+    let (table, selector): (Option<str>, str) = if bytes[0u64] == 0x5Bu8 {
+        (.None, text.clone())
+    } else {
+        let bracket: u64 = try { std.text.find(text, "[")? } catch { NotFound { .. } => return .None }
+        if bracket == 0u64 {
+            return .None
+        }
+        (
+            .Some(std.text.from_utf8_lossy(bytes[0u64..bracket])),
+            std.text.from_utf8_lossy(bytes[bracket..bytes.len()]),
+        )
+    }
+    let sel_bytes: [u8] = selector
+    let sel_len: u64 = sel_bytes.len()
+    if sel_len < 2u64 || sel_bytes[sel_len - 1u64] != 0x5Du8 {
+        return .None
+    }
+    match matching_outer_bracket_end(selector) {
+        .Some(end_idx) => {
+            if end_idx != sel_len - 1u64 {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let inner: str = std.text.from_utf8_lossy(sel_bytes[1u64..sel_len - 1u64])
+    let sections: Vec<TableSection> = []
+    let columns: Vec<str> = []
+    if std.text.trim(inner).is_empty() {
+        // `Sales[]`: data rows of every column.
+    } else if std.text.starts_with(inner, "[") {
+        let segs: Vec<str> = split_top_level(inner, 0x2Cu8)
+        let i: u64 = 0u64
+        while i < segs.len() {
+            let seg: str = segs[i]
+            let raw: str = match strip_brackets_raw(seg) { .Some(r) => r, .None => return .None }
+            if !contains_escape(raw) {
+                match parse_section_keyword(raw) {
+                    .Some(sec) => {
+                        sections.push(sec)
+                        i += 1u64
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            if !columns.is_empty() {
+                return .None
+            }
+            columns = match parse_column_segment(seg) {
+                .Some(cs) => cs
+                .None => return .None
+            }
+            i += 1u64
+        }
+    } else if std.text.starts_with(inner, "@") {
+        sections.push(.ThisRow)
+        let ib: [u8] = inner
+        let rest: str = std.text.trim(std.text.from_utf8_lossy(ib[1u64..ib.len()]))
+        if !rest.is_empty() {
+            columns = match parse_column_segment(rest) {
+                .Some(cs) => cs
+                .None => return .None
+            }
+        }
+    } else {
+        match parse_section_keyword(inner) {
+            .Some(sec) => sections.push(sec)
+            .None => columns.push(unescape_structured(inner))
+        }
+    }
+    .Some(ParsedStructured { table, sections, columns })
+}
+
+/// Whether `text` parses as a structured table selector.
+pub fn is_structured_selector(text: str) -> bool {
+    parse_structured(text) is .Some(_)
+}
+
+priv fn section_spelling(sec: TableSection) -> str {
+    match sec {
+        .All => "#All"
+        .Data => "#Data"
+        .Headers => "#Headers"
+        .Totals => "#Totals"
+        .ThisRow => "#This Row"
+    }
+}
+
+priv fn spelling_structured(parsed: ParsedStructured) -> str {
+    let table: str = match parsed.table { .Some(t) => t, .None => "" }
+    if parsed.sections.is_empty() && parsed.columns.len() == 1u64 {
+        let q: str = quote_table_column(parsed.columns[0u64])
+        return "${table}[${q}]"
+    }
+    if parsed.sections.len() == 1u64 && parsed.sections[0u64] == .ThisRow && parsed.columns.is_empty() {
+        return "${table}[#This Row]"
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parsed.sections.len() {
+        let s: str = section_spelling(parsed.sections[i])
+        parts.push("[${s}]")
+        i += 1u64
+    }
+    if !parsed.columns.is_empty() {
+        let col_parts: Vec<str> = []
+        let j: u64 = 0u64
+        while j < parsed.columns.len() {
+            let q: str = quote_table_column(parsed.columns[j])
+            col_parts.push("[${q}]")
+            j += 1u64
+        }
+        parts.push(std.text.join(col_parts, ":"))
+    }
+    let joined: str = std.text.join(parts, ",")
+    "${table}[${joined}]"
+}
+
+// ---------------------------------------------------------------------------
+// Section Resolution & Binding
+// ---------------------------------------------------------------------------
+
+priv fn section_sort_key(sec: TableSection) -> u8 {
+    match sec {
+        .Headers | .All => 0u8
+        .Data | .ThisRow => 1u8
+        .Totals => 2u8
+    }
+}
+
+priv fn section_rows_of(table: TableInfo, s: TableSection) -> Option<(u32, u32)> {
+    let header: u32 = table.area.first().row()
+    let totals: u32 = table.area.last().row()
+    match s {
+        .All => .Some((header, totals))
+        .Data | .ThisRow => table.data_rows()
+        .Headers => if table.header_rows > 0u32 { .Some((header, header)) } else { .None }
+        .Totals => if table.totals_rows > 0u32 { .Some((totals, totals)) } else { .None }
+    }
+}
+
+priv fn resolve_structured(
+    parsed: ParsedStructured,
+    table: TableInfo,
+) -> Result<BoundStructured, BindError> {
+    let (left, right): (u32, u32) = match parsed.columns.len() {
+        0u64 => (table.area.first().column(), table.area.last().column())
+        1u64 => {
+            let one: str = parsed.columns[0u64]
+            let idx: u32 = match table.column_index(one) {
+                .Some(i) => i
+                .None => return .Err(.UnknownColumn { name: one.clone() })
+            }
+            let col: u32 = table.area.first().column() + idx
+            (col, col)
+        }
+        2u64 => {
+            let first_name: str = parsed.columns[0u64]
+            let last_name: str = parsed.columns[1u64]
+            let a: u32 = match table.column_index(first_name) {
+                .Some(i) => i
+                .None => return .Err(.UnknownColumn { name: first_name.clone() })
+            }
+            let b: u32 = match table.column_index(last_name) {
+                .Some(i) => i
+                .None => return .Err(.UnknownColumn { name: last_name.clone() })
+            }
+            let start: u32 = table.area.first().column()
+            let lo: u32 = if a < b { a } else { b }
+            let hi: u32 = if a > b { a } else { b }
+            (start + lo, start + hi)
+        }
+        _ => return .Err(.StructuredReference)
+    }
+    let has_this_row: bool = false
+    let si: u64 = 0u64
+    while si < parsed.sections.len() {
+        if parsed.sections[si] == .ThisRow {
+            has_this_row = true
+        }
+        si += 1u64
+    }
+    if has_this_row && parsed.sections.len() > 1u64 {
+        return .Err(.StructuredReference)
+    }
+    let secs: Vec<TableSection> = if parsed.sections.is_empty() || has_this_row {
+        [.Data]
+    } else {
+        parsed.sections.clone()
+    }
+    secs.sort_by { a, b =>
+        let ka: u8 = section_sort_key(a)
+        let kb: u8 = section_sort_key(b)
+        if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+    }
+    let deduped: Vec<TableSection> = []
+    let di: u64 = 0u64
+    while di < secs.len() {
+        if deduped.is_empty() || deduped[deduped.len() - 1u64] != secs[di] {
+            deduped.push(secs[di])
+        }
+        di += 1u64
+    }
+    let header: u32 = table.area.first().row()
+    let totals: u32 = table.area.last().row()
+    let (top, bottom): (u32, u32) = if deduped.len() == 1u64 {
+        match section_rows_of(table, deduped[0u64]) {
+            .Some(r) => r
+            .None => return .Ok(BoundStructured { operand: structured_deleted(table.sheet), this_row: false })
+        }
+    } else if deduped[0u64] == .All {
+        (header, totals)
+    } else if deduped.len() == 2u64
+        && ((deduped[0u64] == .Headers && deduped[1u64] == .Data)
+            || (deduped[0u64] == .Data && deduped[1u64] == .Totals))
+    {
+        match (section_rows_of(table, deduped[0u64]), section_rows_of(table, deduped[1u64])) {
+            (.Some((t, _)), .Some((_, b))) => (t, b)
+            _ => return .Ok(BoundStructured { operand: structured_deleted(table.sheet), this_row: false })
+        }
+    } else {
+        return .Err(.StructuredReference)
+    }
+    .Ok(BoundStructured {
+        operand: structured_operand(table.sheet, top, left, bottom, right),
+        this_row: has_this_row,
+    })
+}
+
+/// Binds `text` (`Sales[Qty]`, `[@Qty]`) for a formula anchored at `anchor`.
+/// Returns `.None` when not a structured reference (including bare `[y]` outside tables).
+pub fn bind_structured(
+    text: str,
+    anchor: FormulaAnchor,
+) -> Option<Result<BoundStructured, BindError>> needs { ReferenceCatalog } {
+    let parsed: ParsedStructured = match parse_structured(text) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let table: TableInfo = match parsed.table {
+        .Some(name) => match ReferenceCatalog.table(name) {
+            .Found { table } => table
+            .Unknown => return .Some(.Err(.UnknownTable { name: name.clone() }))
+            .NotModelled => return .Some(.Err(.TablesNotModelled))
+        }
+        .None => match ReferenceCatalog.table_containing(anchor.cell()) {
+            .Found { table } => table
+            .Unknown => return .None
+            .NotModelled => return .Some(.Err(.TablesNotModelled))
+        }
+    }
+    .Some(resolve_structured(parsed, table))
+}
+
+/// Whether an edit deletes a column that `text` names (`Sales[Qty]`, or either end of `Sales[[Qty]:[Price]]`).
+pub fn loses_a_column(
+    text: str,
+    at: calc_value.CellKey,
+    is_deleted: calc_value.GridArea -> bool,
+) -> bool needs { ReferenceCatalog } {
+    let parsed: ParsedStructured = match parse_structured(text) {
+        .Some(p) => p
+        .None => return false
+    }
+    let found: TableLookup = match parsed.table {
+        .Some(name) => ReferenceCatalog.table(name)
+        .None => ReferenceCatalog.table_containing(at)
+    }
+    let table: TableInfo = match found {
+        .Found { table } => table
+        _ => return false
+    }
+    let area: calc_value.GridArea = table.area
+    let i: u64 = 0u64
+    while i < parsed.columns.len() {
+        match table.column_index(parsed.columns[i]) {
+            .Some(idx) => {
+                let col: u32 = area.first().column() + idx
+                let col_area: Option<calc_value.GridArea> = try {
+                    let top: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), area.first().row(), col)?
+                    let bot: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), area.last().row(), col)?
+                    .Some(calc_value.GridArea.new(top, bot)?)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+                match col_area {
+                    .Some(a) => {
+                        if is_deleted(a) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether structured reference `text` has `(multi_row, multi_col)` from syntax alone.
+pub fn structured_axes(text: str) -> Option<(bool, bool)> {
+    if !std.text.ends_with(text, "]") {
+        return .None
+    }
+    let parsed: ParsedStructured = match parse_structured(text) {
+        .Some(p) => p
+        .None => return .None
+    }
+    if parsed.columns.is_empty() {
+        return .None
+    }
+    let one_row: bool = parsed.sections.len() == 1u64
+        && (parsed.sections[0u64] == .ThisRow
+            || parsed.sections[0u64] == .Headers
+            || parsed.sections[0u64] == .Totals)
+    let first: str = parsed.columns[0u64]
+    let last: str = parsed.columns[parsed.columns.len() - 1u64]
+    .Some((!one_row, !same_table_name(first, last)))
+}
+
+// ---------------------------------------------------------------------------
+// Display / Storage / Rename / Convert-to-Range Rewrites
+// ---------------------------------------------------------------------------
+
+priv fn respell_structured(
+    text: str,
+    change: str -> Option<str>,
+) -> Option<str> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics_view().is_empty() {
+        return .None
+    }
+    let parameters: Vec<str> = []
+    let found: Vec<(calc_syntax.TextSpan, str)> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        match node.kind {
+            .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => continue
+            .IdentifierExpr => {
+                let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+                let ti: u64 = 0u64
+                while ti < tids.len() {
+                    let tv: view calc_syntax.Token = tree.token_view(tids[ti])
+                    found.push((tv.span, tv.text.clone()))
+                    ti += 1u64
+                }
+                continue
+            }
+            .CallExpr => {
+                if node.children.len() == 2u64 {
+                    match (node.children[0u64], node.children[1u64]) {
+                        (.Token(name_tid), .Node(args_nid)) => {
+                            let raw_name: str = tree.token_view(name_tid).text
+                            let unpref: str = match strip_ascii_prefix_ci(raw_name, calc_func.FUTURE_FUNCTION_PREFIX) {
+                                .Some(rest) => rest
+                                .None => raw_name.clone()
+                            }
+                            match calc_func.binding_form(unpref) {
+                                .Some(form) => {
+                                    let args: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, args_nid)
+                                    let step: u64 = if form == .Lambda { 1u64 } else { 2u64 }
+                                    let declared: u64 = if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 }
+                                    let ai: u64 = 0u64
+                                    while ai < declared {
+                                        let name: str = std.text.trim(tree.node_text(args[ai]))
+                                        let stripped1: str = try { std.text.strip_prefix(name, "[")? } catch { NotFound { .. } => name.clone() }
+                                        let stripped2: str = try { std.text.strip_suffix(stripped1, "]")? } catch { NotFound { .. } => stripped1 }
+                                        parameters.push(stripped2)
+                                        parameters.push(name)
+                                        ai += step
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+    let edits: Vec<Utf16Edit> = []
+    let fi: u64 = 0u64
+    while fi < found.len() {
+        let span: calc_syntax.TextSpan = found[fi].0
+        let tok: str = found[fi].1.clone()
+        let is_param: bool = false
+        let pi: u64 = 0u64
+        while pi < parameters.len() {
+            if same_table_name(parameters[pi], tok) {
+                is_param = true
+                break
+            }
+            pi += 1u64
+        }
+        if !is_param {
+            match change(tok) {
+                .Some(new_tok) => {
+                    if new_tok != tok {
+                        edits.push(Utf16Edit { span, replacement: move new_tok })
+                    }
+                }
+                .None => {}
+            }
+        }
+        fi += 1u64
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    splice_utf16(text, move edits)
+}
+
+/// Checks that no qualified expression in `text` references a table matching `ours`.
+priv fn check_no_qualified_table(text: str, ours: str -> bool) -> Result<(), str> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .QualifiedReferenceExpr || node.kind == .SheetSpan3DReferenceExpr {
+            let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+            let ti: u64 = 0u64
+            while ti < tids.len() {
+                if ours(tree.token_view(tids[ti]).text) {
+                    return .Err("A reference names the table with a workbook or worksheet before it")
+                }
+                ti += 1u64
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+    .Ok(())
+}
+
+/// Whether `col` may appear bare after `@` (`[@col]`) without inner brackets:
+/// every scalar is non-ASCII, ASCII alphanumeric, or `|`.
+priv fn bare_at_column_ok(col: str) -> bool {
+    let bytes: [u8] = col
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            if !(std.text.is_ascii_alnum(b) || b == 0x7Cu8) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// A formula's stored table references as Excel displays them (`Sales[[#This Row],[Qty]]` -> `Sales[@Qty]`,
+/// `Sales[]` -> `Sales`; drops own table name inside `own_table`). Returns `.None` when unchanged.
+pub fn display_table_references(text: str, own_table: Option<str>) -> Option<str> {
+    if !std.text.contains(text, "[") {
+        return .None
+    }
+    respell_structured(text) { token =>
+        let parsed: ParsedStructured = match parse_structured(token) {
+            .Some(p) => p
+            .None => return .None
+        }
+        let this_row: bool = parsed.sections.len() == 1u64 && parsed.sections[0u64] == .ThisRow
+        if parsed.sections.is_empty() && parsed.columns.is_empty() {
+            return parsed.table
+        }
+        let own: bool = match (parsed.table.clone(), own_table.clone()) {
+            (.Some(a), .Some(b)) => same_table_name(a, b)
+            _ => false
+        }
+        if own && parsed.columns.len() == 1u64 && (this_row || parsed.sections.is_empty()) {
+            parsed.table = .None
+        }
+        if !this_row {
+            return if parsed.table is .None { .Some(spelling_structured(parsed)) } else { .None }
+        }
+        let table: str = match parsed.table { .Some(t) => t, .None => "" }
+        if parsed.columns.is_empty() {
+            .Some("${table}[@]")
+        } else if parsed.columns.len() == 1u64 && bare_at_column_ok(parsed.columns[0u64]) {
+            let one: str = parsed.columns[0u64]
+            .Some("${table}[@${one}]")
+        } else {
+            let col_parts: Vec<str> = []
+            let j: u64 = 0u64
+            while j < parsed.columns.len() {
+                let q: str = quote_table_column(parsed.columns[j])
+                col_parts.push("[${q}]")
+                j += 1u64
+            }
+            let joined: str = std.text.join(col_parts, ":")
+            .Some("${table}[@${joined}]")
+        }
+    }
+}
+
+/// An entered formula's table references as a file stores them (`[@Qty]` -> `Sales[[#This Row],[Qty]]`,
+/// `[Qty]` -> `Sales[Qty]`, bare table name -> `Sales[]`).
+pub fn stored_table_references(
+    text: str,
+    own_table: Option<str>,
+    is_table: str -> bool,
+) -> Option<str> {
+    respell_structured(text) { token =>
+        if !std.text.contains(token, "[") {
+            return if is_table(token) { .Some("${token}[]") } else { .None }
+        }
+        let parsed: ParsedStructured = match parse_structured(token) {
+            .Some(p) => p
+            .None => return .None
+        }
+        let short: bool = parsed.sections.len() == 1u64
+            && parsed.sections[0u64] == .ThisRow
+            && std.text.contains(token, "[@")
+        if parsed.table is .None {
+            match own_table.clone() {
+                .Some(own) => parsed.table = .Some(own)
+                .None => return .None
+            }
+        } else if !short {
+            return .None
+        }
+        .Some(spelling_structured(parsed))
+    }
+}
+
+priv fn rename_table_token(token: str, old: str, new: str) -> Option<str> {
+    let bytes: [u8] = token
+    let end: u64 = try { std.text.find(token, "[")? } catch { NotFound { .. } => bytes.len() }
+    let head: str = std.text.from_utf8_lossy(bytes[0u64..end])
+    if same_table_name(head, old) {
+        let tail: str = std.text.from_utf8_lossy(bytes[end..bytes.len()])
+        .Some("${new}${tail}")
+    } else {
+        .None
+    }
+}
+
+/// `text` with table `old` renamed to `new`. Refuses qualified selectors.
+pub fn rename_table(text: str, old: str, new: str) -> Result<Option<str>, str> {
+    match check_no_qualified_table(text, { tok => rename_table_token(tok, old, new) is .Some(_) }) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    .Ok(respell_structured(text, { tok => rename_table_token(tok, old, new) }))
+}
+
+/// `text` with every reference to table `name` replaced by `#REF!`.
+pub fn lose_table(text: str, name: str) -> Option<str> {
+    respell_structured(text) { token =>
+        let bytes: [u8] = token
+        let end: u64 = try { std.text.find(token, "[")? } catch { NotFound { .. } => bytes.len() }
+        let head: str = std.text.from_utf8_lossy(bytes[0u64..end])
+        if same_table_name(head, name) { .Some("#REF!") } else { .None }
+    }
+}
+
+priv fn change_columns_token(
+    token: str,
+    table: str,
+    inside: bool,
+    now: str -> Option<Option<str>>,
+) -> Option<str> {
+    let parsed: ParsedStructured = match parse_structured(token) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let matches_table: bool = match parsed.table.clone() {
+        .Some(name) => same_table_name(name, table)
+        .None => inside
+    }
+    if !matches_table {
+        return .None
+    }
+    let found: Vec<Option<Option<str>>> = []
+    let any_changed: bool = false
+    let i: u64 = 0u64
+    while i < parsed.columns.len() {
+        let res: Option<Option<str>> = now(parsed.columns[i])
+        if res is .Some(_) {
+            any_changed = true
+        }
+        found.push(res)
+        i += 1u64
+    }
+    if !any_changed {
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < parsed.columns.len() {
+        match found[j].clone() {
+            .Some(.None) => return .Some("#REF!")
+            .Some(.Some(new_name)) => parsed.columns[j] = new_name
+            .None => {}
+        }
+        j += 1u64
+    }
+    .Some(spelling_structured(parsed))
+}
+
+/// Rewrites `text` when columns of `table` are renamed (`Some(Some(new))`) or deleted (`Some(None)` -> `#REF!`).
+pub fn change_table_columns(
+    text: str,
+    table: str,
+    inside: bool,
+    now: str -> Option<Option<str>>,
+) -> Result<Option<str>, str> {
+    match check_no_qualified_table(text, { tok => change_columns_token(tok, table, inside, now) is .Some(_) }) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    .Ok(respell_structured(text, { tok => change_columns_token(tok, table, inside, now) }))
+}
+
+priv fn abs_cell_coords(c: CellRef) -> Option<(u32, u32)> {
+    match (c.row, c.column) {
+        (.Absolute { index: r }, .Absolute { index: col }) => .Some((r, col))
+        _ => .None
+    }
+}
+
+priv fn cells_of_structured(
+    parsed: ParsedStructured,
+    table: TableInfo,
+    at: Option<calc_value.CellKey>,
+) -> Result<str, str> {
+    let bound: BoundStructured = match resolve_structured(parsed, table) {
+        .Ok(b) => b
+        .Err(_) => return .Err("A formula names a part that the table does not have")
+    }
+    let ends: Option<((u32, u32), (u32, u32))> = match bound.operand.shape {
+        .Cell { cell } => match abs_cell_coords(cell) {
+            .Some(one) => .Some((one, one))
+            .None => .None
+        }
+        .Area { first, last } => match (abs_cell_coords(first), abs_cell_coords(last)) {
+            (.Some(a), .Some(b)) => .Some((a, b))
+            _ => .None
+        }
+        _ => .None
+    }
+    let ((top, left), (bottom, right)): ((u32, u32), (u32, u32)) = match ends {
+        .Some(e) => e
+        .None => return .Err("A formula names a part that the table does not show")
+    }
+    if bound.this_row {
+        let row_opt: Option<u32> = match at {
+            .Some(k) => {
+                let r: u32 = k.row()
+                if r >= top && r <= bottom { .Some(r) } else { .None }
+            }
+            .None => .None
+        }
+        match row_opt {
+            .Some(r) => {
+                top = r
+                bottom = r
+            }
+            .None => return .Err("A formula outside the table's rows asks for its own row of the table")
+        }
+    }
+    let own: str = if bound.this_row { "" } else { "$" }
+    let d: str = "$"
+    let c1: str = calc_func.column_letters_from_index(left.to_u64())
+    if top == bottom && left == right {
+        .Ok("${d}${c1}${own}${top}")
+    } else {
+        let c2: str = calc_func.column_letters_from_index(right.to_u64())
+        .Ok("${d}${c1}${own}${top}:${d}${c2}${own}${bottom}")
+    }
+}
+
+priv fn match_table_as_range_token(
+    token: str,
+    table: TableInfo,
+    inside: bool,
+) -> Option<ParsedStructured> {
+    if !std.text.contains(token, "[") {
+        return if same_table_name(token, table.name) {
+            .Some(ParsedStructured { table: .None, sections: [], columns: [] })
+        } else {
+            .None
+        }
+    }
+    let parsed: ParsedStructured = match parse_structured(token) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let matches_t: bool = match parsed.table.clone() {
+        .Some(name) => same_table_name(name, table.name)
+        .None => inside
+    }
+    if matches_t { .Some(parsed) } else { .None }
+}
+
+/// Convert to Range: replaces references to `table` with `$col$row` (or `$colrow` for `#This Row`).
+pub fn table_as_range(
+    text: str,
+    table: TableInfo,
+    at: Option<calc_value.CellKey>,
+    sheet: str,
+) -> Result<Option<str>, str> {
+    let inside: bool = match at {
+        .Some(k) => table.area.contains(k)
+        .None => false
+    }
+    match check_no_qualified_table(text, { tok => match_table_as_range_token(tok, table, inside) is .Some(_) }) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    let refused: Option<str> = .None
+    let next: Option<str> = respell_structured(text) { token =>
+        let parsed: ParsedStructured = match match_table_as_range_token(token, table, inside) {
+            .Some(p) => p
+            .None => return .None
+        }
+        match cells_of_structured(parsed, table, at) {
+            .Ok(cells) => .Some("${sheet}${cells}")
+            .Err(reason) => {
+                refused = .Some(reason)
+                .None
+            }
+        }
+    }
+    match refused {
+        .Some(err) => .Err(err)
+        .None => .Ok(next)
+    }
+}
+
+priv fn rewrite_column_rename_token(
+    token_text: str,
+    table: str,
+    columns: [str],
+    next_columns: [str],
+    old_index: u64,
+    new: str,
+    context: TableColumnContext,
+    has_lambda: bool,
+) -> Result<Option<str>, str> {
+    let parsed: ParsedStructured = match parse_structured(token_text) {
+        .Some(p) => p
+        .None => return .Ok(.None)
+    }
+    let replacements: Vec<Option<str>> = []
+    let any_rep: bool = false
+    let i: u64 = 0u64
+    while i < parsed.columns.len() {
+        let c: str = parsed.columns[i]
+        let rep: Option<str> = match table_column_index(columns, c) {
+            .Some(idx) => {
+                if idx == old_index {
+                    .Some(new.clone())
+                } else if table_column_index(next_columns, c) != .Some(idx) {
+                    .Some(columns[idx].clone())
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if rep is .Some(_) {
+            any_rep = true
+        }
+        replacements.push(rep)
+        i += 1u64
+    }
+    if !any_rep {
+        return .Ok(.None)
+    }
+    match parsed.table.clone() {
+        .Some(name) => {
+            if !same_table_name(name, table) {
+                return .Ok(.None)
+            }
+        }
+        .None => match context {
+            .Name => return .Err("A named formula has a context-dependent table selector")
+            .Cell { table: .Some(name) } => {
+                if same_table_name(name, table) {
+                    if has_lambda {
+                        return .Err("Unqualified table selectors inside LAMBDA need a binding-aware rename")
+                    }
+                } else {
+                    return .Ok(.None)
+                }
+            }
+            .Cell { table: .None } => return .Ok(.None)
+        }
+    }
+    let j: u64 = 0u64
+    while j < parsed.columns.len() {
+        match replacements[j].clone() {
+            .Some(r) => parsed.columns[j] = r
+            .None => {}
+        }
+        j += 1u64
+    }
+    .Ok(.Some(spelling_structured(parsed)))
+}
+
+/// Renames a table column across a formula, validating qualifiers and LAMBDA context.
+pub fn rename_table_column(
+    source: str,
+    table: str,
+    columns: [str],
+    old: str,
+    new: str,
+    context: TableColumnContext,
+    sheet_exists: str -> bool,
+) -> Result<str, str> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    let all_tids: Vec<calc_syntax.TokenId> = tree.token_ids()
+    let has_lambda: bool = false
+    let ti: u64 = 0u64
+    while ti < all_tids.len() {
+        let ttext: str = tree.token_view(all_tids[ti]).text
+        let unpref: str = match strip_ascii_prefix_ci(ttext, calc_func.FUTURE_FUNCTION_PREFIX) {
+            .Some(rest) => rest
+            .None => ttext.clone()
+        }
+        if calc_func.binding_form(unpref) == .Some(.Lambda) {
+            has_lambda = true
+            break
+        }
+        ti += 1u64
+    }
+    let old_index: u64 = match table_column_index(columns, old) {
+        .Some(idx) => idx
+        .None => return .Err("The original table column is unavailable")
+    }
+    let next_columns: Vec<str> = Vec.with_capacity<str>(columns.len())
+    let ci: u64 = 0u64
+    while ci < columns.len() {
+        next_columns.push(columns[ci].clone())
+        ci += 1u64
+    }
+    next_columns[old_index] = new.clone()
+    let edits: Vec<Utf16Edit> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        match node.kind {
+            .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => {
+                match qualified_name(tree, nid) {
+                    .Some((sheet, tok_id)) => {
+                        let tv: view calc_syntax.Token = tree.token_view(tok_id)
+                        match rewrite_column_rename_token(
+                            tv.text,
+                            table,
+                            columns,
+                            next_columns.view_of(),
+                            old_index,
+                            new,
+                            context,
+                            has_lambda,
+                        ) {
+                            .Err(e) => return .Err(e)
+                            .Ok(.Some(rewritten)) => {
+                                if !sheet_exists(sheet) {
+                                    return .Err("A table selector has an unavailable sheet qualifier")
+                                }
+                                edits.push(Utf16Edit { span: tv.span, replacement: rewritten })
+                            }
+                            .Ok(.None) => {}
+                        }
+                    }
+                    .None => {
+                        let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+                        let k: u64 = 0u64
+                        while k < tids.len() {
+                            match rewrite_column_rename_token(
+                                tree.token_view(tids[k]).text,
+                                table,
+                                columns,
+                                next_columns.view_of(),
+                                old_index,
+                                new,
+                                context,
+                                has_lambda,
+                            ) {
+                                .Err(_) | .Ok(.Some(_)) => {
+                                    return .Err("A table selector has an unsupported workbook or sheet qualifier")
+                                }
+                                .Ok(.None) => {}
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            .UnsupportedExpr | .ArrayLiteralExpr => {
+                let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+                let k: u64 = 0u64
+                while k < tids.len() {
+                    match rewrite_column_rename_token(
+                        tree.token_view(tids[k]).text,
+                        table,
+                        columns,
+                        next_columns.view_of(),
+                        old_index,
+                        new,
+                        context,
+                        has_lambda,
+                    ) {
+                        .Err(e) => return .Err(e.clone())
+                        .Ok(.Some(_)) => return .Err("A table selector occurs in unsupported formula syntax")
+                        .Ok(.None) => {}
+                    }
+                    k += 1u64
+                }
+            }
+            .IdentifierExpr => {
+                let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+                let k: u64 = 0u64
+                while k < tids.len() {
+                    let tv: view calc_syntax.Token = tree.token_view(tids[k])
+                    match rewrite_column_rename_token(
+                        tv.text,
+                        table,
+                        columns,
+                        next_columns.view_of(),
+                        old_index,
+                        new,
+                        context,
+                        has_lambda,
+                    ) {
+                        .Err(e) => return .Err(e.clone())
+                        .Ok(.Some(rewritten)) => edits.push(Utf16Edit { span: tv.span, replacement: rewritten.clone() })
+                        .Ok(.None) => {}
+                    }
+                    k += 1u64
+                }
+            }
+            _ => {
+                let k: u64 = 0u64
+                while k < node.children.len() {
+                    match node.children[k] {
+                        .Node(cid) => pending.push(cid)
+                        .Token(_) => {}
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return .Ok(source.clone())
+    }
+    if !tree.diagnostics_view().is_empty() {
+        return .Err("A table selector occurs in an incomplete formula")
+    }
+    match splice_utf16(source, move edits) {
+        .Some(res) => .Ok(res)
+        .None => .Err("The renamed formula is not valid Unicode")
+    }
+}

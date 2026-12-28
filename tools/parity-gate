@@ -1041,12 +1041,15 @@ def run_planted_fault_checks(
     env: dict[str, str],
     tmp: Path,
     witness_paired_jsonl: Path | None = None,
+    fml_jsonl: Path | None = None,
 ) -> CheckResult:
     """Run in-driver verify-fault-detection PLUS file-level negative checks.
 
     EVERY planted fault MUST cause a non-zero exit code from `parity_driver compare`.
     When `witness_paired_jsonl` is provided (Chunk 2+), also runs witness 1-ULP and
     error-code-swap negative probes on real witness output rows.
+    When `fml_jsonl` is provided (Chunk 3+), also runs 1-ULP and error-code-swap
+    negative probes on real `fml-captures` output rows.
     """
     t0 = time.monotonic()
     ok = True
@@ -1232,8 +1235,83 @@ def run_planted_fault_checks(
                 ok = False
                 details.append(f"PLANTED FAULT MISSED [wit err-swap]: rc={pw2.returncode}, out={sw2}")
 
+    # Optional Chunk 3 fml-captures negative probes (real numeric 1-ULP + real error swap)
+    caught_fml_checks = 0
+    if fml_jsonl is not None:
+        fml_sample: list[dict[str, Any]] = []
+        f_num_idx: int | None = None
+        f_err_idx: int | None = None
+        with fml_jsonl.open("r", encoding="utf-8") as fin:
+            for line in fin:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                val = rec.get("value") or {}
+                t = val.get("t")
+                idx = len(fml_sample)
+                fml_sample.append({"id": rec["id"], "value": val})
+                if f_num_idx is None and t == "n":
+                    f_num_idx = idx
+                if f_err_idx is None and t == "err":
+                    f_err_idx = idx
+
+        if f_num_idx is None or f_err_idx is None:
+            ok = False
+            details.append("fml-captures baseline missing numeric or error row for negative probes")
+        else:
+            f_exp = tmp / "fault_fml_exp.jsonl"
+            write_jsonl(f_exp, fml_sample)
+
+            # FML probe 1: 1-ULP LSB flip on a real numeric fml-captures row
+            f_mut_ulp = tmp / "fault_fml_1ulp.jsonl"
+            mut_f1 = [dict(r) for r in fml_sample]
+            orig_f_hex = mut_f1[f_num_idx]["value"]["bits"]
+            mut_f1[f_num_idx] = {
+                "id": mut_f1[f_num_idx]["id"],
+                "value": {"t": "n", "bits": f"{int(orig_f_hex, 16) ^ 1:016x}"},
+            }
+            write_jsonl(f_mut_ulp, mut_f1)
+            pf1 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--expected", str(f_exp), "--actual", str(f_mut_ulp)],
+                env=env,
+            )
+            sf1 = parse_json_output("fault check fml 1-ulp", pf1) if pf1.stdout.strip() else {}
+            if pf1.returncode != 0 and sf1.get("ok") is False and sf1.get("failed", 0) >= 1:
+                caught_fml_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [fml 1-ulp]: rc={pf1.returncode}, out={sf1}")
+
+            # FML probe 2: Error-code swap on a real error fml-captures row
+            f_mut_err = tmp / "fault_fml_err.jsonl"
+            mut_f2 = [dict(r) for r in fml_sample]
+            orig_f_code = mut_f2[f_err_idx]["value"]["code"]
+            swapped_f_code = "#VALUE!" if orig_f_code != "#VALUE!" else "#NUM!"
+            mut_f2[f_err_idx] = {
+                "id": mut_f2[f_err_idx]["id"],
+                "value": {"t": "err", "code": swapped_f_code},
+            }
+            write_jsonl(f_mut_err, mut_f2)
+            pf2 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--expected", str(f_exp), "--actual", str(f_mut_err)],
+                env=env,
+            )
+            sf2 = parse_json_output("fault check fml err-swap", pf2) if pf2.stdout.strip() else {}
+            if pf2.returncode != 0 and sf2.get("ok") is False and sf2.get("failed", 0) >= 1:
+                caught_fml_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [fml err-swap]: rc={pf2.returncode}, out={sf2}")
+
     dt = time.monotonic() - t0
-    if witness_paired_jsonl is not None:
+    if witness_paired_jsonl is not None and fml_jsonl is not None:
+        msg = (
+            f"drv={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} "
+            f"x87={caught_file_checks}/4 wit={caught_wit_checks}/2 fml={caught_fml_checks}/2 caught"
+        )
+        all_caught = ok and caught_file_checks == 4 and caught_wit_checks == 2 and caught_fml_checks == 2
+    elif witness_paired_jsonl is not None:
         msg = (
             f"driver={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} + "
             f"x87={caught_file_checks}/4 + wit={caught_wit_checks}/2 caught"
@@ -2415,6 +2493,852 @@ def run_chunk2_checks(
     return all(r.passed for r in results), results, elapsed
 
 
+def ensure_fml_model_cache(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+) -> Path:
+    """Cache ONLY the static `.xlsx -> ModelRoot` input export for `calc-fml` under target/model-cache/."""
+    git_proc = run_cmd(["git", "-C", str(dnacalc_root), "rev-parse", "HEAD"], env=env, cwd=REPO_ROOT)
+    dnacalc_sha = git_proc.stdout.strip()[:12] if git_proc.returncode == 0 and git_proc.stdout.strip() else "unknown"
+
+    h = hashlib.sha256()
+    for rel in ("src/export_model.rs", "src/captures.rs", "src/wire.rs"):
+        p = RUST_DRIVER_SRC / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    export_sha = h.hexdigest()[:12]
+
+    cache_root = MODEL_CACHE_DIR / f"{dnacalc_sha}-{export_sha}" / "fml"
+    models_dir = cache_root / "calc-fml"
+    complete_stamp = cache_root / ".complete"
+
+    if not force_rebuild and complete_stamp.is_file() and models_dir.is_dir():
+        existing_models = list(models_dir.rglob("*.model.jsonl"))
+        if len(existing_models) == 3:
+            return models_dir
+
+    cache_root.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-fml-", dir=str(cache_root.parent)))
+    try:
+        sum_path = staging / "export.summary.json"
+        eproc = run_cmd(
+            [
+                str(RUST_BIN),
+                "export-model",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--crate",
+                "fml",
+                "--out-dir",
+                str(staging),
+                "--summary-json",
+                str(sum_path),
+            ],
+            env=env,
+        )
+        if eproc.returncode != 0 or not sum_path.is_file():
+            raise RuntimeError(
+                f"export-model --crate fml failed (rc={eproc.returncode}): {eproc.stderr.strip()}"
+            )
+        esum = json.loads(sum_path.read_text(encoding="utf-8"))
+        staged_models = list((staging / "calc-fml").rglob("*.model.jsonl"))
+        if (
+            esum.get("files_exported") != 3
+            or esum.get("total_targets") != 323
+            or len(staged_models) != 3
+        ):
+            raise RuntimeError(
+                f"export-model --crate fml incomplete: summary={esum}, files={len(staged_models)}"
+            )
+        (staging / ".complete").write_text(
+            json.dumps(
+                {
+                    "dnacalc_sha": dnacalc_sha,
+                    "export_sha": export_sha,
+                    "files_exported": esum.get("files_exported"),
+                    "total_targets": esum.get("total_targets"),
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if cache_root.exists():
+            shutil.rmtree(cache_root)
+        staging.rename(cache_root)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return models_dir
+
+
+def run_chunk3_fml_captures(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+    force_rebuild: bool = False,
+    compare_rust: bool = True,
+) -> tuple[CheckResult, Path]:
+    t0 = time.monotonic()
+    details: list[str] = []
+    ok = True
+    blood_jsonl = tmp / "c3_blood_fml_captures.jsonl"
+    blood_sum = tmp / "c3_blood_fml_captures.sum.json"
+
+    try:
+        models_dir = ensure_fml_model_cache(dnacalc_root, env, force_rebuild)
+    except RuntimeError as exc:
+        return CheckResult("fml-captures (3 files)", False, str(exc), time.monotonic() - t0, [str(exc)]), blood_jsonl
+
+    bp = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "eval-fml-captures",
+            "--models",
+            str(models_dir),
+            "--out",
+            str(blood_jsonl),
+            "--summary-json",
+            str(blood_sum),
+        ],
+        env=env,
+    )
+    bsum: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_sum.is_file() or not blood_jsonl.is_file():
+        ok = False
+        details.append(f"blood eval-fml-captures failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum.read_text(encoding="utf-8"))
+        if not (
+            bsum.get("ok") is True
+            and bsum.get("files") == 3
+            and bsum.get("denominator") == 323
+            and bsum.get("matched") == 323
+            and bsum.get("mismatched") == 0
+            and bsum.get("not_modeled") == 0
+            and bsum.get("failed") == 0
+            and bsum.get("missing_fixture") == 0
+        ):
+            ok = False
+            details.append(
+                f"unexpected blood fml-captures counts: matched={bsum.get('matched')}/{bsum.get('denominator')}, "
+                f"mm={bsum.get('mismatched')}, nm={bsum.get('not_modeled')}, failed={bsum.get('failed')}"
+            )
+            for d in (bsum.get("diffs") or [])[:6]:
+                details.append(f"diff {d}")
+
+    rust_note = ""
+    if ok and compare_rust:
+        rust_jsonl = tmp / "c3_rust_fml_captures.jsonl"
+        rust_sum = tmp / "c3_rust_fml_captures.sum.json"
+        rp = run_cmd(
+            [
+                str(RUST_BIN),
+                "captures",
+                "--crate",
+                "fml",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--emit-jsonl",
+                str(rust_jsonl),
+                "--summary-json",
+                str(rust_sum),
+            ],
+            env=env,
+        )
+        if rp.returncode != 0 or not rust_jsonl.is_file() or not rust_sum.is_file():
+            ok = False
+            details.append(f"rust captures[fml] failed (rc={rp.returncode}): {rp.stderr.strip()}")
+        else:
+            cp = run_cmd(
+                [
+                    str(BLOOD_BIN),
+                    "compare",
+                    "--use-actual",
+                    "--expected",
+                    str(rust_jsonl),
+                    "--actual",
+                    str(blood_jsonl),
+                ],
+                env=env,
+            )
+            try:
+                cs = parse_json_output("blood fml-captures vs rust", cp)
+            except RuntimeError as exc:
+                ok = False
+                details.append(str(exc))
+                cs = {}
+            if not (
+                cp.returncode == 0
+                and cs.get("ok") is True
+                and cs.get("total") == 323
+                and cs.get("passed") == 323
+                and cs.get("failed") == 0
+                and cs.get("missing") == 0
+                and cs.get("extra") == 0
+                and cs.get("duplicate_ids") == 0
+            ):
+                ok = False
+                details.append(f"blood fml-captures vs rust diff: {cs}")
+            else:
+                rust_note = ", vs Rust 0 diffs"
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{bsum.get('matched', 0)}/{bsum.get('denominator', 323)} (mm=0{rust_note})"
+        if ok
+        else f"FAIL (matched={bsum.get('matched', 0)}/{bsum.get('denominator', 323)}, mm={bsum.get('mismatched', '?')})"
+    )
+    return CheckResult("fml-captures (3 files)", ok, msg, dt, details), blood_jsonl
+
+
+def _num(v: float) -> dict[str, Any]:
+    import struct
+    bits = struct.unpack(">Q", struct.pack(">d", v))[0]
+    return {"t": "n", "bits": f"{bits:016x}"}
+
+
+def _bits(h: str) -> dict[str, Any]:
+    return {"t": "n", "bits": h}
+
+
+def _str(s: str) -> dict[str, Any]:
+    return {"t": "s", "v": s}
+
+
+def _bool(b: bool) -> dict[str, Any]:
+    return {"t": "b", "v": b}
+
+
+def _err(code: str) -> dict[str, Any]:
+    return {"t": "err", "code": code}
+
+
+def _build_chunk3_fml_diff_cases() -> list[dict[str, Any]]:
+    """Deterministic ~270-case differential test suite for live Rust vs BloodCell `eval-fml`."""
+    cases: list[dict[str, Any]] = []
+
+    def add(cid: str, formula: str, **kw: Any) -> None:
+        rec: dict[str, Any] = {"id": cid, "formula": formula}
+        rec.update(kw)
+        cases.append(rec)
+
+    grid_cells = [
+        {"sheet": "Sheet1", "row": 1, "col": 1, "value": _num(10.0)},
+        {"sheet": "Sheet1", "row": 2, "col": 1, "value": _num(20.0)},
+        {"sheet": "Sheet1", "row": 3, "col": 1, "value": _num(30.0)},
+        {"sheet": "Sheet1", "row": 1, "col": 2, "value": _num(2.0)},
+        {"sheet": "Sheet1", "row": 2, "col": 2, "value": _num(4.0)},
+        {"sheet": "Sheet1", "row": 3, "col": 2, "value": _num(6.0)},
+        {"sheet": "Sheet1", "row": 1, "col": 3, "value": _str("alpha")},
+        {"sheet": "Sheet1", "row": 2, "col": 3, "value": _str("42")},
+        {"sheet": "Sheet1", "row": 3, "col": 3, "value": _bool(True)},
+        {"sheet": "Sheet1", "row": 4, "col": 1, "value": _err("#DIV/0!")},
+        {"sheet": "Sheet1", "row": 4, "col": 2, "value": _err("#N/A")},
+        {"sheet": "Sheet1", "row": 4, "col": 3, "value": _str("")},
+        {"sheet": "Sheet1", "row": 5, "col": 1, "value": _bits("8000000000000000")},
+        {"sheet": "Sheet1", "row": 5, "col": 2, "value": _bits("0000000000000001")},
+        {"sheet": "Sheet1", "row": 5, "col": 3, "value": _bits("8000000000000001")},
+    ]
+
+    # 1. Arithmetic, precedence & root near-zero cancellation (25 cases)
+    arith_exprs = [
+        ("arith_prec_1", "=1+2*3"),
+        ("arith_prec_2", "=(1+2)*3"),
+        ("arith_neg_pow", "=-2^2"),
+        ("arith_pow_assoc", "=2^3^2"),
+        ("arith_pct_1", "=50%"),
+        ("arith_pct_2", "=200%%"),
+        ("arith_unary_plus", "=+42"),
+        ("arith_unary_minus_double", "=--7"),
+        ("arith_div_zero", "=1/0"),
+        ("arith_zero_div_zero", "=0/0"),
+        ("arith_concat_num", "=1&2"),
+        ("arith_concat_bool", "=TRUE&\"!\"&FALSE"),
+        ("arith_cmp_eq", "=1=1"),
+        ("arith_cmp_ne", "=1<>2"),
+        ("arith_cmp_type_order_1", "=1<\"a\""),
+        ("arith_cmp_type_order_2", "=\"z\"<FALSE"),
+        ("arith_cmp_ci", "=\"AbC\"=\"aBc\""),
+        ("arith_nz_root_zero", "=(1+7*2^-52)-1"),
+        ("arith_nz_root_nonzero", "=(1+8*2^-52)-1"),
+        ("arith_nz_paren_no_snap", "=((1+7*2^-52)-1)"),
+        ("arith_nz_unary_no_snap", "=-((1+7*2^-52)-1)"),
+        ("arith_nz_if_no_snap", "=IF(TRUE,(1+7*2^-52)-1,0)"),
+        ("arith_nz_let_no_snap", "=LET(x,1+7*2^-52,x-1)"),
+        ("arith_nz_classic_05_04_01", "=0.5-0.4-0.1"),
+        ("arith_nz_classic_paren", "=(0.5-0.4-0.1)"),
+    ]
+    for cid, fml in arith_exprs:
+        add(cid, fml)
+
+    # 2. Coercion, error precedence, blanks & Lotus mode (20 cases)
+    coerc_exprs = [
+        ("coerce_str_add", "=\"12\"+3"),
+        ("coerce_str_mul", "=\"2.5\"*\"4\""),
+        ("coerce_bool_add", "=TRUE+FALSE+5"),
+        ("coerce_bad_str", "=\"abc\"+1"),
+        ("coerce_empty_cell_root", "=Z99"),
+        ("coerce_empty_add", "=Z99+5"),
+        ("coerce_empty_concat", "=Z99&\"x\""),
+        ("coerce_empty_eq_zero", "=Z99=0"),
+        ("coerce_empty_eq_empty_str", "=Z99=\"\""),
+        ("coerce_empty_eq_false", "=Z99=FALSE"),
+        ("coerce_err_ltr_1", "=#DIV/0!+#N/A"),
+        ("coerce_err_ltr_2", "=#VALUE!+#REF!"),
+        ("coerce_err_in_concat", "=\"x\"&#NAME?"),
+        ("coerce_cell_num_text", "=C2+8"),
+        ("coerce_cell_bool", "=C3*10"),
+        ("coerce_cell_empty_str_add", "=C4+1"),
+        ("coerce_cell_err_add", "=A4+B4"),
+        ("coerce_lotus_text_add", "=C1+5"),
+        ("coerce_lotus_text_sub", "=C1-0"),
+        ("coerce_lotus_div_text", "=10/C1"),
+    ]
+    for cid, fml in coerc_exprs:
+        if "lotus" in cid:
+            add(cid, fml, cells=grid_cells, lotus=True)
+        else:
+            add(cid, fml, cells=grid_cells)
+
+    # 3. Subnormals & -0.0 preservation (20 cases)
+    subn_exprs = [
+        ("subn_neg_zero_lit", "=-0"),
+        ("subn_zero_minus_zero", "=0-0"),
+        ("subn_neg_zero_cell", "=A5"),
+        ("subn_neg_zero_unary", "=-A5"),
+        ("subn_pos_min_subn", "=B5"),
+        ("subn_neg_min_subn", "=C5"),
+        ("subn_unary_min_subn", "=-B5"),
+        ("subn_sign_pos", "=SIGN(B5)"),
+        ("subn_sign_neg", "=SIGN(C5)"),
+        ("subn_div_subn", "=1/B5"),
+        ("subn_pct_subn", "=B5%"),
+        ("subn_sin_subn", "=SIN(B5)"),
+        ("subn_sin_neg_subn", "=SIN(C5)"),
+        ("subn_cos_subn", "=COS(B5)"),
+        ("subn_atan_subn", "=ATAN(B5)"),
+        ("subn_atan2_subn", "=ATAN2(B5,C5)"),
+        ("subn_sum_subn", "=SUM(B5,C5)"),
+        ("subn_prod_subn", "=PRODUCT(B5,2)"),
+        ("subn_cmp_subn_zero", "=B5=0"),
+        ("subn_power_subn", "=POWER(B5,1)"),
+    ]
+    for cid, fml in subn_exprs:
+        add(cid, fml, cells=grid_cells)
+
+    # 4. Legacy vs Dynamic & @ implicit intersection (22 cases)
+    for cid, fml, form, row, col in [
+        ("at_dyn_col_r1", "=@A1:A3", "Dynamic", 1, 5),
+        ("at_dyn_col_r2", "=@A1:A3", "Dynamic", 2, 5),
+        ("at_dyn_col_r3", "=@A1:A3", "Dynamic", 3, 5),
+        ("at_dyn_col_offrow", "=@A1:A3", "Dynamic", 5, 5),
+        ("at_dyn_row_c1", "=@A1:C1", "Dynamic", 6, 1),
+        ("at_dyn_row_c2", "=@A1:C1", "Dynamic", 6, 2),
+        ("at_dyn_row_offcol", "=@A1:C1", "Dynamic", 6, 5),
+        ("at_dyn_2d_area", "=@A1:B3", "Dynamic", 2, 1),
+        ("at_dyn_array_const", "=@{10,20;30,40}", "Dynamic", 1, 5),
+        ("at_dyn_scalar", "=@42", "Dynamic", 1, 5),
+        ("at_dyn_multi_area", "=@(A1:A2,B1:B2)", "Dynamic", 1, 5),
+        ("leg_col_r1", "=A1:A3", "Legacy", 1, 5),
+        ("leg_col_r2", "=A1:A3", "Legacy", 2, 5),
+        ("leg_col_offrow", "=A1:A3", "Legacy", 5, 5),
+        ("leg_add_r2", "=A1:A3+B1:B3", "Legacy", 2, 5),
+        ("leg_add_r3", "=A1:A3+B1:B3", "Legacy", 3, 5),
+        ("leg_add_offrow", "=A1:A3+B1:B3", "Legacy", 5, 5),
+        ("leg_sum_range", "=SUM(A1:A3)", "Legacy", 5, 5),
+        ("leg_sumproduct", "=SUMPRODUCT(A1:A3,B1:B3)", "Legacy", 5, 5),
+        ("dyn_col_spill", "=A1:A3", "Dynamic", 5, 5),
+        ("dyn_add_spill", "=A1:A3+B1:B3", "Dynamic", 5, 5),
+        ("dyn_outer_prod", "=A1:A3*{1,2,3}", "Dynamic", 5, 5),
+    ]:
+        add(cid, fml, form=form, anchor={"sheet": "Sheet1", "row": row, "col": col}, cells=grid_cells)
+
+    # 5. Array lifting, broadcasting & #N/A padding (20 cases)
+    lift_exprs = [
+        ("lift_arr_const_1", "={1,2,3}"),
+        ("lift_arr_const_2", "={1,2;3,4}"),
+        ("lift_scalar_add", "={1,2,3}+10"),
+        ("lift_row_col_mul", "={1;2;3}*{10,20}"),
+        ("lift_mismatch_cols", "={1,2}+{10,20,30}"),
+        ("lift_mismatch_rows", "={1;2}+{10;20;30}"),
+        ("lift_fn_abs", "=ABS({-1,-2;3,-4})"),
+        ("lift_fn_round", "=ROUND({1.234,5.678},{1;2})"),
+        ("lift_fn_left", "=LEFT({\"abcd\",\"efgh\"},{1;2})"),
+        ("lift_fn_len", "=LEN({\"a\",\"bb\",\"ccc\"})"),
+        ("lift_fn_iserror", "=ISERROR({1,#DIV/0!,#N/A,\"x\"})"),
+        ("lift_fn_mod", "=MOD({10,11,12},{3;4})"),
+        ("lift_fn_power", "=POWER({2;3},{1,2,3})"),
+        ("lift_range_mul", "=A1:A3*B1:B3"),
+        ("lift_range_add_const", "=A1:B3+100"),
+        ("lift_if_arr_cond", "=IF({TRUE,FALSE,TRUE},{10,20,30},{1,2,3})"),
+        ("lift_if_arr_pad", "=IF({TRUE,FALSE},{10,20,30},99)"),
+        ("lift_iferror_arr", "=IFERROR({1,#DIV/0!,#N/A},0)"),
+        ("lift_ifna_arr", "=IFNA({1,#DIV/0!,#N/A},0)"),
+        ("lift_choose_arr", "=CHOOSE({1,2,1},\"a\",\"b\")"),
+    ]
+    for cid, fml in lift_exprs:
+        add(cid, fml, anchor={"sheet": "Sheet1", "row": 6, "col": 6}, cells=grid_cells)
+
+    # 6. LET / LAMBDA / optional params / recursion / eta / HOFs (32 cases)
+    hof_exprs = [
+        ("let_simple", "=LET(x,5,x*x)"),
+        ("let_chain", "=LET(x,2,y,x+3,z,y*4,z+1)"),
+        ("let_shadow_outer", "=LET(x,10,LET(x,20,x)+x)"),
+        ("let_case_insensitive", "=LET(Abc,7,ABC+abc)"),
+        ("let_omitted_val", "=LET(x,,x+5)"),
+        ("let_array_val", "=LET(a,{1,2,3},SUM(a*a))"),
+        ("lambda_immed_1", "=LAMBDA(x,x+1)(41)"),
+        ("lambda_immed_2", "=LAMBDA(x,y,x*10+y)(3,7)"),
+        ("lambda_lexical", "=LET(x,10,f,LAMBDA(y,x+y),LET(x,999,f(5)))"),
+        ("lambda_higher_order", "=LET(mk,LAMBDA(a,LAMBDA(b,a+b)),plus5,mk(5),plus5(12))"),
+        ("lambda_opt_present", "=LAMBDA(x,[y],IF(ISOMITTED(y),x*2,x+y))(10,3)"),
+        ("lambda_opt_omitted", "=LAMBDA(x,[y],IF(ISOMITTED(y),x*2,x+y))(10)"),
+        ("lambda_wrong_arity_too_few", "=LAMBDA(x,y,x+y)(1)"),
+        ("lambda_wrong_arity_too_many", "=LAMBDA(x,x+1)(1,2)"),
+        ("lambda_bare_calc", "=LAMBDA(x,x+1)"),
+        ("lambda_recurse_fact", "=LET(f,LAMBDA(me,n,IF(n<=1,1,n*me(me,n-1))),f(f,6))"),
+        ("lambda_recurse_fib", "=LET(f,LAMBDA(me,n,IF(n<=1,n,me(me,n-1)+me(me,n-2))),f(f,10))"),
+        ("lambda_invoke_err", "=LET(e,1/0,e(1))"),
+        ("lambda_invoke_num", "=LET(n,5,n(1))"),
+        ("eta_byrow_sum", "=BYROW({1,2;3,4},_xleta.SUM)"),
+        ("eta_bycol_max", "=BYCOL({1,5;3,2},_xleta.MAX)"),
+        ("eta_wrong_arity_self", "=LET(f,_xleta.ABS,g,f(1/0,2),g(-4))"),
+        ("hof_map_1", "=MAP({1,2,3},LAMBDA(x,x*10))"),
+        ("hof_map_2", "=MAP({1,2;3,4},{10,20;30,40},LAMBDA(a,b,a+b))"),
+        ("hof_reduce_sum", "=REDUCE(0,{1,2,3,4,5},LAMBDA(acc,x,acc+x))"),
+        ("hof_reduce_str", "=REDUCE(\"\",{\"a\",\"b\",\"c\"},LAMBDA(acc,x,acc&x))"),
+        ("hof_scan_cumsum", "=SCAN(0,{1,2,3,4},LAMBDA(acc,x,acc+x))"),
+        ("hof_byrow_avg", "=BYROW({2,4;6,8;10,12},LAMBDA(r,AVERAGE(r)))"),
+        ("hof_bycol_sum", "=BYCOL({1,2,3;4,5,6},LAMBDA(c,SUM(c)))"),
+        ("hof_makearray", "=MAKEARRAY(3,3,LAMBDA(r,c,r*10+c))"),
+        ("hof_nested_map_reduce", "=SUM(MAP({1;2;3},LAMBDA(x,REDUCE(0,{10,20},LAMBDA(a,b,a+b+x)))))"),
+        ("hof_map_range", "=MAP(A1:A3,LAMBDA(x,x+1))"),
+    ]
+    for cid, fml in hof_exprs:
+        add(cid, fml, anchor={"sheet": "Sheet1", "row": 6, "col": 6}, cells=grid_cells)
+
+    # 7. Short-circuit lazy & eager paired selectors (22 cases)
+    ctrl_exprs = [
+        ("ctrl_if_true_lazy", "=IF(TRUE,42,1/0)"),
+        ("ctrl_if_false_lazy", "=IF(FALSE,1/0,99)"),
+        ("ctrl_if_num_nonzero", "=IF(5,1,2)"),
+        ("ctrl_if_num_zero", "=IF(0,1,2)"),
+        ("ctrl_if_omitted_false", "=IF(FALSE,1)"),
+        ("ctrl_if_omitted_true", "=IF(TRUE,,9)"),
+        ("ctrl_if_err_cond", "=IF(1/0,1,2)"),
+        ("ctrl_iferror_ok_lazy", "=IFERROR(7,1/0)"),
+        ("ctrl_iferror_div0", "=IFERROR(1/0,88)"),
+        ("ctrl_iferror_na", "=IFERROR(#N/A,\"fixed\")"),
+        ("ctrl_ifna_na", "=IFNA(#N/A,\"caught\")"),
+        ("ctrl_ifna_div0_passthrough", "=IFNA(1/0,\"nope\")"),
+        ("ctrl_ifna_ok_lazy", "=IFNA(123,1/0)"),
+        ("ctrl_choose_1", "=CHOOSE(1,10,1/0,1/0)"),
+        ("ctrl_choose_2", "=CHOOSE(2,1/0,20,1/0)"),
+        ("ctrl_choose_oob_zero", "=CHOOSE(0,10,20)"),
+        ("ctrl_choose_oob_hi", "=CHOOSE(5,10,20)"),
+        ("ctrl_choose_ref_sum", "=SUM(CHOOSE(2,A1:A3,B1:B3))"),
+        ("ctrl_ifs_first", "=IFS(TRUE,10,FALSE,20)"),
+        ("ctrl_ifs_second", "=IFS(FALSE,10,TRUE,20)"),
+        ("ctrl_ifs_none_na", "=IFS(FALSE,10,FALSE,20)"),
+        ("ctrl_switch_match_default", "=SWITCH(2,1,\"one\",2,\"two\",\"other\")"),
+    ]
+    for cid, fml in ctrl_exprs:
+        add(cid, fml, anchor={"sheet": "Sheet1", "row": 6, "col": 6}, cells=grid_cells)
+
+    # 8. Dynamic arrays & reshaping functions (24 cases)
+    da_exprs = [
+        ("da_seq_1d", "=SEQUENCE(4)"),
+        ("da_seq_2d", "=SEQUENCE(2,3,10,5)"),
+        ("da_filter_ok", "=FILTER(A1:A3,A1:A3>15)"),
+        ("da_filter_empty_calc", "=FILTER(A1:A3,A1:A3>100)"),
+        ("da_filter_empty_default", "=FILTER(A1:A3,A1:A3>100,\"none\")"),
+        ("da_sort_asc", "=SORT({30;10;20})"),
+        ("da_sort_desc", "=SORT({30;10;20},1,-1)"),
+        ("da_sortby", "=SORTBY({\"c\";\"a\";\"b\"},{3;1;2})"),
+        ("da_unique_rows", "=UNIQUE({1;2;1;3;2})"),
+        ("da_unique_exact_once", "=UNIQUE({1;2;1;3;2},FALSE,TRUE)"),
+        ("da_take_pos", "=TAKE(SEQUENCE(5),2)"),
+        ("da_take_neg", "=TAKE(SEQUENCE(5),-2)"),
+        ("da_drop_pos", "=DROP(SEQUENCE(5),3)"),
+        ("da_drop_neg", "=DROP(SEQUENCE(5),-3)"),
+        ("da_chooserows", "=CHOOSEROWS({1,2;3,4;5,6},3,1)"),
+        ("da_choosecols", "=CHOOSECOLS({1,2,3;4,5,6},3,1)"),
+        ("da_vstack", "=VSTACK({1,2},{3,4})"),
+        ("da_hstack", "=HSTACK({1;2},{3;4})"),
+        ("da_wraprows", "=WRAPROWS({1,2,3,4,5},2,0)"),
+        ("da_wrapcols", "=WRAPCOLS({1,2,3,4,5},2,0)"),
+        ("da_tocol", "=TOCOL({1,2;3,4})"),
+        ("da_torow", "=TOROW({1,2;3,4})"),
+        ("da_expand", "=EXPAND({1,2},2,3,9)"),
+        ("da_transpose", "=TRANSPOSE({1,2,3;4,5,6})"),
+    ]
+    for cid, fml in da_exprs:
+        add(cid, fml, anchor={"sheet": "Sheet1", "row": 6, "col": 6}, cells=grid_cells)
+
+    # 9. Reference ops, INDIRECT, OFFSET, INDEX, XLOOKUP, spills, info fns (28 cases)
+    spills_cfg = [{"sheet": "Sheet1", "row": 1, "col": 1, "last_row": 3, "last_col": 1}]
+    cells_with_fml = grid_cells + [
+        {"sheet": "Sheet1", "row": 8, "col": 1, "value": _num(60.0), "formula": "=SUM(A1:A3)"},
+    ]
+    ref_exprs = [
+        ("ref_range_op", "=SUM(A1:B2)"),
+        ("ref_intersect_op", "=SUM(A1:B3 B2:C3)"),
+        ("ref_intersect_empty_null", "=SUM(A1:A2 B3:B4)"),
+        ("ref_union_op", "=SUM((A1:A2,B2:B3))"),
+        ("ref_areas_count", "=AREAS((A1:A2,B1:B2,C1))"),
+        ("ref_spill_hash_sum", "=SUM(A1#)"),
+        ("ref_spill_hash_rows", "=ROWS(A1#)"),
+        ("ref_spill_hash_none", "=B1#"),
+        ("ref_indirect_a1", "=INDIRECT(\"A2\")"),
+        ("ref_indirect_range", "=SUM(INDIRECT(\"A1:A3\"))"),
+        ("ref_indirect_r1c1_abs", "=INDIRECT(\"R2C1\",FALSE)"),
+        ("ref_indirect_r1c1_rel", "=INDIRECT(\"R[-4]C[-5]\",FALSE)"),
+        ("ref_indirect_spill", "=SUM(INDIRECT(\"A1#\"))"),
+        ("ref_indirect_invalid", "=INDIRECT(\"not a ref!\")"),
+        ("ref_offset_cell", "=OFFSET(A1,1,1)"),
+        ("ref_offset_range", "=SUM(OFFSET(A1,0,0,3,2))"),
+        ("ref_offset_oob", "=OFFSET(A1,-1,0)"),
+        ("ref_index_cell", "=INDEX(A1:B3,2,2)"),
+        ("ref_index_row_slice", "=SUM(INDEX(A1:B3,2,0))"),
+        ("ref_index_col_slice", "=SUM(INDEX(A1:B3,0,1))"),
+        ("ref_index_as_range_end", "=SUM(A1:INDEX(B1:B3,2))"),
+        ("ref_xlookup_exact", "=XLOOKUP(20,A1:A3,B1:B3)"),
+        ("ref_xlookup_not_found", "=XLOOKUP(99,A1:A3,B1:B3,\"miss\")"),
+        ("ref_xmatch_exact", "=XMATCH(30,A1:A3)"),
+        ("ref_row_col", "=ROW()*100+COLUMN()"),
+        ("ref_rows_cols", "=ROWS(A1:B3)*10+COLUMNS(A1:B3)"),
+        ("ref_isformula_true", "=ISFORMULA(A8)"),
+        ("ref_formulatext", "=FORMULATEXT(A8)"),
+    ]
+    for cid, fml in ref_exprs:
+        add(
+            cid,
+            fml,
+            anchor={"sheet": "Sheet1", "row": 6, "col": 6},
+            cells=cells_with_fml,
+            spills=spills_cfg,
+        )
+
+    # 10. Structured tables (12 cases)
+    tbl_cells = [
+        {"sheet": "Sheet1", "row": 1, "col": 1, "value": _str("Item")},
+        {"sheet": "Sheet1", "row": 1, "col": 2, "value": _str("Qty")},
+        {"sheet": "Sheet1", "row": 1, "col": 3, "value": _str("Price")},
+        {"sheet": "Sheet1", "row": 2, "col": 1, "value": _str("Apple")},
+        {"sheet": "Sheet1", "row": 2, "col": 2, "value": _num(3.0)},
+        {"sheet": "Sheet1", "row": 2, "col": 3, "value": _num(1.5)},
+        {"sheet": "Sheet1", "row": 3, "col": 1, "value": _str("Pear")},
+        {"sheet": "Sheet1", "row": 3, "col": 2, "value": _num(5.0)},
+        {"sheet": "Sheet1", "row": 3, "col": 3, "value": _num(2.0)},
+        {"sheet": "Sheet1", "row": 4, "col": 1, "value": _str("Total")},
+        {"sheet": "Sheet1", "row": 4, "col": 2, "value": _num(8.0)},
+        {"sheet": "Sheet1", "row": 4, "col": 3, "value": _num(3.5)},
+    ]
+    tbl_def = [
+        {
+            "name": "Sales",
+            "sheet": "Sheet1",
+            "first_row": 1,
+            "first_col": 1,
+            "last_row": 4,
+            "last_col": 3,
+            "headers": True,
+            "totals": True,
+            "columns": ["Item", "Qty", "Price"],
+        }
+    ]
+    for cid, fml, row, col in [
+        ("tbl_col_sum", "=SUM(Sales[Qty])", 6, 1),
+        ("tbl_col_case", "=SUM(sales[qty])", 6, 1),
+        ("tbl_headers", "=Sales[[#Headers],[Qty]]", 6, 1),
+        ("tbl_totals", "=Sales[[#Totals],[Qty]]", 6, 1),
+        ("tbl_all_rows", "=ROWS(Sales[#All])", 6, 1),
+        ("tbl_data_rows", "=ROWS(Sales[#Data])", 6, 1),
+        ("tbl_multi_col", "=SUM(Sales[[Qty]:[Price]])", 6, 1),
+        ("tbl_this_row_qual_r2", "=Sales[@Qty]*Sales[@Price]", 2, 5),
+        ("tbl_this_row_qual_r3", "=Sales[@Qty]*Sales[@Price]", 3, 5),
+        ("tbl_this_row_unqual", "=[@Qty]*[@Price]", 2, 3),
+        ("tbl_this_row_outside", "=Sales[@Qty]", 6, 1),
+        ("tbl_bare_table_sum", "=SUM(Sales)", 6, 1),
+    ]:
+        add(
+            cid,
+            fml,
+            anchor={"sheet": "Sheet1", "row": row, "col": col},
+            cells=tbl_cells,
+            tables=tbl_def,
+        )
+
+    # 11. 3D references (10 cases)
+    s3d_sheets = ["Jan", "Feb", "Mar", "Apr"]
+    s3d_cells = [
+        {"sheet": "Jan", "row": 1, "col": 1, "value": _num(10.0)},
+        {"sheet": "Jan", "row": 2, "col": 1, "value": _num(1.0)},
+        {"sheet": "Feb", "row": 1, "col": 1, "value": _num(20.0)},
+        {"sheet": "Feb", "row": 2, "col": 1, "value": _num(2.0)},
+        {"sheet": "Mar", "row": 1, "col": 1, "value": _num(30.0)},
+        {"sheet": "Mar", "row": 2, "col": 1, "value": _num(3.0)},
+        {"sheet": "Apr", "row": 1, "col": 1, "value": _num(40.0)},
+    ]
+    for cid, fml in [
+        ("ref3d_sum_cell", "=SUM(Jan:Mar!A1)"),
+        ("ref3d_sum_area", "=SUM(Jan:Mar!A1:A2)"),
+        ("ref3d_sum_rev", "=SUM(Mar:Jan!A1)"),
+        ("ref3d_avg", "=AVERAGE(Jan:Apr!A1)"),
+        ("ref3d_count", "=COUNT(Jan:Apr!A1:A2)"),
+        ("ref3d_min", "=MIN(Jan:Apr!A1)"),
+        ("ref3d_max", "=MAX(Jan:Apr!A1)"),
+        ("ref3d_bare_ref", "=Jan:Mar!A1"),
+        ("ref3d_add_val", "=Jan:Mar!A1+1"),
+        ("ref3d_sheet_count", "=SHEETS()"),
+    ]:
+        add(
+            cid,
+            fml,
+            anchor={"sheet": "Jan", "row": 5, "col": 1},
+            sheets=s3d_sheets,
+            cells=s3d_cells,
+        )
+
+    # 12. Defined names, R1C1 notation, loaded prefix, date1904, AMD vs Intel, rand_value (24 cases)
+    name_defs = [
+        {"name": "Rate", "scope": None, "formula": "=Sheet1!$A$1"},
+        {"name": "Tax", "scope": None, "formula": "=0.25"},
+        {"name": "Shadow", "scope": None, "formula": "=100"},
+        {"name": "Shadow", "scope": "Sheet1", "formula": "=200"},
+        {"name": "LeftCell", "scope": None, "formula": "=Sheet1!XFD1"},
+        {"name": "Fact", "scope": None, "formula": "=LAMBDA(n,IF(n<=1,1,n*Fact(n-1)))"},
+        {"name": "ConstArr", "scope": None, "formula": "={2,4,6}"},
+    ]
+    add("name_wb_ref", "=Rate*2", cells=grid_cells, names=name_defs)
+    add("name_wb_const", "=Tax*80", cells=grid_cells, names=name_defs)
+    add("name_sheet_shadow_s1", "=Shadow", anchor={"sheet": "Sheet1", "row": 1, "col": 5}, sheets=["Sheet1", "Sheet2"], cells=grid_cells, names=name_defs)
+    add("name_sheet_shadow_s2", "=Shadow", anchor={"sheet": "Sheet2", "row": 1, "col": 5}, sheets=["Sheet1", "Sheet2"], cells=grid_cells, names=name_defs)
+    add("name_rel_wrap", "=LeftCell", anchor={"sheet": "Sheet1", "row": 1, "col": 2}, cells=grid_cells, names=name_defs)
+    add("name_recursive_lambda", "=Fact(5)", cells=grid_cells, names=name_defs)
+    add("name_const_arr", "=SUM(ConstArr)", cells=grid_cells, names=name_defs)
+    add("name_indirect_of_name", "=INDIRECT(\"Rate\")", cells=grid_cells, names=name_defs)
+    add("name_unknown", "=NoSuchName", cells=grid_cells, names=name_defs)
+    add("r1c1_abs", "=R1C1+R2C1", notation="R1C1", loaded=True, anchor={"sheet": "Sheet1", "row": 5, "col": 5}, cells=grid_cells)
+    add("r1c1_rel", "=R[-4]C[-4]+R[-3]C[-3]", notation="R1C1", loaded=True, anchor={"sheet": "Sheet1", "row": 5, "col": 5}, cells=grid_cells)
+    add("r1c1_range", "=SUM(R1C1:R3C2)", notation="R1C1", loaded=True, anchor={"sheet": "Sheet1", "row": 5, "col": 5}, cells=grid_cells)
+    add("loaded_missing_xlfn", "=MAXIFS(A1:A3,B1:B3,\">1\")", loaded=True, cells=grid_cells)
+    add("loaded_with_xlfn", "=_xlfn.MAXIFS(A1:A3,B1:B3,\">1\")", loaded=True, cells=grid_cells)
+    add("loaded_with_xlfn_xlws", "=_xlfn._xlws.SORT({3;1;2})", loaded=True)
+    add("date1900_origin", "=DATE(1904,1,1)", date1904=False)
+    add("date1904_origin", "=DATE(1904,1,1)", date1904=True)
+    add("clock_now", "=NOW()", clock_bits="40e69e954dacc362")
+    add("rand_const", "=RAND()+RANDBETWEEN(1,10)", rand_value=0.5)
+    add("proc_amd_exp", "=EXP(0.5)", processor="amd")
+    add("proc_intel_exp", "=EXP(0.5)", processor="intel")
+    add("proc_amd_tan", "=TAN(1.23456789)", processor="amd")
+    add("proc_intel_tan", "=TAN(1.23456789)", processor="intel")
+    add("proc_amd_atan", "=ATAN(0.75)", processor="amd")
+
+    # 13. Compile rejections & eval faults (16 cases)
+    fault_exprs = [
+        ("rej_dup_let", "=LET(x,1,x,2,x)"),
+        ("rej_dup_lambda", "=LAMBDA(a,a,a)"),
+        ("rej_syntax", "=1+"),
+        ("rej_let_arity", "=LET(x,1)"),
+        ("rej_lambda_empty", "=LAMBDA()"),
+        ("rej_err_spill", "=#SPILL!"),
+        ("rej_err_calc", "=#CALC!"),
+        ("rej_num_overflow", "=1E309"),
+        ("rej_spaced_row_range", "=SUM(1 : 3)"),
+        ("rej_not_callable_num", "=5(1)"),
+        ("rej_not_callable_str", "=\"a\"(1)"),
+        ("rej_operator_call", "=ANCHORARRAY(A1)"),
+        ("rej_declared_name_dot", "=LET(a.b,1,a.b)"),
+        ("rej_declared_name_true", "=LET(TRUE,1,TRUE)"),
+        ("rej_a1_reading_add5", "=LET(add5,1,add5)"),
+        ("rej_intersect_nonref", "=SUM(1 2)"),
+        ("fault_external_book", "=[1]Sheet1!A1"),
+    ]
+    for cid, fml in fault_exprs:
+        add(cid, fml)
+
+    return cases
+
+
+def run_chunk3_fml_diff(dnacalc_root: Path, env: dict[str, str], tmp: Path) -> CheckResult:
+    """Run live Rust-vs-BloodCell differential `eval-fml` across ~275 diverse cases."""
+    t0 = time.monotonic()
+    details: list[str] = []
+    ok = True
+
+    cases = _build_chunk3_fml_diff_cases()
+    expected_n = len(cases)
+    in_jsonl = tmp / "c3_fml_diff_in.jsonl"
+    rust_out = tmp / "c3_rust_fml_diff.jsonl"
+    rust_sum_p = tmp / "c3_rust_fml_diff.sum.json"
+    blood_out = tmp / "c3_blood_fml_diff.jsonl"
+    blood_sum_p = tmp / "c3_blood_fml_diff.sum.json"
+
+    with in_jsonl.open("w", encoding="utf-8") as f:
+        for rec in cases:
+            f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    rp = run_cmd(
+        [
+            str(RUST_BIN),
+            "eval-fml",
+            "--dnacalc-root",
+            str(dnacalc_root),
+            "--input",
+            str(in_jsonl),
+            "--out",
+            str(rust_out),
+            "--summary-json",
+            str(rust_sum_p),
+        ],
+        env=env,
+    )
+    rsum: dict[str, Any] = {}
+    if rp.returncode != 0 or not rust_out.is_file() or not rust_sum_p.is_file():
+        ok = False
+        details.append(f"rust eval-fml failed (rc={rp.returncode}): {rp.stderr.strip()}")
+    else:
+        rsum = json.loads(rust_sum_p.read_text(encoding="utf-8"))
+        if rsum.get("total") != expected_n:
+            ok = False
+            details.append(f"rust eval-fml count {rsum.get('total')} != {expected_n}")
+
+    bp = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "eval-fml",
+            "--input",
+            str(in_jsonl),
+            "--out",
+            str(blood_out),
+            "--summary-json",
+            str(blood_sum_p),
+        ],
+        env=env,
+    )
+    bsum: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_out.is_file() or not blood_sum_p.is_file():
+        ok = False
+        details.append(f"blood eval-fml failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum_p.read_text(encoding="utf-8"))
+        if (
+            bsum.get("total") != expected_n
+            or bsum.get("values", 0) <= 0
+            or bsum.get("compile_faults", 0) <= 0
+        ):
+            ok = False
+            details.append(f"unexpected blood eval-fml summary: {bsum}")
+
+    passed = 0
+    failed = 0
+    if ok:
+        cp = run_cmd(
+            [
+                str(BLOOD_BIN),
+                "compare",
+                "--allow-fault-match",
+                "--max-diffs",
+                "10",
+                "--expected",
+                str(rust_out),
+                "--actual",
+                str(blood_out),
+            ],
+            env=env,
+        )
+        try:
+            cs = parse_json_output("blood eval-fml vs rust", cp)
+        except RuntimeError as exc:
+            ok = False
+            details.append(str(exc))
+            cs = {}
+        passed = int(cs.get("passed", 0))
+        failed = int(cs.get("failed", 0))
+        if not (
+            cp.returncode == 0
+            and cs.get("ok") is True
+            and cs.get("total") == expected_n
+            and passed == expected_n
+            and failed == 0
+            and cs.get("missing") == 0
+            and cs.get("extra") == 0
+            and cs.get("duplicate_ids") == 0
+        ):
+            ok = False
+            details.append(f"blood eval-fml vs rust diff: passed={passed}/{expected_n}, failed={failed}")
+            for d in (cs.get("diffs") or [])[:6]:
+                details.append(f"diff {d}")
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{passed}/{expected_n} vs Rust ({bsum.get('values', 0)}v+{bsum.get('compile_faults', 0)}cf+{bsum.get('eval_faults', 0)}ef, 0 diffs)"
+        if ok
+        else f"FAIL ({passed}/{expected_n}, failed={failed})"
+    )
+    return CheckResult("fml-diff", ok, msg, dt, details)
+
+
+def run_chunk3_checks(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+    quick: bool,
+) -> tuple[bool, list[CheckResult], float]:
+    t_start = time.monotonic()
+    ensure_drivers(dnacalc_root, env, force_rebuild)
+    results: list[CheckResult] = []
+    results.extend(run_blood_workspace_checks(env, include_test=not quick))
+
+    with tempfile.TemporaryDirectory(prefix="bloodcell-chunk3-") as td:
+        tmp = Path(td)
+        r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+        results.append(r_x87)
+        results.append(run_chunk1_x87_hw(dnacalc_root, env))
+        results.append(run_chunk1_arm_batch(dnacalc_root, env, tmp))
+        results.append(run_chunk1_intel_batch_amd(dnacalc_root, env, tmp))
+        results.append(run_chunk1_intel_batch_intel(dnacalc_root, env, tmp))
+        results.append(run_chunk1_syntax_diff(dnacalc_root, env, tmp))
+        results.append(run_chunk2_sweep_check(dnacalc_root, env, tmp))
+        r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=True)
+        results.append(r_wit)
+        results.append(
+            run_chunk2_func_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=not quick,
+            )
+        )
+        r_fml_cap, blood_fml_jsonl = run_chunk3_fml_captures(
+            dnacalc_root,
+            env,
+            tmp,
+            force_rebuild=force_rebuild,
+            compare_rust=True,
+        )
+        results.append(r_fml_cap)
+        results.append(run_chunk3_fml_diff(dnacalc_root, env, tmp))
+        results.append(
+            run_planted_fault_checks(
+                blood_x87_jsonl,
+                env,
+                tmp,
+                witness_paired_jsonl=blood_wit_jsonl,
+                fml_jsonl=blood_fml_jsonl,
+            )
+        )
+
+    elapsed = time.monotonic() - t_start
+    return all(r.passed for r in results), results, elapsed
+
+
 def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_rebuild: bool) -> int:
     t_start = time.monotonic()
     ms = resolve_milestone_name(ms_arg)
@@ -2445,6 +3369,19 @@ def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force
             )
             return 1
         _all_ok, results, elapsed = run_chunk2_checks(dnacalc_root, env, force_rebuild, quick=True)
+        ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed)
+        return 0 if ok else 1
+
+    if ms == "chunk3":
+        missing = missing_milestone_packages(ms)
+        if missing:
+            print(
+                f"=== BloodCell Quick Status ({ms}) ===\n"
+                f"  [FAIL] milestone {ms:<20} not yet implemented (missing packages: {', '.join(missing)})\n"
+                f"RESULT: FAIL (milestone {ms} not yet implemented, BLOOD_NO_VERDICT_CACHE=1, {time.monotonic() - t_start:.2f}s)"
+            )
+            return 1
+        _all_ok, results, elapsed = run_chunk3_checks(dnacalc_root, env, force_rebuild, quick=True)
         ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed)
         return 0 if ok else 1
 
@@ -2536,6 +3473,10 @@ def cmd_milestone(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_re
         _all_ok, results, elapsed = run_chunk2_checks(dnacalc_root, env, force_rebuild, quick=False)
         ok = print_results_table("BloodCell Parity Gate --milestone chunk2", results, elapsed)
         return 0 if ok else 1
+    if ms == "chunk3":
+        _all_ok, results, elapsed = run_chunk3_checks(dnacalc_root, env, force_rebuild, quick=False)
+        ok = print_results_table("BloodCell Parity Gate --milestone chunk3", results, elapsed)
+        return 0 if ok else 1
     print(f"RESULT: FAIL — full runner for milestone {ms} not yet wired")
     return 1
 
@@ -2553,6 +3494,7 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
     ensure_drivers(dnacalc_root, env, force_rebuild)
     has_chunk1 = not missing_milestone_packages("chunk1")
     has_chunk2 = not missing_milestone_packages("chunk2")
+    has_chunk3 = not missing_milestone_packages("chunk3")
     results: list[CheckResult] = []
     with tempfile.TemporaryDirectory(prefix="bloodcell-suite-") as td:
         tmp = Path(td)
@@ -2590,8 +3532,20 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
                 r, _, _ = run_witnesses_suite(dnacalc_root, env, tmp, check_comparator=True)
                 results.append(r)
         if suite in ("fml-captures", "all"):
-            r, _, _ = run_capture_crate("fml", dnacalc_root, env, tmp, check_comparator=True)
-            results.append(r)
+            if has_chunk3:
+                r, _ = run_chunk3_fml_captures(
+                    dnacalc_root,
+                    env,
+                    tmp,
+                    force_rebuild=force_rebuild,
+                    compare_rust=True,
+                )
+                results.append(r)
+            else:
+                r, _, _ = run_capture_crate("fml", dnacalc_root, env, tmp, check_comparator=True)
+                results.append(r)
+        if suite in ("fml-diff", "all") and has_chunk3:
+            results.append(run_chunk3_fml_diff(dnacalc_root, env, tmp))
         if suite in ("engine-captures", "all"):
             r, _, _ = run_capture_crate("engine", dnacalc_root, env, tmp, check_comparator=True)
             results.append(r)
@@ -2831,6 +3785,7 @@ def build_parser() -> argparse.ArgumentParser:
             "witnesses",
             "func-captures",
             "fml-captures",
+            "fml-diff",
             "engine-captures",
             "ffi",
             "all",

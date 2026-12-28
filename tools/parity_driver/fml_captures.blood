@@ -1,0 +1,3397 @@
+namespace parity_driver
+
+// ---------------------------------------------------------------------------
+// BloodCell Chunk 3 Formula Evaluator Parity Driver
+//   1. `eval-fml-captures`: Evaluates exported `ModelRoot` JSONL workbooks
+//      (dc_51ka 183, dc_ibp2 83, dc_l10u 57 = 323 targets) 100% natively
+//      through real `pkg/calc_fml` (`parse_formula` -> `compile_loaded` ->
+//      `instantiate` -> `evaluate`) with `SheetRead`, `SheetRead.TraceReads`,
+//      `fails { EvalWait }` inter-cell dependency resolution, `ReferenceCatalog`,
+//      `HostFacts`, `SpillCheck`, `WeekState`, `RandomSource`, `Collation.Cached`,
+//      and `SoftAmdFpu`.
+//   2. `eval-fml`: Evaluates arbitrary JSONL formula test cases natively through
+//      real `pkg/calc_fml` matching `tools/parity-driver-rust/src/eval_fml.rs`
+//      1:1 for live Rust-vs-BloodCell differential parity (`fml-diff`).
+//
+// ZERO delegation to Chunk 2's `func_eval.blood` evaluator, ZERO hardcoded
+// capture answers, ZERO unsafe.
+// ---------------------------------------------------------------------------
+
+// --- Shared Helpers ---
+
+priv fn fml_format_a1_addr(row: u32, col: u32) -> str {
+    let col_str: str = calc_syntax.column_to_a1(col) ?? "?"
+    "$col_str$row"
+}
+
+priv fn fml_sort_str_vec(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let key: str = xs[i].clone()
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64].clone()
+            j = j - 1u64
+        }
+        xs[j] = move key
+        i = i + 1u64
+    }
+}
+
+priv fn fml_discover_model_files(
+    root: str,
+    filter_opt: Option<str>,
+    mut out: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let cur: str = try { pending.pop()? } catch { NotFound { .. } => break }
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(cur)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("stat \"$path\" failed: $kind")
+        }
+        match st.kind {
+            .File => {
+                let keep: bool = match filter_opt {
+                    .None => true
+                    .Some(sub) => std.text.contains(cur, sub)
+                }
+                if keep {
+                    out.push(move cur)
+                }
+            }
+            .Dir => {
+                let entries: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(cur)?
+                } catch {
+                    std.sys.IoError { kind, path } => return .Err("list \"$path\" failed: $kind")
+                }
+                let names: Vec<str> = Vec.with_capacity(entries.len())
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    names.push(entries[i].name.clone())
+                    i = i + 1u64
+                }
+                fml_sort_str_vec(mut names)
+                let subdirs: Vec<str> = []
+                let j: u64 = 0u64
+                while j < names.len() {
+                    let child: str = std.path.join(cur, names[j])
+                    let cst: std.sys.Stat = try {
+                        std.sys.Fs.stat(child)?
+                    } catch {
+                        std.sys.IoError { .. } => { j = j + 1u64; continue }
+                    }
+                    match cst.kind {
+                        .Dir => subdirs.push(move child)
+                        .File => {
+                            if std.text.ends_with(names[j], ".jsonl") {
+                                let keep: bool = match filter_opt {
+                                    .None => true
+                                    .Some(sub) => std.text.contains(child, sub)
+                                }
+                                if keep {
+                                    out.push(move child)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    j = j + 1u64
+                }
+                let si: u64 = subdirs.len()
+                while si > 0u64 {
+                    si = si - 1u64
+                    pending.push(subdirs[si].clone())
+                }
+            }
+            _ => return .Err("path \"$cur\" is neither a regular file nor a directory")
+        }
+    }
+    fml_sort_str_vec(mut out)
+    .Ok(())
+}
+
+priv fn fml_write_text_file(label: str, path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bs: [u8] = content
+    let vec: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        vec.push(bs[i])
+        i = i + 1u64
+    }
+    try {
+        std.sys.Fs.write(path, vec)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            std.sys.Stdio.eprintln("parity_driver $label: failed to write \"$ep\" ($kind)")
+            false
+        }
+    }
+}
+
+priv fn fml_read_stdin_bytes(label: str) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    try {
+        let bs: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(65536u64)?
+        .Some(bs.into_vec())
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("parity_driver $label: stdin read failed ($path: $kind)")
+            .None
+        }
+    }
+}
+
+priv fn fml_strip_leading_eq(s: str) -> str from {} {
+    if std.text.starts_with(s, "=") {
+        s[1u64..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn fml_ensure_leading_eq(s: str) -> str from {} {
+    if std.text.starts_with(s, "=") {
+        s.clone()
+    } else {
+        "=$s"
+    }
+}
+
+priv fn fml_grammar_rule_name(g: calc_fml.GrammarRule) -> str {
+    match g {
+        .Syntax => "Syntax"
+        .BindingArguments => "BindingArguments"
+        .DuplicateLetName => "DuplicateLetName"
+        .DuplicateLambdaParameter => "DuplicateLambdaParameter"
+        .DeclaredName => "DeclaredName"
+        .NotCallable => "NotCallable"
+        .OperatorCall => "OperatorCall"
+        .SpacedRowRange => "SpacedRowRange"
+        .IntersectionOperand => "IntersectionOperand"
+        .NumberLiteral => "NumberLiteral"
+        .ErrorLiteral => "ErrorLiteral"
+        .A1Reading => "A1Reading"
+        .R1C1Reading => "R1C1Reading"
+    }
+}
+
+priv fn fml_rust_is_printable(cp: u32) -> bool {
+    if cp < 0x20u32 {
+        return false
+    }
+    if cp <= 0x7Eu32 {
+        return true
+    }
+    if cp < 0xA0u32 {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = FML_RUST_PRINTABLE_LO.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) / 2u64)
+        let low: u32 = FML_RUST_PRINTABLE_LO[mid]
+        let high: u32 = FML_RUST_PRINTABLE_HI[mid]
+        if cp < low {
+            hi = mid
+        } else if cp > high {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fml_rust_debug_str(s: str) -> str {
+    let out: str = "\""
+    let at: u64 = 0u64
+    let n: u64 = s.len()
+    while at < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, at)
+        let cp: u32 = dec.c
+        if cp == 0u32 {
+            out.push("\\0")
+        } else if cp == 9u32 {
+            out.push("\\t")
+        } else if cp == 10u32 {
+            out.push("\\n")
+        } else if cp == 13u32 {
+            out.push("\\r")
+        } else if cp == 34u32 {
+            out.push("\\\"")
+        } else if cp == 92u32 {
+            out.push("\\\\")
+        } else if !fml_rust_is_printable(cp) {
+            out.push("\\u{")
+            out.push(std.text.fmt_hex_u64(cp.to_u64(), 1u64))
+            out.push("}")
+        } else {
+            std.text.push_char(mut out, dec.c)
+        }
+        at = at + dec.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fml_format_function_id(id: calc_func.FunctionId) -> str {
+    "FunctionId(${id.family()}.${id.member()})"
+}
+
+priv fn fml_format_entry_rule(rule: calc_func.EntryRule) -> str {
+    match rule {
+        .TooFewArguments => "TooFewArguments"
+        .TooManyArguments => "TooManyArguments"
+        .IncompleteGroup => "IncompleteGroup"
+        .ReferenceRequired { index } => "ReferenceRequired { index: $index }"
+        .ResultNotCallable => "ResultNotCallable"
+        .MacroSheetOnly => "MacroSheetOnly"
+    }
+}
+
+priv fn fml_format_bind_error(err: calc_fml.BindError) -> str {
+    match err {
+        .OutsideGrid => "OutsideGrid"
+        .UnknownSheet { name } => "UnknownSheet { name: ${fml_rust_debug_str(name)} }"
+        .ExternalWorkbook => "ExternalWorkbook"
+        .SheetSpan => "SheetSpan"
+        .UnknownTable { name } => "UnknownTable { name: ${fml_rust_debug_str(name)} }"
+        .UnknownColumn { name } => "UnknownColumn { name: ${fml_rust_debug_str(name)} }"
+        .TablesNotModelled => "TablesNotModelled"
+        .StructuredReference => "StructuredReference"
+        .QualifiedNonReference => "QualifiedNonReference"
+        .LoneRowOrColumn => "LoneRowOrColumn"
+        .InArrayConstant => "InArrayConstant"
+        .UnsupportedSyntax => "UnsupportedSyntax"
+    }
+}
+
+priv fn fml_format_deferral(d: calc_func.Deferral) -> str {
+    match d {
+        .ExternalService => "ExternalService"
+        .Python => "Python"
+        .ListsInCells => "ListsInCells"
+    }
+}
+
+priv fn fml_format_sheet_id(sid: calc_value.SheetId) -> str {
+    "SheetId { slot: ${sid.slot()}, generation: ${sid.generation()} }"
+}
+
+priv fn fml_format_cell_key(cell: calc_value.CellKey) -> str {
+    "CellKey { sheet: ${fml_format_sheet_id(cell.sheet())}, row: ${cell.row()}, column: ${cell.column()} }"
+}
+
+priv fn fml_format_grid_area(area: calc_value.GridArea) -> str {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    "GridArea { sheet: ${fml_format_sheet_id(area.sheet())}, top: ${first.row()}, left: ${first.column()}, bottom: ${last.row()}, right: ${last.column()} }"
+}
+
+priv fn fml_format_read_contract_error(err: calc_fml.ReadContractError) -> str {
+    "ReadContractError { area: ${fml_format_grid_area(err.area)}, covered: ${err.covered} }"
+}
+
+priv fn fml_format_function_fault(ff: calc_func.FunctionFault) -> str {
+    match ff {
+        .NotHeld { id, owner } => {
+            "NotHeld { id: ${fml_format_function_id(id)}, owner: ${fml_rust_debug_str(owner)} }"
+        }
+        .Deferred { id, class } => {
+            "Deferred { id: ${fml_format_function_id(id)}, class: ${fml_format_deferral(class)} }"
+        }
+        .Binding { id } => "Binding { id: ${fml_format_function_id(id)} }"
+        .ContinuationTarget { expected, received } => {
+            "ContinuationTarget { expected: ${fml_format_function_id(expected)}, received: ${fml_format_function_id(received)} }"
+        }
+        .ArityMismatch { id, supplied } => {
+            "ArityMismatch { id: ${fml_format_function_id(id)}, supplied: $supplied }"
+        }
+        .ReferenceArgument { id, index } => {
+            "ReferenceArgument { id: ${fml_format_function_id(id)}, index: $index }"
+        }
+        .ReferenceRequired { id, index } => {
+            "ReferenceRequired { id: ${fml_format_function_id(id)}, index: $index }"
+        }
+        .ReferenceUnreadable { id, index } => {
+            "ReferenceUnreadable { id: ${fml_format_function_id(id)}, index: $index }"
+        }
+        .NotImplemented { id, argument } => {
+            let arg_s: str = match argument {
+                .Some(idx) => "Some($idx)"
+                .None => "None"
+            }
+            "NotImplemented { id: ${fml_format_function_id(id)}, argument: $arg_s }"
+        }
+        .ExactUnavailable { id } => "ExactUnavailable { id: ${fml_format_function_id(id)} }"
+        .UnreadElement { cell } => "UnreadElement { cell: ${fml_format_cell_key(cell)} }"
+    }
+}
+
+priv fn fml_format_compile_error(err: calc_fml.CompileError) -> str {
+    match err {
+        .Rejected { rule, .. } => match rule {
+            .Grammar { rule: g } => "compile:rejected:${fml_grammar_rule_name(g)}"
+            .Function { function, rule: er } => {
+                "compile:rejected:Function:${fml_format_function_id(function)}:${fml_format_entry_rule(er)}"
+            }
+        }
+        .NotModelled { gap, .. } => match gap {
+            .Construct { construct, .. } => "compile:not_modelled:$construct"
+            .UnknownFunction { spelling } => "compile:unknown_function:$spelling"
+            .NumberLiteral => "compile:not_modelled:NumberLiteral"
+        }
+        .Reference { error, .. } => "compile:reference:${fml_format_bind_error(error)}"
+    }
+}
+
+priv fn fml_format_eval_fault(fault: calc_fml.EvalFault) -> str {
+    match fault {
+        .Function { fault: ff } => "eval:function:${fml_format_function_fault(ff)}"
+        .MissingInput { cell } => "eval:missing_input:r${cell.row()}c${cell.column()}"
+        .ReadContract { error } => "eval:read_contract:${fml_format_read_contract_error(error)}"
+        .AreaAsValue { area } => "eval:area_as_value:${area.row_count()}x${area.column_count()}"
+        .NearZeroFinalSum { result } => "eval:near_zero_final_sum:${fmt_hex16(std.f64.to_bits(result))}"
+        .NotModelled { construct, .. } => "eval:not_modelled:$construct"
+        .RecursionBudget => "eval:recursion_budget"
+    }
+}
+
+priv fn fml_pad6(n: u64) -> str {
+    let raw: str = "$n"
+    if raw.len() >= 6u64 {
+        return raw
+    }
+    let out: str = ""
+    let pad: u64 = 6u64 - raw.len()
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i = i + 1u64
+    }
+    out.push(raw)
+    out
+}
+
+// ===========================================================================
+// PART 1: `eval-fml-captures` (Real `pkg/calc_fml` + `EvalWait` + `TraceReads`)
+// ===========================================================================
+
+priv enum FmlWbCellState {
+    Evaluating
+    Done { value: calc_value.CalcValue }
+    Rejected { rule: str }
+    NotModeled { detail: str }
+    Failed { detail: str }
+}
+
+priv struct FmlWbRuntime {
+    evaluated: Map<u64, FmlWbCellState>
+    spill_areas: Map<u64, calc_value.GridArea>
+    spill_cells: Map<u64, calc_value.CalcValue>
+    spill_owner: Map<u64, u64>
+    cse_cells: Map<u64, calc_value.CalcValue>
+    current_caller: Option<calc_value.CellKey>
+    week_start: Option<Option<u8>>
+    rng_state: u64
+    trace_read_cells: u64
+    trace_read_areas: u64
+    trace_read_spills: u64
+}
+
+priv fn FmlWbRuntime.new() -> FmlWbRuntime {
+    FmlWbRuntime {
+        evaluated: Map.new<u64, FmlWbCellState>(),
+        spill_areas: Map.new<u64, calc_value.GridArea>(),
+        spill_cells: Map.new<u64, calc_value.CalcValue>(),
+        spill_owner: Map.new<u64, u64>(),
+        cse_cells: Map.new<u64, calc_value.CalcValue>(),
+        current_caller: .None,
+        week_start: .Some(.None),
+        rng_state: 0x9E3779B97F4A7C15u64,
+        trace_read_cells: 0u64,
+        trace_read_areas: 0u64,
+        trace_read_spills: 0u64,
+    }
+}
+
+priv fn drop_fml_wb_runtime(move m: std.sync.Mutex<FmlWbRuntime>) {
+    let _r: FmlWbRuntime = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn fml_wb_make_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> Option<calc_value.CellKey> {
+    try {
+        .Some(calc_value.CellKey.new(sheet, row, col)?)
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => .None
+    }
+}
+
+/// Checks if a dynamic array of `(rows, cols)` anchored at `anchor` is obstructed
+/// by grid bounds, another cell input, an existing spill, or a legacy CSE array.
+priv fn fml_wb_is_spill_blocked(
+    wb: WbStatic,
+    rt: FmlWbRuntime,
+    anchor: calc_value.CellKey,
+    rows: u64,
+    cols: u64,
+) -> bool {
+    if rows == 0u64 || cols == 0u64 {
+        return false
+    }
+    let end_r64: u64 = anchor.row().to_u64() + rows - 1u64
+    let end_c64: u64 = anchor.column().to_u64() + cols - 1u64
+    if end_r64 > calc_value.MAX_ROWS.to_u64() || end_c64 > calc_value.MAX_COLUMNS.to_u64() {
+        return true
+    }
+    let sh_idx: u32 = anchor.sheet().slot()
+    let r0: u32 = anchor.row()
+    let c0: u32 = anchor.column()
+    let r1: u32 = end_r64.to_u32()
+    let c1: u32 = end_c64.to_u32()
+    let anchor_pk: u64 = pack_cell(sh_idx, r0, c0)
+
+    let r: u32 = r0
+    while r <= r1 {
+        let c: u32 = c0
+        while c <= c1 {
+            let pk: u64 = pack_cell(sh_idx, r, c)
+            if pk != anchor_pk {
+                if wb.cells.get_view(pk) is .Some(_) {
+                    return true
+                }
+                match rt.spill_owner.get_view(pk) {
+                    .Some(owner) => if owner != anchor_pk { return true }
+                    .None => {}
+                }
+                match wb.legacy_array_owner.get_view(pk) {
+                    .Some(owner) => if owner != anchor_pk { return true }
+                    .None => {}
+                }
+            }
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    false
+}
+
+/// Checks if a `GridArea` spill is blocked for `calc_fml.SpillCheck`.
+priv fn fml_wb_area_spill_blocked(
+    wb: WbStatic,
+    rt: FmlWbRuntime,
+    area: calc_value.GridArea,
+) -> bool {
+    fml_wb_is_spill_blocked(
+        wb,
+        rt,
+        area.first(),
+        area.row_count().to_u64(),
+        area.column_count().to_u64(),
+    )
+}
+
+/// Finds an unevaluated dynamic array anchor on `sheet` whose origin is `<= (row, col)`.
+priv fn fml_wb_find_pending_dynamic_anchor(
+    wb: WbStatic,
+    rt: FmlWbRuntime,
+    sheet: calc_value.SheetId,
+    max_row: u32,
+    max_col: u32,
+) -> Option<calc_value.CellKey> {
+    let sh_idx: u32 = sheet.slot()
+    if sh_idx == 0u32 || sh_idx.to_u64() > wb.sheets.len() {
+        return .None
+    }
+    let sh: view WbSheet = wb.sheets[(sh_idx - 1u32).to_u64()]
+    let i: u64 = 0u64
+    while i < sh.dynamic_anchors.len() {
+        let (ar, ac): (u32, u32) = sh.dynamic_anchors[i]
+        if ar <= max_row && ac <= max_col {
+            let apk: u64 = pack_cell(sh_idx, ar, ac)
+            if rt.evaluated.get_view(apk) is .None {
+                return fml_wb_make_cell(sheet, ar, ac)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Looks up a cell value in `wb` + `rt`, returning:
+/// - `.Ok(.Some(v))` for a ready value
+/// - `.Ok(.None)` for a ready blank cell
+/// - `.Err(dep_cell)` when `dep_cell` is an unevaluated formula that must be scheduled via `EvalWait`
+priv fn fml_wb_lookup_cell(
+    wb: WbStatic,
+    rt: FmlWbRuntime,
+    at: calc_value.CellKey,
+) -> Result<Option<calc_value.CalcValue>, calc_value.CellKey> {
+    let pk: u64 = pack_cell_key(at)
+    // 1. Check direct cell input
+    match wb.cells.get_view(pk) {
+        .Some(.Value { value }) => return .Ok(.Some(value.clone()))
+        .Some(.Formula { .. }) => {
+            match rt.evaluated.get_view(pk) {
+                .Some(.Done { value }) => return .Ok(.Some(value.clone()))
+                .Some(.Evaluating) => return .Ok(.Some(calc_value.CalcValue.number(0.0)))
+                .Some(.Rejected { .. }) => return .Ok(.Some(calc_value.CalcValue.error(.Value)))
+                .Some(.NotModeled { .. }) | .Some(.Failed { .. }) => {
+                    return .Ok(.Some(calc_value.CalcValue.error(.Value)))
+                }
+                .None => return .Err(at)
+            }
+        }
+        .None => {}
+    }
+    // 2. Check legacy CSE non-anchor cell
+    match wb.legacy_array_owner.get_view(pk) {
+        .Some(owner_pk) => {
+            if rt.evaluated.get_view(owner_pk) is .None {
+                let sh_idx: u32 = (owner_pk >> 36u64).to_u32()
+                let orow: u32 = ((owner_pk >> 15u64) & 0x1FFFFFu64).to_u32()
+                let ocol: u32 = (owner_pk & 0x7FFFu64).to_u32()
+                match fml_wb_make_cell(wb_sheet_id(sh_idx), orow, ocol) {
+                    .Some(okey) => return .Err(okey)
+                    .None => {}
+                }
+            }
+            match rt.cse_cells.get_view(pk) {
+                .Some(v) => return .Ok(.Some(v.to_owned()))
+                .None => return .Ok(.None)
+            }
+        }
+        .None => {}
+    }
+    // 3. Check pending dynamic array anchor that could spill onto `at`
+    match fml_wb_find_pending_dynamic_anchor(wb, rt, at.sheet(), at.row(), at.column()) {
+        .Some(dep) => return .Err(dep)
+        .None => {}
+    }
+    // 4. Check published dynamic spill cells
+    match rt.spill_cells.get_view(pk) {
+        .Some(v) => return .Ok(.Some(v.to_owned()))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn fml_sort_cell_entries_row_major(mut entries: Vec<calc_func.CellEntry>) {
+    let n: u64 = entries.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let key: calc_func.CellEntry = entries[i].clone()
+        let kr: u32 = key.key.row()
+        let kc: u32 = key.key.column()
+        let j: u64 = i
+        while j > 0u64 {
+            let pr: u32 = entries[j - 1u64].key.row()
+            let pc: u32 = entries[j - 1u64].key.column()
+            if pr > kr || (pr == kr && pc > kc) {
+                entries[j] = entries[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        entries[j] = move key
+        i = i + 1u64
+    }
+}
+
+// --- Workbook Services for `eval-fml-captures` ---
+
+priv layer FmlWbCatalog(wb: view WbStatic): calc_fml.ReferenceCatalog {
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        let fk: str = calc_value.fold_workbook_name(name)
+        match wb.sheet_by_folded_name.get_view(fk) {
+            .Some(idx) => .Some(wb_sheet_id(idx))
+            .None => .None
+        }
+    }
+
+    fn defined_name(name: str, scope: calc_fml.NameScope) -> calc_fml.NameDefinition {
+        let fk: str = calc_value.fold_defined_name(name)
+        let sh_idx: u32 = match scope {
+            .Formula { sheet } | .Sheet { sheet } => sheet.slot()
+        }
+        // Sheet-local scope first
+        let i: u64 = 0u64
+        while i < wb.defined_names.len() {
+            let dn: view WbDefinedName = wb.defined_names[i]
+            if dn.folded_key == fk && dn.scope_sheet == .Some(sh_idx) {
+                return .Formula { text: dn.formula.clone() }
+            }
+            i = i + 1u64
+        }
+        // Workbook scope fallback
+        let j: u64 = 0u64
+        while j < wb.defined_names.len() {
+            let dn: view WbDefinedName = wb.defined_names[j]
+            if dn.folded_key == fk && (dn.scope_sheet is .None) {
+                return .Formula { text: dn.formula.clone() }
+            }
+            j = j + 1u64
+        }
+        .Unknown
+    }
+
+    fn name_binding(
+        _name: str,
+        _scope: calc_fml.NameScope,
+        _parent: Option<calc_value.NameId>,
+    ) -> Option<calc_fml.NameBindingProof> {
+        .None
+    }
+
+    fn table(_name: str) -> calc_fml.TableLookup { .Unknown }
+    fn table_containing(_cell: calc_value.CellKey) -> calc_fml.TableLookup { .Unknown }
+
+    fn sheet_span(
+        first: calc_value.SheetId,
+        last: calc_value.SheetId,
+    ) -> Option<Vec<calc_value.SheetId>> {
+        let a_opt: Option<u64> = .None
+        let b_opt: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < wb.sheets.len() {
+            let sid: calc_value.SheetId = wb.sheets[i].id
+            if sid == first { a_opt = .Some(i) }
+            if sid == last { b_opt = .Some(i) }
+            i = i + 1u64
+        }
+        match (a_opt, b_opt) {
+            (.Some(a), .Some(b)) => {
+                let lo: u64 = if a <= b { a } else { b }
+                let hi: u64 = if a <= b { b } else { a }
+                let out: Vec<calc_value.SheetId> = Vec.with_capacity(hi - lo + 1u64)
+                let k: u64 = lo
+                while k <= hi {
+                    out.push(wb.sheets[k].id)
+                    k = k + 1u64
+                }
+                .Some(move out)
+            }
+            _ => .None
+        }
+    }
+
+    fn unknown_calls_are_names() -> bool { true }
+    fn workbook_name() -> Option<str> {
+        match wb.meta.workbook_name {
+            .Some(n) => .Some(n.clone())
+            .None => match wb.meta.workbook_file {
+                .Some(wf) => .Some(wf.name.clone())
+                .None => .None
+            }
+        }
+    }
+    fn external_sheet(_book: calc_fml.ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_book: calc_fml.ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_book: calc_fml.ExternalBookRef, _sheet: Option<str>, _name: str) -> Option<str> { .None }
+
+    fn cell_formula(cell: calc_value.CellKey) -> Option<calc_fml.CellFormula> {
+        let pk: u64 = pack_cell_key(cell)
+        match wb.cells.get_view(pk) {
+            .Some(.Formula { text, form, .. }) => {
+                let owned: str = std.text.concat("", text)
+                .Some(calc_fml.CellFormula {
+                    text: fml_strip_leading_eq(owned),
+                    anchor: calc_fml.FormulaAnchor.from_cell(cell),
+                    form,
+                })
+            }
+            _ => .None
+        }
+    }
+}
+
+priv layer FmlWbSheetRead(
+    wb: view WbStatic,
+    rt_mtx: view std.sync.Mutex<FmlWbRuntime>,
+): calc_fml.SheetRead {
+    fn read_cell(_request: calc_fml.ReadRequest, at: calc_value.CellKey) -> calc_fml.CellReadOutcome fails { calc_fml.EvalWait } {
+        let res: Result<Option<calc_value.CalcValue>, calc_value.CellKey> =
+            std.sync.Mutex.with(rt_mtx) { mut rt => fml_wb_lookup_cell(wb, rt, at) }
+        match res {
+            .Err(target) => fail calc_fml.EvalWait { target }
+            .Ok(.Some(v)) => .Value { value: move v }
+            .Ok(.None) => .Blank
+        }
+    }
+
+    fn read_area(_request: calc_fml.ReadRequest, area: calc_value.GridArea) -> calc_fml.AreaReadOutcome fails { calc_fml.EvalWait } {
+        let sh: calc_value.SheetId = area.sheet()
+        let sh_idx: u32 = sh.slot()
+        if sh_idx == 0u32 || sh_idx.to_u64() > wb.sheets.len() {
+            return .Entries { entries: [] }
+        }
+        let sheet_ref: view WbSheet = wb.sheets[(sh_idx - 1u32).to_u64()]
+        let r0: u32 = area.first().row()
+        let r1: u32 = area.last().row()
+        let c0: u32 = area.first().column()
+        let c1: u32 = area.last().column()
+
+        let wait_dep: Option<calc_value.CellKey> = .None
+        let entries: Vec<calc_func.CellEntry> = []
+
+        std.sync.Mutex.with(rt_mtx) { mut rt =>
+            // 1. Ensure any dynamic array anchor that could spill into `area` is evaluated first
+            match fml_wb_find_pending_dynamic_anchor(wb, rt, sh, r1, c1) {
+                .Some(dep) => {
+                    wait_dep = .Some(dep)
+                    return
+                }
+                .None => {}
+            }
+            // 2. Collect all occupied direct cells within `area` (O(#occupied), safe for whole columns!)
+            let seen: Set<u64> = Set.new<u64>()
+            let i: u64 = 0u64
+            while i < sheet_ref.occupied.len() {
+                let (rr, cc): (u32, u32) = sheet_ref.occupied[i]
+                if rr >= r0 && rr <= r1 && cc >= c0 && cc <= c1 {
+                    match fml_wb_make_cell(sh, rr, cc) {
+                        .Some(ck) => {
+                            let pk: u64 = pack_cell(sh_idx, rr, cc)
+                            let _ins: bool = seen.insert(pk)
+                            match fml_wb_lookup_cell(wb, rt, ck) {
+                                .Err(dep) => {
+                                    wait_dep = .Some(dep)
+                                    return
+                                }
+                                .Ok(.Some(v)) => entries.push(calc_func.CellEntry { key: ck, value: move v })
+                                .Ok(.None) => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                i = i + 1u64
+            }
+            // 3. Collect any spilled cells inside `area` not already in `occupied`
+            rt.spill_cells.for_each { spk, sval =>
+                let s_sh: u32 = (spk >> 36u64).to_u32()
+                if s_sh == sh_idx && !seen.contains(spk) {
+                    let rr: u32 = ((spk >> 15u64) & 0x1FFFFFu64).to_u32()
+                    let cc: u32 = (spk & 0x7FFFu64).to_u32()
+                    if rr >= r0 && rr <= r1 && cc >= c0 && cc <= c1 {
+                        match fml_wb_make_cell(sh, rr, cc) {
+                            .Some(ck) => {
+                                let _ins: bool = seen.insert(spk)
+                                entries.push(calc_func.CellEntry { key: ck, value: sval.clone() })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            // 4. Collect any legacy CSE non-anchor cells inside `area`
+            rt.cse_cells.for_each { cpk, cval =>
+                let s_sh: u32 = (cpk >> 36u64).to_u32()
+                if s_sh == sh_idx && !seen.contains(cpk) {
+                    let rr: u32 = ((cpk >> 15u64) & 0x1FFFFFu64).to_u32()
+                    let cc: u32 = (cpk & 0x7FFFu64).to_u32()
+                    if rr >= r0 && rr <= r1 && cc >= c0 && cc <= c1 {
+                        match fml_wb_make_cell(sh, rr, cc) {
+                            .Some(ck) => {
+                                let _ins: bool = seen.insert(cpk)
+                                entries.push(calc_func.CellEntry { key: ck, value: cval.clone() })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        match wait_dep {
+            .Some(target) => fail calc_fml.EvalWait { target }
+            .None => {
+                fml_sort_cell_entries_row_major(mut entries)
+                .Entries { entries: move entries }
+            }
+        }
+    }
+
+    fn read_area_lazily(_request: calc_fml.ReadRequest, area: calc_value.GridArea) -> calc_fml.LazyAreaReadOutcome {
+        let sh: calc_value.SheetId = area.sheet()
+        let r0: u32 = area.first().row()
+        let r1: u32 = area.last().row()
+        let c0: u32 = area.first().column()
+        let c1: u32 = area.last().column()
+        let total: u64 = area.cell_count()
+        let vals: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+        std.sync.Mutex.with(rt_mtx) { mut rt =>
+            let r: u32 = r0
+            while r <= r1 {
+                let c: u32 = c0
+                while c <= c1 {
+                    let ck: calc_value.CellKey = fml_wb_make_cell(sh, r, c) ?? area.first()
+                    match fml_wb_lookup_cell(wb, rt, ck) {
+                        .Ok(.Some(v)) => vals.push(move v)
+                        .Ok(.None) => vals.push(calc_value.CalcValue.empty())
+                        .Err(_) => vals.push(calc_value.CalcValue.unread(ck))
+                    }
+                    c = c + 1u32
+                }
+                r = r + 1u32
+            }
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move vals) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: calc_fml.ReadContractError { area, covered: 0u64 } }
+        }
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> calc_fml.SpillExtent fails { calc_fml.EvalWait } {
+        let pk: u64 = pack_cell_key(anchor)
+        let (wait, ext): (bool, Option<calc_value.GridArea>) = std.sync.Mutex.with(rt_mtx) { mut rt =>
+            match wb.cells.get_view(pk) {
+                .Some(.Formula { .. }) => {
+                    if rt.evaluated.get_view(pk) is .None {
+                        (true, .None)
+                    } else {
+                        let got: Option<calc_value.GridArea> = match rt.spill_areas.get_view(pk) {
+                            .Some(a) => .Some(a.to_owned())
+                            .None => .None
+                        }
+                        (false, got)
+                    }
+                }
+                _ => {
+                    let got: Option<calc_value.GridArea> = match rt.spill_areas.get_view(pk) {
+                        .Some(a) => .Some(a.to_owned())
+                        .None => .None
+                    }
+                    (false, got)
+                }
+            }
+        }
+        if wait {
+            fail calc_fml.EvalWait { target: anchor }
+        }
+        match ext {
+            .Some(area) => .Area { area }
+            .None => .None
+        }
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        let pk: u64 = pack_cell_key(anchor)
+        let is_da: bool = std.sync.Mutex.with(rt_mtx) { mut rt =>
+            if rt.spill_areas.get_view(pk) is .Some(_) {
+                true
+            } else {
+                match wb.dynamic_array_anchors.get_view(pk) {
+                    .Some(b) => b.to_owned()
+                    .None => match wb.cells.get_view(pk) {
+                        .Some(.Formula { form: .Dynamic, .. }) => true
+                        _ => false
+                    }
+                }
+            }
+        }
+        .Some(is_da)
+    }
+
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        let pk: u64 = pack_cell_key(at)
+        std.sync.Mutex.with(rt_mtx) { mut rt =>
+            match wb.cells.get_view(pk) {
+                .Some(.Formula { .. }) => rt.evaluated.get_view(pk) is .None
+                _ => fml_wb_find_pending_dynamic_anchor(wb, rt, at.sheet(), at.row(), at.column()) is .Some(_)
+            }
+        }
+    }
+
+    fn read_fact(_fact: calc_fml.FactRead) {}
+    fn can_reuse_reads() -> bool { true }
+    fn search_line(
+        _request: calc_fml.ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<calc_fml.LineSearch> { .None }
+    fn shared_sum(_request: calc_fml.ReadRequest, _area: calc_value.GridArea) -> Option<calc_fml.AreaSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: calc_fml.AreaSum) {}
+    fn rows_hold_a_cell(sheet: calc_value.SheetId, first_row: u32, last_row: u32) -> Option<bool> {
+        let sh_idx: u32 = sheet.slot()
+        if sh_idx == 0u32 || sh_idx.to_u64() > wb.sheets.len() {
+            return .Some(false)
+        }
+        let sh: view WbSheet = wb.sheets[(sh_idx - 1u32).to_u64()]
+        let i: u64 = 0u64
+        while i < sh.occupied.len() {
+            let (rr, _cc): (u32, u32) = sh.occupied[i]
+            if rr >= first_row && rr <= last_row {
+                return .Some(true)
+            }
+            i = i + 1u64
+        }
+        .Some(false)
+    }
+
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        let sh_idx: u32 = area.sheet().slot()
+        if sh_idx == 0u32 || sh_idx.to_u64() > wb.sheets.len() {
+            return .Some(calc_func.SubtotalExclusions {
+                nested_subtotals: [],
+                hidden_rows: [],
+                filtered_rows: [],
+            })
+        }
+        let sh: view WbSheet = wb.sheets[(sh_idx - 1u32).to_u64()]
+        let r0: u32 = area.first().row()
+        let r1: u32 = area.last().row()
+        let nested: Vec<calc_value.CellKey> = []
+        let i: u64 = 0u64
+        while i < sh.subtotal_cells.len() {
+            let ck: calc_value.CellKey = sh.subtotal_cells[i]
+            if area.contains(ck) {
+                nested.push(ck)
+            }
+            i = i + 1u64
+        }
+        let hidden: Vec<u32> = []
+        sh.hidden_manual.for_each { r, v =>
+            if v && r >= r0 && r <= r1 { hidden.push(r) }
+        }
+        let filtered: Vec<u32> = []
+        sh.hidden_filtered.for_each { r, v =>
+            if v && r >= r0 && r <= r1 { filtered.push(r) }
+        }
+        .Some(calc_func.SubtotalExclusions {
+            nested_subtotals: move nested,
+            hidden_rows: move hidden,
+            filtered_rows: move filtered,
+        })
+    }
+
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv layer FmlWbSpillCheck(
+    wb: view WbStatic,
+    rt_mtx: view std.sync.Mutex<FmlWbRuntime>,
+): calc_fml.SpillCheck {
+    fn is_present() -> bool { true }
+    fn is_blocked(area: calc_value.GridArea) -> bool {
+        std.sync.Mutex.with(rt_mtx) { mut rt => fml_wb_area_spill_blocked(wb, rt, area) }
+    }
+}
+
+priv layer FmlWbHostFacts(
+    wb: view WbStatic,
+    rt_mtx: view std.sync.Mutex<FmlWbRuntime>,
+): calc_func.HostFacts {
+    fn is_present() -> bool { true }
+    fn pivot_data_cell(
+        _data_field: str,
+        _pivot_table: [calc_value.GridArea],
+        _fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup { .NotModelled }
+    fn pivot_table_at(_areas: [calc_value.GridArea]) -> Option<bool> { .None }
+    fn pivot_legacy_cell(_name: str, _pivot_table: [calc_value.GridArea]) -> calc_func.PivotLookup { .NotModelled }
+    fn is_external_sheet(_sheet: calc_value.SheetId) -> bool { false }
+    fn caller() -> Option<calc_value.CellKey> {
+        std.sync.Mutex.with(rt_mtx) { mut rt => rt.current_caller }
+    }
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        match wb.cells.get_view(pack_cell_key(cell)) {
+            .Some(.Formula { .. }) => .Some(true)
+            _ => .Some(false)
+        }
+    }
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        match wb.cells.get_view(pack_cell_key(cell)) {
+            .Some(.Formula { text, .. }) => {
+                let owned: str = std.text.concat("", text)
+                .Some(.Some(fml_ensure_leading_eq(owned)))
+            }
+            _ => .Some(.None)
+        }
+    }
+    fn formula_kinds(_area: calc_value.GridArea) -> Option<Vec<bool>> { .None }
+    fn formula_texts(_area: calc_value.GridArea) -> Option<Vec<Option<str>>> { .None }
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() { .Some(idx) } else { .None }
+    }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        let fk: str = calc_value.fold_workbook_name(name)
+        match wb.sheet_by_folded_name.get_view(fk) {
+            .Some(idx) => .Some(wb_sheet_id(idx))
+            .None => .None
+        }
+    }
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() {
+            .Some(wb.sheets[(idx - 1u32).to_u64()].name.clone())
+        } else {
+            .None
+        }
+    }
+    fn workbook_name() -> Option<str> {
+        match wb.meta.workbook_name {
+            .Some(n) => .Some(n.clone())
+            .None => match wb.meta.workbook_file {
+                .Some(wf) => .Some(wf.name.clone())
+                .None => .None
+            }
+        }
+    }
+    fn sheet_count() -> Option<u32> { .Some(wb.sheets.len().to_u32()) }
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() {
+            .Some(wb.sheets[(idx - 1u32).to_u64()].max_row)
+        } else {
+            .Some(0u32)
+        }
+    }
+    fn has_workbook_facts() -> bool { true }
+    fn cell_format(cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> {
+        match wb.cell_formats.get_view(pack_cell_key(cell)) {
+            .Some(cf) => .Some(calc_func.CellFormatFacts {
+                number_format: cf.number_format.clone(),
+                builtin: cf.builtin,
+                horizontal: cf.horizontal,
+                locked: cf.locked,
+            })
+            .None => .None
+        }
+    }
+    fn column_width(sheet: calc_value.SheetId, column: u32) -> Option<calc_func.ColumnWidth> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() {
+            match wb.sheets[(idx - 1u32).to_u64()].column_widths.get_view(column) {
+                .Some(w) => .Some(w.to_owned())
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    fn workbook_file() -> Option<calc_func.WorkbookFile> {
+        match wb.meta.workbook_file {
+            .Some(wf) => .Some(calc_func.WorkbookFile {
+                folder: match wf.folder { .Some(f) => .Some(f.clone()), .None => .None },
+                name: wf.name.clone(),
+            })
+            .None => .None
+        }
+    }
+    fn active_cell() -> Option<calc_value.CellKey> { wb.active_cell }
+    fn top_left_cell(sheet: calc_value.SheetId) -> Option<calc_value.CellKey> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() {
+            match wb.sheets[(idx - 1u32).to_u64()].top_left_cell {
+                .Some((r, c)) => fml_wb_make_cell(sheet, r, c)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    fn last_formatted_row(sheet: calc_value.SheetId) -> Option<u32> {
+        let idx: u32 = sheet.slot()
+        if idx >= 1u32 && idx.to_u64() <= wb.sheets.len() {
+            .Some(wb.sheets[(idx - 1u32).to_u64()].max_row)
+        } else {
+            .Some(0u32)
+        }
+    }
+    fn merged_areas(_sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> { [] }
+    fn array_area(cell: calc_value.CellKey) -> Option<calc_value.GridArea> {
+        let pk: u64 = pack_cell_key(cell)
+        match wb.legacy_array_owner.get_view(pk) {
+            .Some(owner_pk) => match wb.legacy_arrays_by_anchor.get_view(owner_pk) {
+                .Some(a) => return .Some(a.to_owned())
+                .None => {}
+            }
+            .None => {}
+        }
+        std.sync.Mutex.with(rt_mtx) { mut rt =>
+            match rt.spill_owner.get_view(pk) {
+                .Some(owner_pk) => match rt.spill_areas.get_view(owner_pk) {
+                    .Some(a) => .Some(a.to_owned())
+                    .None => .None
+                }
+                .None => match rt.spill_areas.get_view(pk) {
+                    .Some(a) => .Some(a.to_owned())
+                    .None => .None
+                }
+            }
+        }
+    }
+    fn calculation_mode() -> Option<calc_func.CalculationMode> { .Some(.Automatic) }
+    fn application_facts() -> Option<calc_func.ApplicationFacts> {
+        match wb.meta.application {
+            .Some(app) => .Some(calc_func.ApplicationFacts {
+                release: match app.release { .Some(s) => .Some(s.clone()), .None => .None },
+                os_version: match app.os_version { .Some(s) => .Some(s.clone()), .None => .None },
+                system: match app.system { .Some(s) => .Some(s.clone()), .None => .None },
+                directory: .None,
+            })
+            .None => .None
+        }
+    }
+    fn open_worksheets() -> Option<u32> { .Some(wb.sheets.len().to_u32()) }
+    fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind { .NoConnection }
+}
+
+priv layer FmlWbWeekState(rt_mtx: view std.sync.Mutex<FmlWbRuntime>): calc_func.WeekState {
+    fn is_present() -> bool { true }
+    fn week_start() -> Option<Option<u8>> {
+        std.sync.Mutex.with(rt_mtx) { mut rt => rt.week_start }
+    }
+    fn set_week_start(start: Option<Option<u8>>) {
+        std.sync.Mutex.with(rt_mtx) { mut rt => rt.week_start = start }
+    }
+}
+
+@overflow(wrap)
+priv fn fml_next_xorshift(s: u64) -> u64 {
+    let x: u64 = if s == 0u64 { 0x9E3779B97F4A7C15u64 } else { s }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+priv layer FmlWbRandomSource(rt_mtx: view std.sync.Mutex<FmlWbRuntime>): calc_func.RandomSource {
+    fn is_present() -> bool { true }
+    fn next_unit() -> Option<f64> {
+        let bits: u64 = std.sync.Mutex.with(rt_mtx) { mut rt =>
+            let nx: u64 = fml_next_xorshift(rt.rng_state)
+            rt.rng_state = nx
+            nx
+        }
+        let frac: f64 = ((bits >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+        .Some(frac)
+    }
+}
+
+/// Builds a `calc_func.CalcEnvironment` from `WbMeta` for `FormulaEvaluationContext`.
+priv fn fml_wb_calc_env(wb: WbStatic) -> calc_func.CalcEnvironment {
+    let meta: view WbMeta = wb.meta
+    let ev: calc_func.ExcelVersion = calc_func.ExcelVersion.named(meta.excel_version) ?? calc_func.EXCEL_VERSION_NEWEST
+    let ds: calc_func.DateSystem = if meta.recalc_context.date1904 { .System1904 } else { .System1900 }
+    let now_opt: Option<f64> = match meta.clock_bits {
+        .Some(bits) => .Some(std.f64.from_bits(bits))
+        .None => .None
+    }
+    let prof_opt: Option<calc_func.FormatProfile> = match meta.locale {
+        .Some(loc) => {
+            let base: calc_func.FormatProfile = calc_func.FormatProfile.for_culture(loc.culture)
+                ?? calc_func.format_profile(.EnUs)
+            match base.with_separators(loc.decimal_separator, loc.thousands_separator) {
+                .Some(p) => .Some(p)
+                .None => .Some(base)
+            }
+        }
+        .None => .Some(calc_func.format_profile(.EnUs))
+    }
+    calc_func.CalcEnvironment {
+        date_system: ds,
+        compatibility_version: if meta.compatibility_version >= 1u32 { meta.compatibility_version } else { 1u32 },
+        excel_version: ev,
+        profile: move prof_opt,
+        now: now_opt,
+    }
+}
+
+/// Evaluates `target_cell` and all its cold dynamic dependencies via real `pkg/calc_fml`
+/// (`parse_formula` -> `compile_loaded` -> `instantiate` -> `evaluate`) with `SheetRead.TraceReads`
+/// and a real `fails { EvalWait }` dependency scheduler loop.
+priv fn fml_wb_eval_cell_graph(
+    wb: WbStatic,
+    rt_mtx: view std.sync.Mutex<FmlWbRuntime>,
+    target_cell: calc_value.CellKey,
+) -> FmlWbCellState needs { calc_soft87.Fpu, calc_func.Collation } {
+    let base_calc_env: calc_func.CalcEnvironment = fml_wb_calc_env(wb)
+    let work: Vec<calc_value.CellKey> = [target_cell]
+    let steps: u64 = 0u64
+    let max_steps: u64 = 4096u64
+
+    provide {
+        calc_fml.DefaultEvalAuxServices,
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+        FmlWbCatalog(wb),
+        FmlWbHostFacts(wb, rt_mtx),
+        FmlWbWeekState(rt_mtx),
+        FmlWbRandomSource(rt_mtx),
+        FmlWbSheetRead(wb, rt_mtx),
+    } {
+        provide {
+            calc_fml.SheetRead.TraceReads,
+            FmlWbSpillCheck(wb, rt_mtx),
+        } {
+            let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+            while !work.is_empty() && steps < max_steps {
+                steps = steps + 1u64
+                let cell: calc_value.CellKey = work[work.len() - 1u64]
+                let pk: u64 = pack_cell_key(cell)
+
+                // Already evaluated?
+                let already_done: bool = std.sync.Mutex.with(rt_mtx) { mut rt =>
+                    match rt.evaluated.get_view(pk) {
+                        .Some(.Done { .. })
+                        | .Some(.Rejected { .. })
+                        | .Some(.NotModeled { .. })
+                        | .Some(.Failed { .. }) => true
+                        _ => false
+                    }
+                }
+                if already_done {
+                    let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                    continue
+                }
+
+                // Look up cell input
+                let cell_inp: Option<(str, calc_syntax.FormulaForm)> = match wb.cells.get_view(pk) {
+                    .Some(.Value { value }) => {
+                        std.sync.Mutex.with(rt_mtx) { mut rt =>
+                            rt.evaluated.insert(pk, .Done { value: value.clone() })
+                        }
+                        let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                        continue
+                    }
+                    .Some(.Formula { text, form, .. }) => .Some((text.clone(), form))
+                    .None => .None
+                }
+
+                match cell_inp {
+                    .None => {
+                        // Not a direct formula cell: check CSE owner or pending dynamic array anchor
+                        let dep_opt: Option<calc_value.CellKey> = std.sync.Mutex.with(rt_mtx) { mut rt =>
+                            match fml_wb_lookup_cell(wb, rt, cell) {
+                                .Err(dep) => .Some(dep)
+                                .Ok(.Some(v)) => {
+                                    rt.evaluated.insert(pk, .Done { value: move v })
+                                    .None
+                                }
+                                .Ok(.None) => {
+                                    rt.evaluated.insert(pk, .Done { value: calc_value.CalcValue.empty() })
+                                    .None
+                                }
+                            }
+                        }
+                        match dep_opt {
+                            .Some(dep) => work.push(dep)
+                            .None => {
+                                let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                            }
+                        }
+                        continue
+                    }
+                    .Some((formula_text, form)) => {
+                        // Mark cell Evaluating and set caller
+                        std.sync.Mutex.with(rt_mtx) { mut rt =>
+                            rt.evaluated.insert(pk, .Evaluating)
+                            rt.current_caller = .Some(cell)
+                            rt.week_start = .Some(.None)
+                        }
+
+                        let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(cell)
+                        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula_text)
+                        let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> =
+                            calc_fml.compile_loaded(tree, anchor, form)
+                        let plan: calc_fml.CompiledPlan = match compiled {
+                            .Ok(p) => move p
+                            .Err(cerr) => {
+                                let st: FmlWbCellState = match cerr {
+                                    .Rejected { rule, .. } => .Rejected { rule: "$rule" }
+                                    .NotModelled { gap, .. } => .NotModeled { detail: "$gap" }
+                                    .Reference { error, .. } => .Failed { detail: "compile:reference:$error" }
+                                }
+                                std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                    rt.evaluated.insert(pk, move st)
+                                }
+                                let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                                continue
+                            }
+                        }
+
+                        let inst: calc_fml.FormulaInstance = calc_fml.instantiate(plan, anchor)
+                        let sh_idx: u32 = cell.sheet().slot()
+                        let lotus: bool = if sh_idx >= 1u32 && sh_idx.to_u64() <= wb.sheets.len() {
+                            wb.sheets[(sh_idx - 1u32).to_u64()].lotus_evaluation
+                        } else {
+                            false
+                        }
+                        let ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+                            .Model { model: .Amd },
+                            .Some(base_calc_env.clone()),
+                            calc_fml.READ_REQUEST_DEPENDENCY,
+                        ).placed_in_cell().with_call_depth_limit(calc_fml.EXCEL_CALL_DEPTH)
+                        if lotus {
+                            ctx = ctx.with_lotus_evaluation()
+                        }
+                        match wb.legacy_arrays_by_anchor.get_view(pk) {
+                            .Some(cse_area) => {
+                                ctx = ctx.filling(cse_area.row_count(), cse_area.column_count())
+                            }
+                            .None => {}
+                        }
+
+                        // Drain trace log before eval
+                        let _pre_log: calc_fml.ReadTraceLog = calc_fml.ReadTraceControl.take_log()
+
+                        let eval_step_wait: Option<calc_value.CellKey> = .None
+                        let eval_outcome: Option<Result<calc_value.CalcValue, calc_fml.EvalFault>> = try {
+                            .Some(calc_fml.evaluate(inst, mut scratch, ctx)?)
+                        } catch {
+                            calc_fml.EvalWait { target: dep } => {
+                                eval_step_wait = .Some(dep)
+                                .None
+                            }
+                        }
+                        let trace_log: calc_fml.ReadTraceLog = calc_fml.ReadTraceControl.take_log()
+                        std.sync.Mutex.with(rt_mtx) { mut rt =>
+                            rt.trace_read_cells = rt.trace_read_cells + trace_log.cells.len()
+                            rt.trace_read_areas = rt.trace_read_areas + trace_log.areas.len()
+                            rt.trace_read_spills = rt.trace_read_spills + trace_log.spills.len()
+                        }
+
+                        match eval_step_wait {
+                            .Some(dep) => {
+                                // Park `cell` cleanly, unmark Evaluating, schedule `dep` on top of stack!
+                                let dep_pk: u64 = pack_cell_key(dep)
+                                let is_cycle: bool = dep_pk == pk || std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                    rt.evaluated.get_view(dep_pk) is .Some(.Evaluating)
+                                }
+                                if is_cycle {
+                                    std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                        rt.evaluated.insert(pk, .Done { value: calc_value.CalcValue.number(0.0) })
+                                    }
+                                    let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                                } else {
+                                    std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                        let _rm: Option<FmlWbCellState> = rt.evaluated.remove(pk)
+                                    }
+                                    work.push(dep)
+                                }
+                                continue
+                            }
+                            .None => {}
+                        }
+
+                        match eval_outcome {
+                            .Some(.Ok(val)) => {
+                                // Publish value / dynamic spill / legacy CSE array into runtime state
+                                std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                    let is_dyn_anchor: bool = form == .Dynamic
+                                        || (wb.dynamic_array_anchors.get_view(pk) is .Some(true))
+                                    match wb.legacy_arrays_by_anchor.get_view(pk) {
+                                        .Some(cse_area) => {
+                                            let r0: u32 = cse_area.first().row()
+                                            let c0: u32 = cse_area.first().column()
+                                            let nr: u32 = cse_area.row_count()
+                                            let nc: u32 = cse_area.column_count()
+                                            let anchor_val: calc_value.CalcValue = match val.core() {
+                                                .Array { value: arr } => {
+                                                    let sh_a: calc_value.ArrayShape = arr.shape()
+                                                    let cs: [calc_value.CalcValue] = arr.cells_view()
+                                                    let dr: u32 = 0u32
+                                                    while dr < nr {
+                                                        let dc: u32 = 0u32
+                                                        while dc < nc {
+                                                            let er: u64 = if sh_a.rows == 1u64 { 0u64 } else { dr.to_u64() }
+                                                            let ec: u64 = if sh_a.cols == 1u64 { 0u64 } else { dc.to_u64() }
+                                                            let elem: calc_value.CalcValue = if er < sh_a.rows && ec < sh_a.cols {
+                                                                cs[er * sh_a.cols + ec].clone()
+                                                            } else {
+                                                                calc_value.CalcValue.error(.NA)
+                                                            }
+                                                            let cpk: u64 = pack_cell(sh_idx, r0 + dr, c0 + dc)
+                                                            if cpk != pk {
+                                                                rt.cse_cells.insert(cpk, move elem)
+                                                            }
+                                                            dc = dc + 1u32
+                                                        }
+                                                        dr = dr + 1u32
+                                                    }
+                                                    if cs.len() > 0u64 { cs[0u64].clone() } else { calc_value.CalcValue.error(.NA) }
+                                                }
+                                                _ => {
+                                                    let dr: u32 = 0u32
+                                                    while dr < nr {
+                                                        let dc: u32 = 0u32
+                                                        while dc < nc {
+                                                            let cpk: u64 = pack_cell(sh_idx, r0 + dr, c0 + dc)
+                                                            if cpk != pk {
+                                                                rt.cse_cells.insert(cpk, val.clone())
+                                                            }
+                                                            dc = dc + 1u32
+                                                        }
+                                                        dr = dr + 1u32
+                                                    }
+                                                    val.clone()
+                                                }
+                                            }
+                                            rt.evaluated.insert(pk, .Done { value: move anchor_val })
+                                        }
+                                        .None => {
+                                            if is_dyn_anchor {
+                                                match val.core() {
+                                                    .Array { value: arr } => {
+                                                        let sh_a: calc_value.ArrayShape = arr.shape()
+                                                        let cs: [calc_value.CalcValue] = arr.cells_view()
+                                                        if fml_wb_is_spill_blocked(wb, rt, cell, sh_a.rows, sh_a.cols) {
+                                                            rt.evaluated.insert(pk, .Done { value: calc_value.CalcValue.error(.Spill) })
+                                                        } else {
+                                                            let end_r: u32 = cell.row() + sh_a.rows.to_u32() - 1u32
+                                                            let end_c: u32 = cell.column() + sh_a.cols.to_u32() - 1u32
+                                                            match fml_wb_make_cell(cell.sheet(), end_r, end_c) {
+                                                                .Some(end_cell) => {
+                                                                    let sp_opt: Option<calc_value.GridArea> = try {
+                                                                        .Some(calc_value.GridArea.new(cell, end_cell)?)
+                                                                    } catch {
+                                                                        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+                                                                    }
+                                                                    match sp_opt {
+                                                                        .Some(sp_area) => rt.spill_areas.insert(pk, sp_area)
+                                                                        .None => {}
+                                                                    }
+                                                                }
+                                                                .None => {}
+                                                            }
+                                                            let dr: u64 = 0u64
+                                                            while dr < sh_a.rows {
+                                                                let dc: u64 = 0u64
+                                                                while dc < sh_a.cols {
+                                                                    let spk: u64 = pack_cell(
+                                                                        sh_idx,
+                                                                        cell.row() + dr.to_u32(),
+                                                                        cell.column() + dc.to_u32(),
+                                                                    )
+                                                                    rt.spill_owner.insert(spk, pk)
+                                                                    if spk != pk {
+                                                                        let ev: calc_value.CalcValue = cs[dr * sh_a.cols + dc].clone()
+                                                                        rt.spill_cells.insert(spk, move ev)
+                                                                    }
+                                                                    dc = dc + 1u64
+                                                                }
+                                                                dr = dr + 1u64
+                                                            }
+                                                            let top_val: calc_value.CalcValue = if cs.len() > 0u64 {
+                                                                cs[0u64].clone()
+                                                            } else {
+                                                                calc_value.CalcValue.error(.Calc)
+                                                            }
+                                                            rt.evaluated.insert(pk, .Done { value: move top_val })
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        rt.evaluated.insert(pk, .Done { value: move val })
+                                                    }
+                                                }
+                                            } else {
+                                                // Legacy scalar cell: if evaluation produced a 1x1 or array, take top-left
+                                                let pub_val: calc_value.CalcValue = match val.core() {
+                                                    .Array { value: arr } => {
+                                                        let cs: [calc_value.CalcValue] = arr.cells_view()
+                                                        if cs.len() > 0u64 { cs[0u64].clone() } else { calc_value.CalcValue.error(.Value) }
+                                                    }
+                                                    _ => move val
+                                                }
+                                                rt.evaluated.insert(pk, .Done { value: move pub_val })
+                                            }
+                                        }
+                                    }
+                                }
+                                let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                            }
+                            .Some(.Err(efault)) => {
+                                let detail: str = fml_format_eval_fault(efault)
+                                let st: FmlWbCellState = match efault {
+                                    .NotModelled { .. } => .NotModeled { detail }
+                                    _ => .Failed { detail }
+                                }
+                                std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                    rt.evaluated.insert(pk, move st)
+                                }
+                                let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                            }
+                            .None => {
+                                std.sync.Mutex.with(rt_mtx) { mut rt =>
+                                    rt.evaluated.insert(pk, .Failed { detail: "missing eval outcome" })
+                                }
+                                let _pop: Option<calc_value.CellKey> = try { .Some(work.pop()?) } catch { NotFound { .. } => .None }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let target_pk: u64 = pack_cell_key(target_cell)
+    std.sync.Mutex.with(rt_mtx) { mut rt =>
+        match rt.evaluated.get_view(target_pk) {
+            .Some(.Done { value }) => .Done { value: value.clone() }
+            .Some(.Rejected { rule }) => .Rejected { rule: rule.clone() }
+            .Some(.NotModeled { detail }) => .NotModeled { detail: detail.clone() }
+            .Some(.Failed { detail }) => .Failed { detail: detail.clone() }
+            .Some(.Evaluating) | .None => .Failed { detail: "dependency scheduler step limit exceeded" }
+        }
+    }
+}
+
+/// Evaluates one `ModelRoot` JSONL file 100% natively via real `pkg/calc_fml`.
+pub fn eval_fml_model_jsonl_bytes(
+    bytes: [u8],
+    max_diffs: u64,
+    collect_rows: bool,
+) -> CaptureFileEvalResult needs { calc_soft87.Fpu, calc_func.Collation } fails { WireError } {
+    let parsed: ParsedModelFile = parse_model_jsonl(bytes)?
+    let wb: WbStatic = move parsed.wb
+    let targets: Vec<CaptureTarget> = move parsed.targets
+    let rel: str = wb.meta.capture_rel.clone()
+    let crate_name: str = wb.meta.crate_name.clone()
+    let topology: str = wb.meta.topology.clone()
+
+    let rt_mtx: std.sync.Mutex<FmlWbRuntime> = std.sync.Mutex.new(FmlWbRuntime.new())
+    defer drop_fml_wb_runtime(move rt_mtx)
+
+    let counts: CaptureEvalCounts = CaptureEvalCounts {
+        files: 1u64,
+        denominator: targets.len(),
+        matched: 0u64,
+        mismatched: 0u64,
+        agreed_rejection: 0u64,
+        entry_accepted: 0u64,
+        entry_rejected_wrongly: 0u64,
+        not_modeled: 0u64,
+        xlsx_not_modeled: 0u64,
+        missing_fixture: 0u64,
+        unobserved: 0u64,
+        failed: 0u64,
+    }
+    let eval_rows: Vec<EvalRow> = if collect_rows { Vec.with_capacity(targets.len()) } else { [] }
+    let diffs: Vec<CaptureDiffEntry> = []
+
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let tgt: view CaptureTarget = targets[ti]
+        let a1: str = fml_format_a1_addr(tgt.row, tgt.col)
+        let row_id: str = "$rel:${tgt.sheet}!$a1"
+
+        if tgt.missing_fixture {
+            counts.missing_fixture = counts.missing_fixture + 1u64
+            if collect_rows {
+                eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "MissingFixture" }, trace: .None })
+            }
+            ti = ti + 1u64
+            continue
+        }
+
+        let fk: str = calc_value.fold_workbook_name(tgt.sheet)
+        let cell_key_opt: Option<calc_value.CellKey> = match wb.sheet_by_folded_name.get_view(fk) {
+            .Some(sh_idx) => fml_wb_make_cell(wb_sheet_id(sh_idx), tgt.row, tgt.col)
+            .None => .None
+        }
+
+        let state: FmlWbCellState = match cell_key_opt {
+            .Some(ck) => {
+                let pk: u64 = pack_cell_key(ck)
+                match wb.rejected_cells.get_view(pk) {
+                    .Some(reason) => .Rejected { rule: reason.to_owned() }
+                    .None => fml_wb_eval_cell_graph(wb, rt_mtx, ck)
+                }
+            }
+            .None => .Failed { detail: "unknown sheet or invalid target cell ${tgt.sheet}!$a1" }
+        }
+
+        match tgt.expected {
+            .None => {
+                counts.unobserved = counts.unobserved + 1u64
+                if collect_rows {
+                    let wv: WireVal = match state {
+                        .Done { value } => fc_calc_value_to_wire(value)
+                        .Rejected { rule } => .Fault { kind: "Rejected:$rule" }
+                        .NotModeled { detail } => .Fault { kind: "NotModeled:$detail" }
+                        .Failed { detail } => .Fault { kind: "Failed:$detail" }
+                        .Evaluating => .Fault { kind: "Failed:Evaluating" }
+                    }
+                    eval_rows.push(EvalRow { id: row_id, value: move wv, trace: .None })
+                }
+            }
+            .Some(.EntryRejected { form }) => {
+                match state {
+                    .Rejected { rule } => {
+                        counts.agreed_rejection = counts.agreed_rejection + 1u64
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Rejected:$rule" }, trace: .None })
+                        }
+                    }
+                    .Done { value } => {
+                        let wv: WireVal = fc_calc_value_to_wire(value)
+                        counts.entry_accepted = counts.entry_accepted + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "entry_accepted",
+                                expected: "EntryRejected($form)",
+                                actual: wire_val_summary(wv),
+                                detail: "formula should have been rejected at entry",
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: move wv, trace: .None })
+                        }
+                    }
+                    .NotModeled { detail } => {
+                        counts.not_modeled = counts.not_modeled + 1u64
+                        counts.xlsx_not_modeled = counts.xlsx_not_modeled + 1u64
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "NotModeled:$detail" }, trace: .None })
+                        }
+                    }
+                    .Failed { detail } => {
+                        counts.failed = counts.failed + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "failed",
+                                expected: "EntryRejected($form)",
+                                actual: "Failed",
+                                detail: detail.clone(),
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:$detail" }, trace: .None })
+                        }
+                    }
+                    .Evaluating => {
+                        counts.failed = counts.failed + 1u64
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:Evaluating" }, trace: .None })
+                        }
+                    }
+                }
+            }
+            .Some(.ExcelRaw { value: exp_val })
+            | .Some(.ExcelSavedCache { value: exp_val })
+            | .Some(.UnknownFreshnessCache { value: exp_val }) => {
+                match state {
+                    .Done { value } => {
+                        let act_val: WireVal = fc_calc_value_to_wire(value)
+                        if wire_val_eq(exp_val, act_val) {
+                            counts.matched = counts.matched + 1u64
+                        } else {
+                            counts.mismatched = counts.mismatched + 1u64
+                            if diffs.len() < max_diffs {
+                                diffs.push(CaptureDiffEntry {
+                                    id: row_id.clone(),
+                                    kind: "mismatched",
+                                    expected: wire_val_summary(exp_val),
+                                    actual: wire_val_summary(act_val),
+                                    detail: match tgt.formula_text { .Some(f) => f.clone(), .None => "" },
+                                })
+                            }
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: move act_val, trace: .None })
+                        }
+                    }
+                    .Rejected { rule } => {
+                        counts.entry_rejected_wrongly = counts.entry_rejected_wrongly + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "entry_rejected_wrongly",
+                                expected: wire_val_summary(exp_val),
+                                actual: "Rejected:$rule",
+                                detail: match tgt.formula_text { .Some(f) => f.clone(), .None => "" },
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Rejected:$rule" }, trace: .None })
+                        }
+                    }
+                    .NotModeled { detail } => {
+                        counts.not_modeled = counts.not_modeled + 1u64
+                        counts.xlsx_not_modeled = counts.xlsx_not_modeled + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "not_modeled",
+                                expected: wire_val_summary(exp_val),
+                                actual: "NotModeled",
+                                detail: detail.clone(),
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "NotModeled:$detail" }, trace: .None })
+                        }
+                    }
+                    .Failed { detail } => {
+                        counts.failed = counts.failed + 1u64
+                        if diffs.len() < max_diffs {
+                            diffs.push(CaptureDiffEntry {
+                                id: row_id.clone(),
+                                kind: "failed",
+                                expected: wire_val_summary(exp_val),
+                                actual: "Failed",
+                                detail: detail.clone(),
+                            })
+                        }
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:$detail" }, trace: .None })
+                        }
+                    }
+                    .Evaluating => {
+                        counts.failed = counts.failed + 1u64
+                        if collect_rows {
+                            eval_rows.push(EvalRow { id: row_id, value: .Fault { kind: "Failed:Evaluating" }, trace: .None })
+                        }
+                    }
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    CaptureFileEvalResult {
+        capture_rel: rel,
+        crate_name,
+        topology,
+        counts,
+        eval_rows: move eval_rows,
+        diffs: move diffs,
+    }
+}
+
+priv fn fml_encode_captures_summary_json(
+    total: CaptureEvalCounts,
+    file_results: [CaptureFileEvalResult],
+    all_diffs: [CaptureDiffEntry],
+    elapsed_ms: u64,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("suite", "calc-fml-captures")
+    w.field_str("processor", "Amd")
+    w.field_bool("ok", total.is_ok())
+    w.field_u64("files", total.files)
+    w.field_u64("denominator", total.denominator)
+    w.field_u64("matched", total.matched)
+    w.field_u64("mismatched", total.mismatched)
+    w.field_u64("agreed_rejection", total.agreed_rejection)
+    w.field_u64("entry_accepted", total.entry_accepted)
+    w.field_u64("entry_rejected_wrongly", total.entry_rejected_wrongly)
+    w.field_u64("not_modeled", total.not_modeled)
+    w.field_u64("xlsx_not_modeled", total.xlsx_not_modeled)
+    w.field_u64("missing_fixture", total.missing_fixture)
+    w.field_u64("unobserved", total.unobserved)
+    w.field_u64("failed", total.failed)
+    w.field_u64("elapsed_ms", elapsed_ms)
+
+    w.key("per_file")
+    w.begin_array()
+    let fi: u64 = 0u64
+    while fi < file_results.len() {
+        let fr: view CaptureFileEvalResult = file_results[fi]
+        w.begin_object()
+        w.field_str("capture_rel", fr.capture_rel)
+        w.field_str("topology", fr.topology)
+        w.field_u64("denominator", fr.counts.denominator)
+        w.field_u64("matched", fr.counts.matched)
+        w.field_u64("mismatched", fr.counts.mismatched)
+        w.field_u64("agreed_rejection", fr.counts.agreed_rejection)
+        w.field_u64("not_modeled", fr.counts.not_modeled)
+        w.field_u64("missing_fixture", fr.counts.missing_fixture)
+        w.field_u64("failed", fr.counts.failed)
+        w.end_object()
+        fi = fi + 1u64
+    }
+    w.end_array()
+
+    w.key("diffs")
+    w.begin_array()
+    let di: u64 = 0u64
+    while di < all_diffs.len() {
+        let d: view CaptureDiffEntry = all_diffs[di]
+        w.begin_object()
+        w.field_str("id", d.id)
+        w.field_str("kind", d.kind)
+        w.field_str("expected", d.expected)
+        w.field_str("actual", d.actual)
+        w.field_str("detail", d.detail)
+        w.end_object()
+        di = di + 1u64
+    }
+    w.end_array()
+
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// CLI entrypoint:
+/// `eval-fml-captures --models <file_or_dir> [--filter <substr>] [--out <p|->] [--summary-json <p>] [--max-diffs N]`
+pub fn run_eval_fml_captures(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let models_path: Option<str> = .None
+    let filter_opt: Option<str> = .None
+    let out_path: Option<str> = .None
+    let summary_path: Option<str> = .None
+    let max_diffs: u64 = 20u64
+
+    let start_idx: u64 = if args.len() > 0u64 && args[0u64] == "eval-fml-captures" { 1u64 } else { 0u64 }
+    let i: u64 = start_idx
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--models" || a == "--input" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: missing value for $a")
+                return 1u8
+            }
+            models_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--filter" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: missing value for --filter")
+                return 1u8
+            }
+            filter_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--out" || a == "--emit-jsonl" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: missing value for $a")
+                return 1u8
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: missing value for --summary-json")
+                return 1u8
+            }
+            summary_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--max-diffs" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: missing value for --max-diffs")
+                return 1u8
+            }
+            match parse_u64_flag("--max-diffs", args[i + 1u64]) {
+                .Some(n) => max_diffs = n
+                .None => return 1u8
+            }
+            i = i + 2u64
+        } else if std.text.starts_with(a, "-") {
+            std.sys.Stdio.eprintln("parity_driver eval-fml-captures: unknown flag \"$a\"")
+            return 1u8
+        } else {
+            models_path = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let root: str = match models_path {
+        .Some(p) => p
+        .None => match std.sys.Env.var("BLOODCELL_FML_MODELS_DIR") {
+            .Some(env_p) => env_p
+            .None => {
+                std.sys.Stdio.eprintln("parity_driver eval-fml-captures: --models <file_or_dir> is required")
+                return 1u8
+            }
+        }
+    }
+
+    let files: Vec<str> = []
+    match fml_discover_model_files(root, filter_opt, mut files) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("parity_driver eval-fml-captures: $msg")
+            return 1u8
+        }
+    }
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("parity_driver eval-fml-captures: no .jsonl model files found under \"$root\"")
+        return 1u8
+    }
+
+    let emit_rows: bool = out_path is .Some(_)
+    let out_is_stdout: bool = match out_path { .Some(p) => p == "-", .None => false }
+    let jsonl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let total: CaptureEvalCounts = CaptureEvalCounts {
+        files: 0u64,
+        denominator: 0u64,
+        matched: 0u64,
+        mismatched: 0u64,
+        agreed_rejection: 0u64,
+        entry_accepted: 0u64,
+        entry_rejected_wrongly: 0u64,
+        not_modeled: 0u64,
+        xlsx_not_modeled: 0u64,
+        missing_fixture: 0u64,
+        unobserved: 0u64,
+        failed: 0u64,
+    }
+    let file_results: Vec<CaptureFileEvalResult> = []
+    let all_diffs: Vec<CaptureDiffEntry> = []
+
+    provide { calc_soft87.SoftAmdFpu, calc_func.Collation.Cached } {
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let fpath: str = files[fi]
+            let fbytes: Vec<u8> = match read_file_bytes(fpath) {
+                .Some(b) => move b
+                .None => return 1u8
+            }
+            let remaining_diffs: u64 = if max_diffs > all_diffs.len() { max_diffs - all_diffs.len() } else { 0u64 }
+            let fres: CaptureFileEvalResult = try {
+                eval_fml_model_jsonl_bytes(fbytes.view_of(), remaining_diffs, emit_rows)?
+            } catch {
+                WireError { msg } => {
+                    std.sys.Stdio.eprintln("parity_driver eval-fml-captures: parse error in \"$fpath\": $msg")
+                    return 1u8
+                }
+            }
+            total.add(fres.counts)
+            if emit_rows {
+                let ri: u64 = 0u64
+                while ri < fres.eval_rows.len() {
+                    jsonl_buf.push_str(encode_eval_row(fres.eval_rows[ri]))
+                    jsonl_buf.push_byte(10u8)
+                    ri = ri + 1u64
+                }
+            }
+            let di: u64 = 0u64
+            while di < fres.diffs.len() && all_diffs.len() < max_diffs {
+                all_diffs.push(CaptureDiffEntry {
+                    id: fres.diffs[di].id.clone(),
+                    kind: fres.diffs[di].kind.clone(),
+                    expected: fres.diffs[di].expected.clone(),
+                    actual: fres.diffs[di].actual.clone(),
+                    detail: fres.diffs[di].detail.clone(),
+                })
+                di = di + 1u64
+            }
+            file_results.push(CaptureFileEvalResult {
+                capture_rel: fres.capture_rel,
+                crate_name: fres.crate_name,
+                topology: fres.topology,
+                counts: fres.counts,
+                eval_rows: [],
+                diffs: [],
+            })
+            fi = fi + 1u64
+        }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+
+    match out_path {
+        .Some(p) => {
+            let jsonl_str: str = std.bytes.Bytes.into_str_lossy(move jsonl_buf)
+            if p == "-" {
+                if !write_stdout(jsonl_str) {
+                    return 1u8
+                }
+            } else {
+                if !fml_write_text_file("eval-fml-captures", p, jsonl_str) {
+                    return 1u8
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let summary_json: str = fml_encode_captures_summary_json(total, file_results.view_of(), all_diffs.view_of(), elapsed_ms)
+    match summary_path {
+        .Some(sp) => {
+            if !fml_write_text_file("eval-fml-captures", sp, summary_json) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    let msg: str = "eval-fml-captures TOTAL (${total.files} files): denom=${total.denominator} matched=${total.matched} mismatched=${total.mismatched} agreed_rej=${total.agreed_rejection} not_modeled=${total.not_modeled} failed=${total.failed} [${elapsed_ms} ms]\n"
+    if out_is_stdout {
+        std.sys.Stdio.eprintln(msg)
+    } else {
+        let _ok: bool = write_stdout(msg)
+    }
+    let di: u64 = 0u64
+    while di < all_diffs.len() {
+        let d: view CaptureDiffEntry = all_diffs[di]
+        std.sys.Stdio.eprintln("  DIFF [${d.kind}] ${d.id}: expected=${d.expected} actual=${d.actual} (${d.detail})")
+        di = di + 1u64
+    }
+
+    if total.is_ok() { 0u8 } else { 1u8 }
+}
+
+// ===========================================================================
+// PART 2: `eval-fml` (Live Rust-vs-BloodCell Differential JSONL Evaluator)
+// ===========================================================================
+
+priv struct EvalFmlNameEntry {
+    scope: Option<calc_value.SheetId>
+    folded_key: str
+    formula: str
+}
+
+priv struct EvalFmlCaseData {
+    id: str
+    formula: str
+    form: calc_syntax.FormulaForm
+    loaded: bool
+    placed: bool
+    notation: calc_fml.ReferenceNotation
+    reference_result: bool
+    lotus: bool
+    processor_intel: bool
+    anchor: calc_fml.FormulaAnchor
+    anchor_cell: calc_value.CellKey
+    sheets: Vec<(str, calc_value.SheetId)>
+    values: Map<calc_value.CellKey, calc_value.CalcValue>
+    cell_formulas: Map<calc_value.CellKey, str>
+    max_row_by_sheet: Map<calc_value.SheetId, u32>
+    names: Vec<EvalFmlNameEntry>
+    tables: Vec<calc_fml.TableInfo>
+    spills: Map<calc_value.CellKey, calc_value.GridArea>
+    date1904: bool
+    compat: u32
+    workbook_name: Option<str>
+    now: Option<f64>
+    rand_value: Option<f64>
+}
+
+priv fn ef_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "opt field \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "kind \"$key\": ${b.format()}" } }
+            if k is .Null { .None } else {
+                try { .Some(fc.as_str()?) } catch { b => fail WireError { msg: "str \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn ef_req_str(c: std.json.Cursor, key: str) -> str fails { WireError } {
+    let fc: std.json.Cursor = try { c.field(key)? } catch { b => fail WireError { msg: "missing \"$key\": ${b.format()}" } }
+    try { fc.as_str()? } catch { b => fail WireError { msg: "str \"$key\": ${b.format()}" } }
+}
+
+priv fn ef_req_u64(c: std.json.Cursor, key: str) -> u64 fails { WireError } {
+    let fc: std.json.Cursor = try { c.field(key)? } catch { b => fail WireError { msg: "missing \"$key\": ${b.format()}" } }
+    try { fc.as_u64()? } catch { b => fail WireError { msg: "u64 \"$key\": ${b.format()}" } }
+}
+
+priv fn ef_opt_u64(c: std.json.Cursor, key: str, default_val: u64) -> u64 fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "opt u64 \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => default_val
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "kind \"$key\": ${b.format()}" } }
+            if k is .Null { default_val } else {
+                try { fc.as_u64()? } catch { b => fail WireError { msg: "u64 \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn ef_opt_bool(c: std.json.Cursor, key: str, default_val: bool) -> bool fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "opt bool \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => default_val
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "kind \"$key\": ${b.format()}" } }
+            if k is .Null { default_val } else {
+                try { fc.as_bool()? } catch { b => fail WireError { msg: "bool \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn ef_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "opt f64 \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "kind \"$key\": ${b.format()}" } }
+            if k is .Null { .None } else {
+                try { .Some(fc.as_f64()?) } catch { b => fail WireError { msg: "f64 \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn ef_parse_hex_u64_flex(raw: str) -> u64 fails { WireError } {
+    let trimmed: str = std.text.trim(raw)
+    let hex_s: str = if std.text.starts_with(trimmed, "0x") || std.text.starts_with(trimmed, "0X") {
+        trimmed[2u64..].clone()
+    } else {
+        trimmed.clone()
+    }
+    if hex_s.len() != 16u64 {
+        fail WireError { msg: "invalid 16-hex bits \"$raw\"" }
+    }
+    try {
+        std.num.parse_u64_radix(hex_s, 16u8)?
+    } catch {
+        std.Malformed => fail WireError { msg: "malformed hex bits \"$raw\"" }
+        std.Overflow => fail WireError { msg: "overflow hex bits \"$raw\"" }
+    }
+}
+
+priv fn ef_parse_error_code(code: str) -> calc_value.WorksheetErrorCode fails { WireError } {
+    match calc_value.WorksheetErrorCode.from_excel_spelling(code) {
+        .Some(e) => e
+        .None => {
+            if code == "Null" { .Null }
+            else if code == "Div0" { .Div0 }
+            else if code == "Value" { .Value }
+            else if code == "Ref" { .Ref }
+            else if code == "Name" { .Name }
+            else if code == "Num" { .Num }
+            else if code == "NA" { .NA }
+            else if code == "Busy" { .Busy }
+            else if code == "GettingData" { .GettingData }
+            else if code == "Spill" { .Spill }
+            else if code == "Calc" { .Calc }
+            else if code == "Field" { .Field }
+            else if code == "Blocked" { .Blocked }
+            else if code == "Connect" { .Connect }
+            else { fail WireError { msg: "unknown Excel error code \"$code\"" } }
+        }
+    }
+}
+
+priv fn ef_decode_wire_val(c: std.json.Cursor, depth: u64) -> calc_value.CalcValue fails { WireError } {
+    if depth > 16u64 {
+        fail WireError { msg: "array nesting depth exceeded" }
+    }
+    let tag: str = ef_req_str(c, "t")?
+    if tag == "n" {
+        match ef_opt_str(c, "bits")? {
+            .Some(hex) => calc_value.CalcValue.number(std.f64.from_bits(ef_parse_hex_u64_flex(hex)?))
+            .None => match ef_opt_f64(c, "v")? {
+                .Some(num) => calc_value.CalcValue.number(num)
+                .None => fail WireError { msg: "number wire value requires \"bits\" or \"v\"" }
+            }
+        }
+    } else if tag == "b" {
+        let v: bool = ef_opt_bool(c, "v", false)?
+        calc_value.CalcValue.logical(v)
+    } else if tag == "s" {
+        let u16_opt: Option<std.json.Cursor> = try { c.opt_field("u16")? } catch { b => fail WireError { msg: "u16: ${b.format()}" } }
+        let units_opt: Option<Vec<u16>> = match u16_opt {
+            .None => .None
+            .Some(uc) => {
+                let uk: std.json.Kind = try { uc.kind()? } catch { b => fail WireError { msg: "u16 kind: ${b.format()}" } }
+                if uk is .Null {
+                    .None
+                } else {
+                    let us: Vec<u16> = []
+                    let it: std.json.Cursor = uc
+                    while true {
+                        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "u16 elem: ${b.format()}" } }
+                        match nxt {
+                            .None => break
+                            .Some(ec) => {
+                                let v: u64 = try { ec.as_u64()? } catch { b => fail WireError { msg: "u16 int: ${b.format()}" } }
+                                us.push(v.to_u16())
+                            }
+                        }
+                    }
+                    .Some(move us)
+                }
+            }
+        }
+        let et: calc_value.ExcelText = match units_opt {
+            .Some(us) => calc_value.ExcelText.from_utf16_code_units(move us)
+            .None => calc_value.ExcelText.from_interop_assignment(ef_opt_str(c, "v")? ?? "")
+        }
+        calc_value.CalcValue.text(move et)
+    } else if tag == "e" {
+        calc_value.CalcValue.empty()
+    } else if tag == "err" {
+        let code: calc_value.WorksheetErrorCode = ef_parse_error_code(ef_req_str(c, "code")?)?
+        calc_value.CalcValue.error(code)
+    } else if tag == "arr" {
+        let rows: u64 = ef_req_u64(c, "r")?
+        let cols: u64 = ef_req_u64(c, "c")?
+        let cc: std.json.Cursor = try { c.field("cells")? } catch { b => fail WireError { msg: "arr missing cells: ${b.format()}" } }
+        let decoded: Vec<calc_value.CalcValue> = []
+        let it: std.json.Cursor = cc
+        while true {
+            let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "arr elem: ${b.format()}" } }
+            match nxt {
+                .None => break
+                .Some(ec) => decoded.push(ef_decode_wire_val(ec, depth + 1u64)?)
+            }
+        }
+        match calc_value.CalcArray.new(calc_value.ArrayShape { rows, cols }, move decoded) {
+            .Some(arr) => calc_value.CalcValue.array(move arr)
+            .None => fail WireError { msg: "invalid array shape ${rows}x${cols}" }
+        }
+    } else {
+        fail WireError { msg: "unknown wire value tag \"$tag\"" }
+    }
+}
+
+priv fn ef_sheet_name_eq(a: str, b: str) -> bool {
+    calc_value.workbook_names_equal(a, b)
+}
+
+priv fn ef_ensure_sheet(
+    mut sheets: Vec<(str, calc_value.SheetId)>,
+    name: str,
+) -> calc_value.SheetId {
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if ef_sheet_name_eq(sheets[i].0, name) {
+            return sheets[i].1
+        }
+        i = i + 1u64
+    }
+    let idx: u32 = (sheets.len() + 1u64).to_u32()
+    let sid: calc_value.SheetId = calc_value.SheetId.from_parts(idx, 0u32)
+    sheets.push((name.clone(), sid))
+    sid
+}
+
+priv fn ef_note_row(mut max_rows: Map<calc_value.SheetId, u32>, sid: calc_value.SheetId, row: u32) {
+    let cur: u32 = match max_rows.get_view(sid) {
+        .Some(v) => v.to_owned()
+        .None => 0u32
+    }
+    if row > cur {
+        max_rows.insert(sid, row)
+    }
+}
+
+priv fn parse_eval_fml_case(line: [u8], line_no: u64) -> EvalFmlCaseData fails { WireError } {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let id: str = ef_opt_str(c, "id")? ?? "case_${fml_pad6(line_no)}"
+    let formula: str = ef_req_str(c, "formula")?
+    let form_s: str = ef_opt_str(c, "form")? ?? "Dynamic"
+    let form: calc_syntax.FormulaForm = if form_s == "Dynamic" || form_s == "dynamic" {
+        .Dynamic
+    } else if form_s == "Legacy" || form_s == "legacy" {
+        .Legacy
+    } else {
+        fail WireError { msg: "invalid form \"$form_s\"" }
+    }
+    let loaded: bool = ef_opt_bool(c, "loaded", false)?
+    let placed: bool = ef_opt_bool(c, "placed", true)?
+    let not_s: str = ef_opt_str(c, "notation")? ?? "A1"
+    let notation: calc_fml.ReferenceNotation = if not_s == "A1" || not_s == "a1" {
+        .A1
+    } else if not_s == "R1C1" || not_s == "r1c1" {
+        .R1C1
+    } else {
+        fail WireError { msg: "invalid notation \"$not_s\"" }
+    }
+    let reference_result: bool = ef_opt_bool(c, "reference_result", false)?
+    let lotus: bool = ef_opt_bool(c, "lotus", false)?
+    let proc_s: str = ef_opt_str(c, "processor")? ?? "amd"
+    let processor_intel: bool = if proc_s == "amd" || proc_s == "Amd" || proc_s == "AMD" {
+        false
+    } else if proc_s == "intel" || proc_s == "Intel" || proc_s == "INTEL" {
+        true
+    } else {
+        fail WireError { msg: "invalid processor \"$proc_s\"" }
+    }
+
+    let anchor_sheet_name: str = "Sheet1"
+    let anchor_row: u32 = 1u32
+    let anchor_col: u32 = 1u32
+    let anc_opt: Option<std.json.Cursor> = try { c.opt_field("anchor")? } catch { b => fail WireError { msg: "anchor: ${b.format()}" } }
+    match anc_opt {
+        .Some(ac) => {
+            let ak: std.json.Kind = try { ac.kind()? } catch { b => fail WireError { msg: "anchor kind: ${b.format()}" } }
+            if ak is .Object {
+                anchor_sheet_name = ef_req_str(ac, "sheet")?
+                anchor_row = ef_req_u64(ac, "row")?.to_u32()
+                anchor_col = ef_req_u64(ac, "col")?.to_u32()
+            }
+        }
+        .None => {}
+    }
+
+    let sheets: Vec<(str, calc_value.SheetId)> = []
+    let sh_opt: Option<std.json.Cursor> = try { c.opt_field("sheets")? } catch { b => fail WireError { msg: "sheets: ${b.format()}" } }
+    match sh_opt {
+        .Some(sc) => {
+            let sk: std.json.Kind = try { sc.kind()? } catch { b => fail WireError { msg: "sheets kind: ${b.format()}" } }
+            if sk is .Array {
+                let it: std.json.Cursor = sc
+                while true {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "sheets elem: ${b.format()}" } }
+                    match nxt {
+                        .None => break
+                        .Some(ec) => {
+                            let sname: str = try { ec.as_str()? } catch { b => fail WireError { msg: "sheet str: ${b.format()}" } }
+                            let _sid: calc_value.SheetId = ef_ensure_sheet(mut sheets, sname)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if sheets.is_empty() {
+        let _s0: calc_value.SheetId = ef_ensure_sheet(mut sheets, anchor_sheet_name)
+    }
+    let anchor_sid: calc_value.SheetId = ef_ensure_sheet(mut sheets, anchor_sheet_name)
+    let anchor_cell: calc_value.CellKey = match fml_wb_make_cell(anchor_sid, anchor_row, anchor_col) {
+        .Some(k) => k
+        .None => fail WireError { msg: "invalid anchor ($anchor_sheet_name, $anchor_row, $anchor_col)" }
+    }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(anchor_cell)
+
+    let values: Map<calc_value.CellKey, calc_value.CalcValue> = Map.new<calc_value.CellKey, calc_value.CalcValue>()
+    let cell_formulas: Map<calc_value.CellKey, str> = Map.new<calc_value.CellKey, str>()
+    let max_row_by_sheet: Map<calc_value.SheetId, u32> = Map.new<calc_value.SheetId, u32>()
+
+    let cells_opt: Option<std.json.Cursor> = try { c.opt_field("cells")? } catch { b => fail WireError { msg: "cells: ${b.format()}" } }
+    match cells_opt {
+        .Some(cc) => {
+            let ck: std.json.Kind = try { cc.kind()? } catch { b => fail WireError { msg: "cells kind: ${b.format()}" } }
+            if ck is .Array {
+                let it: std.json.Cursor = cc
+                while true {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "cell elem: ${b.format()}" } }
+                    match nxt {
+                        .None => break
+                        .Some(ec) => {
+                            let sname: str = ef_opt_str(ec, "sheet")? ?? anchor_sheet_name.clone()
+                            let sid: calc_value.SheetId = ef_ensure_sheet(mut sheets, sname)
+                            let row: u32 = ef_req_u64(ec, "row")?.to_u32()
+                            let col: u32 = ef_req_u64(ec, "col")?.to_u32()
+                            let key: calc_value.CellKey = match fml_wb_make_cell(sid, row, col) {
+                                .Some(k) => k
+                                .None => fail WireError { msg: "invalid cell ($sname, $row, $col)" }
+                            }
+                            let val_opt: Option<std.json.Cursor> = try { ec.opt_field("value")? } catch { b => fail WireError { msg: "cell value: ${b.format()}" } }
+                            match val_opt {
+                                .Some(vc) => {
+                                    let vk: std.json.Kind = try { vc.kind()? } catch { b => fail WireError { msg: "cell value kind: ${b.format()}" } }
+                                    if vk is .Object {
+                                        let cv: calc_value.CalcValue = ef_decode_wire_val(vc, 0u64)?
+                                        if cv.is_empty() {
+                                            let _rm: Option<calc_value.CalcValue> = values.remove(key)
+                                        } else {
+                                            values.insert(key, move cv)
+                                            ef_note_row(mut max_row_by_sheet, sid, row)
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match ef_opt_str(ec, "formula")? {
+                                .Some(fml_s) => {
+                                    cell_formulas.insert(key, move fml_s)
+                                    ef_note_row(mut max_row_by_sheet, sid, row)
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let names: Vec<EvalFmlNameEntry> = []
+    let names_opt: Option<std.json.Cursor> = try { c.opt_field("names")? } catch { b => fail WireError { msg: "names: ${b.format()}" } }
+    match names_opt {
+        .Some(nc) => {
+            let nk: std.json.Kind = try { nc.kind()? } catch { b => fail WireError { msg: "names kind: ${b.format()}" } }
+            if nk is .Array {
+                let it: std.json.Cursor = nc
+                while true {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "name elem: ${b.format()}" } }
+                    match nxt {
+                        .None => break
+                        .Some(ec) => {
+                            let nname: str = ef_req_str(ec, "name")?
+                            let scope_opt: Option<calc_value.SheetId> = match ef_opt_str(ec, "scope")? {
+                                .Some(sname) => .Some(ef_ensure_sheet(mut sheets, sname))
+                                .None => .None
+                            }
+                            let nformula: str = ef_req_str(ec, "formula")?
+                            names.push(EvalFmlNameEntry {
+                                scope: scope_opt,
+                                folded_key: calc_value.fold_defined_name(nname),
+                                formula: move nformula,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let tables: Vec<calc_fml.TableInfo> = []
+    let tables_opt: Option<std.json.Cursor> = try { c.opt_field("tables")? } catch { b => fail WireError { msg: "tables: ${b.format()}" } }
+    match tables_opt {
+        .Some(tc) => {
+            let tk: std.json.Kind = try { tc.kind()? } catch { b => fail WireError { msg: "tables kind: ${b.format()}" } }
+            if tk is .Array {
+                let it: std.json.Cursor = tc
+                while true {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "table elem: ${b.format()}" } }
+                    match nxt {
+                        .None => break
+                        .Some(ec) => {
+                            let tname: str = ef_req_str(ec, "name")?
+                            let sname: str = ef_opt_str(ec, "sheet")? ?? anchor_sheet_name.clone()
+                            let sid: calc_value.SheetId = ef_ensure_sheet(mut sheets, sname)
+                            let fr: u32 = ef_req_u64(ec, "first_row")?.to_u32()
+                            let fc: u32 = ef_req_u64(ec, "first_col")?.to_u32()
+                            let lr: u32 = ef_req_u64(ec, "last_row")?.to_u32()
+                            let lc: u32 = ef_req_u64(ec, "last_col")?.to_u32()
+                            let headers: bool = ef_opt_bool(ec, "headers", true)?
+                            let totals: bool = ef_opt_bool(ec, "totals", false)?
+                            let first_k: calc_value.CellKey = match fml_wb_make_cell(sid, fr, fc) {
+                                .Some(k) => k
+                                .None => fail WireError { msg: "invalid table $tname first cell" }
+                            }
+                            let last_k: calc_value.CellKey = match fml_wb_make_cell(sid, lr, lc) {
+                                .Some(k) => k
+                                .None => fail WireError { msg: "invalid table $tname last cell" }
+                            }
+                            let area: calc_value.GridArea = try {
+                                calc_value.GridArea.new(first_k, last_k)?
+                            } catch {
+                                _ => fail WireError { msg: "invalid table $tname area" }
+                            }
+                            let cols: Vec<str> = []
+                            let cols_opt: Option<std.json.Cursor> = try { ec.opt_field("columns")? } catch { b => fail WireError { msg: "table columns: ${b.format()}" } }
+                            match cols_opt {
+                                .Some(clc) => {
+                                    let clk: std.json.Kind = try { clc.kind()? } catch { b => fail WireError { msg: "columns kind: ${b.format()}" } }
+                                    if clk is .Array {
+                                        let cit: std.json.Cursor = clc
+                                        while true {
+                                            let cn: Option<std.json.Cursor> = try { cit.next_elem()? } catch { b => fail WireError { msg: "col elem: ${b.format()}" } }
+                                            match cn {
+                                                .None => break
+                                                .Some(ce) => {
+                                                    let cs: str = try { ce.as_str()? } catch { b => fail WireError { msg: "col str: ${b.format()}" } }
+                                                    cols.push(move cs)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            ef_note_row(mut max_row_by_sheet, sid, lr)
+                            tables.push(calc_fml.TableInfo {
+                                name: move tname,
+                                sheet: sid,
+                                area,
+                                header_rows: if headers { 1u32 } else { 0u32 },
+                                totals_rows: if totals { 1u32 } else { 0u32 },
+                                columns: move cols,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let spills: Map<calc_value.CellKey, calc_value.GridArea> = Map.new<calc_value.CellKey, calc_value.GridArea>()
+    let sp_opt: Option<std.json.Cursor> = try { c.opt_field("spills")? } catch { b => fail WireError { msg: "spills: ${b.format()}" } }
+    match sp_opt {
+        .Some(spc) => {
+            let spk: std.json.Kind = try { spc.kind()? } catch { b => fail WireError { msg: "spills kind: ${b.format()}" } }
+            if spk is .Array {
+                let it: std.json.Cursor = spc
+                while true {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { b => fail WireError { msg: "spill elem: ${b.format()}" } }
+                    match nxt {
+                        .None => break
+                        .Some(ec) => {
+                            let sname: str = ef_opt_str(ec, "sheet")? ?? anchor_sheet_name.clone()
+                            let sid: calc_value.SheetId = ef_ensure_sheet(mut sheets, sname)
+                            let r0: u32 = ef_req_u64(ec, "row")?.to_u32()
+                            let c0: u32 = ef_req_u64(ec, "col")?.to_u32()
+                            let r1: u32 = ef_req_u64(ec, "last_row")?.to_u32()
+                            let c1: u32 = ef_req_u64(ec, "last_col")?.to_u32()
+                            let fk: calc_value.CellKey = match fml_wb_make_cell(sid, r0, c0) {
+                                .Some(k) => k
+                                .None => fail WireError { msg: "invalid spill origin" }
+                            }
+                            let lk: calc_value.CellKey = match fml_wb_make_cell(sid, r1, c1) {
+                                .Some(k) => k
+                                .None => fail WireError { msg: "invalid spill end" }
+                            }
+                            let area: calc_value.GridArea = try {
+                                calc_value.GridArea.new(fk, lk)?
+                            } catch {
+                                _ => fail WireError { msg: "invalid spill area" }
+                            }
+                            ef_note_row(mut max_row_by_sheet, sid, r1)
+                            spills.insert(fk, area)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let date1904: bool = ef_opt_bool(c, "date1904", false)?
+    let compat: u32 = ef_opt_u64(c, "compat", 2u64)?.to_u32()
+    let workbook_name: Option<str> = ef_opt_str(c, "workbook_name")?
+    let now: Option<f64> = match ef_opt_str(c, "clock_bits")? {
+        .Some(h) => .Some(std.f64.from_bits(ef_parse_hex_u64_flex(h)?))
+        .None => ef_opt_f64(c, "now")?
+    }
+    let rand_value: Option<f64> = ef_opt_f64(c, "rand_value")?
+
+    EvalFmlCaseData {
+        id,
+        formula,
+        form,
+        loaded,
+        placed,
+        notation,
+        reference_result,
+        lotus,
+        processor_intel,
+        anchor,
+        anchor_cell,
+        sheets: move sheets,
+        values: move values,
+        cell_formulas: move cell_formulas,
+        max_row_by_sheet: move max_row_by_sheet,
+        names: move names,
+        tables: move tables,
+        spills: move spills,
+        date1904,
+        compat,
+        workbook_name: move workbook_name,
+        now,
+        rand_value,
+    }
+}
+
+// --- Services for `eval-fml` ---
+
+priv layer EvalFmlCatalog(cs: view EvalFmlCaseData): calc_fml.ReferenceCatalog {
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        let i: u64 = 0u64
+        while i < cs.sheets.len() {
+            if ef_sheet_name_eq(cs.sheets[i].0, name) {
+                return .Some(cs.sheets[i].1)
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+
+    fn defined_name(name: str, scope: calc_fml.NameScope) -> calc_fml.NameDefinition {
+        let fk: str = calc_value.fold_defined_name(name)
+        let sh: calc_value.SheetId = match scope {
+            .Formula { sheet } | .Sheet { sheet } => sheet
+        }
+        // Last-inserted wins for duplicate scope+key (matching Rust BTreeMap::insert)
+        let sheet_match: Option<str> = .None
+        let wb_match: Option<str> = .None
+        let i: u64 = 0u64
+        while i < cs.names.len() {
+            let e: view EvalFmlNameEntry = cs.names[i]
+            if e.folded_key == fk {
+                if e.scope == .Some(sh) {
+                    sheet_match = .Some(e.formula.clone())
+                } else if e.scope is .None {
+                    wb_match = .Some(e.formula.clone())
+                }
+            }
+            i = i + 1u64
+        }
+        match sheet_match {
+            .Some(f) => .Formula { text: move f }
+            .None => match wb_match {
+                .Some(f) => .Formula { text: move f }
+                .None => .Unknown
+            }
+        }
+    }
+
+    fn name_binding(
+        _name: str,
+        _scope: calc_fml.NameScope,
+        _parent: Option<calc_value.NameId>,
+    ) -> Option<calc_fml.NameBindingProof> { .None }
+
+    fn table(name: str) -> calc_fml.TableLookup {
+        let i: u64 = 0u64
+        while i < cs.tables.len() {
+            if calc_fml.same_table_name(cs.tables[i].name, name) {
+                return .Found { table: cs.tables[i].clone() }
+            }
+            i = i + 1u64
+        }
+        .Unknown
+    }
+
+    fn table_containing(cell: calc_value.CellKey) -> calc_fml.TableLookup {
+        let i: u64 = 0u64
+        while i < cs.tables.len() {
+            if cs.tables[i].area.contains(cell) {
+                return .Found { table: cs.tables[i].clone() }
+            }
+            i = i + 1u64
+        }
+        .Unknown
+    }
+
+    fn sheet_span(
+        first: calc_value.SheetId,
+        last: calc_value.SheetId,
+    ) -> Option<Vec<calc_value.SheetId>> {
+        let a_opt: Option<u64> = .None
+        let b_opt: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < cs.sheets.len() {
+            let sid: calc_value.SheetId = cs.sheets[i].1
+            if sid == first { a_opt = .Some(i) }
+            if sid == last { b_opt = .Some(i) }
+            i = i + 1u64
+        }
+        match (a_opt, b_opt) {
+            (.Some(a), .Some(b)) => {
+                let lo: u64 = if a <= b { a } else { b }
+                let hi: u64 = if a <= b { b } else { a }
+                let out: Vec<calc_value.SheetId> = Vec.with_capacity(hi - lo + 1u64)
+                let k: u64 = lo
+                while k <= hi {
+                    out.push(cs.sheets[k].1)
+                    k = k + 1u64
+                }
+                .Some(move out)
+            }
+            _ => .None
+        }
+    }
+
+    fn unknown_calls_are_names() -> bool { true }
+    fn workbook_name() -> Option<str> {
+        match cs.workbook_name {
+            .Some(n) => .Some(n.clone())
+            .None => .None
+        }
+    }
+    fn external_sheet(_book: calc_fml.ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_book: calc_fml.ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_book: calc_fml.ExternalBookRef, _sheet: Option<str>, _name: str) -> Option<str> { .None }
+
+    fn cell_formula(cell: calc_value.CellKey) -> Option<calc_fml.CellFormula> {
+        match cs.cell_formulas.get_view(cell) {
+            .Some(text) => {
+                let owned: str = std.text.concat("", text)
+                .Some(calc_fml.CellFormula {
+                    text: fml_strip_leading_eq(owned),
+                    anchor: calc_fml.FormulaAnchor.from_cell(cell),
+                    form: cs.form,
+                })
+            }
+            .None => .None
+        }
+    }
+}
+
+priv layer EvalFmlSheetRead(cs: view EvalFmlCaseData): calc_fml.SheetRead {
+    fn read_cell(_request: calc_fml.ReadRequest, at: calc_value.CellKey) -> calc_fml.CellReadOutcome fails { calc_fml.EvalWait } {
+        match cs.values.get_view(at) {
+            .Some(v) => .Value { value: v.to_owned() }
+            .None => .Blank
+        }
+    }
+
+    fn read_area(_request: calc_fml.ReadRequest, area: calc_value.GridArea) -> calc_fml.AreaReadOutcome fails { calc_fml.EvalWait } {
+        let entries: Vec<calc_func.CellEntry> = []
+        cs.values.for_each { k, v =>
+            if area.contains(k) {
+                entries.push(calc_func.CellEntry { key: k, value: v.clone() })
+            }
+        }
+        fml_sort_cell_entries_row_major(mut entries)
+        .Entries { entries: move entries }
+    }
+
+    fn read_area_lazily(_request: calc_fml.ReadRequest, area: calc_value.GridArea) -> calc_fml.LazyAreaReadOutcome {
+        let sh: calc_value.SheetId = area.sheet()
+        let r0: u32 = area.first().row()
+        let r1: u32 = area.last().row()
+        let c0: u32 = area.first().column()
+        let c1: u32 = area.last().column()
+        let vals: Vec<calc_value.CalcValue> = Vec.with_capacity(area.cell_count())
+        let r: u32 = r0
+        while r <= r1 {
+            let c: u32 = c0
+            while c <= c1 {
+                let ck: calc_value.CellKey = fml_wb_make_cell(sh, r, c) ?? area.first()
+                match cs.values.get_view(ck) {
+                    .Some(v) => vals.push(v.to_owned())
+                    .None => vals.push(calc_value.CalcValue.empty())
+                }
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: area.row_count().to_u64(),
+            cols: area.column_count().to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move vals) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: calc_fml.ReadContractError { area, covered: 0u64 } }
+        }
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> calc_fml.SpillExtent fails { calc_fml.EvalWait } {
+        match cs.spills.get_view(anchor) {
+            .Some(area) => .Area { area: area.to_owned() }
+            .None => .None
+        }
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        .Some(cs.spills.get_view(anchor) is .Some(_))
+    }
+
+    fn pending_producer(_at: calc_value.CellKey) -> bool { false }
+    fn read_fact(_fact: calc_fml.FactRead) {}
+    fn can_reuse_reads() -> bool { true }
+    fn search_line(
+        _request: calc_fml.ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<calc_fml.LineSearch> { .None }
+    fn shared_sum(_request: calc_fml.ReadRequest, _area: calc_value.GridArea) -> Option<calc_fml.AreaSum> { .None }
+    fn keep_sum(_area: calc_value.GridArea, _sum: calc_fml.AreaSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> { .None }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        .Some(calc_func.SubtotalExclusions {
+            nested_subtotals: [],
+            hidden_rows: [],
+            filtered_rows: [],
+        })
+    }
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv layer EvalFmlHostFacts(cs: view EvalFmlCaseData): calc_func.HostFacts {
+    fn is_present() -> bool { true }
+    fn pivot_data_cell(
+        _data_field: str,
+        _pivot_table: [calc_value.GridArea],
+        _fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup { .NotModelled }
+    fn pivot_table_at(_areas: [calc_value.GridArea]) -> Option<bool> { .None }
+    fn pivot_legacy_cell(_name: str, _pivot_table: [calc_value.GridArea]) -> calc_func.PivotLookup { .NotModelled }
+    fn is_external_sheet(_sheet: calc_value.SheetId) -> bool { false }
+    fn caller() -> Option<calc_value.CellKey> { .Some(cs.anchor_cell) }
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        .Some(cs.cell_formulas.get_view(cell) is .Some(_))
+    }
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        match cs.cell_formulas.get_view(cell) {
+            .Some(f) => {
+                let owned: str = std.text.concat("", f)
+                .Some(.Some(fml_ensure_leading_eq(owned)))
+            }
+            .None => .Some(.None)
+        }
+    }
+    fn formula_kinds(_area: calc_value.GridArea) -> Option<Vec<bool>> { .None }
+    fn formula_texts(_area: calc_value.GridArea) -> Option<Vec<Option<str>>> { .None }
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        let i: u64 = 0u64
+        while i < cs.sheets.len() {
+            if cs.sheets[i].1 == sheet {
+                return .Some((i + 1u64).to_u32())
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        let i: u64 = 0u64
+        while i < cs.sheets.len() {
+            if ef_sheet_name_eq(cs.sheets[i].0, name) {
+                return .Some(cs.sheets[i].1)
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        let i: u64 = 0u64
+        while i < cs.sheets.len() {
+            if cs.sheets[i].1 == sheet {
+                return .Some(cs.sheets[i].0.clone())
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+    fn workbook_name() -> Option<str> {
+        match cs.workbook_name {
+            .Some(n) => .Some(n.clone())
+            .None => .None
+        }
+    }
+    fn sheet_count() -> Option<u32> { .Some(cs.sheets.len().to_u32()) }
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        let r: u32 = match cs.max_row_by_sheet.get_view(sheet) {
+            .Some(v) => v.to_owned()
+            .None => 0u32
+        }
+        .Some(r)
+    }
+    fn has_workbook_facts() -> bool { false }
+    fn cell_format(_cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> { .None }
+    fn column_width(_sheet: calc_value.SheetId, _column: u32) -> Option<calc_func.ColumnWidth> { .None }
+    fn workbook_file() -> Option<calc_func.WorkbookFile> { .None }
+    fn active_cell() -> Option<calc_value.CellKey> { .None }
+    fn top_left_cell(_sheet: calc_value.SheetId) -> Option<calc_value.CellKey> { .None }
+    fn last_formatted_row(_sheet: calc_value.SheetId) -> Option<u32> { .None }
+    fn merged_areas(_sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> { [] }
+    fn array_area(_cell: calc_value.CellKey) -> Option<calc_value.GridArea> { .None }
+    fn calculation_mode() -> Option<calc_func.CalculationMode> { .None }
+    fn application_facts() -> Option<calc_func.ApplicationFacts> { .None }
+    fn open_worksheets() -> Option<u32> { .None }
+    fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind { .NoConnection }
+}
+
+priv struct SimpleWeekBox {
+    val: Option<Option<u8>>
+}
+
+priv fn drop_week_box(move m: std.sync.Mutex<SimpleWeekBox>) {
+    let _b: SimpleWeekBox = std.sync.Mutex.into_inner(move m)
+}
+
+priv layer EvalFmlWeekState(mtx: view std.sync.Mutex<SimpleWeekBox>): calc_func.WeekState {
+    fn is_present() -> bool { true }
+    fn week_start() -> Option<Option<u8>> {
+        std.sync.Mutex.with(mtx) { mut b => b.val }
+    }
+    fn set_week_start(start: Option<Option<u8>>) {
+        std.sync.Mutex.with(mtx) { mut b => b.val = start }
+    }
+}
+
+priv layer EvalFmlConstRandom(v: Option<f64>): calc_func.RandomSource {
+    fn is_present() -> bool { v is .Some(_) }
+    fn next_unit() -> Option<f64> { v }
+}
+
+priv enum EvalFmlOutcome {
+    Value { wire: WireVal }
+    CompileFault { wire: WireVal }
+    EvalFault { wire: WireVal }
+}
+
+priv fn eval_fml_case_with_fpu(
+    cs: EvalFmlCaseData,
+    numeric: calc_value.NumericMode,
+    mut scratch: calc_fml.EvalScratch,
+) -> EvalFmlOutcome needs { calc_soft87.Fpu, calc_func.Collation } {
+    let week_mtx: std.sync.Mutex<SimpleWeekBox> = std.sync.Mutex.new(SimpleWeekBox { val: .Some(.None) })
+    defer drop_week_box(move week_mtx)
+
+    provide {
+        calc_fml.DefaultEvalAuxServices,
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+        EvalFmlCatalog(cs),
+        EvalFmlSheetRead(cs),
+        EvalFmlHostFacts(cs),
+        EvalFmlWeekState(week_mtx),
+        EvalFmlConstRandom(cs.rand_value),
+    } {
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(cs.formula)
+        let plan_res: Result<calc_fml.CompiledPlan, calc_fml.CompileError> =
+            calc_fml.compile_in(tree, cs.notation, cs.anchor, cs.form, cs.loaded)
+        let plan: calc_fml.CompiledPlan = match plan_res {
+            .Ok(p) => move p
+            .Err(cerr) => return .CompileFault { wire: .Fault { kind: fml_format_compile_error(cerr) } }
+        }
+
+        let inst: calc_fml.FormulaInstance = calc_fml.instantiate(plan, cs.anchor)
+        let env: calc_func.CalcEnvironment = calc_func.CalcEnvironment {
+            date_system: if cs.date1904 { .System1904 } else { .System1900 },
+            compatibility_version: cs.compat,
+            excel_version: calc_func.EXCEL_VERSION_NEWEST,
+            profile: .None,
+            now: cs.now,
+        }
+        let ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+            numeric,
+            .Some(move env),
+            calc_fml.READ_REQUEST_DEPENDENCY,
+        ).with_call_depth_limit(calc_fml.EXCEL_CALL_DEPTH)
+        if cs.placed {
+            ctx = ctx.placed_in_cell()
+        }
+        if cs.reference_result {
+            ctx = ctx.with_reference_result()
+        }
+        if cs.lotus {
+            ctx = ctx.with_lotus_evaluation()
+        }
+
+        let eval_res: Result<calc_value.CalcValue, calc_fml.EvalFault> = try {
+            calc_fml.evaluate(inst, mut scratch, ctx)?
+        } catch {
+            calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+        }
+        match eval_res {
+            .Ok(v) => .Value { wire: fc_calc_value_to_wire(v) }
+            .Err(ef) => .EvalFault { wire: .Fault { kind: fml_format_eval_fault(ef) } }
+        }
+    }
+}
+
+/// CLI entrypoint:
+/// `eval-fml [--input <p|->] [--out <p|->] [--emit-jsonl <p|->] [--limit N] [--summary-json <p>]`
+pub fn run_eval_fml(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let input_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let summary_path: Option<str> = .None
+    let limit_opt: Option<u64> = .None
+
+    let start_idx: u64 = if args.len() > 0u64 && args[0u64] == "eval-fml" { 1u64 } else { 0u64 }
+    let i: u64 = start_idx
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--input" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml: missing value for --input")
+                return 1u8
+            }
+            input_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--out" || a == "--emit-jsonl" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml: missing value for $a")
+                return 1u8
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml: missing value for --summary-json")
+                return 1u8
+            }
+            summary_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--limit" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-fml: missing value for --limit")
+                return 1u8
+            }
+            match parse_u64_flag("--limit", args[i + 1u64]) {
+                .Some(n) => limit_opt = .Some(n)
+                .None => return 1u8
+            }
+            i = i + 2u64
+        } else if std.text.starts_with(a, "-") && a != "-" {
+            std.sys.Stdio.eprintln("parity_driver eval-fml: unknown flag \"$a\"")
+            return 1u8
+        } else {
+            input_path = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let in_bytes: Vec<u8> = match input_path {
+        .Some(p) => {
+            if p == "-" {
+                match fml_read_stdin_bytes("eval-fml") {
+                    .Some(b) => move b
+                    .None => return 1u8
+                }
+            } else {
+                match read_file_bytes(p) {
+                    .Some(b) => move b
+                    .None => return 1u8
+                }
+            }
+        }
+        .None => match fml_read_stdin_bytes("eval-fml") {
+            .Some(b) => move b
+            .None => return 1u8
+        }
+    }
+
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let values_cnt: u64 = 0u64
+    let compile_faults: u64 = 0u64
+    let eval_faults: u64 = 0u64
+    let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+
+    provide { calc_func.Collation.Cached } {
+        let bytes: [u8] = in_bytes.view_of()
+        let at: u64 = 0u64
+        let n: u64 = bytes.len()
+        let line_no: u64 = 0u64
+        while at < n {
+            let start: u64 = at
+            let end: u64 = std.bytes.next_line(bytes, mut at)
+            line_no = line_no + 1u64
+            let line: [u8] = bytes[start..end]
+            if is_blank_line(line) {
+                continue
+            }
+            let cs: EvalFmlCaseData = try {
+                parse_eval_fml_case(line, line_no)?
+            } catch {
+                WireError { msg } => {
+                    std.sys.Stdio.eprintln("parity_driver eval-fml: line $line_no parse error: $msg")
+                    return 1u8
+                }
+            }
+            let case_id: str = cs.id.clone()
+            let outcome: EvalFmlOutcome = if cs.processor_intel {
+                provide { calc_soft87.SoftIntelFpu } {
+                    eval_fml_case_with_fpu(cs, .Model { model: .Intel }, mut scratch)
+                }
+            } else {
+                provide { calc_soft87.SoftAmdFpu } {
+                    eval_fml_case_with_fpu(cs, .Model { model: .Amd }, mut scratch)
+                }
+            }
+            let wire_val: WireVal = match outcome {
+                .Value { wire } => {
+                    values_cnt = values_cnt + 1u64
+                    move wire
+                }
+                .CompileFault { wire } => {
+                    compile_faults = compile_faults + 1u64
+                    move wire
+                }
+                .EvalFault { wire } => {
+                    eval_faults = eval_faults + 1u64
+                    move wire
+                }
+            }
+            total = total + 1u64
+            let row: EvalRow = EvalRow { id: move case_id, value: move wire_val, trace: .None }
+            out_buf.push_str(encode_eval_row(row))
+            out_buf.push_byte(10u8)
+
+            match limit_opt {
+                .Some(cap) => if total >= cap { break }
+                .None => {}
+            }
+        }
+    }
+
+    let out_str: str = std.bytes.Bytes.into_str_lossy(move out_buf)
+    match out_path {
+        .Some(p) => {
+            if p == "-" {
+                if !write_stdout(out_str) { return 1u8 }
+            } else {
+                if !fml_write_text_file("eval-fml", p, out_str) { return 1u8 }
+            }
+        }
+        .None => {
+            if !write_stdout(out_str) { return 1u8 }
+        }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    match summary_path {
+        .Some(sp) => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("mode", "eval-fml")
+            w.field_u64("total", total)
+            w.field_u64("values", values_cnt)
+            w.field_u64("compile_faults", compile_faults)
+            w.field_u64("eval_faults", eval_faults)
+            w.field_u64("elapsed_ms", elapsed_ms)
+            w.end_object()
+            w.newline()
+            if !fml_write_text_file("eval-fml", sp, w.finish()) {
+                return 1u8
+            }
+        }
+        .None => {}
+    }
+
+    0u8
+}
+
+// Sorted inclusive non-ASCII Unicode printable ranges matching Rust
+// `core::unicode::printable::is_printable` (used by `core::fmt::Debug for str`).
+priv const FML_RUST_PRINTABLE_LO: [u32; 912] = [
+    0x00A1u32, 0x00AEu32, 0x0370u32, 0x037Au32, 0x0384u32, 0x038Cu32, 0x038Eu32, 0x03A3u32,
+    0x048Au32, 0x0531u32, 0x0558u32, 0x05BEu32, 0x05C0u32, 0x05C3u32, 0x05C6u32, 0x05D0u32,
+    0x05EFu32, 0x0606u32, 0x061Bu32, 0x061Du32, 0x0660u32, 0x0671u32, 0x06DEu32, 0x06E5u32,
+    0x06E9u32, 0x06EEu32, 0x0710u32, 0x0712u32, 0x074Du32, 0x07B1u32, 0x07C0u32, 0x07F4u32,
+    0x07FEu32, 0x081Au32, 0x0824u32, 0x0828u32, 0x0830u32, 0x0840u32, 0x085Eu32, 0x0860u32,
+    0x0870u32, 0x08A0u32, 0x0903u32, 0x093Bu32, 0x093Du32, 0x0949u32, 0x094Eu32, 0x0958u32,
+    0x0964u32, 0x0982u32, 0x0985u32, 0x098Fu32, 0x0993u32, 0x09AAu32, 0x09B2u32, 0x09B6u32,
+    0x09BDu32, 0x09BFu32, 0x09C7u32, 0x09CBu32, 0x09CEu32, 0x09DCu32, 0x09DFu32, 0x09E6u32,
+    0x0A03u32, 0x0A05u32, 0x0A0Fu32, 0x0A13u32, 0x0A2Au32, 0x0A32u32, 0x0A35u32, 0x0A38u32,
+    0x0A3Eu32, 0x0A59u32, 0x0A5Eu32, 0x0A66u32, 0x0A72u32, 0x0A76u32, 0x0A83u32, 0x0A85u32,
+    0x0A8Fu32, 0x0A93u32, 0x0AAAu32, 0x0AB2u32, 0x0AB5u32, 0x0ABDu32, 0x0AC9u32, 0x0ACBu32,
+    0x0AD0u32, 0x0AE0u32, 0x0AE6u32, 0x0AF9u32, 0x0B02u32, 0x0B05u32, 0x0B0Fu32, 0x0B13u32,
+    0x0B2Au32, 0x0B32u32, 0x0B35u32, 0x0B3Du32, 0x0B40u32, 0x0B47u32, 0x0B4Bu32, 0x0B5Cu32,
+    0x0B5Fu32, 0x0B66u32, 0x0B83u32, 0x0B85u32, 0x0B8Eu32, 0x0B92u32, 0x0B99u32, 0x0B9Cu32,
+    0x0B9Eu32, 0x0BA3u32, 0x0BA8u32, 0x0BAEu32, 0x0BBFu32, 0x0BC1u32, 0x0BC6u32, 0x0BCAu32,
+    0x0BD0u32, 0x0BE6u32, 0x0C01u32, 0x0C05u32, 0x0C0Eu32, 0x0C12u32, 0x0C2Au32, 0x0C3Du32,
+    0x0C41u32, 0x0C58u32, 0x0C5Cu32, 0x0C60u32, 0x0C66u32, 0x0C77u32, 0x0C82u32, 0x0C8Eu32,
+    0x0C92u32, 0x0CAAu32, 0x0CB5u32, 0x0CBDu32, 0x0CC1u32, 0x0CC3u32, 0x0CDCu32, 0x0CE0u32,
+    0x0CE6u32, 0x0CF1u32, 0x0D02u32, 0x0D0Eu32, 0x0D12u32, 0x0D3Du32, 0x0D3Fu32, 0x0D46u32,
+    0x0D4Au32, 0x0D4Eu32, 0x0D54u32, 0x0D58u32, 0x0D66u32, 0x0D82u32, 0x0D85u32, 0x0D9Au32,
+    0x0DB3u32, 0x0DBDu32, 0x0DC0u32, 0x0DD0u32, 0x0DD8u32, 0x0DE6u32, 0x0DF2u32, 0x0E01u32,
+    0x0E32u32, 0x0E3Fu32, 0x0E4Fu32, 0x0E81u32, 0x0E84u32, 0x0E86u32, 0x0E8Cu32, 0x0EA5u32,
+    0x0EA7u32, 0x0EB2u32, 0x0EBDu32, 0x0EC0u32, 0x0EC6u32, 0x0ED0u32, 0x0EDCu32, 0x0F00u32,
+    0x0F1Au32, 0x0F36u32, 0x0F38u32, 0x0F3Au32, 0x0F49u32, 0x0F7Fu32, 0x0F85u32, 0x0F88u32,
+    0x0FBEu32, 0x0FC7u32, 0x0FCEu32, 0x1000u32, 0x1031u32, 0x1038u32, 0x103Bu32, 0x103Fu32,
+    0x105Au32, 0x1061u32, 0x1075u32, 0x1083u32, 0x1087u32, 0x108Eu32, 0x109Eu32, 0x10C7u32,
+    0x10CDu32, 0x10D0u32, 0x1161u32, 0x124Au32, 0x1250u32, 0x1258u32, 0x125Au32, 0x1260u32,
+    0x128Au32, 0x1290u32, 0x12B2u32, 0x12B8u32, 0x12C0u32, 0x12C2u32, 0x12C8u32, 0x12D8u32,
+    0x1312u32, 0x1318u32, 0x1360u32, 0x1380u32, 0x13A0u32, 0x13F8u32, 0x1400u32, 0x1681u32,
+    0x16A0u32, 0x1700u32, 0x171Fu32, 0x1735u32, 0x1740u32, 0x1760u32, 0x176Eu32, 0x1780u32,
+    0x17B6u32, 0x17BEu32, 0x17C7u32, 0x17D4u32, 0x17E0u32, 0x17F0u32, 0x1800u32, 0x1810u32,
+    0x1820u32, 0x1880u32, 0x1887u32, 0x18AAu32, 0x18B0u32, 0x1900u32, 0x1923u32, 0x1929u32,
+    0x1930u32, 0x1933u32, 0x1940u32, 0x1944u32, 0x1970u32, 0x1980u32, 0x19B0u32, 0x19D0u32,
+    0x19DEu32, 0x1A19u32, 0x1A1Eu32, 0x1A57u32, 0x1A61u32, 0x1A63u32, 0x1A6Du32, 0x1A80u32,
+    0x1A90u32, 0x1AA0u32, 0x1B04u32, 0x1B3Eu32, 0x1B45u32, 0x1B4Eu32, 0x1B74u32, 0x1B82u32,
+    0x1BA6u32, 0x1BAEu32, 0x1BE7u32, 0x1BEAu32, 0x1BEEu32, 0x1BFCu32, 0x1C34u32, 0x1C3Bu32,
+    0x1C4Du32, 0x1C90u32, 0x1CBDu32, 0x1CD3u32, 0x1CE1u32, 0x1CE9u32, 0x1CEEu32, 0x1CF5u32,
+    0x1CFAu32, 0x1D00u32, 0x1E00u32, 0x1F18u32, 0x1F20u32, 0x1F48u32, 0x1F50u32, 0x1F59u32,
+    0x1F5Bu32, 0x1F5Du32, 0x1F5Fu32, 0x1F80u32, 0x1FB6u32, 0x1FC6u32, 0x1FD6u32, 0x1FDDu32,
+    0x1FF2u32, 0x1FF6u32, 0x2010u32, 0x2030u32, 0x2070u32, 0x2074u32, 0x2100u32, 0x2190u32,
+    0x2440u32, 0x2460u32, 0x2B76u32, 0x2CF2u32, 0x2CF9u32, 0x2D27u32, 0x2D2Du32, 0x2D30u32,
+    0x2D6Fu32, 0x2D80u32, 0x2DA0u32, 0x2DA8u32, 0x2DB0u32, 0x2DB8u32, 0x2DC0u32, 0x2DC8u32,
+    0x2DD0u32, 0x2DD8u32, 0x2E00u32, 0x2E60u32, 0x2E80u32, 0x2E9Bu32, 0x2F00u32, 0x2FF0u32,
+    0x3001u32, 0x3030u32, 0x3041u32, 0x309Bu32, 0x3105u32, 0x3131u32, 0x3165u32, 0x3190u32,
+    0x31EFu32, 0x3220u32, 0xA490u32, 0xA4D0u32, 0xA640u32, 0xA673u32, 0xA67Eu32, 0xA6A0u32,
+    0xA6F2u32, 0xA700u32, 0xA7E2u32, 0xA7F1u32, 0xA803u32, 0xA807u32, 0xA80Cu32, 0xA827u32,
+    0xA830u32, 0xA840u32, 0xA880u32, 0xA8CEu32, 0xA8F2u32, 0xA900u32, 0xA92Eu32, 0xA952u32,
+    0xA95Fu32, 0xA983u32, 0xA9B4u32, 0xA9BAu32, 0xA9BEu32, 0xA9C1u32, 0xA9CFu32, 0xA9DEu32,
+    0xA9E6u32, 0xAA00u32, 0xAA2Fu32, 0xAA33u32, 0xAA40u32, 0xAA44u32, 0xAA4Du32, 0xAA50u32,
+    0xAA5Cu32, 0xAA7Du32, 0xAAB1u32, 0xAAB5u32, 0xAAB9u32, 0xAAC0u32, 0xAAC2u32, 0xAADBu32,
+    0xAAEEu32, 0xAB01u32, 0xAB09u32, 0xAB11u32, 0xAB20u32, 0xAB28u32, 0xAB30u32, 0xAB70u32,
+    0xABE6u32, 0xABE9u32, 0xABF0u32, 0xAC00u32, 0xD7B0u32, 0xD7CBu32, 0xF900u32, 0xFA70u32,
+    0xFB00u32, 0xFB13u32, 0xFB1Du32, 0xFB1Fu32, 0xFB38u32, 0xFB3Eu32, 0xFB40u32, 0xFB43u32,
+    0xFB46u32, 0xFDF0u32, 0xFE10u32, 0xFE30u32, 0xFE54u32, 0xFE68u32, 0xFE70u32, 0xFE76u32,
+    0xFF01u32, 0xFFA1u32, 0xFFC2u32, 0xFFCAu32, 0xFFD2u32, 0xFFDAu32, 0xFFE0u32, 0xFFE8u32,
+    0xFFFCu32, 0x10000u32, 0x1000Du32, 0x10028u32, 0x1003Cu32, 0x1003Fu32, 0x10050u32, 0x10080u32,
+    0x10100u32, 0x10107u32, 0x10137u32, 0x10190u32, 0x101A0u32, 0x101D0u32, 0x10280u32, 0x102A0u32,
+    0x102E1u32, 0x10300u32, 0x1032Du32, 0x10350u32, 0x10380u32, 0x1039Fu32, 0x103C8u32, 0x10400u32,
+    0x104A0u32, 0x104B0u32, 0x104D8u32, 0x10500u32, 0x10530u32, 0x1056Fu32, 0x1057Cu32, 0x1058Cu32,
+    0x10594u32, 0x10597u32, 0x105A3u32, 0x105B3u32, 0x105BBu32, 0x105C0u32, 0x10600u32, 0x10740u32,
+    0x10760u32, 0x10780u32, 0x10787u32, 0x107B2u32, 0x10800u32, 0x10808u32, 0x1080Au32, 0x10837u32,
+    0x1083Cu32, 0x1083Fu32, 0x10857u32, 0x108A7u32, 0x108E0u32, 0x108F4u32, 0x108FBu32, 0x1091Fu32,
+    0x1093Fu32, 0x10980u32, 0x109BCu32, 0x109D2u32, 0x10A10u32, 0x10A15u32, 0x10A19u32, 0x10A40u32,
+    0x10A50u32, 0x10A60u32, 0x10AC0u32, 0x10AEBu32, 0x10B00u32, 0x10B39u32, 0x10B58u32, 0x10B78u32,
+    0x10B99u32, 0x10BA9u32, 0x10C00u32, 0x10C80u32, 0x10CC0u32, 0x10CFAu32, 0x10D30u32, 0x10D40u32,
+    0x10D6Eu32, 0x10D8Eu32, 0x10E60u32, 0x10E80u32, 0x10EADu32, 0x10EB0u32, 0x10EC2u32, 0x10EC9u32,
+    0x10ED0u32, 0x10F00u32, 0x10F30u32, 0x10F51u32, 0x10F70u32, 0x10F86u32, 0x10FB0u32, 0x10FE0u32,
+    0x11000u32, 0x11002u32, 0x11047u32, 0x11052u32, 0x11071u32, 0x11075u32, 0x11082u32, 0x110B7u32,
+    0x110BBu32, 0x110BEu32, 0x110D0u32, 0x110F0u32, 0x11103u32, 0x1112Cu32, 0x11136u32, 0x11150u32,
+    0x11174u32, 0x11182u32, 0x111BFu32, 0x111C1u32, 0x111CDu32, 0x111D0u32, 0x111E1u32, 0x11200u32,
+    0x11213u32, 0x11232u32, 0x11238u32, 0x1123Fu32, 0x11280u32, 0x11288u32, 0x1128Au32, 0x1128Fu32,
+    0x1129Fu32, 0x112B0u32, 0x112E0u32, 0x112F0u32, 0x11302u32, 0x11305u32, 0x1130Fu32, 0x11313u32,
+    0x1132Au32, 0x11332u32, 0x11335u32, 0x1133Du32, 0x1133Fu32, 0x11341u32, 0x11347u32, 0x1134Bu32,
+    0x11350u32, 0x1135Du32, 0x11380u32, 0x1138Bu32, 0x1138Eu32, 0x11390u32, 0x113B7u32, 0x113B9u32,
+    0x113CAu32, 0x113CCu32, 0x113D1u32, 0x113D3u32, 0x113D7u32, 0x11400u32, 0x11440u32, 0x11445u32,
+    0x11447u32, 0x1145Du32, 0x1145Fu32, 0x11480u32, 0x114B1u32, 0x114B9u32, 0x114BBu32, 0x114BEu32,
+    0x114C1u32, 0x114C4u32, 0x114D0u32, 0x11580u32, 0x115B0u32, 0x115B8u32, 0x115BEu32, 0x115C1u32,
+    0x11600u32, 0x1163Bu32, 0x1163Eu32, 0x11641u32, 0x11650u32, 0x11660u32, 0x11680u32, 0x116ACu32,
+    0x116AEu32, 0x116B8u32, 0x116C0u32, 0x116D0u32, 0x11700u32, 0x1171Eu32, 0x11720u32, 0x11726u32,
+    0x11730u32, 0x11800u32, 0x11838u32, 0x1183Bu32, 0x118A0u32, 0x118FFu32, 0x11909u32, 0x1190Cu32,
+    0x11915u32, 0x11918u32, 0x11931u32, 0x11937u32, 0x1193Fu32, 0x11944u32, 0x11950u32, 0x119A0u32,
+    0x119AAu32, 0x119DCu32, 0x119E1u32, 0x11A00u32, 0x11A0Bu32, 0x11A39u32, 0x11A3Fu32, 0x11A50u32,
+    0x11A57u32, 0x11A5Cu32, 0x11A97u32, 0x11A9Au32, 0x11AB0u32, 0x11B00u32, 0x11B61u32, 0x11B65u32,
+    0x11B67u32, 0x11BC0u32, 0x11BF0u32, 0x11C00u32, 0x11C0Au32, 0x11C3Eu32, 0x11C40u32, 0x11C50u32,
+    0x11C70u32, 0x11CA9u32, 0x11CB1u32, 0x11CB4u32, 0x11D00u32, 0x11D08u32, 0x11D0Bu32, 0x11D46u32,
+    0x11D50u32, 0x11D60u32, 0x11D67u32, 0x11D6Au32, 0x11D93u32, 0x11D96u32, 0x11D98u32, 0x11DA0u32,
+    0x11DB0u32, 0x11DE0u32, 0x11DF1u32, 0x11EE0u32, 0x11EF5u32, 0x11F02u32, 0x11F12u32, 0x11F3Eu32,
+    0x11F43u32, 0x11FB0u32, 0x11FC0u32, 0x11FFFu32, 0x12400u32, 0x12550u32, 0x12F90u32, 0x13000u32,
+    0x13441u32, 0x13460u32, 0x14400u32, 0x16100u32, 0x1612Au32, 0x16130u32, 0x16800u32, 0x16A40u32,
+    0x16A60u32, 0x16A6Eu32, 0x16AC0u32, 0x16AD0u32, 0x16AF5u32, 0x16B00u32, 0x16B37u32, 0x16B50u32,
+    0x16B5Bu32, 0x16B63u32, 0x16B7Du32, 0x16D40u32, 0x16E40u32, 0x16EA0u32, 0x16EBBu32, 0x16F00u32,
+    0x16F50u32, 0x16F93u32, 0x16FE0u32, 0x16FF2u32, 0x17000u32, 0x18CFFu32, 0x18D80u32, 0x18E00u32,
+    0x191A0u32, 0x1AFF0u32, 0x1AFF5u32, 0x1AFFDu32, 0x1B000u32, 0x1B132u32, 0x1B150u32, 0x1B155u32,
+    0x1B164u32, 0x1B170u32, 0x1BC00u32, 0x1BC70u32, 0x1BC80u32, 0x1BC90u32, 0x1BC9Cu32, 0x1BC9Fu32,
+    0x1CC00u32, 0x1CD00u32, 0x1CEBAu32, 0x1CED2u32, 0x1CEDDu32, 0x1CF50u32, 0x1D000u32, 0x1D100u32,
+    0x1D129u32, 0x1D16Au32, 0x1D183u32, 0x1D18Cu32, 0x1D1AEu32, 0x1D245u32, 0x1D253u32, 0x1D25Du32,
+    0x1D260u32, 0x1D2C0u32, 0x1D2E0u32, 0x1D300u32, 0x1D360u32, 0x1D400u32, 0x1D456u32, 0x1D49Eu32,
+    0x1D4A2u32, 0x1D4A5u32, 0x1D4A9u32, 0x1D4AEu32, 0x1D4BBu32, 0x1D4BDu32, 0x1D4C5u32, 0x1D507u32,
+    0x1D50Du32, 0x1D516u32, 0x1D51Eu32, 0x1D53Bu32, 0x1D540u32, 0x1D546u32, 0x1D54Au32, 0x1D552u32,
+    0x1D6A8u32, 0x1D7CEu32, 0x1DA37u32, 0x1DA6Du32, 0x1DA76u32, 0x1DA85u32, 0x1DB00u32, 0x1DF00u32,
+    0x1DF90u32, 0x1DFCDu32, 0x1E030u32, 0x1E100u32, 0x1E137u32, 0x1E140u32, 0x1E14Eu32, 0x1E290u32,
+    0x1E2C0u32, 0x1E2F0u32, 0x1E2FFu32, 0x1E4D0u32, 0x1E4F0u32, 0x1E5D0u32, 0x1E5F0u32, 0x1E5FFu32,
+    0x1E6C0u32, 0x1E6E0u32, 0x1E6E4u32, 0x1E6E7u32, 0x1E6F0u32, 0x1E6FEu32, 0x1E7E0u32, 0x1E7E8u32,
+    0x1E7EDu32, 0x1E7F0u32, 0x1E800u32, 0x1E8C7u32, 0x1E900u32, 0x1E94Bu32, 0x1E950u32, 0x1E95Eu32,
+    0x1EC71u32, 0x1ED01u32, 0x1EE00u32, 0x1EE05u32, 0x1EE21u32, 0x1EE24u32, 0x1EE27u32, 0x1EE29u32,
+    0x1EE34u32, 0x1EE39u32, 0x1EE3Bu32, 0x1EE42u32, 0x1EE47u32, 0x1EE49u32, 0x1EE4Bu32, 0x1EE4Du32,
+    0x1EE51u32, 0x1EE54u32, 0x1EE57u32, 0x1EE59u32, 0x1EE5Bu32, 0x1EE5Du32, 0x1EE5Fu32, 0x1EE61u32,
+    0x1EE64u32, 0x1EE67u32, 0x1EE6Cu32, 0x1EE74u32, 0x1EE79u32, 0x1EE7Eu32, 0x1EE80u32, 0x1EE8Bu32,
+    0x1EEA1u32, 0x1EEA5u32, 0x1EEABu32, 0x1EEF0u32, 0x1F000u32, 0x1F030u32, 0x1F0A0u32, 0x1F0B1u32,
+    0x1F0C1u32, 0x1F0D1u32, 0x1F100u32, 0x1F1E6u32, 0x1F210u32, 0x1F240u32, 0x1F250u32, 0x1F260u32,
+    0x1F300u32, 0x1F6DCu32, 0x1F6F0u32, 0x1F700u32, 0x1F7E0u32, 0x1F7F0u32, 0x1F810u32, 0x1F850u32,
+    0x1F860u32, 0x1F890u32, 0x1F8B0u32, 0x1F8C0u32, 0x1F8D0u32, 0x1F900u32, 0x1FA60u32, 0x1FA70u32,
+    0x1FA80u32, 0x1FAC8u32, 0x1FACCu32, 0x1FADFu32, 0x1FAEFu32, 0x1FB00u32, 0x1FB94u32, 0x20000u32,
+    0x2A700u32, 0x2B820u32, 0x2CEB0u32, 0x2EBF0u32, 0x2F800u32, 0x30000u32, 0x31350u32, 0x3D000u32,
+]
+
+priv const FML_RUST_PRINTABLE_HI: [u32; 912] = [
+    0x00ACu32, 0x02FFu32, 0x0377u32, 0x037Fu32, 0x038Au32, 0x038Cu32, 0x03A1u32, 0x0482u32,
+    0x052Fu32, 0x0556u32, 0x058Fu32, 0x05BEu32, 0x05C0u32, 0x05C3u32, 0x05C6u32, 0x05EAu32,
+    0x05F4u32, 0x060Fu32, 0x061Bu32, 0x064Au32, 0x066Fu32, 0x06D5u32, 0x06DEu32, 0x06E6u32,
+    0x06E9u32, 0x070Du32, 0x0710u32, 0x072Fu32, 0x07A5u32, 0x07B1u32, 0x07EAu32, 0x07FAu32,
+    0x0815u32, 0x081Au32, 0x0824u32, 0x0828u32, 0x083Eu32, 0x0858u32, 0x085Eu32, 0x086Au32,
+    0x088Fu32, 0x08C9u32, 0x0939u32, 0x093Bu32, 0x0940u32, 0x094Cu32, 0x0950u32, 0x0961u32,
+    0x0980u32, 0x0983u32, 0x098Cu32, 0x0990u32, 0x09A8u32, 0x09B0u32, 0x09B2u32, 0x09B9u32,
+    0x09BDu32, 0x09C0u32, 0x09C8u32, 0x09CCu32, 0x09CEu32, 0x09DDu32, 0x09E1u32, 0x09FDu32,
+    0x0A03u32, 0x0A0Au32, 0x0A10u32, 0x0A28u32, 0x0A30u32, 0x0A33u32, 0x0A36u32, 0x0A39u32,
+    0x0A40u32, 0x0A5Cu32, 0x0A5Eu32, 0x0A6Fu32, 0x0A74u32, 0x0A76u32, 0x0A83u32, 0x0A8Du32,
+    0x0A91u32, 0x0AA8u32, 0x0AB0u32, 0x0AB3u32, 0x0AB9u32, 0x0AC0u32, 0x0AC9u32, 0x0ACCu32,
+    0x0AD0u32, 0x0AE1u32, 0x0AF1u32, 0x0AF9u32, 0x0B03u32, 0x0B0Cu32, 0x0B10u32, 0x0B28u32,
+    0x0B30u32, 0x0B33u32, 0x0B39u32, 0x0B3Du32, 0x0B40u32, 0x0B48u32, 0x0B4Cu32, 0x0B5Du32,
+    0x0B61u32, 0x0B77u32, 0x0B83u32, 0x0B8Au32, 0x0B90u32, 0x0B95u32, 0x0B9Au32, 0x0B9Cu32,
+    0x0B9Fu32, 0x0BA4u32, 0x0BAAu32, 0x0BB9u32, 0x0BBFu32, 0x0BC2u32, 0x0BC8u32, 0x0BCCu32,
+    0x0BD0u32, 0x0BFAu32, 0x0C03u32, 0x0C0Cu32, 0x0C10u32, 0x0C28u32, 0x0C39u32, 0x0C3Du32,
+    0x0C44u32, 0x0C5Au32, 0x0C5Du32, 0x0C61u32, 0x0C6Fu32, 0x0C80u32, 0x0C8Cu32, 0x0C90u32,
+    0x0CA8u32, 0x0CB3u32, 0x0CB9u32, 0x0CBEu32, 0x0CC1u32, 0x0CC4u32, 0x0CDEu32, 0x0CE1u32,
+    0x0CEFu32, 0x0CF3u32, 0x0D0Cu32, 0x0D10u32, 0x0D3Au32, 0x0D3Du32, 0x0D40u32, 0x0D48u32,
+    0x0D4Cu32, 0x0D4Fu32, 0x0D56u32, 0x0D61u32, 0x0D7Fu32, 0x0D83u32, 0x0D96u32, 0x0DB1u32,
+    0x0DBBu32, 0x0DBDu32, 0x0DC6u32, 0x0DD1u32, 0x0DDEu32, 0x0DEFu32, 0x0DF4u32, 0x0E30u32,
+    0x0E33u32, 0x0E46u32, 0x0E5Bu32, 0x0E82u32, 0x0E84u32, 0x0E8Au32, 0x0EA3u32, 0x0EA5u32,
+    0x0EB0u32, 0x0EB3u32, 0x0EBDu32, 0x0EC4u32, 0x0EC6u32, 0x0ED9u32, 0x0EDFu32, 0x0F17u32,
+    0x0F34u32, 0x0F36u32, 0x0F38u32, 0x0F47u32, 0x0F6Cu32, 0x0F7Fu32, 0x0F85u32, 0x0F8Cu32,
+    0x0FC5u32, 0x0FCCu32, 0x0FDAu32, 0x102Cu32, 0x1031u32, 0x1038u32, 0x103Cu32, 0x1057u32,
+    0x105Du32, 0x1070u32, 0x1081u32, 0x1084u32, 0x108Cu32, 0x109Cu32, 0x10C5u32, 0x10C7u32,
+    0x10CDu32, 0x115Eu32, 0x1248u32, 0x124Du32, 0x1256u32, 0x1258u32, 0x125Du32, 0x1288u32,
+    0x128Du32, 0x12B0u32, 0x12B5u32, 0x12BEu32, 0x12C0u32, 0x12C5u32, 0x12D6u32, 0x1310u32,
+    0x1315u32, 0x135Au32, 0x137Cu32, 0x1399u32, 0x13F5u32, 0x13FDu32, 0x167Fu32, 0x169Cu32,
+    0x16F8u32, 0x1711u32, 0x1731u32, 0x1736u32, 0x1751u32, 0x176Cu32, 0x1770u32, 0x17B3u32,
+    0x17B6u32, 0x17C5u32, 0x17C8u32, 0x17DCu32, 0x17E9u32, 0x17F9u32, 0x180Au32, 0x1819u32,
+    0x1878u32, 0x1884u32, 0x18A8u32, 0x18AAu32, 0x18F5u32, 0x191Eu32, 0x1926u32, 0x192Bu32,
+    0x1931u32, 0x1938u32, 0x1940u32, 0x196Du32, 0x1974u32, 0x19ABu32, 0x19C9u32, 0x19DAu32,
+    0x1A16u32, 0x1A1Au32, 0x1A55u32, 0x1A57u32, 0x1A61u32, 0x1A64u32, 0x1A72u32, 0x1A89u32,
+    0x1A99u32, 0x1AADu32, 0x1B33u32, 0x1B41u32, 0x1B4Cu32, 0x1B6Au32, 0x1B7Fu32, 0x1BA1u32,
+    0x1BA7u32, 0x1BE5u32, 0x1BE7u32, 0x1BECu32, 0x1BEEu32, 0x1C2Bu32, 0x1C35u32, 0x1C49u32,
+    0x1C8Au32, 0x1CBAu32, 0x1CC7u32, 0x1CD3u32, 0x1CE1u32, 0x1CECu32, 0x1CF3u32, 0x1CF7u32,
+    0x1CFAu32, 0x1DBFu32, 0x1F15u32, 0x1F1Du32, 0x1F45u32, 0x1F4Du32, 0x1F57u32, 0x1F59u32,
+    0x1F5Bu32, 0x1F5Du32, 0x1F7Du32, 0x1FB4u32, 0x1FC4u32, 0x1FD3u32, 0x1FDBu32, 0x1FEFu32,
+    0x1FF4u32, 0x1FFEu32, 0x2027u32, 0x205Eu32, 0x2071u32, 0x20C4u32, 0x218Bu32, 0x2429u32,
+    0x244Au32, 0x2B73u32, 0x2CEEu32, 0x2CF3u32, 0x2D25u32, 0x2D27u32, 0x2D2Du32, 0x2D67u32,
+    0x2D70u32, 0x2D96u32, 0x2DA6u32, 0x2DAEu32, 0x2DB6u32, 0x2DBEu32, 0x2DC6u32, 0x2DCEu32,
+    0x2DD6u32, 0x2DDEu32, 0x2E5Du32, 0x2E63u32, 0x2E99u32, 0x2EF3u32, 0x2FD5u32, 0x2FFFu32,
+    0x3029u32, 0x303Fu32, 0x3096u32, 0x30FFu32, 0x312Fu32, 0x3163u32, 0x318Eu32, 0x31E5u32,
+    0x321Eu32, 0xA48Cu32, 0xA4C6u32, 0xA62Bu32, 0xA66Eu32, 0xA673u32, 0xA69Du32, 0xA6EFu32,
+    0xA6F7u32, 0xA7DDu32, 0xA7E2u32, 0xA801u32, 0xA805u32, 0xA80Au32, 0xA824u32, 0xA82Bu32,
+    0xA839u32, 0xA877u32, 0xA8C3u32, 0xA8D9u32, 0xA8FEu32, 0xA925u32, 0xA946u32, 0xA952u32,
+    0xA97Cu32, 0xA9B2u32, 0xA9B5u32, 0xA9BBu32, 0xA9BFu32, 0xA9CDu32, 0xA9D9u32, 0xA9E4u32,
+    0xA9FEu32, 0xAA28u32, 0xAA30u32, 0xAA34u32, 0xAA42u32, 0xAA4Bu32, 0xAA4Du32, 0xAA59u32,
+    0xAA7Bu32, 0xAAAFu32, 0xAAB1u32, 0xAAB6u32, 0xAABDu32, 0xAAC0u32, 0xAAC2u32, 0xAAEBu32,
+    0xAAF5u32, 0xAB06u32, 0xAB0Eu32, 0xAB16u32, 0xAB26u32, 0xAB2Eu32, 0xAB6Du32, 0xABE4u32,
+    0xABE7u32, 0xABECu32, 0xABF9u32, 0xD7A3u32, 0xD7C6u32, 0xD7FBu32, 0xFA6Du32, 0xFAD9u32,
+    0xFB06u32, 0xFB17u32, 0xFB1Du32, 0xFB36u32, 0xFB3Cu32, 0xFB3Eu32, 0xFB41u32, 0xFB44u32,
+    0xFDCFu32, 0xFDFFu32, 0xFE19u32, 0xFE52u32, 0xFE66u32, 0xFE6Bu32, 0xFE74u32, 0xFEFCu32,
+    0xFF9Fu32, 0xFFBEu32, 0xFFC7u32, 0xFFCFu32, 0xFFD7u32, 0xFFDCu32, 0xFFE6u32, 0xFFEEu32,
+    0xFFFDu32, 0x1000Bu32, 0x10026u32, 0x1003Au32, 0x1003Du32, 0x1004Du32, 0x1005Du32, 0x100FAu32,
+    0x10102u32, 0x10133u32, 0x1018Eu32, 0x1019Cu32, 0x101A0u32, 0x101FCu32, 0x1029Cu32, 0x102D0u32,
+    0x102FBu32, 0x10323u32, 0x1034Au32, 0x10375u32, 0x1039Du32, 0x103C3u32, 0x103D5u32, 0x1049Du32,
+    0x104A9u32, 0x104D3u32, 0x104FBu32, 0x10527u32, 0x10563u32, 0x1057Au32, 0x1058Au32, 0x10592u32,
+    0x10595u32, 0x105A1u32, 0x105B1u32, 0x105B9u32, 0x105BCu32, 0x105F3u32, 0x10736u32, 0x10755u32,
+    0x10767u32, 0x10785u32, 0x107B0u32, 0x107BFu32, 0x10805u32, 0x10808u32, 0x10835u32, 0x10838u32,
+    0x1083Cu32, 0x10855u32, 0x1089Eu32, 0x108AFu32, 0x108F2u32, 0x108F5u32, 0x1091Bu32, 0x10939u32,
+    0x10959u32, 0x109B7u32, 0x109CFu32, 0x10A00u32, 0x10A13u32, 0x10A17u32, 0x10A35u32, 0x10A48u32,
+    0x10A58u32, 0x10A9Fu32, 0x10AE4u32, 0x10AF6u32, 0x10B35u32, 0x10B55u32, 0x10B72u32, 0x10B91u32,
+    0x10B9Cu32, 0x10BAFu32, 0x10C48u32, 0x10CB2u32, 0x10CF2u32, 0x10D23u32, 0x10D39u32, 0x10D65u32,
+    0x10D85u32, 0x10D8Fu32, 0x10E7Eu32, 0x10EA9u32, 0x10EADu32, 0x10EB1u32, 0x10EC7u32, 0x10ECAu32,
+    0x10EEEu32, 0x10F27u32, 0x10F45u32, 0x10F59u32, 0x10F81u32, 0x10F89u32, 0x10FCBu32, 0x10FF6u32,
+    0x11000u32, 0x11037u32, 0x1104Du32, 0x1106Fu32, 0x11072u32, 0x11075u32, 0x110B2u32, 0x110B8u32,
+    0x110BCu32, 0x110C1u32, 0x110E8u32, 0x110F9u32, 0x11126u32, 0x1112Cu32, 0x11147u32, 0x11172u32,
+    0x11176u32, 0x111B5u32, 0x111BFu32, 0x111C8u32, 0x111CEu32, 0x111DFu32, 0x111F4u32, 0x11211u32,
+    0x1122Eu32, 0x11233u32, 0x1123Du32, 0x11240u32, 0x11286u32, 0x11288u32, 0x1128Du32, 0x1129Du32,
+    0x112A9u32, 0x112DEu32, 0x112E2u32, 0x112F9u32, 0x11303u32, 0x1130Cu32, 0x11310u32, 0x11328u32,
+    0x11330u32, 0x11333u32, 0x11339u32, 0x1133Du32, 0x1133Fu32, 0x11344u32, 0x11348u32, 0x1134Cu32,
+    0x11350u32, 0x11363u32, 0x11389u32, 0x1138Bu32, 0x1138Eu32, 0x113B5u32, 0x113B7u32, 0x113BAu32,
+    0x113CAu32, 0x113CDu32, 0x113D1u32, 0x113D5u32, 0x113D8u32, 0x11437u32, 0x11441u32, 0x11445u32,
+    0x1145Bu32, 0x1145Du32, 0x11461u32, 0x114AFu32, 0x114B2u32, 0x114B9u32, 0x114BCu32, 0x114BEu32,
+    0x114C1u32, 0x114C7u32, 0x114D9u32, 0x115AEu32, 0x115B1u32, 0x115BBu32, 0x115BEu32, 0x115DBu32,
+    0x11632u32, 0x1163Cu32, 0x1163Eu32, 0x11644u32, 0x11659u32, 0x1166Cu32, 0x116AAu32, 0x116ACu32,
+    0x116AFu32, 0x116B9u32, 0x116C9u32, 0x116E3u32, 0x1171Au32, 0x1171Eu32, 0x11721u32, 0x11726u32,
+    0x11746u32, 0x1182Eu32, 0x11838u32, 0x1183Bu32, 0x118F2u32, 0x11906u32, 0x11909u32, 0x11913u32,
+    0x11916u32, 0x1192Fu32, 0x11935u32, 0x11938u32, 0x11942u32, 0x11946u32, 0x11959u32, 0x119A7u32,
+    0x119D3u32, 0x119DFu32, 0x119E4u32, 0x11A00u32, 0x11A32u32, 0x11A3Au32, 0x11A46u32, 0x11A50u32,
+    0x11A58u32, 0x11A89u32, 0x11A97u32, 0x11AA2u32, 0x11AF8u32, 0x11B0Au32, 0x11B61u32, 0x11B65u32,
+    0x11B67u32, 0x11BE1u32, 0x11BF9u32, 0x11C08u32, 0x11C2Fu32, 0x11C3Eu32, 0x11C45u32, 0x11C6Cu32,
+    0x11C8Fu32, 0x11CA9u32, 0x11CB1u32, 0x11CB4u32, 0x11D06u32, 0x11D09u32, 0x11D30u32, 0x11D46u32,
+    0x11D59u32, 0x11D65u32, 0x11D68u32, 0x11D8Eu32, 0x11D94u32, 0x11D96u32, 0x11D98u32, 0x11DA9u32,
+    0x11DDBu32, 0x11DE9u32, 0x11DF1u32, 0x11EF2u32, 0x11EF8u32, 0x11F10u32, 0x11F35u32, 0x11F3Fu32,
+    0x11F59u32, 0x11FB0u32, 0x11FF1u32, 0x12399u32, 0x12543u32, 0x12686u32, 0x12FF2u32, 0x1342Fu32,
+    0x13446u32, 0x143FAu32, 0x14646u32, 0x1611Du32, 0x1612Cu32, 0x16139u32, 0x16A38u32, 0x16A5Eu32,
+    0x16A69u32, 0x16ABEu32, 0x16AC9u32, 0x16AEDu32, 0x16AF5u32, 0x16B2Fu32, 0x16B45u32, 0x16B59u32,
+    0x16B61u32, 0x16B77u32, 0x16B8Fu32, 0x16D79u32, 0x16E9Au32, 0x16EB8u32, 0x16ED3u32, 0x16F4Au32,
+    0x16F87u32, 0x16F9Fu32, 0x16FE3u32, 0x16FF6u32, 0x18CDAu32, 0x18D20u32, 0x18DF2u32, 0x19191u32,
+    0x191D2u32, 0x1AFF3u32, 0x1AFFBu32, 0x1AFFEu32, 0x1B128u32, 0x1B132u32, 0x1B152u32, 0x1B155u32,
+    0x1B168u32, 0x1B2FBu32, 0x1BC6Au32, 0x1BC7Cu32, 0x1BC88u32, 0x1BC99u32, 0x1BC9Cu32, 0x1BC9Fu32,
+    0x1CCFCu32, 0x1CEB3u32, 0x1CED0u32, 0x1CED4u32, 0x1CEFDu32, 0x1CFC3u32, 0x1D0F5u32, 0x1D126u32,
+    0x1D164u32, 0x1D16Cu32, 0x1D184u32, 0x1D1A9u32, 0x1D241u32, 0x1D245u32, 0x1D25Au32, 0x1D25Eu32,
+    0x1D27Fu32, 0x1D2D3u32, 0x1D2F3u32, 0x1D356u32, 0x1D378u32, 0x1D454u32, 0x1D49Cu32, 0x1D49Fu32,
+    0x1D4A2u32, 0x1D4A6u32, 0x1D4ACu32, 0x1D4B9u32, 0x1D4BBu32, 0x1D4C3u32, 0x1D505u32, 0x1D50Au32,
+    0x1D514u32, 0x1D51Cu32, 0x1D539u32, 0x1D53Eu32, 0x1D544u32, 0x1D546u32, 0x1D550u32, 0x1D6A6u32,
+    0x1D7CBu32, 0x1D9FFu32, 0x1DA3Au32, 0x1DA74u32, 0x1DA83u32, 0x1DA8Bu32, 0x1DB1Cu32, 0x1DF81u32,
+    0x1DF96u32, 0x1DFFFu32, 0x1E06Du32, 0x1E12Cu32, 0x1E13Du32, 0x1E149u32, 0x1E14Fu32, 0x1E2ADu32,
+    0x1E2EBu32, 0x1E2F9u32, 0x1E2FFu32, 0x1E4EBu32, 0x1E4F9u32, 0x1E5EDu32, 0x1E5FAu32, 0x1E5FFu32,
+    0x1E6DEu32, 0x1E6E2u32, 0x1E6E5u32, 0x1E6EDu32, 0x1E6F4u32, 0x1E6FFu32, 0x1E7E6u32, 0x1E7EBu32,
+    0x1E7EEu32, 0x1E7FEu32, 0x1E8C4u32, 0x1E8CFu32, 0x1E943u32, 0x1E94Bu32, 0x1E959u32, 0x1E95Fu32,
+    0x1ECB4u32, 0x1ED3Du32, 0x1EE03u32, 0x1EE1Fu32, 0x1EE22u32, 0x1EE24u32, 0x1EE27u32, 0x1EE32u32,
+    0x1EE37u32, 0x1EE39u32, 0x1EE3Bu32, 0x1EE42u32, 0x1EE47u32, 0x1EE49u32, 0x1EE4Bu32, 0x1EE4Fu32,
+    0x1EE52u32, 0x1EE54u32, 0x1EE57u32, 0x1EE59u32, 0x1EE5Bu32, 0x1EE5Du32, 0x1EE5Fu32, 0x1EE62u32,
+    0x1EE64u32, 0x1EE6Au32, 0x1EE72u32, 0x1EE77u32, 0x1EE7Cu32, 0x1EE7Eu32, 0x1EE89u32, 0x1EE9Bu32,
+    0x1EEA3u32, 0x1EEA9u32, 0x1EEBBu32, 0x1EEF1u32, 0x1F02Bu32, 0x1F093u32, 0x1F0AEu32, 0x1F0BFu32,
+    0x1F0CFu32, 0x1F0F5u32, 0x1F1AEu32, 0x1F202u32, 0x1F23Bu32, 0x1F248u32, 0x1F251u32, 0x1F265u32,
+    0x1F6D9u32, 0x1F6ECu32, 0x1F6FCu32, 0x1F7DBu32, 0x1F7EBu32, 0x1F80Bu32, 0x1F847u32, 0x1F859u32,
+    0x1F887u32, 0x1F8ADu32, 0x1F8BBu32, 0x1F8C1u32, 0x1F8D8u32, 0x1FA57u32, 0x1FA6Du32, 0x1FA7Cu32,
+    0x1FAC6u32, 0x1FAC8u32, 0x1FADDu32, 0x1FAEBu32, 0x1FAFAu32, 0x1FB92u32, 0x1FBFAu32, 0x2A6DFu32,
+    0x2B81Eu32, 0x2CEADu32, 0x2EBE0u32, 0x2EE5Du32, 0x2FA1Du32, 0x3134Au32, 0x33479u32, 0x3FC3Fu32,
+]

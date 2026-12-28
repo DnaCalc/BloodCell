@@ -1,0 +1,352 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// RTD Admission Ledger, Services & Pure Topic Reading
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/rtd.rs
+// Reuses calc_func.{TopicKey, RtdLease, RtdEntry, RtdRead, RtdConnection, RtdTopicRead}
+// ---------------------------------------------------------------------------
+
+/// What admitting one RTD event did.
+@derive(Copy, Eq, Hash, Show)
+pub enum RtdDisposition {
+    /// The connection incarnation was retired.
+    Retired
+    /// The ledger accepted an update or retired a connection.
+    Accepted
+    /// The same update was already accepted.
+    Duplicate
+    /// An older sequence or connection incarnation was ignored.
+    StaleSequence
+    /// The same sequence carried differing data.
+    ConflictingSequence
+    /// The provider identity changed.
+    ProviderChanged
+    /// The update carried a missing value or a zero sequence.
+    InvalidValue
+}
+
+/// One event for the RTD ledger. A lease is never recycled: retiring keeps a tombstone.
+@derive(Eq, Show)
+pub enum RtdEvent {
+    /// A value with its sequence for a topic's connection incarnation.
+    Update {
+        topic: calc_func.TopicKey
+        lease: calc_func.RtdLease
+        sequence: u64
+        value: calc_value.CalcValue
+    }
+    /// The incarnation is disconnected.
+    Retire {
+        topic: calc_func.TopicKey
+        lease: calc_func.RtdLease
+    }
+}
+
+/// Key for retired `(topic, lease)` tombstones.
+@derive(Eq, Hash, Show)
+pub struct RtdRetiredKey {
+    pub topic: calc_func.TopicKey
+    pub lease: calc_func.RtdLease
+}
+
+/// Immutable cut of admitted RTD entries, retired tombstones, and monotonic view version.
+/// Cloning/advancing preserves previous ledger snapshots untouched for concurrent readers.
+pub struct RtdLedger {
+    version: u64
+    entries: Map<calc_func.TopicKey, calc_func.RtdEntry>
+    retired: Set<RtdRetiredKey>
+}
+
+pub fn RtdLedger.new() -> RtdLedger {
+    RtdLedger {
+        version: 0u64,
+        entries: Map.new(),
+        retired: Set.new(),
+    }
+}
+
+impl std.Default for RtdLedger {
+    fn default() -> RtdLedger {
+        RtdLedger.new()
+    }
+}
+
+pub fn RtdLedger.version(ledger: RtdLedger) -> u64 {
+    ledger.version
+}
+
+/// The admitted entry of `topic`, if any.
+pub fn RtdLedger.entry(ledger: RtdLedger, topic: calc_func.TopicKey) -> Option<view calc_func.RtdEntry> {
+    ledger.entries.get_view(topic)
+}
+
+/// Cloned admitted entry of `topic`, if any (matching `RtdCut.get`).
+pub fn RtdLedger.get(ledger: RtdLedger, topic: calc_func.TopicKey) -> Option<calc_func.RtdEntry> {
+    match ledger.entries.get_view(topic) {
+        .Some(e) => .Some(calc_func.RtdEntry {
+            lease: e.lease,
+            sequence: e.sequence,
+            value: e.value.clone(),
+        })
+        .None => .None
+    }
+}
+
+/// All `(TopicKey, RtdEntry)` pairs in the current admitted cut.
+pub fn RtdLedger.entries(ledger: RtdLedger) -> Vec<(calc_func.TopicKey, calc_func.RtdEntry)> {
+    let ks: [calc_func.TopicKey] = ledger.entries.keys_view()
+    let vs: [calc_func.RtdEntry] = ledger.entries.values_view()
+    let n: u64 = ks.len()
+    let out: Vec<(calc_func.TopicKey, calc_func.RtdEntry)> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((
+            ks[i].clone(),
+            calc_func.RtdEntry {
+                lease: vs[i].lease,
+                sequence: vs[i].sequence,
+                value: vs[i].value.clone(),
+            },
+        ))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Whether this incarnation of `topic` has been retired.
+pub fn RtdLedger.is_retired(ledger: RtdLedger, topic: calc_func.TopicKey, lease: calc_func.RtdLease) -> bool {
+    ledger.retired.contains(RtdRetiredKey { topic: topic.clone(), lease })
+}
+
+/// The number of topics with an admitted entry.
+pub fn RtdLedger.len(ledger: RtdLedger) -> u64 {
+    ledger.entries.len()
+}
+
+/// Reports whether the ledger holds any admitted topic entries.
+pub fn RtdLedger.is_empty(ledger: RtdLedger) -> bool {
+    ledger.entries.is_empty()
+}
+
+priv fn clone_rtd_ledger(ledger: RtdLedger) -> RtdLedger {
+    let entries: Map<calc_func.TopicKey, calc_func.RtdEntry> = Map.with_capacity(ledger.entries.len())
+    let ks: [calc_func.TopicKey] = ledger.entries.keys_view()
+    let vs: [calc_func.RtdEntry] = ledger.entries.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        entries.insert(
+            ks[i].clone(),
+            calc_func.RtdEntry {
+                lease: vs[i].lease,
+                sequence: vs[i].sequence,
+                value: vs[i].value.clone(),
+            },
+        )
+        i = i + 1u64
+    }
+    let retired: Set<RtdRetiredKey> = Set.with_capacity(ledger.retired.len())
+    let rs: [RtdRetiredKey] = ledger.retired.items_view()
+    let j: u64 = 0u64
+    while j < rs.len() {
+        let _ins: bool = retired.insert(rs[j].clone())
+        j = j + 1u64
+    }
+    RtdLedger {
+        version: ledger.version,
+        entries: move entries,
+        retired: move retired,
+    }
+}
+
+priv fn advance_rtd_version(version: u64) -> u64 {
+    version + 1u64
+}
+
+/// Admit one RTD event. Pure functional transition: the argument ledger is untouched,
+/// and the returned ledger equals it unless the verdict is `RtdDisposition.Accepted`.
+pub fn rtd_admit(ledger: RtdLedger, move event: RtdEvent) -> (RtdLedger, RtdDisposition) {
+    match event {
+        .Update { topic, lease, sequence, value } => {
+            if value.is_missing() || sequence == 0u64 {
+                return (clone_rtd_ledger(ledger), .InvalidValue)
+            }
+            if ledger.is_retired(topic, lease) {
+                return (clone_rtd_ledger(ledger), .Retired)
+            }
+            match ledger.entries.get_view(topic) {
+                .Some(held) => {
+                    if lease.id < held.lease.id {
+                        return (clone_rtd_ledger(ledger), .StaleSequence)
+                    }
+                    if lease.id == held.lease.id {
+                        if sequence < held.sequence {
+                            return (clone_rtd_ledger(ledger), .StaleSequence)
+                        }
+                        if sequence == held.sequence {
+                            // Exact representation equality: -0.0 vs +0.0 at one sequence conflicts.
+                            let verdict: RtdDisposition = if held.value.representation_eq(value) {
+                                .Duplicate
+                            } else {
+                                .ConflictingSequence
+                            }
+                            return (clone_rtd_ledger(ledger), verdict)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let next: RtdLedger = clone_rtd_ledger(ledger)
+            next.version = advance_rtd_version(ledger.version)
+            next.entries.insert(
+                move topic,
+                calc_func.RtdEntry {
+                    lease,
+                    sequence,
+                    value: move value,
+                },
+            )
+            (move next, .Accepted)
+        }
+        .Retire { topic, lease } => {
+            if ledger.is_retired(topic, lease) {
+                return (clone_rtd_ledger(ledger), .Retired)
+            }
+            let next: RtdLedger = clone_rtd_ledger(ledger)
+            next.version = advance_rtd_version(ledger.version)
+            // A newer incarnation of the topic keeps its entry.
+            let should_remove: bool = match ledger.entries.get_view(topic) {
+                .Some(held) => held.lease.id == lease.id
+                .None => false
+            }
+            if should_remove {
+                let _removed: Option<calc_func.RtdEntry> = next.entries.remove(topic)
+            }
+            let _ins: bool = next.retired.insert(RtdRetiredKey { topic: move topic, lease })
+            (move next, .Accepted)
+        }
+    }
+}
+
+/// Alias matching Rust's `rtd::admit`.
+pub fn admit_rtd(ledger: RtdLedger, move event: RtdEvent) -> (RtdLedger, RtdDisposition) {
+    rtd_admit(ledger, move event)
+}
+
+/// Why `read_topic` could not read.
+@derive(Eq, Show)
+pub enum RtdReadError {
+    /// The evaluation has no admitted input cut.
+    NoCut
+    /// The evaluation has no owner connector.
+    NoConnector
+    /// The connector failed to connect.
+    Connect { message: str }
+}
+
+/// Compile-time service for an immutable external RTD input cut fixed at command admission.
+pub service RtdCut default RtdCut.Null {
+    fn is_present() -> bool
+    fn version() -> u64
+    fn get(topic: calc_func.TopicKey) -> Option<calc_func.RtdEntry>
+}
+
+pub layer RtdCut.Null: RtdCut {
+    fn is_present() -> bool { false }
+    fn version() -> u64 { 0u64 }
+    fn get(_topic: calc_func.TopicKey) -> Option<calc_func.RtdEntry> { .None }
+}
+
+/// Adapts an immutable `RtdLedger` snapshot as an active `RtdCut` service layer.
+pub layer RtdCut.FromLedger(ledger: view RtdLedger): RtdCut {
+    fn is_present() -> bool { true }
+    fn version() -> u64 { ledger.version() }
+    fn get(topic: calc_func.TopicKey) -> Option<calc_func.RtdEntry> { ledger.get(topic) }
+}
+
+/// Compile-time service for the owner's capability to join or start an RTD topic connection.
+pub service RtdConnector default RtdConnector.Null {
+    fn is_present() -> bool
+    fn connect(
+        topic: calc_func.TopicKey,
+        caller: calc_value.CellKey,
+        declared: bool,
+    ) -> calc_func.RtdConnection fails { RtdReadError }
+    fn provisional_pending(
+        topic: calc_func.TopicKey,
+        lease: calc_func.RtdLease,
+        sequence: u64,
+    ) -> bool
+}
+
+pub layer RtdConnector.Null: RtdConnector {
+    fn is_present() -> bool { false }
+    fn connect(
+        _topic: calc_func.TopicKey,
+        _caller: calc_value.CellKey,
+        _declared: bool,
+    ) -> calc_func.RtdConnection fails { RtdReadError } {
+        fail .NoConnector
+    }
+    fn provisional_pending(
+        _topic: calc_func.TopicKey,
+        _lease: calc_func.RtdLease,
+        _sequence: u64,
+    ) -> bool {
+        false
+    }
+}
+
+/// The one rule for reading an RTD topic, shared by built-in `RTD()` and add-in `xlfRtd`.
+/// Checks `NoCut` before `NoConnector` before `connect`, filters the cut's admitted entry to
+/// `entry.lease == connection.lease`, prefers `provisional` when admitted is absent or older,
+/// and records `RtdRead` (`sequence = 0` when no value is present).
+pub fn read_topic(
+    topic: calc_func.TopicKey,
+    caller: calc_value.CellKey,
+    declared: bool,
+) -> (calc_func.RtdTopicRead, calc_func.RtdRead) needs { RtdCut, RtdConnector } fails { RtdReadError } {
+    if !RtdCut.is_present() {
+        fail .NoCut
+    }
+    if !RtdConnector.is_present() {
+        fail .NoConnector
+    }
+    let connection: calc_func.RtdConnection = RtdConnector.connect(topic, caller, declared)?
+    let lease: calc_func.RtdLease = connection.lease
+    let admitted: Option<calc_func.RtdEntry> = match RtdCut.get(topic) {
+        .Some(entry) => {
+            if entry.lease.id == lease.id {
+                .Some(move entry)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let chosen: Option<(u64, calc_value.CalcValue)> = match (connection.provisional, admitted) {
+        (.Some((p_seq, p_val)), .Some(held)) => {
+            if p_seq > held.sequence {
+                .Some((p_seq, move p_val))
+            } else {
+                .Some((held.sequence, move held.value))
+            }
+        }
+        (.Some((p_seq, p_val)), .None) => .Some((p_seq, move p_val))
+        (.None, .Some(held)) => .Some((held.sequence, move held.value))
+        (.None, .None) => .None
+    }
+    let observed_seq: u64 = match chosen {
+        .Some((seq, _)) => seq
+        .None => 0u64
+    }
+    let read: calc_func.RtdRead = calc_func.RtdRead {
+        topic: topic.clone(),
+        lease,
+        sequence: observed_seq,
+    }
+    let topic_read: calc_func.RtdTopicRead = calc_func.RtdTopicRead {
+        lease,
+        value: move chosen,
+    }
+    (move topic_read, move read)
+}

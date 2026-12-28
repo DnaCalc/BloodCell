@@ -1,0 +1,3323 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Structural Edits, Notation Conversion (A1 <-> R1C1), Relocation & Transpose
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/reference/transform.rs
+// and dual-notation reading pass from eval/reading.rs
+// ---------------------------------------------------------------------------
+
+/// The rows or the columns of a sheet.
+@derive(Copy, Eq, Hash, Show)
+pub enum EditAxis {
+    Rows
+    Columns
+}
+
+/// A structural edit, as `transform_formula` / `transform_name` apply it.
+@derive(Eq, Hash, Show)
+pub enum StructuralEdit {
+    ShiftCells {
+        area: calc_value.GridArea
+        down: bool
+        insert: bool
+    }
+    Insert {
+        sheet: calc_value.SheetId
+        axis: EditAxis
+        first: u32
+        count: u32
+    }
+    Delete {
+        sheet: calc_value.SheetId
+        axis: EditAxis
+        first: u32
+        count: u32
+    }
+    RenameSheet {
+        sheet: calc_value.SheetId
+        name: str
+    }
+    CopySheet {
+        sheet: calc_value.SheetId
+        name: str
+    }
+    RemoveSheet {
+        sheet: calc_value.SheetId
+        order: Vec<(calc_value.SheetId, str)>
+    }
+    MoveSheet {
+        sheet: calc_value.SheetId
+        order: Vec<(calc_value.SheetId, str)>
+        to: u64
+    }
+    MoveCells {
+        area: calc_value.GridArea
+        to: calc_value.CellKey
+        source_name: str
+        target_name: str
+    }
+}
+
+/// A qualifier as a formula writes it: `Data!`, `First:Last!`, `[1]Data!` or `[1]!`.
+@derive(Eq, Hash, Show)
+pub struct WrittenQualifier {
+    pub book: Option<ExternalBookRef>
+    pub sheet: str
+    pub last: Option<str>
+}
+
+/// The absolute or relative treatment of each axis in `Application.ConvertFormula`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReferenceType {
+    Absolute
+    AbsoluteRow
+    AbsoluteColumn
+    Relative
+}
+
+@derive(Copy, Eq)
+priv enum AxisChange {
+    Insert { before: u32, count: u32 }
+    Delete { first: u32, count: u32 }
+}
+
+priv fn axis_max(axis: EditAxis) -> u32 {
+    match axis {
+        .Rows => calc_value.MAX_ROWS
+        .Columns => calc_value.MAX_COLUMNS
+    }
+}
+
+priv fn u32_min_t(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn u32_max_t(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn u64_min_t(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn u64_max_t(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Where one 1-based position goes under an insert or delete.
+priv fn transform_index(index: u32, change: AxisChange, max: u32) -> Option<u32> {
+    match change {
+        .Insert { before, count } => {
+            if index < before {
+                return .Some(index)
+            }
+            let moved: u64 = index.to_u64() + count.to_u64()
+            if moved <= max.to_u64() {
+                .Some(moved.to_u32())
+            } else {
+                .None
+            }
+        }
+        .Delete { first, count } => {
+            let last: u32 = first + (count - 1u32)
+            if index < first {
+                .Some(index)
+            } else if index <= last {
+                .None
+            } else {
+                .Some(index - count)
+            }
+        }
+    }
+}
+
+/// Where a 1-based inclusive range `[start..=end]` goes under an insert or delete.
+priv fn transform_range(start: u32, end: u32, change: AxisChange, max: u32) -> Option<(u32, u32)> {
+    match change {
+        .Insert { before, count } => {
+            if before > end {
+                return .Some((start, end))
+            }
+            if before <= start {
+                let moved: u64 = start.to_u64() + count.to_u64()
+                if moved > max.to_u64() {
+                    return .None
+                }
+                let new_end: u64 = u64_min_t(end.to_u64() + count.to_u64(), max.to_u64())
+                return .Some((moved.to_u32(), new_end.to_u32()))
+            }
+            let new_end: u64 = u64_min_t(end.to_u64() + count.to_u64(), max.to_u64())
+            .Some((start, new_end.to_u32()))
+        }
+        .Delete { first, count } => {
+            let last: u32 = first + (count - 1u32)
+            if last < start {
+                return .Some((start - count, end - count))
+            }
+            if first > end {
+                return .Some((start, end))
+            }
+            let overlap: u32 = u32_min_t(end, last) - u32_max_t(start, first) + 1u32
+            let length: u32 = end - start + 1u32
+            if overlap == length {
+                return .None
+            }
+            let new_start: u32 = if first <= start { first } else { start }
+            .Some((new_start, new_start + (length - overlap) - 1u32))
+        }
+    }
+}
+
+/// Where 1-based position `index` on `axis` of `sheet` lies after `edit`.
+pub fn StructuralEdit.position(
+    edit: StructuralEdit,
+    sheet: calc_value.SheetId,
+    axis: EditAxis,
+    index: u32,
+) -> Option<u32> {
+    match edit {
+        .Insert { sheet: edited, axis: on, first, count } => {
+            if edited == sheet && on == axis {
+                transform_index(index, .Insert { before: first, count }, axis_max(axis))
+            } else {
+                .Some(index)
+            }
+        }
+        .Delete { sheet: edited, axis: on, first, count } => {
+            if edited == sheet && on == axis {
+                transform_index(index, .Delete { first, count }, axis_max(axis))
+            } else {
+                .Some(index)
+            }
+        }
+        _ => .Some(index)
+    }
+}
+
+priv fn edit_range(
+    edit: StructuralEdit,
+    sheet: calc_value.SheetId,
+    axis: EditAxis,
+    start: u32,
+    end: u32,
+) -> Option<(u32, u32)> {
+    match edit {
+        .Insert { sheet: edited, axis: on, first, count } => {
+            if edited == sheet && on == axis {
+                transform_range(start, end, .Insert { before: first, count }, axis_max(axis))
+            } else {
+                .Some((start, end))
+            }
+        }
+        .Delete { sheet: edited, axis: on, first, count } => {
+            if edited == sheet && on == axis {
+                transform_range(start, end, .Delete { first, count }, axis_max(axis))
+            } else {
+                .Some((start, end))
+            }
+        }
+        _ => .Some((start, end))
+    }
+}
+
+/// The cell `at` moves to, or `.None` if deleted or pushed off grid.
+pub fn StructuralEdit.cell(
+    edit: StructuralEdit,
+    at: calc_value.CellKey,
+) -> Option<calc_value.CellKey> {
+    match edit {
+        .ShiftCells { area, down, insert } => {
+            if area.sheet() != at.sheet() {
+                return .Some(at)
+            }
+            let (cross, low, high, index, first, count, size): (u32, u32, u32, u32, u32, u32, u32) =
+                if down {
+                    (
+                        at.column(),
+                        area.first().column(),
+                        area.last().column(),
+                        at.row(),
+                        area.first().row(),
+                        area.row_count(),
+                        calc_value.MAX_ROWS,
+                    )
+                } else {
+                    (
+                        at.row(),
+                        area.first().row(),
+                        area.last().row(),
+                        at.column(),
+                        area.first().column(),
+                        area.column_count(),
+                        calc_value.MAX_COLUMNS,
+                    )
+                }
+            if cross < low || cross > high {
+                return .Some(at)
+            }
+            let change: AxisChange = if insert {
+                .Insert { before: first, count }
+            } else {
+                .Delete { first, count }
+            }
+            let changed: u32 = match transform_index(index, change, size) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let nr: u32 = if down { changed } else { at.row() }
+            let nc: u32 = if down { at.column() } else { changed }
+            try { .Some(calc_value.CellKey.new(at.sheet(), nr, nc)?) } catch { calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None }
+        }
+        .MoveCells { area, to, .. } => {
+            if !area.contains(at) {
+                return .Some(at)
+            }
+            let r: i64 = at.row().to_i64() + to.row().to_i64() - area.first().row().to_i64()
+            let c: i64 = at.column().to_i64() + to.column().to_i64() - area.first().column().to_i64()
+            if r < 1i64 || r > calc_value.MAX_ROWS.to_i64() || c < 1i64 || c > calc_value.MAX_COLUMNS.to_i64() {
+                return .None
+            }
+            try { .Some(calc_value.CellKey.new(to.sheet(), r.to_u32(), c.to_u32())?) } catch { calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None }
+        }
+        .RemoveSheet { sheet, .. } => {
+            if sheet == at.sheet() {
+                .None
+            } else {
+                .Some(at)
+            }
+        }
+        _ => {
+            let row: u32 = match edit.position(at.sheet(), .Rows, at.row()) {
+                .Some(r) => r
+                .None => return .None
+            }
+            let col: u32 = match edit.position(at.sheet(), .Columns, at.column()) {
+                .Some(c) => c
+                .None => return .None
+            }
+            try { .Some(calc_value.CellKey.new(at.sheet(), row, col)?) } catch { calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None }
+        }
+    }
+}
+
+/// The area `area` covers after `edit`, or `.None` when wholly deleted.
+pub fn StructuralEdit.area(
+    edit: StructuralEdit,
+    area: calc_value.GridArea,
+) -> Option<calc_value.GridArea> {
+    match edit {
+        .ShiftCells { area: band, down, insert } => {
+            if band.sheet() != area.sheet() {
+                return .Some(area)
+            }
+            let contained: bool = if down {
+                area.first().column() >= band.first().column() && area.last().column() <= band.last().column()
+            } else {
+                area.first().row() >= band.first().row() && area.last().row() <= band.last().row()
+            }
+            if !contained {
+                return .Some(area)
+            }
+            let (start, end, first, count, size): (u32, u32, u32, u32, u32) = if down {
+                (area.first().row(), area.last().row(), band.first().row(), band.row_count(), calc_value.MAX_ROWS)
+            } else {
+                (area.first().column(), area.last().column(), band.first().column(), band.column_count(), calc_value.MAX_COLUMNS)
+            }
+            let change: AxisChange = if insert {
+                .Insert { before: first, count }
+            } else {
+                .Delete { first, count }
+            }
+            let (ns, ne): (u32, u32) = match transform_range(start, end, change, size) {
+                .Some(p) => p
+                .None => return .None
+            }
+            try {
+                let k1: calc_value.CellKey = calc_value.CellKey.new(
+                    area.sheet(),
+                    if down { ns } else { area.first().row() },
+                    if down { area.first().column() } else { ns },
+                )?
+                let k2: calc_value.CellKey = calc_value.CellKey.new(
+                    area.sheet(),
+                    if down { ne } else { area.last().row() },
+                    if down { area.last().column() } else { ne },
+                )?
+                .Some(calc_value.GridArea.new(k1, k2)?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+        }
+        .MoveCells { area: moved, .. } => {
+            if !(moved.contains(area.first()) && moved.contains(area.last())) {
+                return .Some(area)
+            }
+            let f: calc_value.CellKey = match edit.cell(area.first()) { .Some(k) => k, .None => return .None }
+            let l: calc_value.CellKey = match edit.cell(area.last()) { .Some(k) => k, .None => return .None }
+            try { .Some(calc_value.GridArea.new(f, l)?) } catch { calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None }
+        }
+        .RemoveSheet { sheet, .. } => {
+            if sheet == area.sheet() { .None } else { .Some(area) }
+        }
+        _ => {
+            let first: calc_value.CellKey = area.first()
+            let last: calc_value.CellKey = area.last()
+            let (top, bottom): (u32, u32) = match edit_range(edit, area.sheet(), .Rows, first.row(), last.row()) {
+                .Some(p) => p
+                .None => return .None
+            }
+            let (left, right): (u32, u32) = match edit_range(edit, area.sheet(), .Columns, first.column(), last.column()) {
+                .Some(p) => p
+                .None => return .None
+            }
+            try {
+                let k1: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), top, left)?
+                let k2: calc_value.CellKey = calc_value.CellKey.new(area.sheet(), bottom, right)?
+                .Some(calc_value.GridArea.new(k1, k2)?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+        }
+    }
+}
+
+/// Locations retained by a live tracked `Range`, splitting partial cuts and cell shifts.
+pub fn StructuralEdit.tracked_areas(
+    edit: StructuralEdit,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.GridArea> {
+    let split: Option<calc_value.GridArea> = match edit {
+        .MoveCells { area: source, .. } => .Some(source)
+        .ShiftCells { area: band, down, .. } => {
+            if band.sheet() == area.sheet() {
+                try {
+                    let stripe: calc_value.GridArea = if down {
+                        let k1: calc_value.CellKey = calc_value.CellKey.new(band.sheet(), 1u32, band.first().column())?
+                        let k2: calc_value.CellKey = calc_value.CellKey.new(band.sheet(), calc_value.MAX_ROWS, band.last().column())?
+                        calc_value.GridArea.new(k1, k2)?
+                    } else {
+                        let k1: calc_value.CellKey = calc_value.CellKey.new(band.sheet(), band.first().row(), 1u32)?
+                        let k2: calc_value.CellKey = calc_value.CellKey.new(band.sheet(), band.last().row(), calc_value.MAX_COLUMNS)?
+                        calc_value.GridArea.new(k1, k2)?
+                    }
+                    .Some(stripe)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let common_opt: Option<calc_value.GridArea> = match split {
+        .Some(band) => area.intersection(band)
+        .None => .None
+    }
+    match common_opt {
+        .Some(common) => {
+            let pieces: Vec<calc_value.GridArea> = area.subtract(common)
+            match edit.area(common) {
+                .Some(moved) => pieces.push(moved)
+                .None => {}
+            }
+            pieces
+        }
+        .None => match edit.area(area) {
+            .Some(a) => [a]
+            .None => []
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sheet / Span / Workbook Qualifier Formatting & Column Letters
+// ---------------------------------------------------------------------------
+
+/// Letters of a 1-based Excel column index (`1` -> `"A"`, `28` -> `"AB"`).
+pub fn column_letters(column: u32) -> str {
+    calc_func.column_letters_from_index(column.to_u64())
+}
+
+priv fn plain_qualifier_identifier(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    let d0: std.text.Decoded = std.text.decode_char(name, 0u64)
+    if !(std.text.is_alphabetic(d0.c) || d0.c == 0x5Fu32) {
+        return false
+    }
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(name, at)
+        if !(std.text.is_alphanumeric(d.c) || d.c == 0x5Fu32 || d.c == 0x2Eu32) {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+/// Formats a sheet name as an A1 reference qualifier without trailing `!`.
+pub fn format_sheet_qualifier(name: str) -> str {
+    if calc_func.sheet_name_needs_quotes(name) {
+        let esc: str = std.text.replace(name, "'", "''")
+        "'${esc}'"
+    } else {
+        name.clone()
+    }
+}
+
+/// Formats an A1 sheet span without trailing `!`. Collapses `first == last` to single sheet.
+pub fn format_sheet_span_qualifier(first: str, last: str) -> str {
+    if first == last {
+        return format_sheet_qualifier(first)
+    }
+    let plain: bool = format_sheet_qualifier(first) == first && format_sheet_qualifier(last) == last
+    if plain {
+        "${first}:${last}"
+    } else {
+        let ef: str = std.text.replace(first, "'", "''")
+        let el: str = std.text.replace(last, "'", "''")
+        "'${ef}:${el}'"
+    }
+}
+
+/// Formats a workbook/sheet qualifier without trailing `!`.
+pub fn format_workbook_sheet_qualifier(book: str, sheet: str) -> str {
+    let text: str = "[${book}]${sheet}"
+    if plain_qualifier_identifier(book) && plain_qualifier_identifier(sheet) {
+        text
+    } else {
+        let esc: str = std.text.replace(text, "'", "''")
+        "'${esc}'"
+    }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if !std.text.is_ascii_digit(bs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_plain_or_empty_qual(nm: str) -> bool {
+    nm.is_empty() || plain_qualifier_identifier(nm)
+}
+
+/// Renders `wq` for another workbook (`book = .Some(name)` or `.None` for own workbook), without `!`.
+pub fn WrittenQualifier.written(wq: WrittenQualifier, book: Option<str>) -> str {
+    let sheets: str = match wq.last.clone() {
+        .Some(last) => "${wq.sheet}:${last}"
+        .None => wq.sheet.clone()
+    }
+    match book {
+        .Some(b) => {
+            let last_plain: bool = match wq.last.clone() {
+                .Some(l) => is_plain_or_empty_qual(l)
+                .None => true
+            }
+            if is_plain_or_empty_qual(wq.sheet) && last_plain && (all_ascii_digits(b) || is_plain_or_empty_qual(b)) {
+                "[${b}]${sheets}"
+            } else {
+                let eb: str = std.text.replace(b, "'", "''")
+                let es: str = std.text.replace(sheets, "'", "''")
+                "'[${eb}]${es}'"
+            }
+        }
+        .None => match wq.last.clone() {
+            .Some(last) => format_sheet_span_qualifier(wq.sheet, last)
+            .None => format_sheet_qualifier(wq.sheet)
+        }
+    }
+}
+
+priv fn written_qualifier_of(tok: view calc_syntax.Token) -> Option<WrittenQualifier> {
+    let text: str = match tok.kind {
+        .BracketedQualifier | .Identifier => trim_trailing_bangs(tok.text)
+        .QuotedIdentifier => unquoted_strict(tok.text)
+        _ => return .None
+    }
+    let ext_split: Option<(str, str, str)> = try {
+        let p1: std.text.Pair = std.text.split_once(text, "[")?
+        let p2: std.text.Pair = std.text.split_once(p1.after, "]")?
+        .Some((p1.before, p2.before, p2.after))
+    } catch {
+        NotFound { .. } => .None
+    }
+    let (book, sheets): (Option<ExternalBookRef>, str) = match ext_split {
+        .Some((folder, bstr, sh)) => {
+            let bref: ExternalBookRef = match parse_u32_decimal_strict(bstr) {
+                .Some(number) => if folder.is_empty() { .Number { index: number } } else { .File { name: bstr } }
+                .None => .File { name: bstr }
+            }
+            (.Some(bref), sh)
+        }
+        .None => (.None, text)
+    }
+    let span_split: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(sheets, ":")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let (sheet, last): (str, Option<str>) = match span_split {
+        .Some(p) => (p.before, .Some(p.after))
+        .None => (sheets, .None)
+    }
+    .Some(WrittenQualifier { book, sheet, last })
+}
+
+/// `Sheet!` as a qualifier needs it (handling `[1]Sheet` or `[Book2.xlsx]Sheet` prefixes).
+pub fn sheet_qualifier(name: str) -> str {
+    let ext: Option<std.text.Pair> = try {
+        let rest: str = std.text.strip_prefix(name, "[")?
+        .Some(std.text.split_once(rest, "]")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    match ext {
+        .Some(p) => {
+            let own: WrittenQualifier = WrittenQualifier { book: .None, sheet: p.after, last: .None }
+            let w: str = own.written(.Some(p.before))
+            "${w}!"
+        }
+        .None => {
+            let q: str = format_sheet_qualifier(name)
+            "${q}!"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range / End / Qualifier Text Splitting Helpers
+// ---------------------------------------------------------------------------
+
+priv struct ParsedEnd {
+    column_absolute: bool
+    letters: str
+    row_absolute: bool
+    digits: str
+}
+
+priv fn parse_end_str(end: str) -> ParsedEnd {
+    let bs: [u8] = end
+    let n: u64 = bs.len()
+    let at: u64 = 0u64
+    let column_absolute: bool = n >= 2u64 && bs[0u64] == 0x24u8 && std.text.is_ascii_alpha(bs[1u64])
+    if column_absolute {
+        at = 1u64
+    }
+    let l_start: u64 = at
+    while at < n && std.text.is_ascii_alpha(bs[at]) {
+        at += 1u64
+    }
+    let letters: str = std.text.from_utf8_lossy(bs[l_start..at])
+    let row_absolute: bool = at < n && bs[at] == 0x24u8
+    while at < n && bs[at] == 0x24u8 {
+        at += 1u64
+    }
+    let digits: str = std.text.from_utf8_lossy(bs[at..n])
+    ParsedEnd { column_absolute, letters, row_absolute, digits }
+}
+
+priv fn end_on_axis(e: ParsedEnd, axis: EditAxis) -> Option<bool> {
+    match axis {
+        .Rows => if !e.digits.is_empty() { .Some(e.row_absolute) } else { .None }
+        .Columns => if !e.letters.is_empty() { .Some(e.column_absolute) } else { .None }
+    }
+}
+
+priv fn column_number_checked(letters: str) -> Option<u32> {
+    calc_syntax.parse_a1_column_number(letters)
+}
+
+/// Orders two range endpoints with top-left first while keeping each `$` on its own axis.
+pub fn ordered_ends(first: str, last: str) -> Option<(str, str)> {
+    let low: ParsedEnd = parse_end_str(first)
+    let high: ParsedEnd = parse_end_str(last)
+    let low_col: Option<u32> = if low.letters.is_empty() {
+        .None
+    } else {
+        match column_number_checked(low.letters) { .Some(c) => .Some(c), .None => return .None }
+    }
+    let low_row: Option<u32> = if low.digits.is_empty() {
+        .None
+    } else {
+        match parse_u32_decimal_strict(low.digits) { .Some(r) => .Some(r), .None => return .None }
+    }
+    let high_col: Option<u32> = if high.letters.is_empty() {
+        .None
+    } else {
+        match column_number_checked(high.letters) { .Some(c) => .Some(c), .None => return .None }
+    }
+    let high_row: Option<u32> = if high.digits.is_empty() {
+        .None
+    } else {
+        match parse_u32_decimal_strict(high.digits) { .Some(r) => .Some(r), .None => return .None }
+    }
+    if (low_col is .Some(_)) != (high_col is .Some(_))
+        || (low_row is .Some(_)) != (high_row is .Some(_))
+        || ((low_col is .None) && (low_row is .None))
+    {
+        return .None
+    }
+    match (low_col, high_col) {
+        (.Some(a), .Some(b)) => {
+            if a > b {
+                let tmp_l: str = low.letters
+                low.letters = high.letters
+                high.letters = tmp_l
+                let tmp_a: bool = low.column_absolute
+                low.column_absolute = high.column_absolute
+                high.column_absolute = tmp_a
+            }
+        }
+        _ => {}
+    }
+    match (low_row, high_row) {
+        (.Some(a), .Some(b)) => {
+            if a > b {
+                let tmp_d: str = low.digits
+                low.digits = high.digits
+                high.digits = tmp_d
+                let tmp_a: bool = low.row_absolute
+                low.row_absolute = high.row_absolute
+                high.row_absolute = tmp_a
+            }
+        }
+        _ => {}
+    }
+    .Some((render_parsed_end(low), render_parsed_end(high)))
+}
+
+priv fn render_parsed_end(e: ParsedEnd) -> str {
+    let cd: str = if e.column_absolute { "$" } else { "" }
+    let rd: str = if e.row_absolute { "$" } else { "" }
+    "${cd}${e.letters}${rd}${e.digits}"
+}
+
+priv fn span_tail_len(rest: str) -> Option<u64> {
+    let trimmed_start: str = std.text.trim_start(rest)
+    let after_colon: str = try {
+        std.text.strip_prefix(trimmed_start, ":")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let bang: u64 = try {
+        std.text.find(after_colon, "!")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let last: str = std.text.trim(slice_bytes_str(after_colon, 0u64, bang))
+    if last.is_empty()
+        || std.text.starts_with(last, ".")
+        || std.text.contains(last, ":")
+        || std.text.contains(last, "'")
+    {
+        return .None
+    }
+    .Some(rest.len() - after_colon.len() + bang + 1u64)
+}
+
+priv fn split_site_qualifier(text: str) -> (str, str) {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n > 0u64 && bs[0u64] == 0x27u8 {
+        let i: u64 = 1u64
+        while i < n {
+            if bs[i] == 0x27u8 {
+                if i + 1u64 < n && bs[i + 1u64] == 0x27u8 {
+                    i += 2u64
+                    continue
+                }
+                let end: u64 = i + 1u64
+                if end < n && bs[end] == 0x21u8 {
+                    return (
+                        std.text.from_utf8_lossy(bs[0u64..end + 1u64]),
+                        std.text.from_utf8_lossy(bs[end + 1u64..n]),
+                    )
+                }
+                let after_end: str = std.text.from_utf8_lossy(bs[end..n])
+                match span_tail_len(after_end) {
+                    .Some(tail) => return (
+                        std.text.from_utf8_lossy(bs[0u64..end + tail]),
+                        std.text.from_utf8_lossy(bs[end + tail..n]),
+                    )
+                    .None => return ("", text.clone())
+                }
+            }
+            i += 1u64
+        }
+        return ("", text.clone())
+    }
+    let bang_opt: Option<u64> = try {
+        .Some(std.text.find(text, "!")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    match bang_opt {
+        .None => ("", text.clone())
+        .Some(bang) => {
+            let before_bang: str = std.text.from_utf8_lossy(bs[0u64..bang])
+            if !std.text.contains(before_bang, ":") {
+                (
+                    std.text.from_utf8_lossy(bs[0u64..bang + 1u64]),
+                    std.text.from_utf8_lossy(bs[bang + 1u64..n]),
+                )
+            } else {
+                let colon: u64 = try { std.text.find(text, ":")? } catch { NotFound { .. } => return ("", text.clone()) }
+                let after_colon: str = std.text.from_utf8_lossy(bs[colon..n])
+                match span_tail_len(after_colon) {
+                    .Some(tail) => {
+                        if colon == 0u64 || bs[colon - 1u64] != 0x2Eu8 {
+                            (
+                                std.text.from_utf8_lossy(bs[0u64..colon + tail]),
+                                std.text.from_utf8_lossy(bs[colon + tail..n]),
+                            )
+                        } else {
+                            ("", text.clone())
+                        }
+                    }
+                    .None => ("", text.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn split_table_qualifier(text: str) -> (str, str) {
+    let quoted: bool = std.text.starts_with(text, "'")
+    let (q, rest): (str, str) = split_site_qualifier(text)
+    let brackets: u64 = try { std.text.find(text, "[")? } catch { NotFound { .. } => text.len() }
+    if quoted || q.len() <= brackets {
+        (q, rest)
+    } else {
+        ("", text.clone())
+    }
+}
+
+/// Returns `(body, qualifier)` for an individual range endpoint.
+priv fn split_end_parts(end: str) -> (str, str) {
+    let (q, rest): (str, str) = split_site_qualifier(end)
+    (rest, q)
+}
+
+priv fn range_colon_pos(text: str) -> Option<u64> {
+    let bs: [u8] = text
+    let quoted: bool = false
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == 0x27u8 {
+            quoted = !quoted
+        } else if b == 0x3Au8 && !quoted {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn split_range_ends(text: str) -> Vec<str> {
+    let at: u64 = match range_colon_pos(text) {
+        .Some(p) => p
+        .None => return [text.clone()]
+    }
+    let bs: [u8] = text
+    let first: str = std.text.from_utf8_lossy(bs[0u64..at])
+    let last: str = std.text.from_utf8_lossy(bs[at + 1u64..bs.len()])
+    let f2: str = try { std.text.strip_suffix(first, ".")? } catch { NotFound { .. } => first }
+    let l2: str = try { std.text.strip_prefix(last, ".")? } catch { NotFound { .. } => last }
+    [f2, l2]
+}
+
+priv fn range_operator_str(text: str) -> str {
+    let at: u64 = match range_colon_pos(text) {
+        .Some(p) => p
+        .None => return ":"
+    }
+    let bs: [u8] = text
+    let dot_before: bool = at > 0u64 && bs[at - 1u64] == 0x2Eu8
+    let dot_after: bool = at + 1u64 < bs.len() && bs[at + 1u64] == 0x2Eu8
+    match (dot_before, dot_after) {
+        (false, false) => ":"
+        (true, false) => ".:"
+        (false, true) => ":."
+        (true, true) => ".:."
+    }
+}
+
+priv fn cell_text_with_dollars(written: str, row: u32, column: u32) -> str {
+    let e: ParsedEnd = parse_end_str(written)
+    let cd: str = if e.column_absolute { "$" } else { "" }
+    let rd: str = if e.row_absolute { "$" } else { "" }
+    let col_str: str = column_letters(column)
+    "${cd}${col_str}${rd}${row}"
+}
+
+// ---------------------------------------------------------------------------
+// Defined-Name Absolute/Relative Classification & Mixed Name Site
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum NameEnds {
+    Absolute
+    Relative
+    Mixed
+}
+
+priv fn name_ends_on(site: ReferenceSite, units: [u16], axis: EditAxis) -> NameEnds {
+    let text: str = match utf16_slice_to_str(units, site.span) {
+        .Some(s) => s
+        .None => return .Relative
+    }
+    let (_, body): (str, str) = split_site_qualifier(text)
+    let ends: Vec<str> = split_range_ends(body)
+    let all_abs: bool = true
+    let all_rel: bool = true
+    let i: u64 = 0u64
+    while i < ends.len() {
+        let (end_text, _): (str, str) = split_end_parts(ends[i])
+        match end_on_axis(parse_end_str(end_text), axis) {
+            .Some(true) => all_rel = false
+            .Some(false) => all_abs = false
+            .None => {}
+        }
+        i += 1u64
+    }
+    if all_abs {
+        .Absolute
+    } else if all_rel {
+        .Relative
+    } else {
+        .Mixed
+    }
+}
+
+priv fn name_ends_of(site: ReferenceSite, units: [u16], edit: StructuralEdit) -> NameEnds {
+    if site.structured && !site.this_row {
+        return .Absolute
+    }
+    match edit {
+        .Insert { axis, .. } | .Delete { axis, .. } => name_ends_on(site, units, axis)
+        .ShiftCells { .. } | .MoveCells { .. } => {
+            let r_abs: bool = name_ends_on(site, units, .Rows) == .Absolute
+            let c_abs: bool = name_ends_on(site, units, .Columns) == .Absolute
+            if r_abs && c_abs { .Absolute } else { .Relative }
+        }
+        _ => .Absolute
+    }
+}
+
+priv fn mixed_name_site(
+    site: ReferenceSite,
+    units: [u16],
+    anchor: FormulaAnchor,
+    edit: StructuralEdit,
+) -> Option<str> {
+    let operand: ReferenceOperand = match site.binding {
+        .Ok(o) => o
+        .Err(_) => return .None
+    }
+    let (edited, axis): (calc_value.SheetId, EditAxis) = match edit {
+        .Insert { sheet, axis, .. } | .Delete { sheet, axis, .. } => (sheet, axis)
+        _ => return .None
+    }
+    let sheet: calc_value.SheetId = match operand.sheet {
+        .Anchor => anchor.sheet
+        .Sheet { id } => id
+        .Deleted | .Span { .. } => return .None
+    }
+    if sheet != edited || site.this_row {
+        return .None
+    }
+    let text: str = match utf16_slice_to_str(units, site.span) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let (qualifier, body): (str, str) = split_site_qualifier(text)
+    let ends: Vec<str> = split_range_ends(body)
+    let written: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ends.len() {
+        let (end_text, end_qual): (str, str) = split_end_parts(ends[i])
+        let parsed: ParsedEnd = parse_end_str(end_text)
+        let moved: Option<u32> = match end_on_axis(parsed, axis) {
+            .Some(true) => {
+                let idx: u32 = match axis {
+                    .Rows => match parse_u32_decimal_strict(parsed.digits) { .Some(v) => v, .None => return .None }
+                    .Columns => match column_number_checked(parsed.letters) { .Some(v) => v, .None => return .None }
+                }
+                match edit.position(sheet, axis, idx) {
+                    .Some(new_idx) => .Some(new_idx)
+                    .None => return .Some("${qualifier}#REF!")
+                }
+            }
+            _ => .None
+        }
+        let (letters, digits): (str, str) = match (axis, moved) {
+            (.Rows, .Some(idx)) => {
+                let d: str = ""
+                std.Show.show(idx, mut d)
+                (parsed.letters.clone(), d)
+            }
+            (.Columns, .Some(idx)) => (column_letters(idx), parsed.digits.clone())
+            _ => (parsed.letters.clone(), parsed.digits.clone())
+        }
+        let cd: str = if !letters.is_empty() && parsed.column_absolute { "$" } else { "" }
+        let rd: str = if !digits.is_empty() && parsed.row_absolute { "$" } else { "" }
+        written.push("${end_qual}${cd}${letters}${rd}${digits}")
+        i += 1u64
+    }
+    let op: str = range_operator_str(body)
+    let joined: str = std.text.join(written, op)
+    let rewritten: str = "${qualifier}${joined}"
+    if rewritten != text { .Some(rewritten) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Axis Site & MoveCells Site Rewriters
+// ---------------------------------------------------------------------------
+
+priv fn axis_site(
+    site: ReferenceSite,
+    units: [u16],
+    anchor: FormulaAnchor,
+    edit: StructuralEdit,
+) -> Option<str> needs { ReferenceCatalog } {
+    let operand: ReferenceOperand = match site.binding {
+        .Ok(o) => o
+        .Err(_) => return .None
+    }
+    let (edited, axis_opt): (calc_value.SheetId, Option<EditAxis>) = match edit {
+        .Insert { sheet, axis, .. } | .Delete { sheet, axis, .. } => (sheet, .Some(axis))
+        .ShiftCells { area, down, .. } => (area.sheet(), .Some(if down { .Rows } else { .Columns }))
+        _ => return .None
+    }
+    let sheet: calc_value.SheetId = match operand.sheet {
+        .Anchor => anchor.sheet
+        .Sheet { id } => id
+        .Deleted | .Span { .. } => return .None
+    }
+    if sheet != edited {
+        return .None
+    }
+    let text: str = match utf16_slice_to_str(units, site.span) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let (qualifier, body): (str, str) = if site.structured {
+        split_table_qualifier(text)
+    } else {
+        split_site_qualifier(text)
+    }
+    if site.structured {
+        let read: calc_value.GridArea = match operand.instantiate(anchor) {
+            .Ok(a) => a
+            .Err(_) => return .None
+        }
+        let col_lost: bool = loses_a_column(body, anchor.cell(), { a => edit.area(a) is .None })
+        let area_lost: bool = !site.this_row && !(operand.shape is .Deleted) && (edit.area(read) is .None)
+        return if col_lost || area_lost { .Some("${qualifier}#REF!") } else { .None }
+    }
+    if site.this_row {
+        return .None
+    }
+    let placed: calc_value.GridArea = match operand.instantiate(anchor) {
+        .Ok(a) => a
+        .Err(_) => return .None
+    }
+    let ends: Vec<str> = split_range_ends(body)
+    let operator: str = range_operator_str(body)
+    match operand.shape {
+        .Deleted => .None
+        .Cell { .. } => {
+            let moved: calc_value.CellKey = match edit.cell(placed.first()) {
+                .Some(k) => k
+                .None => return .Some("${qualifier}#REF!")
+            }
+            if moved == placed.first() || ends.len() != 1u64 {
+                return .None
+            }
+            let ct: str = cell_text_with_dollars(ends[0u64], moved.row(), moved.column())
+            .Some("${qualifier}${ct}")
+        }
+        .Area { .. } => {
+            let moved: calc_value.GridArea = match edit.area(placed) {
+                .Some(a) => a
+                .None => return .Some("${qualifier}#REF!")
+            }
+            if moved == placed || ends.len() != 2u64 {
+                return .None
+            }
+            let (first_text, first_qual): (str, str) = split_end_parts(ends[0u64])
+            let (last_text, last_qual): (str, str) = split_end_parts(ends[1u64])
+            let (ft, lt): (str, str) = match ordered_ends(std.text.trim(first_text), std.text.trim(last_text)) {
+                .Some(p) => p
+                .None => return .None
+            }
+            let c1: str = cell_text_with_dollars(ft, moved.first().row(), moved.first().column())
+            let c2: str = cell_text_with_dollars(lt, moved.last().row(), moved.last().column())
+            .Some("${qualifier}${first_qual}${c1}${operator}${last_qual}${c2}")
+        }
+        .Rows { .. } | .Columns { .. } => {
+            let rows: bool = operand.shape is .Rows { .. }
+            let axis: EditAxis = match axis_opt { .Some(a) => a, .None => return .None }
+            if (axis == .Rows) != rows {
+                return .None
+            }
+            let moved: calc_value.GridArea = match edit.area(placed) {
+                .Some(a) => a
+                .None => return .Some("${qualifier}#REF!")
+            }
+            if moved == placed {
+                return .None
+            }
+            let (start, end): (u32, u32) = if rows {
+                (moved.first().row(), moved.last().row())
+            } else {
+                (moved.first().column(), moved.last().column())
+            }
+            if ends.len() == 1u64 {
+                let (only, q): (str, str) = split_end_parts(ends[0u64])
+                let r1: str = render_rc_piece(rows, only, start)
+                let r2: str = render_rc_piece(rows, only, end)
+                .Some("${qualifier}${q}${r1}:${q}${r2}")
+            } else if ends.len() == 2u64 {
+                let (a, qa): (str, str) = split_end_parts(ends[0u64])
+                let (b, qb): (str, str) = split_end_parts(ends[1u64])
+                let (oa, ob): (str, str) = match ordered_ends(std.text.trim(a), std.text.trim(b)) {
+                    .Some(p) => p
+                    .None => return .None
+                }
+                let r1: str = render_rc_piece(rows, oa, start)
+                let r2: str = render_rc_piece(rows, ob, end)
+                .Some("${qualifier}${qa}${r1}${operator}${qb}${r2}")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn render_rc_piece(rows: bool, piece: str, idx: u32) -> str {
+    let dollar: str = if std.text.starts_with(piece, "$") { "$" } else { "" }
+    if rows {
+        "${dollar}${idx}"
+    } else {
+        let cl: str = column_letters(idx)
+        "${dollar}${cl}"
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Rect {
+    top: u32
+    left: u32
+    bottom: u32
+    right: u32
+}
+
+priv fn rect_of(area: calc_value.GridArea) -> Rect {
+    Rect {
+        top: area.first().row(),
+        left: area.first().column(),
+        bottom: area.last().row(),
+        right: area.last().column(),
+    }
+}
+
+priv fn rect_is_rows(r: Rect) -> bool { r.left == 1u32 && r.right == calc_value.MAX_COLUMNS }
+priv fn rect_is_cols(r: Rect) -> bool { r.top == 1u32 && r.bottom == calc_value.MAX_ROWS }
+
+priv fn rect_within(a: Rect, b: Rect) -> bool {
+    b.top <= a.top && a.bottom <= b.bottom && b.left <= a.left && a.right <= b.right
+}
+
+priv fn rect_meets(a: Rect, b: Rect) -> bool {
+    a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right
+}
+
+priv fn rect_without(a: Rect, gone: Rect) -> Option<Rect> {
+    let ct: u32 = u32_max_t(a.top, gone.top)
+    let cl: u32 = u32_max_t(a.left, gone.left)
+    let cb: u32 = u32_min_t(a.bottom, gone.bottom)
+    let cr: u32 = u32_min_t(a.right, gone.right)
+    if cl == a.left && cr == a.right {
+        if ct == a.top && cb < a.bottom {
+            return .Some(Rect { top: cb + 1u32, left: a.left, bottom: a.bottom, right: a.right })
+        }
+        if cb == a.bottom && ct > a.top {
+            return .Some(Rect { top: a.top, left: a.left, bottom: ct - 1u32, right: a.right })
+        }
+    }
+    if ct == a.top && cb == a.bottom {
+        if cl == a.left && cr < a.right {
+            return .Some(Rect { top: a.top, left: cr + 1u32, bottom: a.bottom, right: a.right })
+        }
+        if cr == a.right && cl > a.left {
+            return .Some(Rect { top: a.top, left: a.left, bottom: a.bottom, right: cl - 1u32 })
+        }
+    }
+    .None
+}
+
+priv fn target_area_of(area: calc_value.GridArea, to: calc_value.CellKey) -> Option<calc_value.GridArea> {
+    let lr: u64 = to.row().to_u64() + (area.row_count() - 1u32).to_u64()
+    let lc: u64 = to.column().to_u64() + (area.column_count() - 1u32).to_u64()
+    if lr > calc_value.MAX_ROWS.to_u64() || lc > calc_value.MAX_COLUMNS.to_u64() {
+        return .None
+    }
+    try {
+        let last: calc_value.CellKey = calc_value.CellKey.new(to.sheet(), lr.to_u32(), lc.to_u32())?
+        .Some(calc_value.GridArea.new(to, last)?)
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. } | calc_value.GridError.ColumnOutOfRange { .. } | calc_value.GridError.SheetMismatch { .. } => .None
+    }
+}
+
+priv struct MoveSpec {
+    source: Rect
+    source_sheet: calc_value.SheetId
+    target: Rect
+    target_sheet: calc_value.SheetId
+    source_qualifier: str
+    target_qualifier: str
+    moving: bool
+    from_outside: bool
+}
+
+priv fn move_site(
+    site: ReferenceSite,
+    units: [u16],
+    anchor: FormulaAnchor,
+    mv: MoveSpec,
+) -> Option<str> {
+    let operand: ReferenceOperand = match site.binding {
+        .Ok(o) => o
+        .Err(_) => return .None
+    }
+    if site.structured || site.this_row {
+        return .None
+    }
+    let text: str = match utf16_slice_to_str(units, site.span) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let (qualifier, body): (str, str) = split_site_qualifier(text)
+    let ends: Vec<str> = split_range_ends(body)
+    let operator: str = range_operator_str(body)
+    let any_end_qual: bool = false
+    let ei: u64 = 0u64
+    while ei < ends.len() {
+        if !split_end_parts(ends[ei]).1.is_empty() {
+            any_end_qual = true
+            break
+        }
+        ei += 1u64
+    }
+    let qualified: bool = !qualifier.is_empty() || any_end_qual
+    let kept_qualifier: str = if mv.moving && !qualified {
+        mv.source_qualifier.clone()
+    } else {
+        qualifier.clone()
+    }
+    let unchanged_res: Option<str> = if mv.moving && !qualified {
+        .Some("${mv.source_qualifier}${text}")
+    } else {
+        .None
+    }
+    let sheet: calc_value.SheetId = match operand.sheet {
+        .Anchor => anchor.sheet
+        .Sheet { id } => id
+        .Deleted | .Span { .. } => return unchanged_res
+    }
+    let rect: Rect = match operand.shape {
+        .Cell { .. } | .Area { .. } => match operand.instantiate(anchor) {
+            .Ok(a) => rect_of(a)
+            .Err(_) => return .None
+        }
+        .Rows { .. } => {
+            if rect_is_rows(mv.source) {
+                match operand.instantiate(anchor) {
+                    .Ok(a) => rect_of(a)
+                    .Err(_) => return .None
+                }
+            } else {
+                return unchanged_res
+            }
+        }
+        .Columns { .. } => {
+            if rect_is_cols(mv.source) {
+                match operand.instantiate(anchor) {
+                    .Ok(a) => rect_of(a)
+                    .Err(_) => return .None
+                }
+            } else {
+                return unchanged_res
+            }
+        }
+        .Deleted => return unchanged_res
+    }
+    let is_cell_shape: bool = operand.shape is .Cell { .. }
+    let cross: bool = mv.source_sheet != mv.target_sheet
+    if sheet == mv.source_sheet && rect_within(rect, mv.source) {
+        let dr: i64 = mv.target.top.to_i64() - mv.source.top.to_i64()
+        let dc: i64 = mv.target.left.to_i64() - mv.source.left.to_i64()
+        let nt: i64 = rect.top.to_i64() + dr
+        let nl: i64 = rect.left.to_i64() + dc
+        let nb: i64 = rect.bottom.to_i64() + dr
+        let nr: i64 = rect.right.to_i64() + dc
+        if nt < 1i64 || nl < 1i64 || nb < 1i64 || nr < 1i64 {
+            return .None
+        }
+        let moved: Rect = Rect {
+            top: nt.to_u32(),
+            left: nl.to_u32(),
+            bottom: nb.to_u32(),
+            right: nr.to_u32(),
+        }
+        if !cross {
+            return move_write_rect(operand.shape, ends.view_of(), operator, qualifier, moved, true)
+        }
+        let to_q: str = if mv.moving && !qualified { "" } else { mv.target_qualifier.clone() }
+        return move_write_rect(operand.shape, ends.view_of(), operator, to_q, moved, false)
+    }
+    if sheet == mv.target_sheet && rect_within(rect, mv.target) {
+        return .Some("${kept_qualifier}#REF!")
+    }
+    let gone: Option<Rect> = if sheet == mv.target_sheet && rect_meets(rect, mv.target) && !mv.from_outside {
+        .Some(mv.target)
+    } else if cross && sheet == mv.source_sheet && rect_meets(rect, mv.source) {
+        .Some(mv.source)
+    } else {
+        .None
+    }
+    match gone {
+        .Some(g) => match rect_without(rect, g) {
+            .Some(left) => {
+                if !is_cell_shape {
+                    move_write_rect(operand.shape, ends.view_of(), operator, kept_qualifier, left, true)
+                } else {
+                    unchanged_res
+                }
+            }
+            .None => unchanged_res
+        }
+        .None => unchanged_res
+    }
+}
+
+priv fn move_format_end(shape: ReferenceShape, end_s: str, row: u32, col: u32) -> str {
+    let abs_d: str = if std.text.starts_with(end_s, "$") { "$" } else { "" }
+    match shape {
+        .Rows { .. } => "${abs_d}${row}"
+        .Columns { .. } => {
+            let cl: str = column_letters(col)
+            "${abs_d}${cl}"
+        }
+        _ => cell_text_with_dollars(end_s, row, col)
+    }
+}
+
+priv fn move_write_rect(
+    shape: ReferenceShape,
+    ends: [str],
+    operator: str,
+    q: str,
+    area: Rect,
+    keep_eq: bool,
+) -> Option<str> {
+    if shape is .Cell { .. } {
+        if ends.len() != 1u64 {
+            return .None
+        }
+        let (et, _): (str, str) = split_end_parts(ends[0u64])
+        let ct: str = cell_text_with_dollars(et, area.top, area.left)
+        return .Some("${q}${ct}")
+    }
+    if ends.len() != 2u64 {
+        return .None
+    }
+    let (ft, fq): (str, str) = split_end_parts(ends[0u64])
+    let (lt, lq): (str, str) = split_end_parts(ends[1u64])
+    let fq2: str = if keep_eq { fq } else { "" }
+    let lq2: str = if keep_eq { lq } else { "" }
+    let s1: str = move_format_end(shape, ft, area.top, area.left)
+    let s2: str = move_format_end(shape, lt, area.bottom, area.right)
+    .Some("${q}${fq2}${s1}${operator}${lq2}${s2}")
+}
+
+// ---------------------------------------------------------------------------
+// Sheet Rename / Copy / Remove / Move Helpers
+// ---------------------------------------------------------------------------
+
+priv fn linked_sites(
+    tree: calc_syntax.SyntaxTree,
+    anchor: FormulaAnchor,
+) -> Vec<ReferenceSite> needs { ReferenceCatalog } {
+    let sites: Vec<ReferenceSite> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        match external_operand(tree, nid, .A1, anchor) {
+            .Some(op) => {
+                match ReferenceCatalog.external_sheet(op.book, op.sheet) {
+                    .Some(sheet) => {
+                        sites.push(ReferenceSite {
+                            span: tree.node_view(nid).span,
+                            binding: .Ok(ReferenceOperand { sheet: .Sheet { id: sheet }, shape: op.shape }),
+                            structured: false,
+                            this_row: false,
+                        })
+                    }
+                    .None => {}
+                }
+                continue
+            }
+            .None => {}
+        }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        let i: u64 = 0u64
+        while i < node.children.len() {
+            match node.children[i] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            i += 1u64
+        }
+    }
+    sites
+}
+
+priv fn collect_sheet_span_tokens(
+    tree: calc_syntax.SyntaxTree,
+) -> Vec<(calc_syntax.TokenId, calc_syntax.TokenId)> {
+    let out: Vec<(calc_syntax.TokenId, calc_syntax.TokenId)> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .SheetSpan3DReferenceExpr {
+            let names: Vec<calc_syntax.TokenId> = []
+            let i: u64 = 0u64
+            while i < node.children.len() {
+                match node.children[i] {
+                    .Token(tid) => {
+                        let k: calc_syntax.TokenKind = tree.token_view(tid).kind
+                        if k == .Identifier || k == .QuotedIdentifier {
+                            names.push(tid)
+                        }
+                    }
+                    .Node(_) => {}
+                }
+                i += 1u64
+            }
+            if names.len() == 2u64 {
+                out.push((names[0u64], names[1u64]))
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+    out
+}
+
+priv fn collect_qualifier_tokens(tree: calc_syntax.SyntaxTree) -> Vec<calc_syntax.TokenId> {
+    let out: Vec<calc_syntax.TokenId> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .QualifiedReferenceExpr {
+            match first_child_token(tree, nid) {
+                .Some(tid) => {
+                    let k: calc_syntax.TokenKind = tree.token_view(tid).kind
+                    if k == .Identifier || k == .QuotedIdentifier {
+                        out.push(tid)
+                    }
+                }
+                .None => {}
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+    out
+}
+
+priv fn collect_written_qualifiers(
+    tree: calc_syntax.SyntaxTree,
+) -> Vec<(calc_syntax.TextSpan, WrittenQualifier)> {
+    let out: Vec<(calc_syntax.TextSpan, WrittenQualifier)> = []
+    let spans: Vec<(calc_syntax.TokenId, calc_syntax.TokenId)> = collect_sheet_span_tokens(tree)
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let (f_id, l_id): (calc_syntax.TokenId, calc_syntax.TokenId) = spans[si]
+        let ft: view calc_syntax.Token = tree.token_view(f_id)
+        let lt: view calc_syntax.Token = tree.token_view(l_id)
+        match (written_qualifier_of(ft), written_qualifier_of(lt)) {
+            (.Some(from_q), .Some(to_q)) => {
+                out.push((
+                    calc_syntax.TextSpan.covering(ft.span, lt.span),
+                    WrittenQualifier { book: from_q.book, sheet: from_q.sheet, last: .Some(to_q.sheet) },
+                ))
+            }
+            _ => {}
+        }
+        si += 1u64
+    }
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .QualifiedReferenceExpr {
+            match first_child_token(tree, nid) {
+                .Some(tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(tid)
+                    match written_qualifier_of(tv) {
+                        .Some(wq) => {
+                            let bang: u64 = if std.text.ends_with(tv.text, "!") { 1u64 } else { 0u64 }
+                            out.push((calc_syntax.TextSpan.new(tv.span.start, tv.span.len - bang), wq))
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+    out
+}
+
+priv fn quoted_span_of(tok: view calc_syntax.Token) -> Option<(str, str)> {
+    if tok.kind != .QuotedIdentifier {
+        return .None
+    }
+    let name: str = unquoted_strict(tok.text)
+    try {
+        let p: std.text.Pair = std.text.split_once(name, ":")?
+        .Some((p.before, p.after))
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv enum SpanAfter {
+    Unchanged
+    Ends { first: str, last: str }
+    Gone
+}
+
+priv fn order_pos_by_name(
+    name: str,
+    order: [(calc_value.SheetId, str)],
+) -> Option<u64> needs { ReferenceCatalog } {
+    let id: calc_value.SheetId = match ReferenceCatalog.sheet_named(name) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i: u64 = 0u64
+    while i < order.len() {
+        if order[i].0 == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn span_without(
+    first: str,
+    last: str,
+    removed: calc_value.SheetId,
+    order: [(calc_value.SheetId, str)],
+) -> SpanAfter needs { ReferenceCatalog } {
+    let i: u64 = match order_pos_by_name(first, order) { .Some(v) => v, .None => return .Unchanged }
+    let j: u64 = match order_pos_by_name(last, order) { .Some(v) => v, .None => return .Unchanged }
+    if order[i].0 != removed && order[j].0 != removed {
+        return .Unchanged
+    }
+    let lo: u64 = u64_min_t(i, j)
+    let hi: u64 = u64_max_t(i, j)
+    let kept: Vec<str> = []
+    let k: u64 = lo
+    while k <= hi {
+        if order[k].0 != removed {
+            kept.push(order[k].1.clone())
+        }
+        k += 1u64
+    }
+    if kept.is_empty() {
+        .Gone
+    } else {
+        let low: str = kept[0u64].clone()
+        let high: str = kept[kept.len() - 1u64].clone()
+        if i <= j {
+            .Ends { first: low, last: high }
+        } else {
+            .Ends { first: high, last: low }
+        }
+    }
+}
+
+priv fn sheet_removal_edits(
+    tree: calc_syntax.SyntaxTree,
+    removed: calc_value.SheetId,
+    order: [(calc_value.SheetId, str)],
+    mut out: Vec<Utf16Edit>,
+) needs { ReferenceCatalog } {
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        match node.kind {
+            .QualifiedReferenceExpr => {
+                if node.children.len() >= 2u64 {
+                    match (node.children[0u64], node.children[1u64]) {
+                        (.Token(tok_id), .Token(bang_id)) => {
+                            let tv: view calc_syntax.Token = tree.token_view(tok_id)
+                            let bv: view calc_syntax.Token = tree.token_view(bang_id)
+                            if tv.kind == .Identifier || tv.kind == .QuotedIdentifier {
+                                match quoted_span_of(tv) {
+                                    .Some((first, last)) => match span_without(first, last, removed, order) {
+                                        .Unchanged => {}
+                                        .Ends { first: a, last: b } => {
+                                            out.push(Utf16Edit {
+                                                span: tv.span,
+                                                replacement: format_sheet_span_qualifier(a, b),
+                                            })
+                                        }
+                                        .Gone => {
+                                            out.push(Utf16Edit {
+                                                span: calc_syntax.TextSpan.covering(tv.span, bv.span),
+                                                replacement: "#REF!",
+                                            })
+                                        }
+                                    }
+                                    .None => {
+                                        if ReferenceCatalog.sheet_named(unquoted_strict(tv.text)) == .Some(removed) {
+                                            out.push(Utf16Edit {
+                                                span: calc_syntax.TextSpan.covering(tv.span, bv.span),
+                                                replacement: "#REF!",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .SheetSpan3DReferenceExpr => {
+                let toks: Vec<calc_syntax.TokenId> = []
+                let i: u64 = 0u64
+                while i < node.children.len() {
+                    match node.children[i] {
+                        .Token(tid) => {
+                            let k: calc_syntax.TokenKind = tree.token_view(tid).kind
+                            if k == .Identifier || k == .QuotedIdentifier || k == .Bang {
+                                toks.push(tid)
+                            }
+                        }
+                        .Node(_) => {}
+                    }
+                    i += 1u64
+                }
+                if toks.len() == 3u64 {
+                    let ft: view calc_syntax.Token = tree.token_view(toks[0u64])
+                    let lt: view calc_syntax.Token = tree.token_view(toks[1u64])
+                    let bt: view calc_syntax.Token = tree.token_view(toks[2u64])
+                    let pi: Option<u64> = order_pos_by_name(unquoted_strict(ft.text), order)
+                    let pj: Option<u64> = order_pos_by_name(unquoted_strict(lt.text), order)
+                    match (pi, pj) {
+                        (.Some(ii), .Some(jj)) => {
+                            let touched: bool = order[ii].0 == removed || order[jj].0 == removed
+                            if touched {
+                                let lo: u64 = u64_min_t(ii, jj)
+                                let hi: u64 = u64_max_t(ii, jj)
+                                let kept: Vec<str> = []
+                                let k: u64 = lo
+                                while k <= hi {
+                                    if order[k].0 != removed {
+                                        kept.push(order[k].1.clone())
+                                    }
+                                    k += 1u64
+                                }
+                                let cov: calc_syntax.TextSpan = calc_syntax.TextSpan.covering(ft.span, bt.span)
+                                if kept.is_empty() {
+                                    out.push(Utf16Edit { span: cov, replacement: "#REF!" })
+                                } else {
+                                    let low: str = kept[0u64].clone()
+                                    let high: str = kept[kept.len() - 1u64].clone()
+                                    let (nf, nl): (str, str) = if ii <= jj { (low, high) } else { (high, low) }
+                                    let q: str = format_sheet_span_qualifier(nf, nl)
+                                    out.push(Utf16Edit { span: cov, replacement: "${q}!" })
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+}
+
+priv fn span_after_move(
+    first: str,
+    last: str,
+    moved: calc_value.SheetId,
+    order: [(calc_value.SheetId, str)],
+    to: u64,
+) -> Option<str> needs { ReferenceCatalog } {
+    let i: u64 = match order_pos_by_name(first, order) { .Some(v) => v, .None => return .None }
+    let j: u64 = match order_pos_by_name(last, order) { .Some(v) => v, .None => return .None }
+    if i == j {
+        return .None
+    }
+    let (p, q): (u64, u64) = if order[i].0 == moved {
+        (i, j)
+    } else if order[j].0 == moved {
+        (j, i)
+    } else {
+        return .None
+    }
+    let after: Vec<calc_value.SheetId> = []
+    let k: u64 = 0u64
+    while k < order.len() {
+        if k != p {
+            after.push(order[k].0)
+        }
+        k += 1u64
+    }
+    let ins: u64 = u64_min_t(to, after.len())
+    let moved_after: Vec<calc_value.SheetId> = Vec.with_capacity<calc_value.SheetId>(after.len() + 1u64)
+    let m: u64 = 0u64
+    while m < ins {
+        moved_after.push(after[m])
+        m += 1u64
+    }
+    moved_after.push(moved)
+    while m < after.len() {
+        moved_after.push(after[m])
+        m += 1u64
+    }
+    let moved_now: u64 = ins
+    let other_id: calc_value.SheetId = order[q].0
+    let other_now: u64 = 0u64
+    let found_other: bool = false
+    let r: u64 = 0u64
+    while r < moved_after.len() {
+        if moved_after[r] == other_id {
+            other_now = r
+            found_other = true
+            break
+        }
+        r += 1u64
+    }
+    if !found_other {
+        return .None
+    }
+    if (p < q) == (moved_now < other_now) {
+        return .None
+    }
+    let neighbour: u64 = if p < q { p + 1u64 } else { p - 1u64 }
+    let rep: str = order[neighbour].1
+    if neighbour == q {
+        .Some(format_sheet_qualifier(order[q].1))
+    } else if p == i {
+        .Some(format_sheet_span_qualifier(rep, last))
+    } else {
+        .Some(format_sheet_span_qualifier(first, rep))
+    }
+}
+
+priv fn sheet_move_edits(
+    tree: calc_syntax.SyntaxTree,
+    moved: calc_value.SheetId,
+    order: [(calc_value.SheetId, str)],
+    to: u64,
+    mut out: Vec<Utf16Edit>,
+) needs { ReferenceCatalog } {
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        match node.kind {
+            .QualifiedReferenceExpr => {
+                if node.children.len() >= 2u64 {
+                    match (node.children[0u64], node.children[1u64]) {
+                        (.Token(tok_id), .Token(bang_id)) => {
+                            let tv: view calc_syntax.Token = tree.token_view(tok_id)
+                            let bv: view calc_syntax.Token = tree.token_view(bang_id)
+                            match quoted_span_of(tv) {
+                                .Some((first, last)) => match span_after_move(first, last, moved, order, to) {
+                                    .Some(t) => out.push(Utf16Edit {
+                                        span: calc_syntax.TextSpan.covering(tv.span, bv.span),
+                                        replacement: "${t}!",
+                                    })
+                                    .None => {}
+                                }
+                                .None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .SheetSpan3DReferenceExpr => {
+                let toks: Vec<calc_syntax.TokenId> = []
+                let i: u64 = 0u64
+                while i < node.children.len() {
+                    match node.children[i] {
+                        .Token(tid) => {
+                            let k: calc_syntax.TokenKind = tree.token_view(tid).kind
+                            if k == .Identifier || k == .QuotedIdentifier || k == .Bang {
+                                toks.push(tid)
+                            }
+                        }
+                        .Node(_) => {}
+                    }
+                    i += 1u64
+                }
+                if toks.len() == 3u64 {
+                    let ft: view calc_syntax.Token = tree.token_view(toks[0u64])
+                    let lt: view calc_syntax.Token = tree.token_view(toks[1u64])
+                    let bt: view calc_syntax.Token = tree.token_view(toks[2u64])
+                    match span_after_move(unquoted_strict(ft.text), unquoted_strict(lt.text), moved, order, to) {
+                        .Some(t) => out.push(Utf16Edit {
+                            span: calc_syntax.TextSpan.covering(ft.span, bt.span),
+                            replacement: "${t}!",
+                        })
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Structural Transform Entry Points
+// ---------------------------------------------------------------------------
+
+priv fn transform_impl(
+    text: str,
+    at: calc_value.CellKey,
+    edit_opt: Option<StructuralEdit>,
+    is_name: bool,
+    use_qualify: bool,
+    qualify: WrittenQualifier -> str,
+) -> Option<str> needs { ReferenceCatalog } {
+    let source: str = "=${text}"
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    if !tree.diagnostics_view().is_empty() {
+        return .None
+    }
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(source)
+    let edits: Vec<Utf16Edit> = []
+    match edit_opt {
+        .None => {}
+        .Some(edit) => match edit.clone() {
+            .MoveCells { area, to, source_name, target_name } => {
+                let anchor: FormulaAnchor = FormulaAnchor.from_cell(at)
+                let moving: bool = !is_name && area.contains(at) && area.sheet() != to.sheet()
+                let tgt_area: calc_value.GridArea = match target_area_of(area, to) {
+                    .Some(a) => a
+                    .None => return .None
+                }
+                let mv: MoveSpec = MoveSpec {
+                    source: rect_of(area),
+                    source_sheet: area.sheet(),
+                    target: rect_of(tgt_area),
+                    target_sheet: to.sheet(),
+                    source_qualifier: sheet_qualifier(source_name),
+                    target_qualifier: sheet_qualifier(target_name),
+                    moving,
+                    from_outside: std.text.starts_with(source_name, "[") && !std.text.starts_with(target_name, "["),
+                }
+                let sites: Vec<ReferenceSite> = bind_references(tree, .A1, anchor)
+                let linked: Vec<ReferenceSite> = linked_sites(tree, anchor)
+                let li: u64 = 0u64
+                while li < linked.len() {
+                    sites.push(linked[li].clone())
+                    li += 1u64
+                }
+                let si: u64 = 0u64
+                while si < sites.len() {
+                    let site: ReferenceSite = sites[si]
+                    if is_name && name_ends_of(site, units.view_of(), edit) != .Absolute {
+                        si += 1u64
+                        continue
+                    }
+                    match move_site(site, units.view_of(), anchor, mv) {
+                        .Some(rep) => edits.push(Utf16Edit { span: site.span, replacement: rep })
+                        .None => {}
+                    }
+                    si += 1u64
+                }
+            }
+            .Insert { .. } | .Delete { .. } | .ShiftCells { .. } => {
+                let anchor: FormulaAnchor = FormulaAnchor.from_cell(at)
+                let sites: Vec<ReferenceSite> = bind_references(tree, .A1, anchor)
+                let linked: Vec<ReferenceSite> = linked_sites(tree, anchor)
+                let li: u64 = 0u64
+                while li < linked.len() {
+                    sites.push(linked[li].clone())
+                    li += 1u64
+                }
+                let si: u64 = 0u64
+                while si < sites.len() {
+                    let site: ReferenceSite = sites[si]
+                    if is_name {
+                        match name_ends_of(site, units.view_of(), edit) {
+                            .Absolute => {}
+                            .Relative => {
+                                si += 1u64
+                                continue
+                            }
+                            .Mixed => {
+                                match mixed_name_site(site, units.view_of(), anchor, edit) {
+                                    .Some(rep) => edits.push(Utf16Edit { span: site.span, replacement: rep })
+                                    .None => {}
+                                }
+                                si += 1u64
+                                continue
+                            }
+                        }
+                    }
+                    match axis_site(site, units.view_of(), anchor, edit) {
+                        .Some(rep) => edits.push(Utf16Edit { span: site.span, replacement: rep })
+                        .None => {}
+                    }
+                    si += 1u64
+                }
+            }
+            .RenameSheet { sheet, name: new_name } => {
+                let spans: Vec<(calc_syntax.TokenId, calc_syntax.TokenId)> = collect_sheet_span_tokens(tree)
+                let si: u64 = 0u64
+                while si < spans.len() {
+                    let (f_id, l_id): (calc_syntax.TokenId, calc_syntax.TokenId) = spans[si]
+                    let ft: view calc_syntax.Token = tree.token_view(f_id)
+                    let lt: view calc_syntax.Token = tree.token_view(l_id)
+                    let wf: str = unquoted_strict(ft.text)
+                    let wl: str = unquoted_strict(lt.text)
+                    let hit_f: bool = ReferenceCatalog.sheet_named(wf) == .Some(sheet)
+                    let hit_l: bool = ReferenceCatalog.sheet_named(wl) == .Some(sheet)
+                    if (hit_f && new_name != wf) || (hit_l && new_name != wl) {
+                        let rep: str = format_sheet_span_qualifier(
+                            if hit_f { new_name } else { wf },
+                            if hit_l { new_name } else { wl },
+                        )
+                        edits.push(Utf16Edit {
+                            span: calc_syntax.TextSpan.covering(ft.span, lt.span),
+                            replacement: move rep,
+                        })
+                    }
+                    si += 1u64
+                }
+                let qtoks: Vec<calc_syntax.TokenId> = collect_qualifier_tokens(tree)
+                let qi: u64 = 0u64
+                while qi < qtoks.len() {
+                    let tv: view calc_syntax.Token = tree.token_view(qtoks[qi])
+                    match quoted_span_of(tv) {
+                        .Some((first, last)) => {
+                            let hit_f: bool = ReferenceCatalog.sheet_named(first) == .Some(sheet)
+                            let hit_l: bool = ReferenceCatalog.sheet_named(last) == .Some(sheet)
+                            if (hit_f && new_name != first) || (hit_l && new_name != last) {
+                                let rep: str = format_sheet_span_qualifier(
+                                    if hit_f { new_name } else { first },
+                                    if hit_l { new_name } else { last },
+                                )
+                                edits.push(Utf16Edit { span: tv.span, replacement: move rep })
+                            }
+                        }
+                        .None => {
+                            let written: str = unquoted_strict(tv.text)
+                            if ReferenceCatalog.sheet_named(written) == .Some(sheet) {
+                                edits.push(Utf16Edit {
+                                    span: tv.span,
+                                    replacement: format_sheet_qualifier(new_name),
+                                })
+                            }
+                        }
+                    }
+                    qi += 1u64
+                }
+            }
+            .CopySheet { sheet, name: new_name } => {
+                let spans: Vec<(calc_syntax.TokenId, calc_syntax.TokenId)> = collect_sheet_span_tokens(tree)
+                let si: u64 = 0u64
+                while si < spans.len() {
+                    let (f_id, l_id): (calc_syntax.TokenId, calc_syntax.TokenId) = spans[si]
+                    let ft: view calc_syntax.Token = tree.token_view(f_id)
+                    let lt: view calc_syntax.Token = tree.token_view(l_id)
+                    let f_hit: bool = ReferenceCatalog.sheet_named(unquoted_strict(ft.text)) == .Some(sheet)
+                    let l_hit: bool = ReferenceCatalog.sheet_named(unquoted_strict(lt.text)) == .Some(sheet)
+                    if f_hit || l_hit {
+                        let cov: calc_syntax.TextSpan = calc_syntax.TextSpan.covering(ft.span, lt.span)
+                        let bang: u64 = if cov.end() < units.len() && units[cov.end()] == 0x21u16 { 1u64 } else { 0u64 }
+                        edits.push(Utf16Edit {
+                            span: calc_syntax.TextSpan.new(cov.start, cov.len + bang),
+                            replacement: "#REF!",
+                        })
+                    }
+                    si += 1u64
+                }
+                let named_edits: Vec<Utf16Edit> = []
+                let qtoks: Vec<calc_syntax.TokenId> = collect_qualifier_tokens(tree)
+                let qi: u64 = 0u64
+                while qi < qtoks.len() {
+                    let tv: view calc_syntax.Token = tree.token_view(qtoks[qi])
+                    match quoted_span_of(tv) {
+                        .Some((first, last)) => {
+                            let f_hit: bool = ReferenceCatalog.sheet_named(first) == .Some(sheet)
+                            let l_hit: bool = ReferenceCatalog.sheet_named(last) == .Some(sheet)
+                            if f_hit || l_hit {
+                                let bang: u64 = if tv.span.end() < units.len() && units[tv.span.end()] == 0x21u16 { 1u64 } else { 0u64 }
+                                edits.push(Utf16Edit {
+                                    span: calc_syntax.TextSpan.new(tv.span.start, tv.span.len + bang),
+                                    replacement: "#REF!",
+                                })
+                            }
+                        }
+                        .None => {
+                            if ReferenceCatalog.sheet_named(unquoted_strict(tv.text)) == .Some(sheet) {
+                                named_edits.push(Utf16Edit {
+                                    span: tv.span,
+                                    replacement: format_sheet_qualifier(new_name),
+                                })
+                            }
+                        }
+                    }
+                    qi += 1u64
+                }
+                let ni: u64 = 0u64
+                while ni < named_edits.len() {
+                    edits.push(named_edits[ni].clone())
+                    ni += 1u64
+                }
+            }
+            .RemoveSheet { sheet, order } => {
+                sheet_removal_edits(tree, sheet, order.view_of(), mut edits)
+            }
+            .MoveSheet { sheet, order, to } => {
+                sheet_move_edits(tree, sheet, order.view_of(), to, mut edits)
+            }
+        }
+    }
+    if use_qualify {
+        let wqs: Vec<(calc_syntax.TextSpan, WrittenQualifier)> = collect_written_qualifiers(tree)
+        let wi: u64 = 0u64
+        while wi < wqs.len() {
+            let sp: calc_syntax.TextSpan = wqs[wi].0
+            let covered: bool = false
+            let ei: u64 = 0u64
+            while ei < edits.len() {
+                if edits[ei].span.start <= sp.start && sp.end() <= edits[ei].span.end() {
+                    covered = true
+                    break
+                }
+                ei += 1u64
+            }
+            if !covered {
+                edits.push(Utf16Edit { span: sp, replacement: qualify(wqs[wi].1) })
+            }
+            wi += 1u64
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    let rewritten: str = match splice_utf16(source, move edits) {
+        .Some(s) => s
+        .None => return .None
+    }
+    try {
+        .Some(std.text.strip_prefix(rewritten, "=")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+/// Rewrites formula `text` (without leading `=`) at `at` under `edit`.
+/// Returns `.None` when unchanged or formula does not parse.
+pub fn transform_formula(
+    text: str,
+    at: calc_value.CellKey,
+    edit: StructuralEdit,
+) -> Option<str> needs { ReferenceCatalog } {
+    transform_impl(text, at, .Some(edit.clone()), false, false, { _wq => "" })
+}
+
+/// Rewrites defined-name formula `text` (without leading `=`) on `sheet` under `edit`.
+pub fn transform_name(
+    text: str,
+    sheet: calc_value.SheetId,
+    edit: StructuralEdit,
+) -> Option<str> needs { ReferenceCatalog } {
+    let a1: calc_value.CellKey = calc_value.GridArea.full_sheet(sheet).first()
+    transform_impl(text, a1, .Some(edit.clone()), true, false, { _wq => "" })
+}
+
+/// Rewrites formula `text` at `at` as another workbook holds it, mapping qualifiers via `qualify`.
+pub fn transform_for_workbook(
+    text: str,
+    at: calc_value.CellKey,
+    moving: Option<StructuralEdit>,
+    qualify: WrittenQualifier -> str,
+) -> Option<str> needs { ReferenceCatalog } {
+    transform_impl(text, at, moving, false, true, qualify)
+}
+
+/// Rewrites defined-name formula `text` on `sheet` for another workbook.
+pub fn transform_name_for_workbook(
+    text: str,
+    sheet: calc_value.SheetId,
+    moving: Option<StructuralEdit>,
+    qualify: WrittenQualifier -> str,
+) -> Option<str> needs { ReferenceCatalog } {
+    let a1: calc_value.CellKey = calc_value.GridArea.full_sheet(sheet).first()
+    transform_impl(text, a1, moving, true, true, qualify)
+}
+
+// ---------------------------------------------------------------------------
+// Dual A1/R1C1 Reading Pass (ported from eval/reading.rs for read_entry_in_r1c1 & entry.blood)
+// ---------------------------------------------------------------------------
+
+/// A name a formula writes where a value is taken.
+@derive(Eq, Show)
+pub struct ReadingLeaf {
+    pub span: calc_syntax.TextSpan
+    pub text: str
+    pub quoted: bool
+    pub bound: bool
+    pub a1_range: bool
+}
+
+/// The names of a formula as its LET and LAMBDA scopes declare them.
+pub struct ReadingNames {
+    pub declared: Vec<(calc_syntax.TextSpan, str)>
+    pub leaves: Vec<ReadingLeaf>
+    pub bound_calls: Vec<(calc_syntax.TextSpan, str)>
+    pub row_ranges: Vec<calc_syntax.TextSpan>
+    pub refused: Vec<calc_syntax.TextSpan>
+    pub column_pairs: Vec<calc_syntax.TextSpan>
+}
+
+priv fn declared_name_text(raw: str) -> str {
+    let stripped: Option<str> = try {
+        let a: str = std.text.strip_prefix(raw, "[")?
+        let b: str = std.text.strip_suffix(a, "]")?
+        .Some(b)
+    } catch {
+        NotFound { .. } => .None
+    }
+    match stripped {
+        .Some(inner) => inner
+        .None => raw.clone()
+    }
+}
+
+priv fn reading_param_key(raw: str) -> str {
+    let unpref: str = match strip_ascii_prefix_ci(raw, calc_func.PARAMETER_PREFIX) {
+        .Some(r) => r
+        .None => match strip_ascii_prefix_ci(raw, calc_func.OPTIONAL_PARAMETER_PREFIX) {
+            .Some(r) => r
+            .None => raw.clone()
+        }
+    }
+    calc_value.fold_parameter_name(unpref)
+}
+
+priv fn update_earliest_span(mut best: Option<calc_syntax.TextSpan>, sp: calc_syntax.TextSpan) {
+    match best {
+        .None => best = .Some(sp)
+        .Some(cur) => {
+            if sp.start < cur.start {
+                best = .Some(sp)
+            }
+        }
+    }
+}
+
+/// Where the formula first fails to read in `notation`, in source order; `.None` when it reads.
+pub fn ReadingNames.fails(rn: ReadingNames, notation: ReferenceNotation) -> Option<calc_syntax.TextSpan> {
+    let a1: bool = notation == .A1
+    let best: Option<calc_syntax.TextSpan> = .None
+    let i: u64 = 0u64
+    while i < rn.declared.len() {
+        let name: str = declared_name_text(rn.declared[i].1)
+        let fails: bool = if a1 { is_a1_cell(name) } else { is_r1c1_reference(name) }
+        if fails {
+            update_earliest_span(mut best, rn.declared[i].0)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < rn.leaves.len() {
+        let leaf: ReadingLeaf = rn.leaves[j]
+        let fails: bool = leaf.quoted || (if a1 {
+            !leaf.bound && !leaf.a1_range && is_r1c1_reference(leaf.text) && !is_a1_cell(leaf.text)
+        } else {
+            std.text.contains(leaf.text, "$")
+        })
+        if fails {
+            update_earliest_span(mut best, leaf.span)
+        }
+        j += 1u64
+    }
+    if !a1 {
+        let k: u64 = 0u64
+        while k < rn.row_ranges.len() {
+            update_earliest_span(mut best, rn.row_ranges[k])
+            k += 1u64
+        }
+    }
+    let r: u64 = 0u64
+    while r < rn.refused.len() {
+        update_earliest_span(mut best, rn.refused[r])
+        r += 1u64
+    }
+    best
+}
+
+/// Whether `leaf` is no reference in R1C1 and would be one in A1 text.
+pub fn ReadingNames.a1_only_cell(leaf: ReadingLeaf) -> bool {
+    !leaf.quoted && !leaf.bound && is_a1_cell(leaf.text) && !is_r1c1_reference(leaf.text)
+}
+
+priv fn reading_only_token(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.TokenId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.children.len() != 1u64 {
+        return .None
+    }
+    match node.children[0u64] {
+        .Token(tid) => .Some(tid)
+        .Node(_) => .None
+    }
+}
+
+priv fn reading_second_has_sheet(tree: calc_syntax.SyntaxTree, range_id: calc_syntax.SyntaxNodeId) -> bool {
+    let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, range_id)
+    if ops.len() < 2u64 {
+        return false
+    }
+    let k: calc_syntax.SyntaxKind = tree.node_view(ops[1u64]).kind
+    k == .QualifiedReferenceExpr || k == .SheetSpan3DReferenceExpr
+}
+
+priv fn reading_column_ends(tree: calc_syntax.SyntaxTree, range_id: calc_syntax.SyntaxNodeId) -> Vec<calc_syntax.TokenId> {
+    let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, range_id)
+    if ops.len() != 2u64 {
+        return []
+    }
+    let out: Vec<calc_syntax.TokenId> = []
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let op: calc_syntax.SyntaxNodeId = ops[i]
+        let k: calc_syntax.SyntaxKind = tree.node_view(op).kind
+        let inner: calc_syntax.SyntaxNodeId = if k == .QualifiedReferenceExpr || k == .SheetSpan3DReferenceExpr {
+            match tree.first_child_node(op) {
+                .Some(c) => c
+                .None => return []
+            }
+        } else {
+            op
+        }
+        if tree.node_view(inner).kind != .IdentifierExpr {
+            return []
+        }
+        let tid: calc_syntax.TokenId = match reading_only_token(tree, inner) {
+            .Some(t) => t
+            .None => return []
+        }
+        let ttext: str = tree.token_view(tid).text
+        let no_dollar: str = try { std.text.strip_prefix(ttext, "$")? } catch { NotFound { .. } => ttext.clone() }
+        if !is_a1_column(no_dollar) {
+            return []
+        }
+        out.push(tid)
+        i += 1u64
+    }
+    out
+}
+
+priv fn scope_declares(scopes: [(str, Option<u64>)], scope_in: Option<u64>, key: str) -> bool {
+    let cur: Option<u64> = scope_in
+    loop {
+        match cur {
+            .None => return false
+            .Some(idx) => {
+                if scopes[idx].0 == key {
+                    return true
+                }
+                cur = scopes[idx].1
+            }
+        }
+    }
+    false
+}
+
+priv fn reading_is_col_name(
+    tree: calc_syntax.SyntaxTree,
+    scopes: [(str, Option<u64>)],
+    scope: Option<u64>,
+    oid: calc_syntax.SyntaxNodeId,
+) -> bool {
+    if tree.node_view(oid).kind != .IdentifierExpr {
+        return false
+    }
+    match reading_only_token(tree, oid) {
+        .Some(tid) => {
+            let tt: str = tree.token_view(tid).text.clone()
+            is_a1_column(tt) && !is_r1c1_reference(tt) && !scope_declares(scopes, scope, reading_param_key(tt))
+        }
+        .None => false
+    }
+}
+
+/// Iterative walk collecting all declared names, value leaves, and range constraints in `tree`.
+pub fn reading_names(tree: calc_syntax.SyntaxTree) -> ReadingNames {
+    let rn: ReadingNames = ReadingNames {
+        declared: [],
+        leaves: [],
+        bound_calls: [],
+        row_ranges: [],
+        refused: [],
+        column_pairs: [],
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return rn
+    }
+    let scopes: Vec<(str, Option<u64>)> = []
+    let a1_ranges: Vec<calc_syntax.TextSpan> = []
+    let pending: Vec<(calc_syntax.SyntaxNodeId, Option<u64>, bool)> = [(expr_id, .None, false)]
+    while !pending.is_empty() {
+        let (nid, scope, qualified): (calc_syntax.SyntaxNodeId, Option<u64>, bool) =
+            try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        match node.kind {
+            .IdentifierExpr | .QuotedIdentifierExpr => {
+                let tid: calc_syntax.TokenId = match reading_only_token(tree, nid) {
+                    .Some(t) => t
+                    .None => continue
+                }
+                let tv: view calc_syntax.Token = tree.token_view(tid)
+                let quoted: bool = tv.kind == .QuotedIdentifier
+                if tv.kind != .Identifier && !quoted {
+                    continue
+                }
+                let bound: bool = !qualified && !quoted && scope_declares(scopes.view_of(), scope, reading_param_key(tv.text))
+                let in_a1_range: bool = false
+                let ri: u64 = 0u64
+                while ri < a1_ranges.len() {
+                    if a1_ranges[ri] == tv.span {
+                        in_a1_range = true
+                        break
+                    }
+                    ri += 1u64
+                }
+                rn.leaves.push(ReadingLeaf {
+                    span: tv.span,
+                    text: tv.text.clone(),
+                    quoted,
+                    bound,
+                    a1_range: in_a1_range,
+                })
+            }
+            .ArrayLiteralExpr => {}
+            .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => {
+                let kids: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    pending.push((kids[ki], scope, true))
+                    ki += 1u64
+                }
+            }
+            .RangeExpr => {
+                let ops: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                let any_num: bool = false
+                let oi: u64 = 0u64
+                while oi < ops.len() {
+                    if tree.node_view(ops[oi]).kind == .NumberLiteralExpr {
+                        any_num = true
+                    }
+                    oi += 1u64
+                }
+                if any_num {
+                    rn.row_ranges.push(node.span)
+                }
+                if ops.len() == 2u64 {
+                    if reading_is_col_name(tree, scopes.view_of(), scope, ops[0u64])
+                        && reading_is_col_name(tree, scopes.view_of(), scope, ops[1u64])
+                    {
+                        rn.column_pairs.push(tree.node_view(ops[1u64]).span)
+                    }
+                }
+                let sec_sheet: bool = reading_second_has_sheet(tree, nid)
+                let col_ends: Vec<calc_syntax.TokenId> = reading_column_ends(tree, nid)
+                if sec_sheet {
+                    let any_dollar: bool = false
+                    let ci: u64 = 0u64
+                    while ci < col_ends.len() {
+                        if std.text.starts_with(tree.token_view(col_ends[ci]).text, "$") {
+                            any_dollar = true
+                            break
+                        }
+                        ci += 1u64
+                    }
+                    if any_dollar {
+                        rn.refused.push(node.span)
+                    }
+                } else {
+                    let ci: u64 = 0u64
+                    while ci < col_ends.len() {
+                        a1_ranges.push(tree.token_view(col_ends[ci]).span)
+                        ci += 1u64
+                    }
+                }
+                let pi: u64 = 0u64
+                while pi < ops.len() {
+                    pending.push((ops[pi], scope, qualified))
+                    pi += 1u64
+                }
+            }
+            .TrimRangeExpr => {
+                let sec_sheet: bool = reading_second_has_sheet(tree, nid)
+                let col_ends: Vec<calc_syntax.TokenId> = reading_column_ends(tree, nid)
+                if sec_sheet {
+                    rn.row_ranges.push(node.span)
+                    if !col_ends.is_empty() {
+                        rn.refused.push(node.span)
+                    }
+                } else {
+                    let ci: u64 = 0u64
+                    while ci < col_ends.len() {
+                        a1_ranges.push(tree.token_view(col_ends[ci]).span)
+                        ci += 1u64
+                    }
+                }
+                let kids: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    pending.push((kids[ki], scope, qualified))
+                    ki += 1u64
+                }
+            }
+            .CallExpr => {
+                if node.children.len() != 2u64 {
+                    let kids: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                    let ki: u64 = 0u64
+                    while ki < kids.len() {
+                        pending.push((kids[ki], scope, false))
+                        ki += 1u64
+                    }
+                    continue
+                }
+                let (name_tid, list_nid): (calc_syntax.TokenId, calc_syntax.SyntaxNodeId) =
+                    match (node.children[0u64], node.children[1u64]) {
+                        (.Token(nt), .Node(ln)) => (nt, ln)
+                        _ => {
+                            let kids: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                            let ki: u64 = 0u64
+                            while ki < kids.len() {
+                                pending.push((kids[ki], scope, false))
+                                ki += 1u64
+                            }
+                            continue
+                        }
+                    }
+                let nv: view calc_syntax.Token = tree.token_view(name_tid)
+                let args: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, list_nid)
+                let unpref: str = calc_func.file_unprefixed(nv.text)
+                let bform: Option<calc_func.BindingForm> = calc_func.binding_form(unpref)
+                match bform {
+                    .None => {
+                        if scope_declares(scopes.view_of(), scope, reading_param_key(nv.text)) {
+                            rn.bound_calls.push((nv.span, nv.text.clone()))
+                        }
+                        let ai: u64 = 0u64
+                        while ai < args.len() {
+                            pending.push((args[ai], scope, false))
+                            ai += 1u64
+                        }
+                    }
+                    .Some(bf) => {
+                        let last: u64 = if args.len() > 0u64 { args.len() - 1u64 } else { 0u64 }
+                        let inner: Option<u64> = scope
+                        let ai: u64 = 0u64
+                        while ai < args.len() {
+                            let arg_id: calc_syntax.SyntaxNodeId = args[ai]
+                            let is_decl: bool = ai < last && (bf == .Lambda || ai % 2u64 == 0u64)
+                            let tok_opt: Option<calc_syntax.TokenId> = match reading_only_token(tree, arg_id) {
+                                .Some(t) => {
+                                    let tk: calc_syntax.TokenKind = tree.token_view(t).kind
+                                    if tk == .Identifier || tk == .BracketedQualifier { .Some(t) } else { .None }
+                                }
+                                .None => .None
+                            }
+                            match tok_opt {
+                                .Some(dtid) => {
+                                    if is_decl && tree.node_view(arg_id).kind == .IdentifierExpr {
+                                        let dtv: view calc_syntax.Token = tree.token_view(dtid)
+                                        rn.declared.push((dtv.span, dtv.text.clone()))
+                                        if bf == .Let && ai + 1u64 < args.len() {
+                                            pending.push((args[ai + 1u64], inner, false))
+                                        }
+                                        scopes.push((reading_param_key(declared_name_text(dtv.text)), inner))
+                                        inner = .Some(scopes.len() - 1u64)
+                                    } else if bf == .Let && ai % 2u64 == 1u64 && ai < last {
+                                        // already queued with declaration
+                                    } else {
+                                        pending.push((arg_id, inner, false))
+                                    }
+                                }
+                                .None => {
+                                    if bf == .Let && ai % 2u64 == 1u64 && ai < last {
+                                        // skipped
+                                    } else {
+                                        pending.push((arg_id, inner, false))
+                                    }
+                                }
+                            }
+                            ai += 1u64
+                        }
+                    }
+                }
+            }
+            _ => {
+                let kids: Vec<calc_syntax.SyntaxNodeId> = child_node_ids(tree, nid)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    pending.push((kids[ki], scope, false))
+                    ki += 1u64
+                }
+            }
+        }
+    }
+    rn
+}
+
+// ---------------------------------------------------------------------------
+// Notation Conversion (A1 <-> R1C1), Relocation & Transposed Paste
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum PlacingMode {
+    Formula
+    Transposed { source: calc_value.GridArea }
+    Name
+    Entry
+}
+
+priv fn axis_is_rel(a: AxisRef) -> bool { a is .Relative { .. } }
+
+priv fn trans_place_axis(pos: i64, was: AxisRef, anchor: u32, limit: u32) -> Option<AxisRef> {
+    if pos < 1i64 || pos > limit.to_i64() {
+        return .None
+    }
+    if axis_is_rel(was) {
+        .Some(.Relative { offset: (pos - anchor.to_i64()).to_i32() })
+    } else {
+        .Some(.Absolute { index: pos.to_u32() })
+    }
+}
+
+priv fn trans_row_to_col_axis(a: AxisRef, from: calc_value.CellKey, to: calc_value.CellKey) -> Option<AxisRef> {
+    let pos: i64 = to.column().to_i64() + a.at(from.row()) - from.row().to_i64()
+    trans_place_axis(pos, a, to.column(), calc_value.MAX_COLUMNS)
+}
+
+priv fn trans_col_to_row_axis(a: AxisRef, from: calc_value.CellKey, to: calc_value.CellKey) -> Option<AxisRef> {
+    let pos: i64 = to.row().to_i64() + a.at(from.column()) - from.column().to_i64()
+    trans_place_axis(pos, a, to.row(), calc_value.MAX_ROWS)
+}
+
+priv fn trans_cell_ref(c: CellRef, from: calc_value.CellKey, to: calc_value.CellKey) -> Option<CellRef> {
+    match (trans_col_to_row_axis(c.column, from, to), trans_row_to_col_axis(c.row, from, to)) {
+        (.Some(nr), .Some(nc)) => .Some(CellRef { row: nr, column: nc })
+        _ => .None
+    }
+}
+
+priv fn stay_axis_ref(a: AxisRef, f: u32, t: u32) -> AxisRef {
+    match a {
+        .Relative { offset } => .Relative { offset: offset + f.to_i32() - t.to_i32() }
+        .Absolute { index } => .Absolute { index }
+    }
+}
+
+priv fn stay_cell_ref(c: CellRef, from: calc_value.CellKey, to: calc_value.CellKey) -> CellRef {
+    CellRef {
+        row: stay_axis_ref(c.row, from.row(), to.row()),
+        column: stay_axis_ref(c.column, from.column(), to.column()),
+    }
+}
+
+priv fn transposed_shape(
+    shape: ReferenceShape,
+    from: calc_value.CellKey,
+    to: calc_value.CellKey,
+    reads_copied: bool,
+) -> ReferenceShape {
+    match shape {
+        .Cell { cell } => {
+            if reads_copied || (axis_is_rel(cell.row) && axis_is_rel(cell.column)) {
+                match trans_cell_ref(cell, from, to) {
+                    .Some(c) => .Cell { cell: c }
+                    .None => .Deleted
+                }
+            } else {
+                .Cell { cell: stay_cell_ref(cell, from, to) }
+            }
+        }
+        .Area { first, last } => {
+            let all_rel: bool = axis_is_rel(first.row) && axis_is_rel(first.column) && axis_is_rel(last.row) && axis_is_rel(last.column)
+            if reads_copied || all_rel {
+                match (trans_cell_ref(first, from, to), trans_cell_ref(last, from, to)) {
+                    (.Some(f), .Some(l)) => .Area { first: f, last: l }
+                    _ => .Deleted
+                }
+            } else {
+                .Area { first: stay_cell_ref(first, from, to), last: stay_cell_ref(last, from, to) }
+            }
+        }
+        .Columns { first, last } => {
+            if axis_is_rel(first) && axis_is_rel(last) {
+                let left: Option<AxisRef> = trans_row_to_col_axis(.Absolute { index: 1u32 }, from, to)
+                match (left, trans_col_to_row_axis(first, from, to), trans_col_to_row_axis(last, from, to)) {
+                    (.Some(l), .Some(r1), .Some(r2)) => .Area {
+                        first: CellRef { row: r1, column: l },
+                        last: CellRef { row: r2, column: .Absolute { index: calc_value.MAX_COLUMNS } },
+                    }
+                    _ => .Deleted
+                }
+            } else {
+                .Columns {
+                    first: stay_axis_ref(first, from.column(), to.column()),
+                    last: stay_axis_ref(last, from.column(), to.column()),
+                }
+            }
+        }
+        .Rows { first, last } => {
+            if axis_is_rel(first) && axis_is_rel(last) {
+                let top: Option<AxisRef> = trans_col_to_row_axis(.Absolute { index: 1u32 }, from, to)
+                match (top, trans_row_to_col_axis(first, from, to), trans_row_to_col_axis(last, from, to)) {
+                    (.Some(t), .Some(c1), .Some(c2)) => .Area {
+                        first: CellRef { row: t, column: c1 },
+                        last: CellRef { row: .Absolute { index: calc_value.MAX_ROWS }, column: c2 },
+                    }
+                    _ => .Deleted
+                }
+            } else {
+                .Rows {
+                    first: stay_axis_ref(first, from.row(), to.row()),
+                    last: stay_axis_ref(last, from.row(), to.row()),
+                }
+            }
+        }
+        .Deleted => .Deleted
+    }
+}
+
+priv fn make_typed_axis(pos: u32, anchor: u32, abs: bool) -> AxisRef {
+    if abs { .Absolute { index: pos } } else { .Relative { offset: pos.to_i32() - anchor.to_i32() } }
+}
+
+priv fn conv_typed_row(r: AxisRef, at: calc_value.CellKey, row_abs: bool) -> Option<AxisRef> {
+    match row_at(r, at) {
+        .Ok(pos) => .Some(make_typed_axis(pos, at.row(), row_abs))
+        .Err(_) => .None
+    }
+}
+
+priv fn conv_typed_col(c: AxisRef, at: calc_value.CellKey, col_abs: bool) -> Option<AxisRef> {
+    match column_at(c, at) {
+        .Ok(pos) => .Some(make_typed_axis(pos, at.column(), col_abs))
+        .Err(_) => .None
+    }
+}
+
+priv fn conv_typed_cell(c: CellRef, at: calc_value.CellKey, row_abs: bool, col_abs: bool) -> Option<CellRef> {
+    match (conv_typed_row(c.row, at, row_abs), conv_typed_col(c.column, at, col_abs)) {
+        (.Some(r), .Some(col)) => .Some(CellRef { row: r, column: col })
+        _ => .None
+    }
+}
+
+priv fn change_reference_type(
+    shape: ReferenceShape,
+    at: calc_value.CellKey,
+    ref_type: ReferenceType,
+) -> Option<ReferenceShape> {
+    let (row_abs, col_abs): (bool, bool) = match ref_type {
+        .Absolute => (true, true)
+        .AbsoluteRow => (true, false)
+        .AbsoluteColumn => (false, true)
+        .Relative => (false, false)
+    }
+    match shape {
+        .Cell { cell } => match conv_typed_cell(cell, at, row_abs, col_abs) { .Some(c) => .Some(.Cell { cell: c }), .None => .None }
+        .Area { first, last } => match (conv_typed_cell(first, at, row_abs, col_abs), conv_typed_cell(last, at, row_abs, col_abs)) {
+            (.Some(f), .Some(l)) => .Some(.Area { first: f, last: l })
+            _ => .None
+        }
+        .Rows { first, last } => match (conv_typed_row(first, at, row_abs), conv_typed_row(last, at, row_abs)) {
+            (.Some(f), .Some(l)) => .Some(.Rows { first: f, last: l })
+            _ => .None
+        }
+        .Columns { first, last } => match (conv_typed_col(first, at, col_abs), conv_typed_col(last, at, col_abs)) {
+            (.Some(f), .Some(l)) => .Some(.Columns { first: f, last: l })
+            _ => .None
+        }
+        .Deleted => .Some(.Deleted)
+    }
+}
+
+priv fn spell_range_end(raw: str, at: calc_value.CellKey, from: ReferenceNotation) -> Option<Spelled> {
+    let (et, _): (str, str) = split_end_parts(std.text.trim(raw))
+    match from {
+        .A1 => spell_a1(et, at.row(), at.column())
+        .R1C1 => spell_r1c1(et)
+    }
+}
+
+priv fn spelled_range(
+    text: str,
+    at: calc_value.CellKey,
+    from: ReferenceNotation,
+) -> Option<ReferenceShape> {
+    let ends: Vec<str> = split_range_ends(text)
+    if ends.len() != 2u64 {
+        return .None
+    }
+    match (spell_range_end(ends[0u64], at, from), spell_range_end(ends[1u64], at, from)) {
+        (.Some(.Cell { cell: f }), .Some(.Cell { cell: l })) => .Some(.Area { first: f, last: l })
+        (.Some(.Row { axis: f }), .Some(.Row { axis: l })) => .Some(.Rows { first: f, last: l })
+        (.Some(.Column { axis: f }), .Some(.Column { axis: l })) => .Some(.Columns { first: f, last: l })
+        _ => .None
+    }
+}
+
+priv fn spelled_reference(
+    text: str,
+    at: calc_value.CellKey,
+    from: ReferenceNotation,
+) -> Option<ReferenceShape> {
+    if split_range_ends(text).len() == 2u64 {
+        return spelled_range(text, at, from)
+    }
+    let trimmed: str = std.text.trim(text)
+    let one: Spelled = match from {
+        .A1 => match spell_a1(trimmed, at.row(), at.column()) { .Some(s) => s, .None => return .None }
+        .R1C1 => match spell_r1c1(trimmed) { .Some(s) => s, .None => return .None }
+    }
+    match one {
+        .Cell { cell } => .Some(.Cell { cell })
+        .Row { axis } => .Some(.Rows { first: axis, last: axis })
+        .Column { axis } => .Some(.Columns { first: axis, last: axis })
+        .OutsideGrid { .. } => .None
+    }
+}
+
+priv fn r1c1_axis_str(letter: str, axis: AxisRef) -> str {
+    match axis {
+        .Absolute { index } => "${letter}${index}"
+        .Relative { offset } => if offset == 0i32 { letter.clone() } else { "${letter}[${offset}]" }
+    }
+}
+
+priv fn r1c1_cell_str(c: CellRef) -> str {
+    let r: str = r1c1_axis_str("R", c.row)
+    let col: str = r1c1_axis_str("C", c.column)
+    "${r}${col}"
+}
+
+priv fn r1c1_text(shape: ReferenceShape) -> str {
+    match shape {
+        .Cell { cell } => r1c1_cell_str(cell)
+        .Area { first, last } => {
+            let a: str = r1c1_cell_str(first)
+            let b: str = r1c1_cell_str(last)
+            "${a}:${b}"
+        }
+        .Rows { first, last } => {
+            let a: str = r1c1_axis_str("R", first)
+            if first == last { a } else { let b: str = r1c1_axis_str("R", last); "${a}:${b}" }
+        }
+        .Columns { first, last } => {
+            let a: str = r1c1_axis_str("C", first)
+            if first == last { a } else { let b: str = r1c1_axis_str("C", last); "${a}:${b}" }
+        }
+        .Deleted => "#REF!"
+    }
+}
+
+priv fn a1_axis_str(axis: AxisRef, anchor: u32, max: u32, is_col: bool, wrap: bool) -> Option<str> {
+    let (dollar, index): (str, i64) = match axis {
+        .Absolute { index: idx } => ("$", idx.to_i64())
+        .Relative { offset } => {
+            if wrap {
+                ("", wrap_axis(axis, anchor, max).to_i64())
+            } else {
+                ("", anchor.to_i64() + offset.to_i64())
+            }
+        }
+    }
+    if index < 1i64 || index > max.to_i64() {
+        return .None
+    }
+    if is_col {
+        let cl: str = column_letters(index.to_u32())
+        .Some("${dollar}${cl}")
+    } else {
+        let u: u32 = index.to_u32()
+        .Some("${dollar}${u}")
+    }
+}
+
+priv fn a1_cell_str(c: CellRef, at: calc_value.CellKey, wrap: bool) -> Option<str> {
+    match (
+        a1_axis_str(c.column, at.column(), calc_value.MAX_COLUMNS, true, wrap),
+        a1_axis_str(c.row, at.row(), calc_value.MAX_ROWS, false, wrap),
+    ) {
+        (.Some(cs), .Some(rs)) => .Some("${cs}${rs}")
+        _ => .None
+    }
+}
+
+priv fn a1_text(shape: ReferenceShape, at: calc_value.CellKey, wrap: bool) -> str {
+    let res: Option<str> = match shape {
+        .Cell { cell } => a1_cell_str(cell, at, wrap)
+        .Area { first, last } => match (a1_cell_str(first, at, wrap), a1_cell_str(last, at, wrap)) {
+            (.Some(a), .Some(b)) => .Some("${a}:${b}")
+            _ => .None
+        }
+        .Rows { first, last } => match (
+            a1_axis_str(first, at.row(), calc_value.MAX_ROWS, false, wrap),
+            a1_axis_str(last, at.row(), calc_value.MAX_ROWS, false, wrap),
+        ) {
+            (.Some(a), .Some(b)) => .Some("${a}:${b}")
+            _ => .None
+        }
+        .Columns { first, last } => match (
+            a1_axis_str(first, at.column(), calc_value.MAX_COLUMNS, true, wrap),
+            a1_axis_str(last, at.column(), calc_value.MAX_COLUMNS, true, wrap),
+        ) {
+            (.Some(a), .Some(b)) => .Some("${a}:${b}")
+            _ => .None
+        }
+        .Deleted => .None
+    }
+    match res {
+        .Some(s) => s
+        .None => "#REF!"
+    }
+}
+
+priv fn has_param_prefix(t: str) -> bool {
+    (strip_ascii_prefix_ci(t, calc_func.PARAMETER_PREFIX) is .Some(_))
+        || (strip_ascii_prefix_ci(t, calc_func.OPTIONAL_PARAMETER_PREFIX) is .Some(_))
+}
+
+priv fn entry_names_edits(tree: calc_syntax.SyntaxTree) -> Vec<Utf16Edit> {
+    let rn: ReadingNames = reading_names(tree)
+    let edits: Vec<Utf16Edit> = []
+    let i: u64 = 0u64
+    while i < rn.declared.len() {
+        let sp: calc_syntax.TextSpan = rn.declared[i].0
+        let txt: str = rn.declared[i].1.clone()
+        if !has_param_prefix(txt) && !std.text.starts_with(txt, "[") {
+            edits.push(Utf16Edit { span: sp, replacement: "${calc_func.PARAMETER_PREFIX}${txt}" })
+        }
+        i += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < rn.bound_calls.len() {
+        let sp: calc_syntax.TextSpan = rn.bound_calls[bi].0
+        let txt: str = rn.bound_calls[bi].1.clone()
+        if !has_param_prefix(txt) && !std.text.starts_with(txt, "[") {
+            edits.push(Utf16Edit { span: sp, replacement: "${calc_func.PARAMETER_PREFIX}${txt}" })
+        }
+        bi += 1u64
+    }
+    let li: u64 = 0u64
+    while li < rn.leaves.len() {
+        let leaf: ReadingLeaf = rn.leaves[li]
+        if leaf.bound && !has_param_prefix(leaf.text) {
+            edits.push(Utf16Edit { span: leaf.span, replacement: "${calc_func.PARAMETER_PREFIX}${leaf.text}" })
+        } else if ReadingNames.a1_only_cell(leaf) {
+            edits.push(Utf16Edit { span: leaf.span, replacement: "'${leaf.text}'" })
+        }
+        li += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < rn.column_pairs.len() {
+        let sp: calc_syntax.TextSpan = rn.column_pairs[pi]
+        let txt: str = ""
+        let k: u64 = 0u64
+        while k < rn.leaves.len() {
+            if rn.leaves[k].span == sp {
+                txt = rn.leaves[k].text.clone()
+                break
+            }
+            k += 1u64
+        }
+        edits.push(Utf16Edit { span: sp, replacement: "(${txt})" })
+        pi += 1u64
+    }
+    edits
+}
+
+priv fn ranges_like_spans(
+    tree: calc_syntax.SyntaxTree,
+    at: calc_value.CellKey,
+    use_gate: bool,
+    gate: (calc_syntax.SyntaxTree, ReferenceNotation) -> bool,
+) -> Vec<Utf16Edit> needs { ReferenceCatalog } {
+    let found: Vec<Utf16Edit> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            match node.children[ci] {
+                .Node(cid) => pending.push(cid)
+                .Token(_) => {}
+            }
+            ci += 1u64
+        }
+        if node.kind != .SheetSpan3DReferenceExpr {
+            continue
+        }
+        let written: str = std.text.trim(tree.node_text(nid))
+        let pair: std.text.Pair = try { std.text.split_once(written, ":")? } catch { NotFound { .. } => continue }
+        if (spell_r1c1(pair.before) is .None) || (ReferenceCatalog.sheet_named(pair.before) is .Some(_)) {
+            continue
+        }
+        let f_conv: Option<str> = convert_notation_impl(pair.before, at, at, .R1C1, .A1, .None, .Entry, use_gate, gate)
+        let s_conv: Option<str> = convert_notation_impl(pair.after, at, at, .R1C1, .A1, .None, .Entry, use_gate, gate)
+        match (f_conv, s_conv) {
+            (.Some(a), .Some(b)) => found.push(Utf16Edit { span: node.span, replacement: "${a}:${b}" })
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn replace_first_colon(body: str, trimmed_op: str) -> str {
+    let pair: std.text.Pair = try { std.text.split_once(body, ":")? } catch { NotFound { .. } => return body.clone() }
+    "${pair.before}${trimmed_op}${pair.after}"
+}
+
+priv fn convert_notation_impl(
+    text: str,
+    at: calc_value.CellKey,
+    placed: calc_value.CellKey,
+    from: ReferenceNotation,
+    to: ReferenceNotation,
+    ref_type: Option<ReferenceType>,
+    placing: PlacingMode,
+    use_gate: bool,
+    entry_gate: (calc_syntax.SyntaxTree, ReferenceNotation) -> bool,
+) -> Option<str> needs { ReferenceCatalog } {
+    let source: str = "=${text}"
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    if !tree.diagnostics_view().is_empty() {
+        return .None
+    }
+    if placing == .Entry {
+        if use_gate {
+            if !entry_gate(tree, from) {
+                return .None
+            }
+        } else {
+            if reading_names(tree).fails(from) is .Some(_) {
+                return .None
+            }
+        }
+    }
+    let is_transposed: bool = placing is .Transposed { .. }
+    if from == to && (ref_type is .None) && at == placed && !is_transposed {
+        return .Some(text.clone())
+    }
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(source)
+    let anchor: FormulaAnchor = FormulaAnchor.from_cell(at)
+    let edits: Vec<Utf16Edit> = []
+    if placing == .Entry {
+        edits = entry_names_edits(tree)
+        let span_edits: Vec<Utf16Edit> = ranges_like_spans(tree, at, use_gate, entry_gate)
+        let si: u64 = 0u64
+        while si < span_edits.len() {
+            let se: Utf16Edit = span_edits[si].clone()
+            let kept: Vec<Utf16Edit> = []
+            let ei: u64 = 0u64
+            while ei < edits.len() {
+                let inner: calc_syntax.TextSpan = edits[ei].span
+                if inner.start < se.span.start || inner.end() > se.span.end() {
+                    kept.push(edits[ei].clone())
+                }
+                ei += 1u64
+            }
+            kept.push(move se)
+            edits = move kept
+            si += 1u64
+        }
+    }
+    let sites: Vec<ReferenceSite> = bind_references(tree, from, anchor)
+    let si: u64 = 0u64
+    while si < sites.len() {
+        let site: ReferenceSite = sites[si]
+        let written: str = match utf16_slice_to_str(units.view_of(), site.span) {
+            .Some(s) => s
+            .None => return .None
+        }
+        let bound: ReferenceShape = match site.binding {
+            .Ok(op) => op.shape
+            .Err(.ExternalWorkbook) => {
+                let (_, ext_body): (str, str) = split_site_qualifier(written)
+                match spelled_reference(ext_body, at, from) {
+                    .Some(sh) => sh
+                    .None => {
+                        if placing == .Name { return .None }
+                        si += 1u64
+                        continue
+                    }
+                }
+            }
+            .Err(_) => {
+                if placing == .Name { return .None }
+                si += 1u64
+                continue
+            }
+        }
+        if bound is .Deleted {
+            si += 1u64
+            continue
+        }
+        let (qualifier, selector): (str, str) = if site.structured {
+            split_table_qualifier(written)
+        } else {
+            split_site_qualifier(written)
+        }
+        if is_structured_selector(selector) {
+            let all_r1c1: bool = if from == .R1C1 {
+                let parts: Vec<str> = split_range_ends(selector)
+                let ok: bool = true
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    let trimmed_end: str = std.text.trim(parts[pi])
+                    let end_body: str = if pi > 0u64 {
+                        split_end_parts(trimmed_end).0
+                    } else {
+                        trimmed_end
+                    }
+                    if spell_r1c1(end_body) is .None {
+                        ok = false
+                        break
+                    }
+                    pi += 1u64
+                }
+                ok
+            } else {
+                false
+            }
+            if !all_r1c1 {
+                si += 1u64
+                continue
+            }
+        }
+        let shape0: ReferenceShape = match bound {
+            .Area { .. } | .Rows { .. } | .Columns { .. } => match spelled_range(selector, at, from) {
+                .Some(sh) => sh
+                .None => bound
+            }
+            _ => bound
+        }
+        let shape1: ReferenceShape = match placing {
+            .Transposed { source: src_area } => {
+                let copied: bool = match site.binding {
+                    .Ok(op) => match op.instantiate(anchor) {
+                        .Ok(a) => a.intersection(src_area) is .Some(_)
+                        .Err(_) => false
+                    }
+                    .Err(_) => false
+                }
+                transposed_shape(shape0, at, placed, copied)
+            }
+            _ => shape0
+        }
+        let shape2: ReferenceShape = match ref_type {
+            .Some(rt) => match change_reference_type(shape1, at, rt) {
+                .Some(sh) => sh
+                .None => .Deleted
+            }
+            .None => shape1
+        }
+        let wrap_a1: bool = placing == .Name || placing == .Entry
+        let body0: str = match to {
+            .R1C1 => r1c1_text(shape2)
+            .A1 => a1_text(shape2, placed, wrap_a1)
+        }
+        let body1: str = if to == .A1 && placing != .Name {
+            let split_c: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(body0, ":")?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            match split_c {
+                .Some(p) => match ordered_ends(p.before, p.after) {
+                    .Some((f, l)) => "${f}:${l}"
+                    .None => body0
+                }
+                .None => body0
+            }
+        } else {
+            body0
+        }
+        let op_str: str = range_operator_str(selector)
+        let body2: str = if op_str == ":" {
+            body1
+        } else if !std.text.contains(body1, ":") && !std.text.starts_with(body1, "#") {
+            "${body1}${op_str}${body1}"
+        } else {
+            replace_first_colon(body1, op_str)
+        }
+        let sel_ends: Vec<str> = split_range_ends(selector)
+        let second_q: str = if sel_ends.len() >= 2u64 {
+            split_site_qualifier(std.text.trim(sel_ends[1u64])).0
+        } else {
+            ""
+        }
+        let body3: str = if placing == .Entry && !second_q.is_empty() {
+            let split_c: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(body2, ":")?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            match split_c {
+                .Some(p) => "${p.before}:${second_q}${p.after}"
+                .None => body2
+            }
+        } else {
+            body2
+        }
+        edits.push(Utf16Edit { span: site.span, replacement: "${qualifier}${body3}" })
+        si += 1u64
+    }
+    let rewritten: str = match splice_utf16(source, move edits) {
+        .Some(s) => s
+        .None => return .None
+    }
+    try {
+        .Some(std.text.strip_prefix(rewritten, "=")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+/// Converts formula `text` (without `=`) at `at` between A1 and R1C1 notations.
+pub fn convert_notation(
+    text: str,
+    at: calc_value.CellKey,
+    from: ReferenceNotation,
+    to: ReferenceNotation,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_with_type(text, at, from, to, .None)
+}
+
+/// Converts notation and optionally changes absolute/relative axis treatment at `at`.
+pub fn convert_notation_with_type(
+    text: str,
+    at: calc_value.CellKey,
+    from: ReferenceNotation,
+    to: ReferenceNotation,
+    reference_type: Option<ReferenceType>,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_impl(text, at, at, from, to, reference_type, .Formula, false, { _t, _n => true })
+}
+
+/// Relocates A1 formula `text` (without `=`) from `from` to `to` without R1C1 round-tripping.
+pub fn relocated(
+    text: str,
+    from: calc_value.CellKey,
+    to: calc_value.CellKey,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_impl(text, from, to, .A1, .A1, .None, .Formula, false, { _t, _n => true })
+}
+
+/// Relocates A1 formula `text` (without `=`) for a transposed paste of `source` from `from` to `to`.
+pub fn relocated_transposed(
+    text: str,
+    source: calc_value.GridArea,
+    from: calc_value.CellKey,
+    to: calc_value.CellKey,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_impl(text, from, to, .A1, .A1, .None, .Transposed { source }, false, { _t, _n => true })
+}
+
+/// Converts an R1C1 defined-name definition to A1 stored form (wrapping relative coords from A1).
+pub fn convert_defined_name_r1c1(
+    text: str,
+    sheet: calc_value.SheetId,
+) -> Option<str> needs { ReferenceCatalog } {
+    let origin: calc_value.CellKey = calc_value.GridArea.full_sheet(sheet).first()
+    convert_notation_impl(text, origin, origin, .R1C1, .A1, .None, .Name, false, { _t, _n => true })
+}
+
+/// Reads an entered formula `text` (without `=`) in R1C1 notation at `at` and writes it in A1 stored form,
+/// using a caller-supplied full entry-gate predicate (`check_entry_in`).
+pub fn read_entry_in_r1c1_with_gate(
+    text: str,
+    at: calc_value.CellKey,
+    gate: (calc_syntax.SyntaxTree, ReferenceNotation) -> bool,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_impl(text, at, at, .R1C1, .A1, .None, .Entry, true, gate)
+}
+
+/// Reads an entered formula `text` (without `=`) in R1C1 notation at `at` and writes it in A1 stored form.
+pub fn read_entry_in_r1c1(
+    text: str,
+    at: calc_value.CellKey,
+) -> Option<str> needs { ReferenceCatalog } {
+    convert_notation_impl(text, at, at, .R1C1, .A1, .None, .Entry, false, { _t, _n => true })
+}
+
+/// Checks the supported rectangular cell-shift contract before mutating cells.
+pub fn shift_formula_supported(
+    text: str,
+    at: calc_value.CellKey,
+    area: calc_value.GridArea,
+    down: bool,
+    is_name: bool,
+) -> bool needs { ReferenceCatalog } {
+    let trimmed_eq: str = text.clone()
+    while std.text.starts_with(trimmed_eq, "=") {
+        trimmed_eq = slice_bytes_str(trimmed_eq, 1u64, trimmed_eq.len())
+    }
+    let source: str = "=${trimmed_eq}"
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    if !tree.diagnostics_view().is_empty() {
+        return false
+    }
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(source)
+    let anchor: FormulaAnchor = FormulaAnchor.from_cell(at)
+    let shift_edit: StructuralEdit = .ShiftCells { area, down, insert: true }
+    let sites: Vec<ReferenceSite> = bind_references(tree, .A1, anchor)
+    let i: u64 = 0u64
+    while i < sites.len() {
+        let site: ReferenceSite = sites[i]
+        let operand: ReferenceOperand = match site.binding {
+            .Ok(o) => o
+            .Err(_) => {
+                i += 1u64
+                continue
+            }
+        }
+        if operand.sheet is .Span { .. } {
+            return false
+        }
+        let placed: calc_value.GridArea = match operand.instantiate(anchor) {
+            .Ok(a) => a
+            .Err(_) => {
+                i += 1u64
+                continue
+            }
+        }
+        if placed.sheet() != area.sheet() {
+            i += 1u64
+            continue
+        }
+        if is_name && site.structured && !site.this_row {
+            i += 1u64
+            continue
+        }
+        if is_name && name_ends_of(site, units.view_of(), shift_edit) != .Absolute {
+            return false
+        }
+        let (low, high, last, band_low, band_high, band_first): (u32, u32, u32, u32, u32, u32) =
+            if down {
+                (
+                    placed.first().column(),
+                    placed.last().column(),
+                    placed.last().row(),
+                    area.first().column(),
+                    area.last().column(),
+                    area.first().row(),
+                )
+            } else {
+                (
+                    placed.first().row(),
+                    placed.last().row(),
+                    placed.last().column(),
+                    area.first().row(),
+                    area.last().row(),
+                    area.first().column(),
+                )
+            }
+        if high < band_low || low > band_high || last < band_first {
+            i += 1u64
+            continue
+        }
+        if site.this_row {
+            let at_cross: u32 = if down { at.column() } else { at.row() }
+            if !(at.sheet() == area.sheet() && at_cross >= band_low && at_cross <= band_high) {
+                return false
+            }
+        }
+        if low < band_low
+            || high > band_high
+            || (operand.shape is .Rows { .. })
+            || (operand.shape is .Columns { .. })
+        {
+            i += 1u64
+            continue
+        }
+        if is_name && name_ends_of(site, units.view_of(), shift_edit) != .Absolute {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

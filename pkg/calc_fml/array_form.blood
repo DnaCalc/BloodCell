@@ -1,0 +1,2033 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Unified Array-Form & File-Form Syntax Walk
+// Ported from crates/calc-fml/src/array_form.rs
+// ---------------------------------------------------------------------------
+
+/// Deepest syntax-tree nesting walked by `array_form_walk`.
+priv const ARRAY_FORM_MAX_DEPTH: u64 = 512u64
+
+/// What `array_form_walk` is asked of a formula.
+@derive(Copy, Eq, Hash, Show)
+pub enum Question {
+    /// Whether Excel stores the formula as a dynamic array.
+    Stored
+    /// File text of a formula the model holds (a bare name is a name, not a function value).
+    Held
+    /// Whether the formula is an array formula, reading held arrays in cells whole.
+    ReadsWhole
+}
+
+/// Why a formula has no file form.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileFormError {
+    /// The text is not valid UTF-16 or the parser reads it with a diagnostic.
+    Unreadable
+    /// The formula exceeds the converter's syntax nesting limit.
+    TooDeep
+}
+
+/// What `array_form_walk` learnt of a formula.
+@derive(Eq, Show)
+pub struct Walked {
+    /// UTF-16 code-unit edits `(start, end, replacement)` turning `=`-prefixed text into file text.
+    pub edits: Vec<(u64, u64, str)>
+    /// Something inside the formula makes the answer to the question yes.
+    pub inside: bool
+    /// The formula may show more than one value.
+    pub several: bool
+    /// Each `@` Excel omits from an ordinary formula, as `(at_span, operand_end)`.
+    pub implied: Vec<(calc_syntax.TextSpan, u64)>
+}
+
+impl std.Default for Walked {
+    fn default() -> Walked {
+        Walked {
+            edits: [],
+            inside: false,
+            several: false,
+            implied: [],
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum VectorShape {
+    UnknownOrMatrix
+    Single
+    Multiple
+}
+
+priv fn vector_from_axes(more_rows: bool, more_columns: bool) -> VectorShape {
+    if !more_rows && !more_columns {
+        .Single
+    } else if more_rows && more_columns {
+        .UnknownOrMatrix
+    } else {
+        .Multiple
+    }
+}
+
+@derive(Copy)
+priv struct AfShape {
+    multi: bool
+    group_cells: bool
+    constant_array: bool
+    vector: VectorShape
+    array_result: bool
+    range: bool
+    column: bool
+    one_element: bool
+    value: bool
+    named: bool
+    given: bool
+    returned: bool
+    worked_below: bool
+    position: Option<f64>
+    matched: bool
+}
+
+priv fn af_shape_default() -> AfShape {
+    AfShape {
+        multi: false,
+        group_cells: false,
+        constant_array: false,
+        vector: .UnknownOrMatrix,
+        array_result: false,
+        range: false,
+        column: false,
+        one_element: false,
+        value: false,
+        named: false,
+        given: false,
+        returned: false,
+        worked_below: false,
+        position: .None,
+        matched: false,
+    }
+}
+
+priv fn af_shape_multi(multi: bool) -> AfShape {
+    let s: AfShape = af_shape_default()
+    s.multi = multi
+    s
+}
+
+priv fn af_shape_may_be_reference(s: AfShape) -> bool {
+    s.named || !(s.constant_array || s.value)
+}
+
+@derive(Copy)
+priv struct AfParameter {
+    shape: AfShape
+    prefixed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+
+priv fn af_child_nodes(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> Vec<calc_syntax.SyntaxNodeId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    let out: Vec<calc_syntax.SyntaxNodeId> = []
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match node.children[i] {
+            .Node(cid) => out.push(cid)
+            .Token(_) => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn af_first_token(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.TokenId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match node.children[i] {
+            .Token(tid) => return .Some(tid)
+            .Node(_) => {}
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn af_function(name: str) -> Option<calc_func.FunctionFileForm> {
+    calc_func.file_form(std.text.ascii_upper_str(name))
+}
+
+priv fn af_is_function(name: str) -> bool {
+    let upper: str = std.text.ascii_upper_str(calc_func.invariant_call_spelling(name))
+    match calc_func.named(upper) {
+        .Some(d) => d.availability() != .AbsentOnWindows
+        .None => false
+    }
+}
+
+priv fn af_absent_on_windows(name: str) -> bool {
+    match calc_func.named(std.text.ascii_upper_str(name)) {
+        .Some(d) => d.availability() == .AbsentOnWindows
+        .None => false
+    }
+}
+
+priv fn af_has_prefix(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len() < 5u64 {
+        return false
+    }
+    let head: str = std.text.ascii_lower_str(slice_bytes_str(name, 0u64, 5u64))
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p: str = calc_func.FILE_NAME_PREFIXES[i]
+        if slice_bytes_str(p, 0u64, 5u64) == head {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses row and column of an A1 cell address without `$`; `.None` outside the grid.
+priv fn af_parse_cell(text: str) -> Option<(u32, u32)> {
+    if !is_a1_cell(text) {
+        return .None
+    }
+    let bs: [u8] = text
+    let digit_at: u64 = 0u64
+    while digit_at < bs.len() && !std.text.is_ascii_digit(bs[digit_at]) {
+        digit_at += 1u64
+    }
+    if digit_at == 0u64 || digit_at >= bs.len() {
+        return .None
+    }
+    let col: u32 = 0u32
+    let i: u64 = 0u64
+    while i < digit_at {
+        let up: u8 = std.text.ascii_upper(bs[i])
+        col = col * 26u32 + (up - 65u8).to_u32() + 1u32
+        i += 1u64
+    }
+    let row_str: str = slice_bytes_str(text, digit_at, bs.len())
+    match parse_u32_decimal_strict(row_str) {
+        .Some(r) => .Some((r, col))
+        .None => .None
+    }
+}
+
+priv fn af_alone_side(side: str) -> str {
+    let bs: [u8] = side
+    let after: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 33u8 {
+            after = i + 1u64
+        }
+        i += 1u64
+    }
+    std.text.ascii_upper_str(std.text.trim(slice_bytes_str(side, after, bs.len())))
+}
+
+priv fn af_is_row_number(side: str) -> bool {
+    match parse_u32_decimal_strict(side) {
+        .Some(r) => r >= 1u32 && r <= calc_value.MAX_ROWS
+        .None => false
+    }
+}
+
+priv fn vector_address(text: str) -> VectorShape {
+    let trimmed: str = std.text.trim(text)
+    let stripped: str = trimmed.clone()
+    while std.text.starts_with(stripped, "=") {
+        stripped = try { std.text.strip_prefix(stripped, "=")? } catch { NotFound { .. } => break }
+    }
+    let address: str = std.text.replace(stripped, "$", "")
+    let has_colon: bool = std.text.contains(address, ":")
+    let (raw_first, raw_last): (str, str) = try {
+        let p: std.text.Pair = std.text.split_once(address, ":")?
+        (p.before, p.after)
+    } catch {
+        NotFound { .. } => (address.clone(), address.clone())
+    }
+    let first: str = af_alone_side(raw_first)
+    let last: str = af_alone_side(raw_last)
+    match (af_parse_cell(first), af_parse_cell(last)) {
+        (.Some(c1), .Some(c2)) => return vector_from_axes(c1.0 != c2.0, c1.1 != c2.1)
+        _ => {}
+    }
+    if !has_colon {
+        .UnknownOrMatrix
+    } else if is_a1_column(first) && is_a1_column(last) {
+        vector_from_axes(true, first != last)
+    } else if af_is_row_number(first) && af_is_row_number(last) {
+        vector_from_axes(first != last, true)
+    } else {
+        .UnknownOrMatrix
+    }
+}
+
+priv fn named_vector(formula: str) -> VectorShape {
+    let trimmed: str = std.text.trim(formula)
+    let body: str = try { std.text.strip_prefix(trimmed, "=")? } catch { NotFound { .. } => trimmed.clone() }
+    let src: str = "="
+    src.push(body)
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(src)
+    let written: bool = match tree.expression_id() {
+        .Some(eid) => {
+            let k: calc_syntax.SyntaxKind = tree.node_view(eid).kind
+            k == .IdentifierExpr || k == .QualifiedReferenceExpr || k == .RangeExpr
+        }
+        .None => false
+    }
+    if written { vector_address(trimmed) } else { .UnknownOrMatrix }
+}
+
+priv fn is_lost_area(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.len() < 5u64 {
+        return false
+    }
+    let head: str = slice_bytes_str(text, 0u64, 5u64)
+    if !std.text.eq_ignore_ascii_case(head, "#REF!") {
+        return false
+    }
+    let tail: str = std.text.replace(slice_bytes_str(text, 5u64, bs.len()), "$", "")
+    af_parse_cell(tail) is .None
+}
+
+priv fn af_is_constant_formula(formula: str) -> bool {
+    let trimmed: str = std.text.trim(formula)
+    let text: str = try { std.text.strip_prefix(trimmed, "=")? } catch { NotFound { .. } => trimmed.clone() }
+    let digits: str = if std.text.starts_with(text, "+") {
+        try { std.text.strip_prefix(text, "+")? } catch { NotFound { .. } => text.clone() }
+    } else if std.text.starts_with(text, "-") {
+        try { std.text.strip_prefix(text, "-")? } catch { NotFound { .. } => text.clone() }
+    } else {
+        text.clone()
+    }
+    let dbs: [u8] = digits
+    if !dbs.is_empty() && (dbs[0u64] == 46u8 || std.text.is_ascii_digit(dbs[0u64])) {
+        let parsed_ok: bool = try {
+            let _v: f64 = std.num.parse_f64(text)?
+            true
+        } catch {
+            std.Malformed => false
+        }
+        if parsed_ok {
+            return true
+        }
+    }
+    let quoted_opt: Option<str> = try {
+        let a: str = std.text.strip_prefix(text, "\"")?
+        let b: str = std.text.strip_suffix(a, "\"")?
+        .Some(b)
+    } catch {
+        NotFound { .. } => .None
+    }
+    match quoted_opt {
+        .Some(inside) => {
+            if !std.text.contains(std.text.replace(inside, "\"\"", ""), "\"") {
+                return true
+            }
+        }
+        .None => {}
+    }
+    if std.text.eq_ignore_ascii_case(text, "TRUE") || std.text.eq_ignore_ascii_case(text, "FALSE") {
+        return true
+    }
+    std.text.starts_with(text, "#") && !is_lost_area(text)
+}
+
+// ---------------------------------------------------------------------------
+// External Book Extraction & Numbering (`named_books`, `with_book_names`)
+// ---------------------------------------------------------------------------
+
+priv fn book_of_token(tok: calc_syntax.Token) -> Option<(str, str, str)> {
+    let text: str = match tok.kind {
+        .BracketedQualifier => tok.text.clone()
+        .QuotedIdentifier => {
+            let stripped: Option<str> = try {
+                let a: str = std.text.strip_prefix(tok.text, "'")?
+                let b: str = std.text.strip_suffix(a, "'")?
+                .Some(b)
+            } catch {
+                NotFound { .. } => .None
+            }
+            match stripped {
+                .Some(inner) => std.text.replace(inner, "''", "'")
+                .None => return .None
+            }
+        }
+        _ => return .None
+    }
+    let p1: std.text.Pair = try { std.text.split_once(text, "[")? } catch { NotFound { .. } => return .None }
+    let p2: std.text.Pair = try { std.text.split_once(p1.after, "]")? } catch { NotFound { .. } => return .None }
+    if !p2.before.is_empty() && !p2.after.is_empty() {
+        .Some((p1.before, p2.before, p2.after))
+    } else {
+        .None
+    }
+}
+
+/// The `(folder, file, sheet)` of each external workbook that `formula` names by file name.
+pub fn named_books(formula: str) -> Vec<(str, str, str)> {
+    if !std.text.contains(formula, "[") {
+        return []
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+    let toks: Vec<calc_syntax.Token> = tree.tokens()
+    let out: Vec<(str, str, str)> = []
+    let i: u64 = 0u64
+    while i < toks.len() {
+        match book_of_token(toks[i]) {
+            .Some((folder, book, sheet)) => {
+                if !folder.is_empty() || (parse_u32_decimal_strict(book) is .None) {
+                    out.push((move folder, move book, move sheet))
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn all_alnum_or_more(text: str, allow_colon: bool) -> bool {
+    let at: u64 = 0u64
+    let n: u64 = text.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let cp: u32 = d.c
+        let ok: bool = std.text.is_alphanumeric(d.c)
+            || cp == 95u32 // '_'
+            || cp == 46u32 // '.'
+            || (allow_colon && cp == 58u32) // ':'
+        if !ok {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+priv fn starts_alpha_or_underscore(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let d: std.text.Decoded = std.text.decode_char(text, 0u64)
+    std.text.is_alphabetic(d.c) || d.c == 95u32
+}
+
+/// Rewrites `[n]Sheet` external workbook indices to Excel display names via `book(n) -> Option<(folder, file)>`.
+/// Returns `.None` when nothing changes.
+pub fn with_book_names(
+    formula: str,
+    book: u32 -> Option<(str, str)>,
+) -> Option<str> {
+    if !std.text.contains(formula, "[") {
+        return .None
+    }
+    let had_eq: bool = std.text.starts_with(formula, "=")
+    let source: str = if had_eq {
+        formula.clone()
+    } else {
+        let s: str = "="
+        s.push(formula)
+        s
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    let toks: Vec<calc_syntax.Token> = tree.tokens()
+    let edits: Vec<(u64, u64, str)> = []
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: calc_syntax.Token = toks[i]
+        match book_of_token(tok) {
+            .Some((own, number, sheet)) => {
+                if own.is_empty() {
+                    match parse_u32_decimal_strict(number) {
+                        .Some(num) => match book(num) {
+                            .Some((folder, file)) => {
+                                let plain: bool = folder.is_empty()
+                                    && all_alnum_or_more(file, false)
+                                    && starts_alpha_or_underscore(sheet)
+                                    && all_alnum_or_more(sheet, true)
+                                let raw: str = folder.clone()
+                                raw.push("[")
+                                raw.push(file)
+                                raw.push("]")
+                                raw.push(sheet)
+                                let written: str = if plain {
+                                    raw
+                                } else {
+                                    let q: str = "'"
+                                    q.push(std.text.replace(raw, "'", "''"))
+                                    q.push("'")
+                                    q
+                                }
+                                edits.push((tok.span.start, tok.span.end(), move written))
+                            }
+                            .None => {}
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    let shown: str = match apply_readback_edits(source, move edits) {
+        .Some(s) => s
+        .None => return .None
+    }
+    if had_eq {
+        .Some(shown)
+    } else {
+        let stripped: str = try { std.text.strip_prefix(shown, "=")? } catch { NotFound { .. } => shown }
+        .Some(stripped)
+    }
+}
+
+/// The edits that write an `@` and its operand (up to `end`) as a file does: `_xlfn.SINGLE(x)`.
+pub fn intersection_edits(at: calc_syntax.TextSpan, end: u64) -> [(u64, u64, str); 2] {
+    let name: str = match calc_func.operator_file_spelling(calc_func.IMPLICIT_INTERSECTION_ID) {
+        .Some(s) => s
+        .None => "_xlfn.SINGLE"
+    }
+    let open: str = name.clone()
+    open.push("(")
+    [(at.start, at.end(), move open), (end, end, ")")]
+}
+
+// ---------------------------------------------------------------------------
+// Walk State & Implementation
+// ---------------------------------------------------------------------------
+
+priv struct WalkState {
+    question: Question
+    edits: Vec<(u64, u64, str)>
+    dynamic: bool
+    intersected: bool
+    array_place: bool
+    implied: Vec<(calc_syntax.TextSpan, u64)>
+    scopes: Vec<Map<str, AfParameter>>
+}
+
+priv fn walk_reads(w: WalkState) -> bool {
+    w.question == .ReadsWhole || w.intersected
+}
+
+priv fn walk_stores(w: WalkState) -> bool {
+    w.question != .ReadsWhole
+}
+
+priv fn walk_stands_for_reference(
+    w: WalkState,
+    d: calc_func.DeclarationRef,
+    position: u64,
+    shape: AfShape,
+) -> bool {
+    if !walk_stores(w) || !(shape.constant_array || shape.array_result) {
+        return false
+    }
+    match d.parameter(position) {
+        .Some(p) => {
+            p.class == .Reference
+                || p.entry == .Reference
+                || (d.traits().lift_computed_array && p.class != .Value)
+        }
+        .None => false
+    }
+}
+
+priv fn walk_lambda_parameter() -> AfShape {
+    let s: AfShape = af_shape_default()
+    s.multi = true
+    s.named = true
+    s.array_result = true
+    s.given = true
+    s
+}
+
+priv fn walk_parameter(w: WalkState, name: str) -> Option<AfShape> {
+    let plain_opt: Option<str> = calc_func.strip_ascii_prefix(name, calc_func.PARAMETER_PREFIX)
+    let raw_key: str = match plain_opt {
+        .Some(p) => p
+        .None => name.clone()
+    }
+    let key: str = calc_value.fold_parameter_name(raw_key)
+    let i: u64 = w.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        match w.scopes[i].get_view(key) {
+            .Some(param) => {
+                if (plain_opt is .Some(_)) || !param.prefixed || !is_a1_cell(name) {
+                    return .Some(param.shape)
+                }
+                return .None
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn walk_declare(mut w: WalkState, name: str, shape: AfShape, prefixed: bool) {
+    let n: u64 = w.scopes.len()
+    if n == 0u64 {
+        return
+    }
+    let key: str = calc_value.fold_parameter_name(name)
+    w.scopes[n - 1u64].insert(move key, AfParameter { shape, prefixed })
+}
+
+priv fn walk_insert(mut w: WalkState, at: u64, text: str) {
+    w.edits.push((at, at, text.clone()))
+}
+
+priv fn walk_prefix_parameter(mut w: WalkState, tok: calc_syntax.Token) {
+    if !af_has_prefix(tok.text) {
+        walk_insert(mut w, tok.span.start, calc_func.PARAMETER_PREFIX)
+    }
+}
+
+priv fn walk_argument_place(
+    w: WalkState,
+    d: calc_func.DeclarationRef,
+    position: u64,
+) -> bool {
+    if d.demand().is_lazy() {
+        return false
+    }
+    let params: Vec<calc_func.Parameter> = d.parameters()
+    let lp: calc_func.LegacyPlace =
+        calc_func.LegacyPlace.for_grouped_position(params.view_of(), d.groups(), position)
+    if lp.takes_array() {
+        return true
+    }
+    let is_value: bool = match d.parameter_class_raw(position) {
+        .Some(c) => c == .Value
+        .None => true
+    }
+    w.array_place && ((is_value && lp != .SingleValue) || lp.lifts_references())
+}
+
+priv fn walk_number_external_book(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    links: [(u32, str)],
+) {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.children.is_empty() {
+        return
+    }
+    let qtid: calc_syntax.TokenId = match node.children[0u64] {
+        .Token(t) => t
+        .Node(_) => return
+    }
+    let qtok: view calc_syntax.Token = tree.token_view(qtid)
+    let (quoted, text): (bool, str) = match qtok.kind {
+        .BracketedQualifier => (false, qtok.text.clone())
+        .QuotedIdentifier => {
+            let inner: str = try {
+                let a: str = std.text.strip_prefix(qtok.text, "'")?
+                let b: str = std.text.strip_suffix(a, "'")?
+                b
+            } catch {
+                NotFound { .. } => qtok.text.clone()
+            }
+            (true, inner)
+        }
+        _ => return
+    }
+    let p1: std.text.Pair = try { std.text.split_once(text, "[")? } catch { NotFound { .. } => return }
+    let p2: std.text.Pair = try { std.text.split_once(p1.after, "]")? } catch { NotFound { .. } => return }
+    let folder: str = p1.before
+    let book: str = p2.before
+    let sheet: str = p2.after
+    if sheet.is_empty() || (folder.is_empty() && (parse_u32_decimal_strict(book) is .Some(_))) {
+        return
+    }
+    let found_num: Option<u32> = .None
+    let li: u64 = 0u64
+    while li < links.len() {
+        if calc_value.workbook_names_equal(book, links[li].1) {
+            found_num = .Some(links[li].0)
+            break
+        }
+        li += 1u64
+    }
+    let number: u32 = match found_num {
+        .Some(n) => n
+        .None => return
+    }
+    let book_part: str = if number == 0u32 {
+        ""
+    } else {
+        let s: str = "["
+        s.push_u64(number.to_u64())
+        s.push("]")
+        s
+    }
+    let plain: bool = starts_alpha_or_underscore(sheet) && all_alnum_or_more(sheet, false)
+    let written: str = if plain {
+        let s: str = book_part
+        s.push(sheet)
+        s
+    } else if quoted {
+        let s: str = "'"
+        s.push(book_part)
+        s.push(sheet)
+        s.push("'")
+        s
+    } else {
+        let s: str = "'"
+        s.push(book_part)
+        s.push(std.text.replace(sheet, "'", "''"))
+        s.push("'")
+        s
+    }
+    w.edits.push((qtok.span.start, qtok.span.end(), move written))
+}
+
+priv fn walk_name_shape(
+    sheet: Option<str>,
+    text: str,
+    name_formula: (Option<str>, str) -> Option<str>,
+) -> AfShape {
+    if (sheet is .None)
+        && (std.text.eq_ignore_ascii_case(text, "TRUE")
+            || std.text.eq_ignore_ascii_case(text, "FALSE")
+            || is_a1_cell(text))
+    {
+        let s: AfShape = af_shape_default()
+        s.value = !is_a1_cell(text)
+        return s
+    }
+    match structured_axes(text) {
+        .Some((more_rows, more_cols)) => {
+            let v: VectorShape = vector_from_axes(more_rows, more_cols)
+            let s: AfShape = af_shape_default()
+            s.multi = v != .Single
+            s.vector = v
+            return s
+        }
+        .None => {}
+    }
+    let formula_opt: Option<str> = name_formula(sheet, text)
+    let vec_shape: VectorShape = match formula_opt {
+        .Some(f) => named_vector(f)
+        .None => .UnknownOrMatrix
+    }
+    let is_multi: bool = match formula_opt {
+        .Some(f) => (vec_shape != .Single || std.text.contains(f, ":")) && !af_is_constant_formula(f)
+        .None => true
+    }
+    let s: AfShape = af_shape_default()
+    s.multi = is_multi
+    s.vector = vec_shape
+    s
+}
+
+priv fn walk_names_function(
+    w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    name_formula: (Option<str>, str) -> Option<str>,
+) -> bool {
+    if w.question == .Held {
+        return false
+    }
+    if tree.node_view(nid).kind != .IdentifierExpr {
+        return false
+    }
+    let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+    if tids.len() != 1u64 {
+        return false
+    }
+    let tv: view calc_syntax.Token = tree.token_view(tids[0u64])
+    if tv.kind != .Identifier {
+        return false
+    }
+    let tt: str = tv.text.clone()
+    !is_a1_cell(tt)
+        && !std.text.eq_ignore_ascii_case(tt, "TRUE")
+        && !std.text.eq_ignore_ascii_case(tt, "FALSE")
+        && (af_function(tt) is .Some(_))
+        && !af_absent_on_windows(tt)
+        && (walk_parameter(w, tt) is .None)
+        && (name_formula(.None, tt) is .None)
+}
+
+priv fn walk_sides(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<(), FileFormError> {
+    let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if !walk_names_function(w, tree, kids[i], name_formula) {
+            match walk_node(mut w, tree, kids[i], depth + 1u64, name_formula, links) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn walk_at(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    array_place: bool,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<AfShape, FileFormError> {
+    let outer: bool = w.array_place
+    w.array_place = array_place
+    let res: Result<AfShape, FileFormError> = walk_node(mut w, tree, nid, depth, name_formula, links)
+    w.array_place = outer
+    res
+}
+
+priv fn walk_operand(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<AfShape, FileFormError> {
+    if tree.node_view(nid).kind == .PrefixExpr {
+        match (af_first_token(tree, nid), tree.first_child_node(nid)) {
+            (.Some(at_tid), .Some(taken_nid)) => {
+                let at_tok: view calc_syntax.Token = tree.token_view(at_tid)
+                if at_tok.kind == .At {
+                    let sh: AfShape = match walk_node(mut w, tree, taken_nid, depth + 1u64, name_formula, links) {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(e)
+                    }
+                    let at_span: calc_syntax.TextSpan = at_tok.span
+                    let end_pos: u64 = tree.node_view(taken_nid).span.end()
+                    if sh.multi && !sh.given && tree.node_view(taken_nid).kind != .GroupingExpr {
+                        w.implied.push((at_span, end_pos))
+                    } else {
+                        let pair: [(u64, u64, str); 2] = intersection_edits(at_span, end_pos)
+                        w.edits.push((pair[0u64].0, pair[0u64].1, pair[0u64].2.clone()))
+                        w.edits.push((pair[1u64].0, pair[1u64].1, pair[1u64].2.clone()))
+                    }
+                    return .Ok(af_shape_default())
+                }
+            }
+            _ => {}
+        }
+    }
+    walk_node(mut w, tree, nid, depth, name_formula, links)
+}
+
+priv fn walk_node(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<AfShape, FileFormError> {
+    if depth > ARRAY_FORM_MAX_DEPTH {
+        return .Err(.TooDeep)
+    }
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    let kind: calc_syntax.SyntaxKind = node.kind
+    match kind {
+        .NumberLiteralExpr | .StringLiteralExpr | .ErrorLiteralExpr => {
+            let pos: Option<f64> = if kind == .NumberLiteralExpr {
+                let parsed: Option<f64> = try {
+                    .Some(std.num.parse_f64(std.text.trim(tree.node_text(nid)))?)
+                } catch {
+                    std.Malformed => .None
+                }
+                match parsed {
+                    .Some(n) => {
+                        if n >= 1.0 && std.f64.fract(n) == 0.0 {
+                            .Some(n)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let s: AfShape = af_shape_default()
+            s.value = true
+            s.position = pos
+            .Ok(s)
+        }
+        .OmittedArgExpr | .MissingExpr => .Ok(af_shape_multi(false))
+        .ArrayLiteralExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                match walk_node(mut w, tree, kids[ki], depth + 1u64, name_formula, links) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                ki += 1u64
+            }
+            let has_semi: bool = false
+            let has_comma: bool = false
+            let ci: u64 = 0u64
+            while ci < node.children.len() {
+                match node.children[ci] {
+                    .Token(tid) => {
+                        let tk: calc_syntax.TokenKind = tree.token_view(tid).kind
+                        if tk == .Semicolon {
+                            has_semi = true
+                        } else if tk == .Comma {
+                            has_comma = true
+                        }
+                    }
+                    .Node(_) => {}
+                }
+                ci += 1u64
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = true
+            s.constant_array = true
+            s.vector = vector_from_axes(has_semi, has_comma)
+            s.column = has_semi && !has_comma
+            .Ok(s)
+        }
+        .IdentifierExpr | .QuotedIdentifierExpr => {
+            let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+            let ti: u64 = 0u64
+            while ti < tids.len() {
+                if tree.token_view(tids[ti]).kind == .BracketedQualifier {
+                    return .Ok(af_shape_multi(true))
+                }
+                ti += 1u64
+            }
+            if tids.is_empty() {
+                return .Ok(af_shape_multi(false))
+            }
+            let first_tok: calc_syntax.Token = tree.token_view(tids[0u64]).to_owned()
+            if first_tok.kind == .Identifier {
+                match walk_parameter(w, first_tok.text) {
+                    .Some(param_shape) => {
+                        walk_prefix_parameter(mut w, first_tok)
+                        let s: AfShape = param_shape
+                        s.named = true
+                        return .Ok(s)
+                    }
+                    .None => {}
+                }
+            }
+            if walk_names_function(w, tree, nid, name_formula) {
+                walk_insert(mut w, first_tok.span.start, calc_func.FUNCTION_VALUE_PREFIX)
+                return .Ok(af_shape_multi(false))
+            }
+            if calc_func.strip_ascii_prefix(first_tok.text, calc_func.FUNCTION_VALUE_PREFIX) is .Some(_) {
+                return .Ok(af_shape_multi(false))
+            }
+            .Ok(walk_name_shape(.None, first_tok.text, name_formula))
+        }
+        .QualifiedReferenceExpr | .SheetSpan3DReferenceExpr => {
+            if kind == .QualifiedReferenceExpr {
+                walk_number_external_book(mut w, tree, nid, links)
+                match qualified_name(tree, nid) {
+                    .Some((sheet, name_tid)) => {
+                        let nt: str = tree.token_view(name_tid).text.clone()
+                        let sheet_opt: Option<str> = if is_a1_cell(nt) { .None } else { .Some(sheet) }
+                        return .Ok(walk_name_shape(sheet_opt, nt, name_formula))
+                    }
+                    .None => {}
+                }
+            }
+            let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let last_shape: AfShape = af_shape_default()
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                last_shape = match walk_node(mut w, tree, kids[ki], depth + 1u64, name_formula, links) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                ki += 1u64
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = last_shape.multi
+            s.vector = last_shape.vector
+            s.range = last_shape.range
+            .Ok(s)
+        }
+        .RangeExpr | .UnionExpr | .IntersectionExpr => {
+            if kind == .RangeExpr {
+                match walk_sides(mut w, tree, nid, depth, name_formula, links) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    match walk_node(mut w, tree, kids[ki], depth + 1u64, name_formula, links) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    ki += 1u64
+                }
+            }
+            let v: VectorShape = if kind == .RangeExpr {
+                vector_address(tree.node_text(nid))
+            } else {
+                .UnknownOrMatrix
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = true
+            s.vector = v
+            s.range = true
+            .Ok(s)
+        }
+        .GroupingExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let sh: AfShape = af_shape_default()
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                sh = match walk_node(mut w, tree, kids[ki], depth + 1u64, name_formula, links) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                ki += 1u64
+            }
+            .Ok(sh)
+        }
+        .BinaryExpr => {
+            // Walk left-associative operator chains iteratively along their left spine.
+            let rights: Vec<calc_syntax.SyntaxNodeId> = []
+            let current: calc_syntax.SyntaxNodeId = nid
+            while tree.node_view(current).kind == .BinaryExpr {
+                let ops: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, current)
+                if ops.len() >= 2u64 {
+                    rights.push(ops[1u64])
+                }
+                if !ops.is_empty() {
+                    current = ops[0u64]
+                } else {
+                    break
+                }
+            }
+            let any_multi: bool = false
+            let worked_below: bool = true
+            if tree.node_view(current).kind != .BinaryExpr {
+                let sh: AfShape = match walk_operand(mut w, tree, current, depth + 1u64, name_formula, links) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                if sh.multi {
+                    any_multi = true
+                    if !sh.worked_below {
+                        worked_below = false
+                    }
+                }
+            }
+            let ri: u64 = rights.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let sh: AfShape = match walk_operand(mut w, tree, rights[ri], depth + 1u64, name_formula, links) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                if sh.multi {
+                    any_multi = true
+                    if !sh.worked_below {
+                        worked_below = false
+                    }
+                }
+            }
+            if any_multi && !worked_below {
+                w.dynamic = true
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = any_multi
+            s.value = true
+            s.worked_below = any_multi && worked_below
+            .Ok(s)
+        }
+        .PrefixExpr => {
+            let op_opt: Option<(calc_syntax.TokenKind, calc_syntax.TextSpan)> = match af_first_token(tree, nid) {
+                .Some(tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(tid)
+                    .Some((tv.kind, tv.span))
+                }
+                .None => .None
+            }
+            let operand_opt: Option<calc_syntax.SyntaxNodeId> = tree.first_child_node(nid)
+            match (op_opt, operand_opt) {
+                (.Some((.At, span)), .Some(op_nid)) => {
+                    match walk_node(mut w, tree, op_nid, depth + 1u64, name_formula, links) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    let pair: [(u64, u64, str); 2] = intersection_edits(span, tree.node_view(op_nid).span.end())
+                    w.edits.push((pair[0u64].0, pair[0u64].1, pair[0u64].2.clone()))
+                    w.edits.push((pair[1u64].0, pair[1u64].1, pair[1u64].2.clone()))
+                    .Ok(af_shape_multi(false))
+                }
+                (op_info, .Some(op_nid)) => {
+                    let sh: AfShape = match walk_operand(mut w, tree, op_nid, depth + 1u64, name_formula, links) {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(e)
+                    }
+                    let is_plus: bool = match op_info {
+                        .Some((.Plus, _)) => true
+                        _ => false
+                    }
+                    let pos: Option<f64> = if is_plus { sh.position } else { .None }
+                    if sh.multi && !sh.worked_below {
+                        w.dynamic = true
+                    }
+                    let s: AfShape = af_shape_default()
+                    s.multi = sh.multi
+                    s.value = true
+                    s.worked_below = sh.worked_below
+                    s.position = pos
+                    .Ok(s)
+                }
+                (_, .None) => .Ok(af_shape_multi(false))
+            }
+        }
+        .PostfixExpr => {
+            let operand_nid: calc_syntax.SyntaxNodeId = match tree.first_child_node(nid) {
+                .Some(c) => c
+                .None => return .Ok(af_shape_multi(false))
+            }
+            let op_opt: Option<(calc_syntax.TokenKind, calc_syntax.TextSpan)> = .None
+            let ci: u64 = node.children.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                match node.children[ci] {
+                    .Token(tid) => {
+                        let tv: view calc_syntax.Token = tree.token_view(tid)
+                        op_opt = .Some((tv.kind, tv.span))
+                        break
+                    }
+                    .Node(_) => {}
+                }
+            }
+            match op_opt {
+                .Some((.Hash, span)) => {
+                    let file_name: str = match calc_func.operator_file_spelling(calc_func.SPILL_ID) {
+                        .Some(s) => s
+                        .None => "_xlfn.ANCHORARRAY"
+                    }
+                    let open: str = file_name.clone()
+                    open.push("(")
+                    walk_insert(mut w, tree.node_view(operand_nid).span.start, open)
+                    match walk_node(mut w, tree, operand_nid, depth + 1u64, name_formula, links) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    w.edits.push((span.start, span.end(), ")"))
+                    return .Ok(af_shape_multi(true))
+                }
+                _ => {}
+            }
+            let sh: AfShape = match walk_operand(mut w, tree, operand_nid, depth + 1u64, name_formula, links) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            if sh.multi && !sh.worked_below {
+                w.dynamic = true
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = sh.multi
+            s.value = true
+            s.worked_below = sh.worked_below
+            .Ok(s)
+        }
+        .InvokeExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                let cid: calc_syntax.SyntaxNodeId = kids[ki]
+                if tree.node_view(cid).kind == .ArgumentList {
+                    let args: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, cid)
+                    let ai: u64 = 0u64
+                    while ai < args.len() {
+                        match walk_at(mut w, tree, args[ai], depth + 1u64, false, name_formula, links) {
+                            .Ok(_) => {}
+                            .Err(e) => return .Err(e)
+                        }
+                        ai += 1u64
+                    }
+                } else {
+                    match walk_at(mut w, tree, cid, depth + 1u64, false, name_formula, links) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+                ki += 1u64
+            }
+            let s: AfShape = af_shape_default()
+            s.multi = true
+            s.named = true
+            s.array_result = true
+            .Ok(s)
+        }
+        .CallExpr => walk_call(mut w, tree, nid, depth, name_formula, links)
+        .TrimRangeExpr => {
+            let toks: Vec<calc_syntax.TokenId> = []
+            let ci: u64 = 0u64
+            while ci < node.children.len() {
+                match node.children[ci] {
+                    .Token(tid) => toks.push(tid)
+                    .Node(_) => {}
+                }
+                ci += 1u64
+            }
+            if toks.is_empty() {
+                return .Err(.Unreadable)
+            }
+            let op_text: str = ""
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                op_text.push(tree.token_view(toks[ti]).text)
+                ti += 1u64
+            }
+            let (prefix, fname): (calc_func.FilePrefix, str) =
+                match calc_func.trim_reference_file_spelling(op_text) {
+                    .Some(p) => p
+                    .None => return .Err(.Unreadable)
+                }
+            let func_open: str = prefix.text()
+            func_open.push(fname)
+            func_open.push("(")
+            let first_span: calc_syntax.TextSpan = tree.token_view(toks[0u64]).span
+            let last_span: calc_syntax.TextSpan = tree.token_view(toks[toks.len() - 1u64]).span
+            walk_insert(mut w, node.span.start, func_open)
+            match walk_sides(mut w, tree, nid, depth, name_formula, links) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            w.edits.push((first_span.start, last_span.end(), ":"))
+            walk_insert(mut w, node.span.end(), ")")
+            .Ok(af_shape_multi(true))
+        }
+        .ArgumentList => {
+            let args: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                match walk_node(mut w, tree, args[ai], depth + 1u64, name_formula, links) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                ai += 1u64
+            }
+            .Ok(af_shape_multi(false))
+        }
+        .FormulaRoot | .UnsupportedExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+            let sh: AfShape = af_shape_default()
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                sh = match walk_node(mut w, tree, kids[ki], depth + 1u64, name_formula, links) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                ki += 1u64
+            }
+            .Ok(sh)
+        }
+    }
+}
+
+priv fn walk_call(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<AfShape, FileFormError> {
+    let name_tid: calc_syntax.TokenId = match af_first_token(tree, nid) {
+        .Some(t) => t
+        .None => return .Ok(af_shape_multi(true))
+    }
+    let list_nid: calc_syntax.SyntaxNodeId = match tree.first_child_node(nid) {
+        .Some(l) => l
+        .None => return .Ok(af_shape_multi(true))
+    }
+    let args: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, list_nid)
+    let name_tok: calc_syntax.Token = tree.token_view(name_tid).to_owned()
+    let text: str = name_tok.text.clone()
+    // Built-in call shadows LET-bound parameter of the same name.
+    if (walk_parameter(w, text) is .Some(_)) && !af_is_function(text) {
+        walk_prefix_parameter(mut w, name_tok)
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            match walk_at(mut w, tree, args[ai], depth + 1u64, false, name_formula, links) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            ai += 1u64
+        }
+        let s: AfShape = af_shape_default()
+        s.multi = true
+        s.named = true
+        s.array_result = true
+        return .Ok(s)
+    }
+    let prefixed: bool = af_has_prefix(text)
+    let plain: str = text.clone()
+    loop {
+        let stripped: bool = false
+        let pi: u64 = 0u64
+        while pi < 6u64 {
+            match calc_func.strip_ascii_prefix(plain, calc_func.FILE_NAME_PREFIXES[pi]) {
+                .Some(rest) => {
+                    plain = rest
+                    stripped = true
+                    break
+                }
+                .None => {}
+            }
+            pi += 1u64
+        }
+        if !stripped {
+            break
+        }
+    }
+    let upper: str = std.text.ascii_upper_str(plain)
+    let entry_opt: Option<calc_func.FunctionFileForm> = af_function(plain)
+    let bform_opt: Option<calc_func.BindingForm> = calc_func.binding_form(upper)
+    let is_language_binding: bool = match bform_opt {
+        .Some(_) => {
+            if !prefixed {
+                true
+            } else {
+                match entry_opt {
+                    .Some(entry) => match calc_func.file_prefix(entry.name) {
+                        .Some(fp) => {
+                            let full: str = fp.text()
+                            full.push(entry.name)
+                            std.text.eq_ignore_ascii_case(full, text)
+                        }
+                        .None => false
+                    }
+                    .None => false
+                }
+            }
+        }
+        .None => false
+    }
+    match bform_opt {
+        .Some(form) => {
+            if is_language_binding {
+                if !prefixed {
+                    walk_insert(mut w, name_tok.span.start, calc_func.FUTURE_FUNCTION_PREFIX)
+                }
+                return walk_binding(mut w, tree, form, args.view_of(), depth, name_formula, links)
+            }
+        }
+        .None => {}
+    }
+    if !prefixed {
+        match calc_func.file_prefix(upper) {
+            .Some(fp) => {
+                let pt: str = fp.text()
+                if !pt.is_empty() {
+                    walk_insert(mut w, name_tok.span.start, pt)
+                }
+            }
+            .None => {}
+        }
+    }
+    let shapes: Vec<AfShape> = Vec.with_capacity<AfShape>(args.len())
+    let own_opt: Option<calc_func.DeclarationRef> = calc_func.named(upper)
+    let pos: u64 = 0u64
+    while pos < args.len() {
+        let arg_array_place: bool = match own_opt {
+            .Some(d) => walk_argument_place(w, d, pos)
+            .None => false
+        }
+        let intersects: bool = !w.array_place && !arg_array_place && match (own_opt, entry_opt) {
+            (.Some(d), .Some(entry)) => {
+                !entry.positions.is_empty()
+                    && d.parameter_class_raw(pos) == .Some(.Value)
+                    && calc_func.file_form_lifts_range(d, entry, pos)
+            }
+            _ => false
+        }
+        let sh: AfShape = if intersects {
+            match walk_operand(mut w, tree, args[pos], depth + 1u64, name_formula, links) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            match walk_at(mut w, tree, args[pos], depth + 1u64, arg_array_place, name_formula, links) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+        }
+        shapes.push(sh)
+        pos += 1u64
+    }
+    // `_xlfn.SINGLE(x)` in a compiled formula's text.
+    match calc_func.operator_file_spelling(calc_func.IMPLICIT_INTERSECTION_ID) {
+        .Some(sp) => {
+            if std.text.eq_ignore_ascii_case(sp, text) {
+                return .Ok(af_shape_default())
+            }
+        }
+        .None => {}
+    }
+    let entry: calc_func.FunctionFileForm = match entry_opt {
+        .Some(e) => e
+        .None => {
+            match own_opt {
+                .Some(d) => {
+                    let runs: bool = false
+                    let si: u64 = 0u64
+                    while si < shapes.len() {
+                        let sh: AfShape = shapes[si]
+                        let param_runs: bool = match d.parameter(si) {
+                            .Some(p) => p.class == .Value || p.kernel_lifts
+                            .None => false
+                        }
+                        if walk_stands_for_reference(w, d, si, sh) || (sh.multi && !sh.worked_below && param_runs) {
+                            runs = true
+                            break
+                        }
+                        si += 1u64
+                    }
+                    if runs {
+                        w.dynamic = true
+                    }
+                    let s: AfShape = af_shape_default()
+                    s.multi = runs
+                    s.value = true
+                    return .Ok(s)
+                }
+                .None => return .Ok(af_shape_multi(true))
+            }
+        }
+    }
+    let count: u64 = args.len()
+    let base: bool = if entry.bases.is_empty() {
+        false
+    } else {
+        let at: u64 = if count >= entry.first_count { count - entry.first_count } else { 0u64 }
+        let last_b: u64 = entry.bases.len() - 1u64
+        entry.bases[if at < last_b { at } else { last_b }]
+    }
+    let multi: bool = base
+    let rule: calc_func.FileShapeRule = calc_func.file_shape_rule(upper)
+    let grouped_index: bool = !walk_reads(w)
+        && rule == .IndexNumbers
+        && !shapes.is_empty()
+        && shapes[0u64].group_cells
+    if grouped_index {
+        multi = true
+        w.dynamic = true
+    }
+    let literal_index: bool = if rule == .IndexNumbers && args.len() >= 2u64 {
+        let ok: bool = true
+        let end_sel: u64 = if shapes.len() < 3u64 { shapes.len() } else { 3u64 }
+        let si: u64 = 1u64
+        while si < end_sel {
+            if !(shapes[si].position is .Some(_)) && !(!walk_reads(w) && shapes[si].matched) {
+                ok = false
+                break
+            }
+            si += 1u64
+        }
+        ok
+    } else {
+        false
+    }
+    if literal_index
+        && count == 2u64
+        && (shapes[0u64].array_result || (shapes[0u64].constant_array && shapes[0u64].vector == .UnknownOrMatrix))
+    {
+        multi = true
+    }
+    let one_row: bool = literal_index && count == 2u64 && shapes[0u64].constant_array && shapes[0u64].column
+    let lookup_vector: bool = rule == .LookupRange
+        && shapes.len() >= 3u64
+        && shapes[1u64].vector == .Multiple
+        && shapes[2u64].vector != .UnknownOrMatrix
+        && (!walk_reads(w)
+            || (!shapes[1u64].constant_array
+                && !shapes[1u64].named
+                && !shapes[2u64].constant_array
+                && !shapes[2u64].named))
+    let takes_ranges: bool = rule == .TakesRanges
+    let paired: calc_func.PairedResult = match own_opt {
+        .Some(d) => d.traits().paired_result
+        .None => .None
+    }
+    let gives_value: bool = match own_opt {
+        .Some(d) => !d.result().may_be_reference_or_callable()
+        .None => false
+    }
+    let selects: bool = paired != .None || match own_opt {
+        .Some(d) => d.demand() == .BranchOnCondition
+        .None => false
+    }
+    let worked_below: bool = false
+    let others: bool = false
+    let si: u64 = 0u64
+    while si < shapes.len() {
+        let sh: AfShape = shapes[si]
+        let lifts_value: bool = takes_ranges
+            && (sh.constant_array || sh.array_result)
+            && match own_opt {
+                .Some(d) => d.parameter_class_raw(si) == .Some(.Value)
+                .None => false
+            }
+        if lifts_value {
+            w.dynamic = true
+            multi = true
+            si += 1u64
+            continue
+        }
+        let stands_ref: bool = match own_opt {
+            .Some(d) => walk_stands_for_reference(w, d, si, sh)
+            .None => false
+        }
+        if stands_ref {
+            multi = true
+            w.dynamic = true
+            si += 1u64
+            continue
+        }
+        if !(sh.multi || sh.array_result)
+            || takes_ranges
+            || entry.positions.is_empty()
+            || (literal_index && si == 0u64)
+            || (lookup_vector && si == 2u64)
+        {
+            si += 1u64
+            continue
+        }
+        let lifts_range: bool = sh.multi && match own_opt {
+            .Some(d) => calc_func.file_form_lifts_range(d, entry, si)
+            .None => {
+                let last_p: u64 = entry.positions.len() - 1u64
+                entry.positions[if si < last_p { si } else { last_p }]
+            }
+        }
+        let lifts_constant: bool = (sh.constant_array || sh.array_result) && match own_opt {
+            .Some(d) => calc_func.lifts_only_array_constants(d, si)
+            .None => false
+        }
+        let lifts_after_ref1: bool = match own_opt {
+            .Some(d) => {
+                let from: u64 = d.traits().lift_references_from.to_u64()
+                from > 0u64
+                    && si >= from
+                    && (sh.constant_array
+                        || (sh.array_result
+                            && match d.parameter(si) {
+                                .Some(p) => !p.lifts_arrays || !sh.returned
+                                .None => false
+                            }))
+            }
+            .None => false
+        }
+        let lifts_in_kernel: bool = match own_opt {
+            .Some(d) => match d.parameter(si) {
+                .Some(p) => p.kernel_lifts
+                .None => false
+            }
+            .None => false
+        }
+        let refused: bool = (sh.constant_array || sh.array_result) && match own_opt {
+            .Some(d) => d.parameter_class_raw(si) == .Some(.Reference)
+            .None => false
+        }
+        if !(lifts_range || lifts_constant || lifts_after_ref1 || lifts_in_kernel || refused) {
+            si += 1u64
+            continue
+        }
+        let d: calc_func.DeclarationRef = match own_opt {
+            .Some(decl) => decl
+            .None => {
+                multi = true
+                w.dynamic = true
+                si += 1u64
+                continue
+            }
+        }
+        let params: Vec<calc_func.Parameter> = d.parameters()
+        let lp: calc_func.LegacyPlace =
+            calc_func.LegacyPlace.for_grouped_position(params.view_of(), d.groups(), si)
+        let crosses: bool = lp.intersects_reference(false)
+        let class_opt: Option<calc_func.ParameterClass> = d.parameter_class_raw(si)
+        let runs: bool = lifts_constant || lifts_after_ref1 || lifts_in_kernel
+        let reads_whole_param: bool = class_opt == .Some(.ValueOrReference)
+            && !crosses
+            && !runs
+            && !d.traits().intersect_legacy_result
+            && gives_value
+        let draws_one: bool = reads_whole_param && lp != .Default
+        let cell_by_cell: bool = draws_one
+            && lifts_range
+            && !lp.takes_array()
+            && !d.traits().take_reference_array
+            && af_shape_may_be_reference(sh)
+        let one_value: bool = reads_whole_param && !draws_one && lifts_range && !base
+        if (crosses && !runs && !af_shape_may_be_reference(sh)) || (draws_one && !cell_by_cell) {
+            si += 1u64
+            continue
+        }
+        multi = true
+        if sh.worked_below {
+            if !lp.takes_array() {
+                worked_below = true
+            }
+            si += 1u64
+            continue
+        }
+        let is_chosen: bool = match paired {
+            .None => false
+            .Odd => (si % 2u64) == 1u64
+            .EvenAfterSelector => si >= 2u64 && (si % 2u64) == 0u64
+        }
+        if is_chosen {
+            if !lp.takes_array() {
+                others = true
+            }
+            si += 1u64
+            continue
+        }
+        let falls_back: bool = d.demand() == .FallbackOnError
+            && (si > 0u64 || !af_shape_may_be_reference(sh))
+        let range_too: bool = lifts_constant && (sh.returned || af_shape_may_be_reference(sh))
+        let cells_only: bool = !d.result().may_be_reference_or_callable() && class_opt == .Some(.Reference)
+        if range_too && w.array_place {
+            worked_below = true
+            si += 1u64
+            continue
+        }
+        if !lp.takes_array() {
+            others = true
+        }
+        if falls_back || range_too || cells_only {
+            if !w.array_place {
+                w.dynamic = true
+            }
+            si += 1u64
+            continue
+        }
+        if runs
+            || cell_by_cell
+            || one_value
+            || crosses
+            || (class_opt == .Some(.Value) && !(sh.constant_array && selects))
+        {
+            w.dynamic = true
+        }
+        si += 1u64
+    }
+    let index_array: bool = false
+    if rule == .IndexNumbers {
+        let has_zero_sel: bool = false
+        let end_sel: u64 = if args.len() < 3u64 { args.len() } else { 3u64 }
+        let ai: u64 = 1u64
+        while ai < end_sel {
+            if tree.node_view(args[ai]).kind == .NumberLiteralExpr
+                && std.text.trim(tree.node_text(args[ai])) == "0"
+            {
+                has_zero_sel = true
+                break
+            }
+            ai += 1u64
+        }
+        if has_zero_sel {
+            index_array = !walk_reads(w)
+                && !shapes.is_empty()
+                && (shapes[0u64].constant_array || shapes[0u64].array_result || shapes[0u64].value)
+            let first_multi: bool = shapes.is_empty() || shapes[0u64].multi
+            if index_array || first_multi {
+                multi = true
+            }
+        }
+    }
+    let group_cells: bool = upper == "GROUPBY" || upper == "PIVOTBY"
+        || (grouped_index && !(literal_index && args.len() >= 3u64))
+    if multi {
+        match own_opt {
+            .Some(d) => {
+                if d.traits().intersect_legacy_result && !w.array_place {
+                    w.dynamic = true
+                }
+            }
+            .None => {}
+        }
+    }
+    if rule == .OffsetSize {
+        let any_arg_multi: bool = false
+        let ai: u64 = 1u64
+        while ai < shapes.len() {
+            if shapes[ai].multi {
+                any_arg_multi = true
+                break
+            }
+            ai += 1u64
+        }
+        let h_one: bool = if shapes.len() > 3u64 {
+            shapes[3u64].position == .Some(1.0)
+        } else {
+            shapes.is_empty() || !shapes[0u64].multi
+        }
+        let w_one: bool = if shapes.len() > 4u64 {
+            shapes[4u64].position == .Some(1.0)
+        } else {
+            shapes.is_empty() || !shapes[0u64].multi
+        }
+        multi = any_arg_multi || !(h_one && w_one)
+    }
+    let one_element: bool = one_row && !multi
+    let read_as_value: bool = match own_opt {
+        .Some(d) => !d.result().is_reference_operand()
+        .None => false
+    }
+    let hands_on: bool = false
+    let hi: u64 = 0u64
+    while hi < shapes.len() {
+        if shapes[hi].constant_array || shapes[hi].array_result {
+            hands_on = true
+            break
+        }
+        hi += 1u64
+    }
+    let array_result: bool = index_array || (multi && (gives_value || read_as_value || hands_on))
+    let chosen_value: bool = !walk_reads(w)
+        && match own_opt {
+            .Some(d) => d.result() == .Chosen
+            .None => false
+        }
+        && {
+            let any_val: bool = false
+            let vi: u64 = 1u64
+            while vi < shapes.len() {
+                if shapes[vi].value {
+                    any_val = true
+                    break
+                }
+                vi += 1u64
+            }
+            any_val
+        }
+    let res: AfShape = af_shape_default()
+    res.multi = multi || one_element
+    res.group_cells = group_cells
+    res.constant_array = one_element
+    res.vector = if one_element { .Single } else { .UnknownOrMatrix }
+    res.array_result = array_result
+    res.one_element = one_element
+    res.value = gives_value || chosen_value || read_as_value
+    res.returned = !gives_value
+    res.matched = rule == .GivesPosition && !multi
+    res.worked_below = worked_below && !others
+    .Ok(res)
+}
+
+priv fn walk_pop_scope(mut w: WalkState) {
+    let _popped: Option<Map<str, AfParameter>> = try {
+        .Some(w.scopes.pop()?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn walk_binding(
+    mut w: WalkState,
+    tree: calc_syntax.SyntaxTree,
+    form: calc_func.BindingForm,
+    arguments: [calc_syntax.SyntaxNodeId],
+    depth: u64,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<AfShape, FileFormError> {
+    w.scopes.push(Map.new<str, AfParameter>())
+    let last: u64 = if arguments.len() > 0u64 { arguments.len() - 1u64 } else { 0u64 }
+    let shape: AfShape = af_shape_default()
+    let index: u64 = 0u64
+    while index < arguments.len() {
+        let arg_id: calc_syntax.SyntaxNodeId = arguments[index]
+        let declares: bool = index < last && (form == .Lambda || (index % 2u64) == 0u64)
+        if declares {
+            let tids: Vec<calc_syntax.TokenId> = tree.node_token_ids(arg_id)
+            if !tids.is_empty() {
+                let tok: calc_syntax.Token = tree.token_view(tids[0u64]).to_owned()
+                if tok.kind == .BracketedQualifier {
+                    let inner: str = tok.text.clone()
+                    while std.text.starts_with(inner, "[") {
+                        inner = try { std.text.strip_prefix(inner, "[")? } catch { NotFound { .. } => break }
+                    }
+                    while std.text.ends_with(inner, "]") {
+                        inner = try { std.text.strip_suffix(inner, "]")? } catch { NotFound { .. } => break }
+                    }
+                    let rep: str = calc_func.OPTIONAL_PARAMETER_PREFIX
+                    rep.push(inner)
+                    w.edits.push((tok.span.start, tok.span.end(), move rep))
+                    let lsh: AfShape = walk_lambda_parameter()
+                    walk_declare(mut w, inner, lsh, false)
+                } else if tok.kind == .Identifier && !af_has_prefix(tok.text) {
+                    walk_insert(mut w, tok.span.start, calc_func.PARAMETER_PREFIX)
+                    let val_shape: AfShape = if form == .Let {
+                        if index + 1u64 < arguments.len() {
+                            let s: AfShape = match walk_at(
+                                mut w,
+                                tree,
+                                arguments[index + 1u64],
+                                depth + 1u64,
+                                false,
+                                name_formula,
+                                links,
+                            ) {
+                                .Ok(v) => v
+                                .Err(e) => {
+                                    walk_pop_scope(mut w)
+                                    return .Err(e)
+                                }
+                            }
+                            index += 1u64
+                            s
+                        } else {
+                            af_shape_default()
+                        }
+                    } else {
+                        walk_lambda_parameter()
+                    }
+                    walk_declare(mut w, tok.text, val_shape, false)
+                } else if tok.kind == .Identifier {
+                    let pname: str = try {
+                        let p: std.text.Pair = std.text.split_once(tok.text, ".")?
+                        p.after
+                    } catch {
+                        NotFound { .. } => tok.text.clone()
+                    }
+                    let val_shape: AfShape = if form == .Let {
+                        if index + 1u64 < arguments.len() {
+                            let s: AfShape = match walk_at(
+                                mut w,
+                                tree,
+                                arguments[index + 1u64],
+                                depth + 1u64,
+                                false,
+                                name_formula,
+                                links,
+                            ) {
+                                .Ok(v) => v
+                                .Err(e) => {
+                                    walk_pop_scope(mut w)
+                                    return .Err(e)
+                                }
+                            }
+                            index += 1u64
+                            s
+                        } else {
+                            af_shape_default()
+                        }
+                    } else {
+                        walk_lambda_parameter()
+                    }
+                    walk_declare(mut w, pname, val_shape, true)
+                } else {
+                    match walk_node(mut w, tree, arg_id, depth + 1u64, name_formula, links) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            walk_pop_scope(mut w)
+                            return .Err(e)
+                        }
+                    }
+                }
+            } else {
+                match walk_node(mut w, tree, arg_id, depth + 1u64, name_formula, links) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        walk_pop_scope(mut w)
+                        return .Err(e)
+                    }
+                }
+            }
+        } else {
+            shape = match walk_at(mut w, tree, arg_id, depth + 1u64, false, name_formula, links) {
+                .Ok(v) => v
+                .Err(e) => {
+                    walk_pop_scope(mut w)
+                    return .Err(e)
+                }
+            }
+        }
+        index += 1u64
+    }
+    walk_pop_scope(mut w)
+    if form == .Lambda {
+        return .Ok(af_shape_default())
+    }
+    let out_shape: AfShape = shape
+    out_shape.named = true
+    out_shape.given = false
+    .Ok(out_shape)
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points: array_form_walk & reads_whole_nodes
+// ---------------------------------------------------------------------------
+
+/// Walks `expr_id` answering `question` (`Stored`, `Held`, or `ReadsWhole`).
+pub fn array_form_walk(
+    tree: calc_syntax.SyntaxTree,
+    expr_id: calc_syntax.SyntaxNodeId,
+    question: Question,
+    name_formula: (Option<str>, str) -> Option<str>,
+    links: [(u32, str)],
+) -> Result<Walked, FileFormError> {
+    let intersected: bool = tree.node_view(expr_id).kind == .PrefixExpr && match af_first_token(tree, expr_id) {
+        .Some(tid) => tree.token_view(tid).kind == .At
+        .None => false
+    }
+    let w: WalkState = WalkState {
+        question,
+        edits: [],
+        dynamic: false,
+        intersected,
+        array_place: false,
+        implied: [],
+        scopes: [],
+    }
+    let shape: AfShape = match walk_operand(mut w, tree, expr_id, 0u64, name_formula, links) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(Walked {
+        edits: move w.edits,
+        inside: w.dynamic,
+        several: shape.multi && !shape.one_element,
+        implied: move w.implied,
+    })
+}
+
+/// Convenience wrapper for `array_form_walk` with no defined-name formulas or external links.
+pub fn array_form_walk_simple(
+    tree: calc_syntax.SyntaxTree,
+    expr_id: calc_syntax.SyntaxNodeId,
+    question: Question,
+) -> Result<Walked, FileFormError> {
+    let empty_links: Vec<(u32, str)> = []
+    array_form_walk(tree, expr_id, question, { _, _ => .None }, empty_links.view_of())
+}
+
+priv fn insert_subtree_ids(
+    tree: calc_syntax.SyntaxTree,
+    start_id: calc_syntax.SyntaxNodeId,
+    mut out: Set<u32>,
+) {
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [start_id]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let _ins = out.insert(nid.raw)
+        let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+        let i: u64 = 0u64
+        while i < kids.len() {
+            pending.push(kids[i])
+            i += 1u64
+        }
+    }
+}
+
+/// Set of `SyntaxNodeId.raw` indices in `tree` whose blocks read held arrays in cells whole
+/// (`Question.ReadsWhole`) under formula dialect `form`, used by `compile.blood`'s `whole_blocks`.
+pub fn reads_whole_nodes(
+    tree: calc_syntax.SyntaxTree,
+    form: calc_syntax.FormulaForm,
+) -> Set<u32> {
+    let out: Set<u32> = Set.new<u32>()
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return out
+    }
+    let has_boxer: bool = false
+    let everywhere: bool = false
+    let lambda_bodies: Vec<calc_syntax.SyntaxNodeId> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [expr_id]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .CallExpr && node.children.len() == 2u64 {
+            match (node.children[0u64], node.children[1u64]) {
+                (.Token(name_tid), .Node(list_nid)) => {
+                    let name_text: str = tree.token_view(name_tid).text.clone()
+                    let sp_upper: str = std.text.ascii_upper_str(file_function(name_text))
+                    if sp_upper == "GROUPBY" || sp_upper == "PIVOTBY" || sp_upper == "INDEX" {
+                        has_boxer = true
+                    }
+                    if calc_func.shows_answer_over_whole(sp_upper) {
+                        everywhere = true
+                    }
+                    if binding_call(file_unprefixed(name_text)) == .Some(.Lambda) {
+                        let args: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, list_nid)
+                        if !args.is_empty() {
+                            lambda_bodies.push(args[args.len() - 1u64])
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = af_child_nodes(tree, nid)
+        let i: u64 = 0u64
+        while i < kids.len() {
+            pending.push(kids[i])
+            i += 1u64
+        }
+    }
+    if !has_boxer {
+        return out
+    }
+    if !everywhere && form == .Dynamic {
+        match array_form_walk_simple(tree, expr_id, .ReadsWhole) {
+            .Ok(walked) => {
+                if walked.inside || walked.several {
+                    everywhere = true
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if everywhere {
+        let _ins = out.insert(tree.root_id().raw)
+        insert_subtree_ids(tree, expr_id, mut out)
+    } else {
+        let i: u64 = 0u64
+        while i < lambda_bodies.len() {
+            insert_subtree_ids(tree, lambda_bodies[i], mut out)
+            i += 1u64
+        }
+    }
+    out
+}

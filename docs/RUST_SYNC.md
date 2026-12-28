@@ -44,7 +44,7 @@ idiomatic Blood architecture inside each package.
 | `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
 | `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
 | `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced (Chunk 2 — 100% 0-ULP) |
-| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Pending |
+| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced (Chunk 3 — 100% 0-ULP) |
 | `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | Pending |
 | `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Pending |
 | `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
@@ -75,6 +75,19 @@ Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77e
 | Catalogue & Sweep Inventory (`function-sweep.tsv` + `unheld.rs`) | Live `$DNACALC_ROOT` sync check | `532 / 532` `function-sweep.tsv` + `16 / 16` `unheld.rs` + `3 / 3` trim-refs + `549 / 549` declarations (`0` diffs) |
 | Adversarial Differential Probes (Iter 1–4 vs live Rust `DnaCalc`) | Families A/B/C/D, UTF-8/catalogue, `H1`–`H3`, seeded fuzz (`20261227`–`20261229`) | Iter 1: `28,092` cases + `2` Blood suites (`0` `calc_func` diffs); Iter 2: `265` Family D/`func_eval` cases + `13 / 13` planted faults caught; Iter 3: `2,988` cases (`90` `H1`–`H3` + `2,798` seeded across `315` fns + `100` workbook fuzz) + `477` UTF-8 `func_eval` probes; Iter 4: `6,074 / 6,074` seeded (`4,199` across `381` fns + `1,875` deep ULP-cliff/solver stress across `28` fns) + `1,265 / 1,265` UTF-8 catalogue API calls (`253` inputs × `5` APIs, `0` crashes, `0` diffs) + `15 / 15` planted faults caught |
 | Blood workspace suite (`blood check --all-errors && blood lint && blood test`) | `calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `calc_func`, `parity_driver` | `179 / 179` tests passing (`0` lint warnings/errors, `caps: []`, `0` `unsafe`) |
+
+## Chunk 3 BloodCell Parity Verification
+
+Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`pkg/calc_fml` covering reference binding, compile, VM evaluator, `@` implicit intersection, array lifting/broadcasting, `LET`/`LAMBDA`/HOFs, short-circuit control flow, `SheetRead` + `TraceReads` + `fails { EvalWait }`, `assist`, `rtd`, and `calc-macro-security`; explicit `caps: []` on `pkg/calc_fml` and all pure packages; `0` `unsafe` in `.blood`; `34 / 34` sync map verified in `docs/design/calc_fml-map.md`):
+
+| Check / Corpus | Mode / Scope | Result |
+|---|---|---|
+| `crates/calc-fml/tests/captures/` (`3` files) | `Processor::Amd` (0-ULP) | `323 / 323` (`0` diffs vs Rust) |
+| Gate `fml-diff` (`calc_fml` vs live Rust `calc-fml`) | Differential formula evaluation | `276 / 276` (`0` diffs) |
+| Ported `calc-fml` acceptance & edge suites | `sheet_probes`, `ww28_criteria`, Excel entry rows, `transposed.tsv`, `numbers_at_the_edges` | `6,359 / 6,359` `sheet_probes`, `156 / 156` `ww28_criteria`, `4,551 / 4,551` Excel entry rows, `120 / 120` `transposed.tsv`, `16 / 16` `numbers_at_the_edges` |
+| Blood `pkg/verify` differential fuzzing | `verify.compare` + `std.Tape` | `5 / 5` suites passing (also surfaced `1` upstream Rust bug in `convert_notation` R1C1→A1 trim-range round-trip, logged in `docs/deviations/EXCEL_VS_RUST.md`) |
+| Adversarial Differential Probes (Iter 1–3 vs live Rust `calc-fml`) | Formula eval, `SheetRead`/`TraceReads`/`EvalWait`, UTF-8/Unicode scalars (`1,112,064 / 1,112,064`), planted faults | `15,848+` adversarial differential probes across Iter 1–3 (`8,093` + `6,398` + `7,373` + `382` = `22,246` total, `0` diffs post-`D1`/`D2` fixes; `6 / 6` planted faults caught on real 323-row `fml-captures`) |
+| Blood workspace suite (`blood check --all-errors && blood lint && blood test`) | `calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `calc_func`, `calc_fml`, `parity_driver` | `429 / 429` tests passing (`0` lint warnings/errors, `caps: []`, `0` `unsafe`) |
 
 ## Ongoing Sync Workflow
 

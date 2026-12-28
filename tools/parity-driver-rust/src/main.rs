@@ -5,6 +5,7 @@
 
 mod batch;
 mod captures;
+mod eval_fml;
 mod export_model;
 mod parse;
 mod wire;
@@ -52,6 +53,10 @@ SUBCOMMANDS:
                   --include-lex                (also emit raw lex_tokens array per formula)
                   --out <PATH>                 (output JSONL path; default: stdout)
                   --limit <N>                  (optional max formula count)
+  eval-fml      Evaluate arbitrary JSONL formula cases via calc_fml and emit WireVal JSONL
+                  --input <PATH>               (input JSONL path or '-'; default: stdin)
+                  --out <PATH>                 (output JSONL path or '-'; default: stdout)
+                  --limit <N>                  (optional max case count)
 
 COMMON OPTIONS:
   --dnacalc-root <PATH>   Path to read-only DnaCalc repo (default: $DNACALC_ROOT or ../DnaCalc)
@@ -207,7 +212,7 @@ fn run_cli() -> Result<bool, String> {
         i += 1;
     }
 
-    let needs_dnacalc_root = subcmd != "parse" || use_captures;
+    let needs_dnacalc_root = !matches!(subcmd, "parse" | "eval-fml") || use_captures;
     if needs_dnacalc_root && !dnacalc_root.is_dir() {
         return Err(format!(
             "dnacalc-root does not exist or is not a directory: {}",
@@ -305,6 +310,17 @@ fn run_cli() -> Result<bool, String> {
                 effective_out,
                 summary_json.as_deref(),
             )
+        }
+        "eval-fml" => {
+            let effective_out = out_path.or(emit_jsonl);
+            run_on_deep_stack(move || {
+                eval_fml::run(
+                    input_path.as_deref(),
+                    effective_out.as_deref(),
+                    limit,
+                    summary_json.as_deref(),
+                )
+            })
         }
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
     }

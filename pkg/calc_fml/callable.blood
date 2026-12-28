@@ -1,0 +1,1461 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Host Callable Table, Bindings, Descriptors & UserFunctionHost Service
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/callable.rs
+// ---------------------------------------------------------------------------
+
+/// The provider of the macro language's functions, which only defined-name formulas may call.
+pub const MACRO_FUNCTIONS: str = "dna:macro-functions"
+
+/// Prefix Excel writes before an XLL function name in a workbook file (`_xll.MyFunc`).
+pub const XLL_CALL_PREFIX: str = "_xll."
+
+/// Built-in fetching function names bound by `register_fetch_route`.
+pub const FETCH_FUNCTIONS: [str; 2] = ["WEBSERVICE", "IMAGE"]
+
+/// Built-in importing function names bound by `register_import_route`.
+pub const IMPORT_FUNCTIONS: [str; 2] = ["IMPORTCSV", "IMPORTTEXT"]
+
+/// Runtime supplying a user-defined worksheet function, independent of its lookup name.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CallableProvider {
+    /// A native XLL registration.
+    Xll
+    /// A VBA module or add-in running under its host's VBA policy.
+    Vba
+    /// A custom function running in a bounded JavaScript host.
+    JavaScript
+    /// A native COM Automation add-in.
+    Automation
+}
+
+/// Built-in host route kind for registered special host functions (`RTD`, `WEBSERVICE`/`IMAGE`, `IMPORTCSV`/`IMPORTTEXT`).
+@derive(Copy, Eq, Hash, Show)
+pub enum CallableRouteKind {
+    User
+    Rtd
+    Fetch { kind: calc_func.FetchKind }
+    Import { kind: calc_func.ImportKind }
+}
+
+/// Static execution/scheduling capabilities and dispatch metadata of a registered user function.
+/// Replaces `Rc<dyn UserFunction>` trait metadata methods in Blood 0.0.25 (`caps: []`, zero `Any`).
+@derive(Eq, Show)
+pub struct UserFunctionSpec {
+    pub host_token: u64
+    pub route: CallableRouteKind
+    pub permits_early_execution: bool
+    pub register_id: Option<u64>
+    pub max_parallel_calls: u64
+    pub allows_concurrent_async: bool
+    pub reevaluation_policy: Option<calc_func.UserReevaluationReason>
+    pub state_lane: Option<u64>
+    pub permits_reentry: bool
+    pub cached_reads: bool
+    pub unread_reference_parameters: Vec<bool>
+}
+
+pub fn UserFunctionSpec.new(host_token: u64) -> UserFunctionSpec {
+    UserFunctionSpec {
+        host_token,
+        route: .User,
+        permits_early_execution: false,
+        register_id: .None,
+        max_parallel_calls: 1u64,
+        allows_concurrent_async: false,
+        reevaluation_policy: .None,
+        state_lane: .None,
+        permits_reentry: false,
+        cached_reads: false,
+        unread_reference_parameters: [],
+    }
+}
+
+impl std.Default for UserFunctionSpec {
+    fn default() -> UserFunctionSpec {
+        UserFunctionSpec.new(0u64)
+    }
+}
+
+/// Compile-time service dispatching user-defined worksheet function calls to the host runtime.
+/// Replaces Rust's `Rc<dyn UserFunction>` and `Box<dyn UserFunctionInvocation>`.
+pub service UserFunctionHost default UserFunctionHost.Null {
+    fn is_present() -> bool
+    /// Synchronous invocation of a registered user callable.
+    fn call(
+        handle: calc_func.UserCallableIdentity,
+        spec: UserFunctionSpec,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, str>
+    /// Start an owned resumable/async user-function activation (returns activation ID, or `.None` to use `call`).
+    fn start(
+        handle: calc_func.UserCallableIdentity,
+        spec: UserFunctionSpec,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<Option<u64>, str>
+    /// Advance an active user-function invocation by up to `quantum` steps.
+    fn resume(
+        activation: u64,
+        quantum: u64,
+    ) -> Result<calc_func.UserFunctionStep, str>
+    /// Cancel/release an abandoned activation.
+    fn cancel(activation: u64)
+}
+
+pub layer UserFunctionHost.Null: UserFunctionHost {
+    fn is_present() -> bool { false }
+    fn call(
+        _handle: calc_func.UserCallableIdentity,
+        _spec: UserFunctionSpec,
+        _arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, str> {
+        .Err("no user function host is active")
+    }
+    fn start(
+        _handle: calc_func.UserCallableIdentity,
+        _spec: UserFunctionSpec,
+        _arguments: [calc_value.CalcValue],
+    ) -> Result<Option<u64>, str> {
+        .Ok(.None)
+    }
+    fn resume(
+        _activation: u64,
+        _quantum: u64,
+    ) -> Result<calc_func.UserFunctionStep, str> {
+        .Err("no user function host is active")
+    }
+    fn cancel(_activation: u64) {}
+}
+
+/// Composite lookup key `(normalized_provider, folded_name)` for `CallableTable` / `CallableBindings`.
+@derive(Eq, Show)
+pub struct CallableKey {
+    pub provider: Option<str>
+    pub name: str
+}
+
+@overflow(wrap)
+priv fn cb_hash_combine(acc: u64, value: u64) -> u64 {
+    (acc ^ value) * std.hash.FNV_PRIME
+}
+
+impl std.Hash for CallableKey {
+    fn hash(k: CallableKey) -> u64 {
+        let h: u64 = match k.provider {
+            .Some(p) => cb_hash_combine(cb_hash_combine(std.hash.FNV_BASIS, 1u64), std.Hash.hash(p))
+            .None => cb_hash_combine(std.hash.FNV_BASIS, 0u64)
+        }
+        std.hash.mix64(cb_hash_combine(h, std.Hash.hash(k.name)))
+    }
+}
+
+/// Normalizes a provider path for case- and slash-insensitive comparison (`file:///C:\x` == `C:/x`,
+/// `file:///home/x` == `/home/x`, `file://host/share/x` == `//host/share/x`).
+pub fn callable_provider_key(provider: str) -> str {
+    let path: str = match calc_func.strip_ascii_prefix(provider, "file://") {
+        .Some(rest_raw) => {
+            let rest: str = std.text.replace_ascii_byte(rest_raw, 92u8, 47u8)
+            if std.text.starts_with(rest, "/") {
+                let local: str = rest[1u64..].clone()
+                let lbs: [u8] = local
+                if lbs.len() > 1u64 && lbs[1u64] == 58u8 {
+                    local
+                } else {
+                    rest
+                }
+            } else {
+                let unc: str = "//"
+                unc.push(rest)
+                unc
+            }
+        }
+        .None => std.text.replace_ascii_byte(provider, 92u8, 47u8)
+    }
+    calc_value.fold_workbook_name(path)
+}
+
+pub fn callable_key(provider: Option<str>, name: str) -> CallableKey {
+    let prov: Option<str> = match provider {
+        .Some(p) => .Some(callable_provider_key(p))
+        .None => .None
+    }
+    CallableKey {
+        provider: move prov,
+        name: calc_value.fold_workbook_name(name),
+    }
+}
+
+/// Evidence for a binding or a miss in the callable namespace.
+@derive(Eq, Show)
+pub struct CallableBindingProof {
+    /// Provider qualifier used for the lookup, if present.
+    pub provider: Option<str>
+    /// Function name used for the lookup.
+    pub name: str
+    /// Callable identity that the lookup resolved at binding time.
+    pub bound: Option<calc_func.UserCallableIdentity>
+    /// A procedure with this name exists but cannot be called as a worksheet function.
+    pub non_function: bool
+}
+
+impl std.Hash for CallableBindingProof {
+    fn hash(p: CallableBindingProof) -> u64 {
+        let h: u64 = match p.provider {
+            .Some(pr) => cb_hash_combine(cb_hash_combine(std.hash.FNV_BASIS, 1u64), std.Hash.hash(pr))
+            .None => cb_hash_combine(std.hash.FNV_BASIS, 0u64)
+        }
+        h = cb_hash_combine(h, std.Hash.hash(p.name))
+        h = match p.bound {
+            .Some(id) => cb_hash_combine(cb_hash_combine(h, 1u64), std.Hash.hash(id))
+            .None => cb_hash_combine(h, 0u64)
+        }
+        h = cb_hash_combine(h, if p.non_function { 1u64 } else { 0u64 })
+        std.hash.mix64(h)
+    }
+}
+
+/// Binding-only projection; no session or thread-bound executable owners.
+@derive(Eq, Show)
+pub struct CallableBindings {
+    entries: Map<CallableKey, calc_func.UserCallableIdentity>
+    non_functions: Set<str>
+    provisional: Vec<calc_func.UserCallableIdentity>
+    cached_readers: Vec<calc_func.UserCallableIdentity>
+    early: Vec<calc_func.UserCallableIdentity>
+    parallel: Map<calc_func.UserCallableIdentity, u64>
+    concurrent_async: Vec<calc_func.UserCallableIdentity>
+    unread_references: Map<calc_func.UserCallableIdentity, Vec<bool>>
+    register_ids: Map<calc_func.UserCallableIdentity, u64>
+    workbook_project: bool
+    open_workbooks: bool
+}
+
+pub fn CallableBindings.new() -> CallableBindings {
+    CallableBindings {
+        entries: Map.new(),
+        non_functions: Set.new(),
+        provisional: [],
+        cached_readers: [],
+        early: [],
+        parallel: Map.new(),
+        concurrent_async: [],
+        unread_references: Map.new(),
+        register_ids: Map.new(),
+        workbook_project: false,
+        open_workbooks: false,
+    }
+}
+
+impl std.Default for CallableBindings {
+    fn default() -> CallableBindings {
+        CallableBindings.new()
+    }
+}
+
+pub fn CallableBindings.is_empty(b: CallableBindings) -> bool {
+    b.entries.is_empty()
+}
+
+pub fn CallableBindings.register_id(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> Option<u64> {
+    b.register_ids.lookup(handle)
+}
+
+pub fn CallableBindings.permits_early_execution(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> bool {
+    b.early.contains(handle)
+}
+
+pub fn CallableBindings.max_parallel_calls(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> u64 {
+    match b.parallel.lookup(handle) {
+        .Some(n) => n
+        .None => 1u64
+    }
+}
+
+pub fn CallableBindings.allows_concurrent_async(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> bool {
+    b.concurrent_async.contains(handle)
+}
+
+pub fn CallableBindings.uses_cached_reads(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> bool {
+    b.cached_readers.contains(handle)
+}
+
+pub fn CallableBindings.permits_provisional(b: CallableBindings, handle: calc_func.UserCallableIdentity) -> bool {
+    b.provisional.contains(handle)
+}
+
+pub fn CallableBindings.receives_unread_reference(
+    b: CallableBindings,
+    handle: calc_func.UserCallableIdentity,
+    position: u64,
+) -> bool {
+    match b.unread_references.get_view(handle) {
+        .Some(params) => if position < params.len() { params[position] } else { false }
+        .None => false
+    }
+}
+
+pub fn CallableBindings.any_unread_references(b: CallableBindings) -> bool {
+    !b.unread_references.is_empty()
+}
+
+pub fn CallableBindings.holds_workbook_project(b: CallableBindings) -> bool {
+    b.workbook_project
+}
+
+pub fn CallableBindings.holds_open_workbooks(b: CallableBindings) -> bool {
+    b.open_workbooks
+}
+
+pub fn CallableBindings.bind(
+    b: CallableBindings,
+    provider: Option<str>,
+    name: str,
+) -> Option<calc_func.UserCallableIdentity> {
+    b.entries.lookup(callable_key(provider, name))
+}
+
+pub fn CallableBindings.contains_for(b: CallableBindings, provider: Option<str>, name: str) -> bool {
+    b.bind(provider, name) is .Some(_)
+}
+
+pub fn CallableBindings.contains(b: CallableBindings, name: str) -> bool {
+    b.contains_for(.None, name)
+}
+
+pub fn CallableBindings.is_non_function(b: CallableBindings, name: str) -> bool {
+    b.non_functions.contains(calc_value.fold_workbook_name(name))
+}
+
+/// Checks that the same lookup still resolves to the recorded identity or miss.
+pub fn CallableBindings.validates(b: CallableBindings, proof: CallableBindingProof) -> bool {
+    let resolved: Option<calc_func.UserCallableIdentity> = b.bind(proof.provider.clone(), proof.name)
+    if resolved != proof.bound {
+        return false
+    }
+    if proof.bound is .Some(_) {
+        return true
+    }
+    let expected_non_fn: bool = (proof.provider is .None) && b.is_non_function(proof.name)
+    proof.non_function == expected_non_fn
+}
+
+// ---------------------------------------------------------------------------
+// CallableParameter, CallableDescriptor, CallableDocs
+// ---------------------------------------------------------------------------
+
+/// One parameter of a registered function, as its provider documented it.
+@derive(Eq, Default, Show)
+pub struct CallableParameter {
+    pub name: str
+    pub description: str
+    pub optional: bool
+    pub repeats: bool
+}
+
+/// A parameter by the name a provider wrote. Add-ins write `[name]` for optional parameters.
+pub fn CallableParameter.named(text: str, description: str) -> CallableParameter {
+    let trimmed: str = std.text.trim(text)
+    let bare: Option<str> = if std.text.starts_with(trimmed, "[") && std.text.ends_with(trimmed, "]") && trimmed.len() >= 2u64 {
+        let inner: str = std.text.trim(trimmed[1u64..(trimmed.len() - 1u64)])
+        if inner.len() > 0u64 { .Some(inner) } else { .None }
+    } else {
+        .None
+    }
+    match bare {
+        .Some(inner) => CallableParameter {
+            name: inner,
+            description: description.clone(),
+            optional: true,
+            repeats: false,
+        }
+        .None => CallableParameter {
+            name: trimmed,
+            description: description.clone(),
+            optional: false,
+            repeats: false,
+        }
+    }
+}
+
+/// As a signature shows it: `[name]` when optional.
+pub fn CallableParameter.label(p: CallableParameter) -> str {
+    if p.optional {
+        let s: str = "["
+        s.push(p.name)
+        s.push("]")
+        s
+    } else {
+        p.name.clone()
+    }
+}
+
+/// Parameters where `...` or U+2026 marks the previous parameter as repeating and terminates the list.
+pub fn CallableParameter.with_dots(move parameters: Vec<CallableParameter>) -> Vec<CallableParameter> {
+    let ellipsis: str = "\u{2026}"
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < parameters.len() {
+        let nm: str = parameters[i].name
+        if nm == "..." || nm == ellipsis {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match found {
+        .Some(dots) => {
+            parameters.truncate(dots)
+            if dots > 0u64 {
+                let last: u64 = dots - 1u64
+                parameters[last].repeats = true
+            }
+        }
+        .None => {}
+    }
+    parameters
+}
+
+/// Descriptions that stand beside the code (`.intellisense.xml` / `_IntelliSense_` sheet).
+@derive(Eq, Default, Show)
+pub struct CallableDocs {
+    pub name: str
+    pub description: str
+    pub help_topic: str
+    pub parameters: Vec<CallableParameter>
+}
+
+/// Human-visible metadata for a registered function (completion, signature help, function help).
+@derive(Eq, Default, Show)
+pub struct CallableDescriptor {
+    pub name: str
+    pub origin: str
+    pub category: str
+    pub description: str
+    pub help_topic: str
+    pub parameters: Vec<CallableParameter>
+    pub volatile: bool
+    pub thread_safe: bool
+    pub asynchronous: bool
+}
+
+/// The parameter an argument belongs to; arguments after a repeating parameter belong to it.
+pub fn CallableDescriptor.parameter_at(d: CallableDescriptor, argument: u64) -> Option<CallableParameter> {
+    let n: u64 = d.parameters.len()
+    if argument < n {
+        return .Some(d.parameters[argument].clone())
+    }
+    if n > 0u64 && d.parameters[n - 1u64].repeats {
+        return .Some(d.parameters[n - 1u64].clone())
+    }
+    .None
+}
+
+/// The signature split around `active`: `(before, current, after)`.
+pub fn CallableDescriptor.signature_pieces(d: CallableDescriptor, active_in: u64) -> (str, str, str) {
+    let count: u64 = d.parameters.len()
+    let repeats: bool = count > 0u64 && d.parameters[count - 1u64].repeats
+    let active: u64 = if repeats && active_in != std.u64.MAX {
+        if active_in < count - 1u64 { active_in } else { count - 1u64 }
+    } else {
+        active_in
+    }
+    let before: str = d.name.clone()
+    before.push("(")
+    let current: str = ""
+    let after: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        let lbl: str = d.parameters[i].label()
+        if i <= active {
+            if i > 0u64 {
+                before.push(", ")
+            }
+            if i == active {
+                current = lbl
+            } else {
+                before.push(lbl)
+            }
+        } else {
+            if i > 0u64 {
+                after.push(", ")
+            }
+            after.push(lbl)
+        }
+        i = i + 1u64
+    }
+    if repeats {
+        if active < count {
+            after.push(", ...")
+        } else {
+            before.push(", ...")
+        }
+    }
+    after.push(")")
+    (move before, move current, move after)
+}
+
+/// `Name(first, [second], ...)`: full signature string.
+pub fn CallableDescriptor.signature(d: CallableDescriptor) -> str {
+    let (before, current, after): (str, str, str) = d.signature_pieces(std.u64.MAX)
+    before.push(current)
+    before.push(after)
+    before
+}
+
+/// Applies `docs` overrides where non-empty.
+pub fn CallableDescriptor.document(mut d: CallableDescriptor, docs: CallableDocs) {
+    if std.text.trim(docs.description).len() > 0u64 {
+        d.description = docs.description.clone()
+    }
+    if std.text.trim(docs.help_topic).len() > 0u64 {
+        d.help_topic = docs.help_topic.clone()
+    }
+    let i: u64 = 0u64
+    while i < docs.parameters.len() {
+        let given: view CallableParameter = docs.parameters[i]
+        if i >= d.parameters.len() {
+            if given.name.len() > 0u64 {
+                d.parameters.push(given.to_owned())
+            }
+        } else {
+            if given.name.len() > 0u64 {
+                d.parameters[i].name = given.name.clone()
+            }
+            if std.text.trim(given.description).len() > 0u64 {
+                d.parameters[i].description = given.description.clone()
+            }
+            if given.optional {
+                d.parameters[i].optional = true
+            }
+            if given.repeats {
+                d.parameters[i].repeats = true
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CallableTable
+// ---------------------------------------------------------------------------
+
+priv fn keeps_measured_concurrency(policy: Option<calc_func.UserReevaluationReason>) -> bool {
+    match policy {
+        .Some(.ProvisionalArguments) => false
+        _ => true
+    }
+}
+
+priv struct Registration {
+    name: str
+    spelling: str
+    provider: Option<str>
+    handle: calc_func.UserCallableIdentity
+    parallel: u64
+    kind: Option<CallableProvider>
+}
+
+/// Per-host registry of executable worksheet callables and their descriptors.
+pub struct CallableTable {
+    identity: u64
+    entries: Map<CallableKey, Registration>
+    slots: Vec<Option<UserFunctionSpec>>
+    generations: Vec<u64>
+    descriptors: Map<CallableKey, CallableDescriptor>
+    non_functions: Set<str>
+    workbook_project: bool
+    open_workbooks: bool
+}
+
+/// Creates an empty registry with a globally unique callable identity.
+pub fn CallableTable.new() -> CallableTable {
+    CallableTable {
+        identity: std.sync.next_unique_id(),
+        entries: Map.new(),
+        slots: [],
+        generations: [],
+        descriptors: Map.new(),
+        non_functions: Set.new(),
+        workbook_project: false,
+        open_workbooks: false,
+    }
+}
+
+impl std.Default for CallableTable {
+    fn default() -> CallableTable {
+        CallableTable.new()
+    }
+}
+
+pub fn CallableTable.identity(t: CallableTable) -> u64 {
+    t.identity
+}
+
+pub fn CallableTable.is_empty(t: CallableTable) -> bool {
+    t.entries.is_empty()
+}
+
+pub fn CallableTable.holds_workbook_project(t: CallableTable) -> bool {
+    t.workbook_project
+}
+
+pub fn CallableTable.holds_open_workbooks(t: CallableTable) -> bool {
+    t.open_workbooks
+}
+
+pub fn CallableTable.with_workbook_project(move t: CallableTable) -> CallableTable {
+    CallableTable {
+        identity: t.identity,
+        entries: move t.entries,
+        slots: move t.slots,
+        generations: move t.generations,
+        descriptors: move t.descriptors,
+        non_functions: move t.non_functions,
+        workbook_project: true,
+        open_workbooks: t.open_workbooks,
+    }
+}
+
+pub fn CallableTable.with_macros_disabled(move t: CallableTable) -> CallableTable {
+    t.with_workbook_project()
+}
+
+pub fn CallableTable.with_open_workbooks(move t: CallableTable) -> CallableTable {
+    CallableTable {
+        identity: t.identity,
+        entries: move t.entries,
+        slots: move t.slots,
+        generations: move t.generations,
+        descriptors: move t.descriptors,
+        non_functions: move t.non_functions,
+        workbook_project: t.workbook_project,
+        open_workbooks: true,
+    }
+}
+
+/// Records an unqualified procedure name without registering an executable worksheet function.
+pub fn CallableTable.declare_non_function(mut t: CallableTable, name: str) {
+    let _ins: bool = t.non_functions.insert(calc_value.fold_workbook_name(name))
+}
+
+pub fn CallableTable.is_non_function(t: CallableTable, name: str) -> bool {
+    t.non_functions.contains(calc_value.fold_workbook_name(name))
+}
+
+/// Resolves a live handle to its `UserFunctionSpec` if table identity, slot, and generation match.
+pub fn CallableTable.resolve(
+    t: CallableTable,
+    handle: calc_func.UserCallableIdentity,
+) -> Option<UserFunctionSpec> {
+    if handle.table != t.identity {
+        return .None
+    }
+    let idx: u64 = handle.slot.to_u64()
+    if idx >= t.generations.len() || t.generations[idx] != handle.generation {
+        return .None
+    }
+    if idx >= t.slots.len() {
+        return .None
+    }
+    t.slots[idx].clone()
+}
+
+/// Resolves a registration name to its generation-checked callable identity.
+/// XLL functions also answer to `_xll.NAME`.
+pub fn CallableTable.bind(
+    t: CallableTable,
+    provider: Option<str>,
+    name: str,
+) -> Option<calc_func.UserCallableIdentity> {
+    match t.entries.get_view(callable_key(provider.clone(), name)) {
+        .Some(reg) => return .Some(reg.handle)
+        .None => {}
+    }
+    match calc_func.strip_ascii_prefix(name, XLL_CALL_PREFIX) {
+        .Some(bare) => match t.entries.get_view(callable_key(provider, bare)) {
+            .Some(reg) => {
+                if reg.kind == .Some(.Xll) {
+                    .Some(reg.handle)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// The name an XLL registered its function `name` under; `.None` when no loaded XLL has it,
+/// and for `_xll.NAME`.
+pub fn CallableTable.xll_function(t: CallableTable, name: str) -> Option<str> {
+    if calc_func.strip_ascii_prefix(name, XLL_CALL_PREFIX) is .Some(_) {
+        return .None
+    }
+    match t.entries.get_view(callable_key(.None, name)) {
+        .Some(reg) => {
+            if reg.kind == .Some(.Xll) {
+                .Some(reg.spelling.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// The runtime that provides a registered function and its origin string.
+pub fn CallableTable.provided_by(
+    t: CallableTable,
+    provider: Option<str>,
+    name: str,
+) -> Option<(Option<CallableProvider>, Option<str>)> {
+    if t.bind(provider.clone(), name) is .None {
+        return .None
+    }
+    let effective_name: str = match calc_func.strip_ascii_prefix(name, XLL_CALL_PREFIX) {
+        .Some(bare) => bare
+        .None => name.clone()
+    }
+    let key: CallableKey = callable_key(provider, effective_name)
+    let reg: view Registration = match t.entries.get_view(key) {
+        .Some(r) => r
+        .None => return .None
+    }
+    let origin: Option<str> = match t.descriptors.get_view(key) {
+        .Some(desc) => .Some(desc.origin.clone())
+        .None => reg.provider.clone()
+    }
+    .Some((reg.kind, move origin))
+}
+
+/// The runtime tag of a live, classified callable.
+pub fn CallableTable.provider_kind(
+    t: CallableTable,
+    handle: calc_func.UserCallableIdentity,
+) -> Option<CallableProvider> {
+    let vs: [Registration] = t.entries.values_view()
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if vs[i].handle == handle {
+            return vs[i].kind
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn CallableTable.contains(t: CallableTable, name: str) -> bool {
+    t.contains_for(.None, name)
+}
+
+pub fn CallableTable.contains_for(t: CallableTable, provider: Option<str>, name: str) -> bool {
+    t.entries.contains(callable_key(provider, name))
+}
+
+/// Whether the macro language's functions are registered.
+pub fn CallableTable.holds_macro_functions(t: CallableTable) -> bool {
+    t.provides(MACRO_FUNCTIONS)
+}
+
+/// Whether any registration is published under `provider` (compared as a normalized path).
+pub fn CallableTable.provides(t: CallableTable, provider: str) -> bool {
+    let target: str = callable_provider_key(provider)
+    let ks: [CallableKey] = t.entries.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let matched: bool = match ks[i].provider {
+            .Some(p) => p == target
+            .None => false
+        }
+        if matched {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn effective_parallel(spec: UserFunctionSpec) -> u64 {
+    if (spec.state_lane is .None)
+        && !spec.cached_reads
+        && keeps_measured_concurrency(spec.reevaluation_policy)
+        && !spec.permits_reentry
+    {
+        if spec.max_parallel_calls > 1u64 { spec.max_parallel_calls } else { 1u64 }
+    } else {
+        1u64
+    }
+}
+
+priv fn register_at(
+    mut t: CallableTable,
+    provider: Option<str>,
+    name: str,
+    move spec: UserFunctionSpec,
+    kind: Option<CallableProvider>,
+) -> Result<(), str> {
+    let key: CallableKey = callable_key(provider.clone(), name)
+    let empty_provider: bool = match provider {
+        .Some(p) => p.len() == 0u64
+        .None => false
+    }
+    if key.name.len() == 0u64 || empty_provider || t.entries.contains(key) {
+        let msg: str = "duplicate or empty user function: "
+        msg.push(name)
+        return .Err(move msg)
+    }
+    let slot_idx: u64 = t.slots.len()
+    if slot_idx > std.u32.MAX.to_u64() {
+        return .Err("callable slots exhausted")
+    }
+    let gen: u64 = std.sync.next_unique_id()
+    let handle: calc_func.UserCallableIdentity = calc_func.UserCallableIdentity {
+        table: t.identity,
+        slot: slot_idx.to_u32(),
+        generation: gen,
+    }
+    let parallel: u64 = effective_parallel(spec)
+    t.slots.push(.Some(move spec))
+    t.generations.push(gen)
+    let prov_owned: Option<str> = match provider {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    t.entries.insert(
+        move key,
+        Registration {
+            name: std.text.ascii_upper_str(name),
+            spelling: name.clone(),
+            provider: move prov_owned,
+            handle,
+            parallel,
+            kind,
+        },
+    )
+    .Ok(())
+}
+
+/// Rejects duplicates or empty names.
+pub fn CallableTable.register(
+    mut t: CallableTable,
+    name: str,
+    move spec: UserFunctionSpec,
+) -> Result<(), str> {
+    register_at(mut t, .None, name, move spec, .None)
+}
+
+/// Register a procedure at its exact provider target.
+pub fn CallableTable.register_for(
+    mut t: CallableTable,
+    provider: Option<str>,
+    name: str,
+    move spec: UserFunctionSpec,
+) -> Result<(), str> {
+    register_at(mut t, provider, name, move spec, .None)
+}
+
+/// Register a worksheet function together with its runtime kind and optional descriptor.
+pub fn CallableTable.register_provider(
+    mut t: CallableTable,
+    kind: CallableProvider,
+    provider: Option<str>,
+    name: str,
+    move spec: UserFunctionSpec,
+    move descriptor: Option<CallableDescriptor>,
+) -> Result<(), str> {
+    match register_at(mut t, provider.clone(), name, move spec, .Some(kind)) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    match descriptor {
+        .Some(desc) => t.descriptors.insert(callable_key(provider, name), move desc)
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// `register_for` with a human-visible descriptor.
+pub fn CallableTable.register_described(
+    mut t: CallableTable,
+    provider: Option<str>,
+    name: str,
+    move spec: UserFunctionSpec,
+    move descriptor: CallableDescriptor,
+) -> Result<(), str> {
+    match register_at(mut t, provider.clone(), name, move spec, .None) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    t.descriptors.insert(callable_key(provider, name), move descriptor)
+    .Ok(())
+}
+
+/// Gives a registered callable its descriptor (replacing one it had). Returns `false` if absent.
+pub fn CallableTable.describe(
+    mut t: CallableTable,
+    provider: Option<str>,
+    name: str,
+    move descriptor: CallableDescriptor,
+) -> bool {
+    let key: CallableKey = callable_key(provider, name)
+    if !t.entries.contains(key) {
+        return false
+    }
+    t.descriptors.insert(move key, move descriptor)
+    true
+}
+
+/// Adds side-car descriptions to the workbook's own registrations of those names.
+pub fn CallableTable.document(mut t: CallableTable, docs: [CallableDocs]) {
+    let i: u64 = 0u64
+    while i < docs.len() {
+        let doc: view CallableDocs = docs[i]
+        let key: CallableKey = callable_key(.None, doc.name)
+        let reg_name: Option<str> = match t.entries.get_view(key) {
+            .Some(r) => .Some(r.name.clone())
+            .None => .None
+        }
+        match reg_name {
+            .Some(rname) => {
+                let desc: CallableDescriptor = match t.descriptors.remove(key) {
+                    .Some(existing) => existing
+                    .None => {
+                        let d: CallableDescriptor = CallableDescriptor.default()
+                        d.name = rname
+                        d
+                    }
+                }
+                desc.document(doc)
+                t.descriptors.insert(move key, move desc)
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Rewrites every descriptor's `origin` field.
+pub fn CallableTable.map_origins(mut t: CallableTable, f: str -> str) {
+    t.descriptors.for_each_mut { _k, mut desc =>
+        desc.origin = f(desc.origin)
+    }
+}
+
+/// The descriptor of a registered callable, when its provider gave one.
+pub fn CallableTable.descriptor(
+    t: CallableTable,
+    provider: Option<str>,
+    name: str,
+) -> Option<view CallableDescriptor> {
+    t.descriptors.get_view(callable_key(provider, name))
+}
+
+/// Every descriptor of the workbook's own registrations (no external provider), sorted by key.
+pub fn CallableTable.descriptors(t: CallableTable) -> Vec<CallableDescriptor> {
+    let ks: [CallableKey] = t.descriptors.keys_view()
+    let vs: [CallableDescriptor] = t.descriptors.values_view()
+    let pairs: Vec<(str, CallableDescriptor)> = []
+    let i: u64 = 0u64
+    while i < ks.len() {
+        if ks[i].provider is .None {
+            pairs.push((ks[i].name.clone(), vs[i].clone()))
+        }
+        i = i + 1u64
+    }
+    pairs.sort_by_key { p => p.0.clone() }
+    let out: Vec<CallableDescriptor> = Vec.with_capacity(pairs.len())
+    let j: u64 = 0u64
+    while j < pairs.len() {
+        out.push(pairs[j].1.clone())
+        j = j + 1u64
+    }
+    out
+}
+
+/// Names registered in this workbook (no external provider), sorted by folded key.
+pub fn CallableTable.names(t: CallableTable) -> Vec<str> {
+    let ks: [CallableKey] = t.entries.keys_view()
+    let vs: [Registration] = t.entries.values_view()
+    let pairs: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    while i < ks.len() {
+        if ks[i].provider is .None {
+            pairs.push((ks[i].name.clone(), vs[i].name.clone()))
+        }
+        i = i + 1u64
+    }
+    pairs.sort_by_key { p => p.0.clone() }
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    let j: u64 = 0u64
+    while j < pairs.len() {
+        out.push(pairs[j].1.clone())
+        j = j + 1u64
+    }
+    out
+}
+
+/// All registrations `(provider, upper_name)` for host inventories.
+pub fn CallableTable.registrations(t: CallableTable) -> Vec<(Option<str>, str)> {
+    let vs: [Registration] = t.entries.values_view()
+    let out: Vec<(Option<str>, str)> = Vec.with_capacity(vs.len())
+    let i: u64 = 0u64
+    while i < vs.len() {
+        out.push((vs[i].provider.clone(), vs[i].name.clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Captures thread-independent binding and scheduling facts for compilation.
+pub fn CallableTable.bindings(t: CallableTable) -> CallableBindings {
+    let entries: Map<CallableKey, calc_func.UserCallableIdentity> = Map.new()
+    let early: Vec<calc_func.UserCallableIdentity> = []
+    let parallel: Map<calc_func.UserCallableIdentity, u64> = Map.new()
+    let concurrent_async: Vec<calc_func.UserCallableIdentity> = []
+    let cached_readers: Vec<calc_func.UserCallableIdentity> = []
+    let register_ids: Map<calc_func.UserCallableIdentity, u64> = Map.new()
+    let unread_references: Map<calc_func.UserCallableIdentity, Vec<bool>> = Map.new()
+    let provisional: Vec<calc_func.UserCallableIdentity> = []
+
+    let ks: [CallableKey] = t.entries.keys_view()
+    let vs: [Registration] = t.entries.values_view()
+    // First insert XLL `_xll.NAME` aliases, then exact entries (matching Rust chain order so exact wins).
+    let i: u64 = 0u64
+    while i < vs.len() {
+        let reg: view Registration = vs[i]
+        if reg.kind == .Some(.Xll) {
+            let stored: str = XLL_CALL_PREFIX
+            stored.push(reg.name)
+            entries.insert(callable_key(reg.provider.clone(), stored), reg.handle)
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < ks.len() {
+        let reg: view Registration = vs[j]
+        entries.insert(ks[j].clone(), reg.handle)
+        if reg.parallel > 1u64 {
+            parallel.insert(reg.handle, reg.parallel)
+        }
+        match t.resolve(reg.handle) {
+            .Some(spec) => {
+                if spec.permits_early_execution
+                    && !spec.cached_reads
+                    && (spec.state_lane is .None)
+                    && keeps_measured_concurrency(spec.reevaluation_policy)
+                    && !spec.permits_reentry
+                {
+                    early.push(reg.handle)
+                }
+                if spec.allows_concurrent_async && !spec.cached_reads && !spec.permits_reentry {
+                    concurrent_async.push(reg.handle)
+                }
+                if spec.cached_reads {
+                    cached_readers.push(reg.handle)
+                }
+                match spec.register_id {
+                    .Some(rid) => register_ids.insert(reg.handle, rid)
+                    .None => {}
+                }
+                let has_unread: bool = spec.unread_reference_parameters.contains(true)
+                if has_unread {
+                    unread_references.insert(reg.handle, spec.unread_reference_parameters.clone())
+                }
+                if (spec.reevaluation_policy is .Some(_)) || spec.cached_reads {
+                    provisional.push(reg.handle)
+                }
+            }
+            .None => {}
+        }
+        j = j + 1u64
+    }
+    CallableBindings {
+        entries: move entries,
+        non_functions: t.non_functions.clone(),
+        provisional: move provisional,
+        cached_readers: move cached_readers,
+        early: move early,
+        parallel: move parallel,
+        concurrent_async: move concurrent_async,
+        unread_references: move unread_references,
+        register_ids: move register_ids,
+        workbook_project: t.workbook_project,
+        open_workbooks: t.open_workbooks,
+    }
+}
+
+/// Publish replacement adapters at a boundary, preserving slots for same keys and revoking old handles.
+pub fn CallableTable.replace(mut t: CallableTable, move replacement: CallableTable) {
+    // Every pre-replace handle is revoked by `replace`, so rotating `identity` guarantees
+    // divergent clones can never authorize each other's replacements while keeping per-slot
+    // `generation` strictly incremented by `+ 1`.
+    t.identity = std.sync.next_unique_id()
+    let next_entries: Map<CallableKey, Registration> = Map.new()
+    let rks: [CallableKey] = replacement.entries.keys_view()
+    let rvs: [Registration] = replacement.entries.values_view()
+    let i: u64 = 0u64
+    while i < rks.len() {
+        let key: CallableKey = rks[i].clone()
+        let reg: view Registration = rvs[i]
+        let spec: UserFunctionSpec = match replacement.resolve(reg.handle) {
+            .Some(s) => s
+            .None => UserFunctionSpec.default()
+        }
+        let slot: u64 = match t.entries.get_view(key) {
+            .Some(old) => old.handle.slot.to_u64()
+            .None => {
+                t.slots.push(.None)
+                t.generations.push(0u64)
+                t.slots.len() - 1u64
+            }
+        }
+        let gen: u64 = t.generations[slot] + 1u64
+        t.generations[slot] = gen
+        t.slots[slot] = .Some(move spec)
+        next_entries.insert(
+            move key,
+            Registration {
+                name: reg.name.clone(),
+                spelling: reg.spelling.clone(),
+                provider: reg.provider.clone(),
+                parallel: reg.parallel,
+                kind: reg.kind,
+                handle: calc_func.UserCallableIdentity {
+                    table: t.identity,
+                    slot: slot.to_u32(),
+                    generation: gen,
+                },
+            },
+        )
+        i = i + 1u64
+    }
+    let oks: [CallableKey] = t.entries.keys_view()
+    let ovs: [Registration] = t.entries.values_view()
+    let j: u64 = 0u64
+    while j < oks.len() {
+        if !next_entries.contains(oks[j]) {
+            t.slots[ovs[j].handle.slot.to_u64()] = .None
+        }
+        j = j + 1u64
+    }
+    t.entries = move next_entries
+    t.descriptors = move replacement.descriptors
+    t.non_functions = move replacement.non_functions
+    t.workbook_project = replacement.workbook_project
+    t.open_workbooks = replacement.open_workbooks
+}
+
+/// Checks whether `add_from(other)` would fail due to a name conflict, without copying.
+pub fn CallableTable.conflicts_with(t: CallableTable, other: CallableTable) -> Result<(), str> {
+    let oks: [CallableKey] = other.entries.keys_view()
+    let ovs: [Registration] = other.entries.values_view()
+    let i: u64 = 0u64
+    while i < oks.len() {
+        if t.entries.contains(oks[i]) {
+            let msg: str = "duplicate or empty user function: "
+            msg.push(ovs[i].name)
+            return .Err(move msg)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Adds registrations and non-functions of `other`; refuses any duplicate without partial mutation.
+pub fn CallableTable.add_from(mut t: CallableTable, other: CallableTable) -> Result<(), str> {
+    match t.conflicts_with(other) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let ovs: [Registration] = other.entries.values_view()
+    let i: u64 = 0u64
+    while i < ovs.len() {
+        let reg: view Registration = ovs[i]
+        let spec: UserFunctionSpec = match other.resolve(reg.handle) {
+            .Some(s) => s
+            .None => UserFunctionSpec.default()
+        }
+        match register_at(mut t, reg.provider.clone(), reg.spelling, move spec, reg.kind) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e)
+        }
+        i = i + 1u64
+    }
+    let dks: [CallableKey] = other.descriptors.keys_view()
+    let dvs: [CallableDescriptor] = other.descriptors.values_view()
+    let di: u64 = 0u64
+    while di < dks.len() {
+        t.descriptors.insert(dks[di].clone(), dvs[di].clone())
+        di = di + 1u64
+    }
+    let nfs: [str] = other.non_functions.items_view()
+    let ni: u64 = 0u64
+    while ni < nfs.len() {
+        let _ins: bool = t.non_functions.insert(nfs[ni].clone())
+        ni = ni + 1u64
+    }
+    if other.workbook_project { t.workbook_project = true }
+    if other.open_workbooks { t.open_workbooks = true }
+    .Ok(())
+}
+
+/// Adds unclaimed registrations from `other`, keeping `t`'s own where both register a name.
+pub fn CallableTable.add_unclaimed_from(mut t: CallableTable, other: CallableTable) {
+    let oks: [CallableKey] = other.entries.keys_view()
+    let ovs: [Registration] = other.entries.values_view()
+    let i: u64 = 0u64
+    while i < oks.len() {
+        if !t.entries.contains(oks[i]) {
+            let reg: view Registration = ovs[i]
+            let spec: UserFunctionSpec = match other.resolve(reg.handle) {
+                .Some(s) => s
+                .None => UserFunctionSpec.default()
+            }
+            match register_at(mut t, reg.provider.clone(), reg.name, move spec, reg.kind) {
+                .Ok(()) => {
+                    match other.descriptors.get_view(oks[i]) {
+                        .Some(desc) => t.descriptors.insert(oks[i].clone(), desc.to_owned())
+                        .None => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        i = i + 1u64
+    }
+    let nfs: [str] = other.non_functions.items_view()
+    let ni: u64 = 0u64
+    while ni < nfs.len() {
+        let _ins: bool = t.non_functions.insert(nfs[ni].clone())
+        ni = ni + 1u64
+    }
+    if other.workbook_project { t.workbook_project = true }
+    if other.open_workbooks { t.open_workbooks = true }
+}
+
+/// `add_from` where `own` overrides any colliding registration already present in `t`.
+pub fn CallableTable.put_over(mut t: CallableTable, own: CallableTable) -> Result<(), str> {
+    let oks: [CallableKey] = own.entries.keys_view()
+    let i: u64 = 0u64
+    while i < oks.len() {
+        match t.entries.remove(oks[i]) {
+            .Some(old) => {
+                t.slots[old.handle.slot.to_u64()] = .None
+                let _rd: Option<CallableDescriptor> = t.descriptors.remove(oks[i])
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    t.add_from(own)
+}
+
+/// Adds `other`'s own (unqualified) registrations under `provider`.
+pub fn CallableTable.add_provided_by(
+    mut t: CallableTable,
+    provider: str,
+    other: CallableTable,
+) -> Result<(), str> {
+    let ovs: [Registration] = other.entries.values_view()
+    let i: u64 = 0u64
+    while i < ovs.len() {
+        if ovs[i].provider is .None {
+            if t.entries.contains(callable_key(.Some(provider.clone()), ovs[i].name)) {
+                let msg: str = "duplicate or empty user function: "
+                msg.push(ovs[i].name)
+                return .Err(move msg)
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < ovs.len() {
+        let reg: view Registration = ovs[j]
+        if reg.provider is .None {
+            let spec: UserFunctionSpec = match other.resolve(reg.handle) {
+                .Some(s) => s
+                .None => UserFunctionSpec.default()
+            }
+            match register_at(mut t, .Some(provider.clone()), reg.spelling, move spec, reg.kind) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        j = j + 1u64
+    }
+    .Ok(())
+}
+
+/// Withdraws every registration under `provider` and publishes `other`'s own registrations there.
+/// Untouched providers and workbook-own registrations keep their handles intact.
+pub fn CallableTable.set_provided_by(
+    mut t: CallableTable,
+    provider: str,
+    other: Option<CallableTable>,
+) -> Result<(), str> {
+    let key: str = callable_provider_key(provider)
+    let held: Vec<CallableKey> = []
+    let ks: [CallableKey] = t.entries.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let matched: bool = match ks[i].provider {
+            .Some(p) => p == key
+            .None => false
+        }
+        if matched {
+            held.push(ks[i].clone())
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < held.len() {
+        match t.entries.remove(held[j]) {
+            .Some(old) => t.slots[old.handle.slot.to_u64()] = .None
+            .None => {}
+        }
+        let _rd: Option<CallableDescriptor> = t.descriptors.remove(held[j])
+        j = j + 1u64
+    }
+    match other {
+        .Some(o) => t.add_provided_by(provider, o)
+        .None => .Ok(())
+    }
+}
+
+priv fn withdraw_exact_provider(mut t: CallableTable, provider: str) {
+    let remove_keys: Vec<CallableKey> = []
+    let ks: [CallableKey] = t.entries.keys_view()
+    let vs: [Registration] = t.entries.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let matched: bool = match vs[i].provider {
+            .Some(p) => p == provider
+            .None => false
+        }
+        if matched {
+            remove_keys.push(ks[i].clone())
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < remove_keys.len() {
+        match t.entries.remove(remove_keys[j]) {
+            .Some(old) => t.slots[old.handle.slot.to_u64()] = .None
+            .None => {}
+        }
+        let _rd: Option<CallableDescriptor> = t.descriptors.remove(remove_keys[j])
+        j = j + 1u64
+    }
+}
+
+/// Restricts a provider table according to `MacroSecurity` before publication.
+/// `Unguarded` admits all; `Guarded` admits only `Vba` and `JavaScript`; `Off` admits none and clears `non_functions`.
+pub fn CallableTable.admitted(move t: CallableTable, level: MacroSecurity) -> CallableTable {
+    if level == .Unguarded {
+        return t
+    }
+    if level == .Off {
+        t.non_functions.clear()
+    }
+    let drop_keys: Vec<CallableKey> = []
+    let ks: [CallableKey] = t.entries.keys_view()
+    let vs: [Registration] = t.entries.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let allowed: bool = level == .Guarded && match vs[i].kind {
+            .Some(.Vba) | .Some(.JavaScript) => true
+            _ => false
+        }
+        if !allowed {
+            drop_keys.push(ks[i].clone())
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < drop_keys.len() {
+        match t.entries.remove(drop_keys[j]) {
+            .Some(old) => t.slots[old.handle.slot.to_u64()] = .None
+            .None => {}
+        }
+        let _rd: Option<CallableDescriptor> = t.descriptors.remove(drop_keys[j])
+        j = j + 1u64
+    }
+    t
+}
+
+/// Registers the built-in `RTD` host route (`calc_func.RTD_PROVIDER`).
+pub fn CallableTable.register_rtd(mut t: CallableTable) {
+    withdraw_exact_provider(mut t, calc_func.RTD_PROVIDER)
+    let spec: UserFunctionSpec = UserFunctionSpec.new(0u64)
+    spec.route = .Rtd
+    let _res: Result<(), str> = register_at(mut t, .Some(calc_func.RTD_PROVIDER), "RTD", move spec, .None)
+}
+
+/// Registers a macro-language function (`GET.CELL`), visible only inside defined-name formulas.
+pub fn CallableTable.register_macro_function(
+    mut t: CallableTable,
+    name: str,
+    move spec: UserFunctionSpec,
+) -> Result<(), str> {
+    register_at(mut t, .Some(MACRO_FUNCTIONS), name, move spec, .None)
+}
+
+/// Registers `WEBSERVICE` and `IMAGE` under `calc_func.FETCH_PROVIDER` with the given host route token.
+pub fn CallableTable.register_fetch_route(mut t: CallableTable, host_token: u64) {
+    withdraw_exact_provider(mut t, calc_func.FETCH_PROVIDER)
+    let ws: UserFunctionSpec = UserFunctionSpec.new(host_token)
+    ws.route = .Fetch { kind: .Text }
+    let _r1: Result<(), str> = register_at(mut t, .Some(calc_func.FETCH_PROVIDER), "WEBSERVICE", move ws, .None)
+    let im: UserFunctionSpec = UserFunctionSpec.new(host_token)
+    im.route = .Fetch { kind: .Picture }
+    let _r2: Result<(), str> = register_at(mut t, .Some(calc_func.FETCH_PROVIDER), "IMAGE", move im, .None)
+}
+
+/// Registers `IMPORTCSV` and `IMPORTTEXT` under `calc_func.IMPORT_PROVIDER` with the given host route token.
+pub fn CallableTable.register_import_route(mut t: CallableTable, host_token: u64) {
+    withdraw_exact_provider(mut t, calc_func.IMPORT_PROVIDER)
+    let csv: UserFunctionSpec = UserFunctionSpec.new(host_token)
+    csv.route = .Import { kind: .Csv }
+    let _r1: Result<(), str> = register_at(mut t, .Some(calc_func.IMPORT_PROVIDER), "IMPORTCSV", move csv, .None)
+    let txt: UserFunctionSpec = UserFunctionSpec.new(host_token)
+    txt.route = .Import { kind: .Text }
+    let _r2: Result<(), str> = register_at(mut t, .Some(calc_func.IMPORT_PROVIDER), "IMPORTTEXT", move txt, .None)
+}
+
+/// Invoke an unqualified registered function through `UserFunctionHost`.
+/// Missing registrations yield `#NAME?`; returning `CalcValue.missing()` is rejected.
+pub fn CallableTable.call(
+    t: CallableTable,
+    name: str,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs { UserFunctionHost } {
+    t.call_for(.None, name, arguments)
+}
+
+/// Invoke a registered function under `provider` through `UserFunctionHost`.
+pub fn CallableTable.call_for(
+    t: CallableTable,
+    provider: Option<str>,
+    name: str,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs { UserFunctionHost } {
+    let reg: view Registration = match t.entries.get_view(callable_key(provider, name)) {
+        .Some(r) => r
+        .None => return .Ok(calc_value.CalcValue.error(.Name))
+    }
+    let spec: UserFunctionSpec = match t.resolve(reg.handle) {
+        .Some(s) => s
+        .None => return .Ok(calc_value.CalcValue.error(.Name))
+    }
+    let value: calc_value.CalcValue = match UserFunctionHost.call(reg.handle, spec, arguments) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if value.is_missing() {
+        .Err("a user function returned a missing argument")
+    } else {
+        .Ok(move value)
+    }
+}

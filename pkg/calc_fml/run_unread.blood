@@ -1,0 +1,1382 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Lazy Unread-Element Planner & Single-Copy Deferred Resolution Engine
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/eval/run.rs
+//   (L2358-2462, L3031-3200, L4240-4804)
+// Uses dense EvalScratch.deferred table (zero Any, zero OnceLock).
+// ---------------------------------------------------------------------------
+
+/// How an eager call proceeds when its arguments contain unread elements.
+pub enum UnreadPlan {
+    /// Run with arguments as given (none held back, or passed through).
+    AsGiven
+    /// Run with rewritten arguments; if `search` is `.Some((cell, not_found))`,
+    /// a result equal to `not_found` forces `cell`; if `held` is `.Some(...)`,
+    /// element-by-element outputs restore deferred elements at those positions.
+    Run {
+        arguments: Vec<calc_value.CalcValue>
+        search: Option<(calc_value.CellKey, calc_value.CalcValue)>
+        held: Option<Vec<(u64, calc_value.CalcValue)>>
+    }
+}
+
+/// The 41 functions that read their arguments in order (arrays row by row) and
+/// stop at the first error, which becomes their result.
+pub const STOP_AT_FIRST_ERROR: [str; 41] = [
+    "SUM", "AVERAGE", "MAX", "PRODUCT", "AND", "OR", "XOR", "LARGE", "SMALL", "MEDIAN", "STDEV",
+    "SUMPRODUCT", "TEXTJOIN", "CONCAT", "MMULT", "MIN", "MAXA", "MINA", "AVERAGEA", "VAR",
+    "VAR.S", "VARP", "STDEV.S", "STDEV.P", "STDEVA", "GEOMEAN", "HARMEAN", "DEVSQ", "AVEDEV",
+    "KURT", "SKEW", "SUMSQ", "PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE",
+    "QUARTILE.INC", "QUARTILE.EXC", "MODE", "NPV", "IRR",
+]
+
+/// The 8 order-statistic functions that read direct scalar arguments (selector)
+/// before array elements.
+pub const SELECTOR_FIRST: [str; 8] = [
+    "LARGE", "SMALL", "PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE",
+    "QUARTILE.INC", "QUARTILE.EXC",
+]
+
+/// Functions whose kernel processes each array element independently (`N`, `T`).
+pub const ELEMENT_BY_ELEMENT: [str; 2] = ["N", "T"]
+
+priv fn unread_str_in(table: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = table.len()
+    while i < n {
+        if table[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_stop_at_first_error(name: str) -> bool {
+    unread_str_in(STOP_AT_FIRST_ERROR, name)
+}
+
+pub fn is_selector_first(name: str) -> bool {
+    unread_str_in(SELECTOR_FIRST, name)
+}
+
+pub fn is_element_by_element(name: str) -> bool {
+    unread_str_in(ELEMENT_BY_ELEMENT, name)
+}
+
+/// Whether a lifted call's elements read state left by earlier elements (`WEEKNUM`, `ISOWEEKNUM`).
+pub fn runs_in_order(target: calc_func.FunctionCallTarget) -> bool {
+    let sp: str = target.spelling()
+    sp == "WEEKNUM" || sp == "ISOWEEKNUM"
+}
+
+/// Whether `element` is a plain worksheet error (not a callable).
+pub fn is_error_element(element: calc_value.CalcValue) -> bool {
+    !element.is_callable() && (element.as_error() is .Some(_))
+}
+
+/// The cell of the first unread element of `value` in row-major order, if any.
+pub fn first_unread(value: calc_value.CalcValue) -> Option<calc_value.CellKey> {
+    if !value.is_callable() {
+        match value.as_array() {
+            .Some(arr) => {
+                let cells: [calc_value.CalcValue] = arr.cells_view()
+                let i: u64 = 0u64
+                let n: u64 = cells.len()
+                while i < n {
+                    match cells[i].unread_cell() {
+                        .Some(cell) => return .Some(cell)
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+                return .None
+            }
+            .None => {}
+        }
+    }
+    value.unread_cell()
+}
+
+/// Returns `.Err(EvalFault.MissingInput { cell })` for the first unread element in `values`.
+pub fn read_unread(values: [calc_value.CalcValue]) -> Result<(), EvalFault> {
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        match first_unread(values[i]) {
+            .Some(cell) => return .Err(.MissingInput { cell })
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+/// Single-value form of `read_unread`.
+pub fn read_unread_one(value: calc_value.CalcValue) -> Result<(), EvalFault> {
+    match first_unread(value) {
+        .Some(cell) => .Err(.MissingInput { cell })
+        .None => .Ok(())
+    }
+}
+
+/// Whether `fault` asks for an unread cell currently held inside `values`.
+pub fn asks_for_unread(fault: EvalFault, values: [calc_value.CalcValue]) -> bool {
+    let cell: calc_value.CellKey = match fault {
+        .MissingInput { cell: c } => c
+        _ => return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        let v: view calc_value.CalcValue = values[i]
+        if !v.is_callable() {
+            match v.as_array() {
+                .Some(arr) => {
+                    let cells: [calc_value.CalcValue] = arr.cells_view()
+                    let j: u64 = 0u64
+                    let m: u64 = cells.len()
+                    while j < m {
+                        if cells[j].unread_cell() == .Some(cell) {
+                            return true
+                        }
+                        j = j + 1u64
+                    }
+                }
+                .None => {
+                    if v.unread_cell() == .Some(cell) {
+                        return true
+                    }
+                }
+            }
+        } else if v.unread_cell() == .Some(cell) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether `target` passes array elements of argument `index` through without inspecting them.
+pub fn passes_unread(
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+    index: u64,
+) -> bool {
+    if index >= arguments.len() {
+        return false
+    }
+    let value: view calc_value.CalcValue = arguments[index]
+    if (value.as_array() is .None) || value.is_callable() {
+        return false
+    }
+    let name: str = target.spelling()
+    if name == "VSTACK" || name == "HSTACK" {
+        return true
+    }
+    if index != 0u64 {
+        return false
+    }
+    if name == "TOCOL" || name == "TOROW" {
+        if arguments.len() <= 1u64 {
+            return true
+        }
+        let ignore: view calc_value.CalcValue = arguments[1u64]
+        return ignore.is_missing() || ignore.as_number() == .Some(0.0)
+    }
+    name == "INDEX"
+        || name == "TAKE"
+        || name == "DROP"
+        || name == "CHOOSECOLS"
+        || name == "CHOOSEROWS"
+        || name == "EXPAND"
+        || name == "WRAPROWS"
+        || name == "WRAPCOLS"
+        || name == "TRANSPOSE"
+        || name == "FILTER"
+        || name == "SORTBY"
+        || name == "ROWS"
+        || name == "COLUMNS"
+        || name == "TYPE"
+        || name == "AREAS"
+        || name == "ISREF"
+}
+
+/// Allocates a deferred unread thunk in `scratch.deferred` and returns its `CalcValue`.
+pub fn deferred_element(
+    mut scratch: EvalScratch,
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+    move run_kind: DeferredRun,
+) -> calc_value.CalcValue {
+    let cell_opt: Option<calc_value.CellKey> = .None
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        match arguments[i].unread_cell() {
+            .Some(c) => {
+                cell_opt = .Some(c)
+                break
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    let cell: calc_value.CellKey = match cell_opt {
+        .Some(c) => c
+        .None => return calc_value.CalcValue.error(.Calc)
+    }
+    let cloned: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    let k: u64 = 0u64
+    while k < arguments.len() {
+        cloned.push(arguments[k].clone())
+        k = k + 1u64
+    }
+    scratch.alloc_deferred(cell, DeferredEntry {
+        target,
+        arguments: move cloned,
+        run: move run_kind,
+        result: .None,
+    })
+}
+
+/// Element of a lifted call for which argument `index` was out-of-bounds (`#N/A` padding,
+/// preserving an earlier scalar error for function calls).
+pub fn padded(
+    target: calc_func.FunctionCallTarget,
+    element: [calc_value.CalcValue],
+    index: u64,
+) -> calc_value.CalcValue {
+    if target.notation() == .Call {
+        let i: u64 = 0u64
+        let limit: u64 = if index < element.len() { index } else { element.len() }
+        while i < limit {
+            if is_error_element(element[i]) {
+                return element[i].clone()
+            }
+            i = i + 1u64
+        }
+    }
+    calc_value.CalcValue.error(.NA)
+}
+
+/// Argument index order in which a `STOP_AT_FIRST_ERROR` function reads its arguments.
+pub fn reading_order(arguments: [calc_value.CalcValue], direct_first: bool) -> Vec<u64> {
+    let n: u64 = arguments.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    if !direct_first {
+        let i: u64 = 0u64
+        while i < n {
+            order.push(i)
+            i = i + 1u64
+        }
+        return order
+    }
+    // Stable partition: non-array (direct) arguments first, then plain arrays.
+    let i: u64 = 0u64
+    while i < n {
+        let is_plain_arr: bool = (arguments[i].as_array() is .Some(_)) && !arguments[i].is_callable()
+        if !is_plain_arr {
+            order.push(i)
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < n {
+        let is_plain_arr: bool = (arguments[j].as_array() is .Some(_)) && !arguments[j].is_callable()
+        if is_plain_arr {
+            order.push(j)
+        }
+        j = j + 1u64
+    }
+    order
+}
+
+pub fn first_error_order(
+    arguments: [calc_value.CalcValue],
+    target: calc_func.FunctionCallTarget,
+) -> Vec<u64> {
+    reading_order(arguments, is_selector_first(target.spelling()))
+}
+
+/// Whether `UNIQUE` certainly finds `x` and `y` different without collation or blank coercion.
+pub fn clearly_different(x: calc_value.CalcValue, y: calc_value.CalcValue) -> bool {
+    if x.is_callable() || y.is_callable() {
+        return false
+    }
+    match (x.core(), y.core()) {
+        (.Number { value: a }, .Number { value: b }) => {
+            std.f64.is_finite(a)
+                && std.f64.is_finite(b)
+                && !x.is_excel_overflow()
+                && !y.is_excel_overflow()
+                && a != b
+        }
+        (.Logical { value: a }, .Logical { value: b }) => a != b
+        (.Error { code: a }, .Error { code: b }) => a != b
+        (.Number { .. }, .Text { .. } | .Logical { .. } | .Error { .. })
+        | (.Text { .. }, .Number { .. } | .Logical { .. } | .Error { .. })
+        | (.Logical { .. }, .Number { .. } | .Text { .. } | .Error { .. })
+        | (.Error { .. }, .Number { .. } | .Text { .. } | .Logical { .. }) => true
+        _ => false
+    }
+}
+
+priv fn first_error_plan(
+    arguments: [calc_value.CalcValue],
+    direct_first: bool,
+) -> Result<Option<UnreadPlan>, EvalFault> {
+    let order: Vec<u64> = reading_order(arguments, direct_first)
+    let first: Option<calc_value.CalcValue> = .None
+    let oi: u64 = 0u64
+    while oi < order.len() && (first is .None) {
+        let arg: view calc_value.CalcValue = arguments[order[oi]]
+        if !arg.is_callable() {
+            match arg.as_array() {
+                .Some(arr) => {
+                    let cells: [calc_value.CalcValue] = arr.cells_view()
+                    let ci: u64 = 0u64
+                    while ci < cells.len() {
+                        match cells[ci].unread_cell() {
+                            .Some(cell) => return .Err(.MissingInput { cell })
+                            .None => {}
+                        }
+                        if is_error_element(cells[ci]) {
+                            first = .Some(cells[ci].clone())
+                            break
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+                .None => {
+                    match arg.unread_cell() {
+                        .Some(cell) => return .Err(.MissingInput { cell })
+                        .None => {}
+                    }
+                    if is_error_element(arg) {
+                        first = .Some(arg.to_owned())
+                    }
+                }
+            }
+        } else {
+            match arg.unread_cell() {
+                .Some(cell) => return .Err(.MissingInput { cell })
+                .None => {}
+            }
+        }
+        oi = oi + 1u64
+    }
+    let error: calc_value.CalcValue = match first {
+        .Some(e) => e
+        .None => return .Ok(.None)
+    }
+    let replaced: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        let v: view calc_value.CalcValue = arguments[i]
+        if !v.is_callable() && (first_unread(v) is .Some(_)) {
+            match v.as_array() {
+                .Some(arr) => {
+                    let orig: [calc_value.CalcValue] = arr.cells_view()
+                    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(orig.len())
+                    let k: u64 = 0u64
+                    while k < orig.len() {
+                        if orig[k].unread_cell() is .Some(_) {
+                            cells.push(error.clone())
+                        } else {
+                            cells.push(orig[k].clone())
+                        }
+                        k = k + 1u64
+                    }
+                    match arr.with_cells(move cells) {
+                        .Some(next_arr) => replaced.push(calc_value.CalcValue.array(move next_arr))
+                        .None => replaced.push(error.clone())
+                    }
+                }
+                .None => replaced.push(error.clone())
+            }
+        } else if v.unread_cell() is .Some(_) {
+            replaced.push(error.clone())
+        } else {
+            replaced.push(v.to_owned())
+        }
+        i = i + 1u64
+    }
+    .Ok(.Some(.Run { arguments: move replaced, search: .None, held: .None }))
+}
+
+priv fn unread_opt_number(arguments: [calc_value.CalcValue], index: u64) -> Option<Option<f64>> {
+    if index >= arguments.len() {
+        return .Some(.None)
+    }
+    let v: view calc_value.CalcValue = arguments[index]
+    if v.is_missing() {
+        return .Some(.None)
+    }
+    match v.as_number() {
+        .Some(n) => .Some(.Some(n))
+        .None => match v.as_logical() {
+            .Some(b) => .Some(.Some(if b { 1.0 } else { 0.0 }))
+            .None => .None
+        }
+    }
+}
+
+priv fn compared_plan(
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+) -> Option<Result<UnreadPlan, EvalFault>> {
+    let name: str = target.spelling()
+    if name == "SORT" || name == "SORTBY" {
+        let i: u64 = 0u64
+        while i < arguments.len() {
+            let v: view calc_value.CalcValue = arguments[i]
+            let is_compared: bool = (i == 0u64 || (name == "SORTBY" && (i % 2u64) == 1u64))
+                && (v.as_array() is .Some(_))
+                && !v.is_callable()
+            if !is_compared {
+                match read_unread_one(v) {
+                    .Ok(()) => {}
+                    .Err(fault) => return .Some(.Err(fault))
+                }
+            }
+            i = i + 1u64
+        }
+        return .Some(.Ok(.AsGiven))
+    }
+    if name != "UNIQUE" {
+        return .None
+    }
+    if arguments.is_empty() {
+        return .None
+    }
+    let first: view calc_value.CalcValue = arguments[0u64]
+    if first.is_callable() {
+        return .None
+    }
+    let arr: view calc_value.CalcArray = match first.as_array() {
+        .Some(a) => a
+        .None => return .None
+    }
+    if arguments.len() > 1u64 {
+        match read_unread(arguments[1u64..arguments.len()]) {
+            .Ok(()) => {}
+            .Err(fault) => return .Some(.Err(fault))
+        }
+    }
+    let by_col_opt: Option<f64> = match unread_opt_number(arguments, 1u64) {
+        .Some(opt) => opt
+        .None => return .None
+    }
+    let by_col: bool = match by_col_opt {
+        .Some(flag) => flag != 0.0
+        .None => false
+    }
+    let sh: calc_value.ArrayShape = arr.shape()
+    let len: u64 = if by_col { sh.cols } else { sh.rows }
+    let width: u64 = if by_col { sh.rows } else { sh.cols }
+    if len < 2u64 {
+        return .Some(.Ok(.AsGiven))
+    }
+    let i: u64 = 1u64
+    while i < len {
+        let j: u64 = 0u64
+        while j < i {
+            let k: u64 = 0u64
+            while k < width {
+                let (xr, xc): (u64, u64) = if by_col { (k, j) } else { (j, k) }
+                let (yr, yc): (u64, u64) = if by_col { (k, i) } else { (i, k) }
+                let x_opt: Option<view calc_value.CalcValue> = arr.get(xr, xc)
+                let y_opt: Option<view calc_value.CalcValue> = arr.get(yr, yc)
+                match (x_opt, y_opt) {
+                    (.Some(x), .Some(y)) => {
+                        match x.unread_cell() {
+                            .Some(cell) => return .Some(.Err(.MissingInput { cell }))
+                            .None => {}
+                        }
+                        match y.unread_cell() {
+                            .Some(cell) => return .Some(.Err(.MissingInput { cell }))
+                            .None => {}
+                        }
+                        if clearly_different(x, y) {
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .Some(.Ok(.AsGiven))
+}
+
+priv fn search_number(arguments: [calc_value.CalcValue], index: u64, default_val: f64) -> Option<f64> {
+    if index >= arguments.len() {
+        return .Some(default_val)
+    }
+    let v: view calc_value.CalcValue = arguments[index]
+    match v.as_number() {
+        .Some(n) => .Some(n)
+        .None => match v.as_logical() {
+            .Some(b) => .Some(if b { 1.0 } else { 0.0 })
+            .None => .None
+        }
+    }
+}
+
+priv fn search_whole_text(text: calc_value.ExcelText) -> Option<f64> needs { calc_soft87.Fpu } {
+    let s: str = text.to_string_lossy()
+    let bytes: [u8] = s
+    if bytes.is_empty() {
+        return .None
+    }
+    let sign: f64 = 1.0
+    let start: u64 = 0u64
+    if bytes[0u64] == 0x2Du8 {
+        sign = -1.0
+        start = 1u64
+    } else if bytes[0u64] == 0x2Bu8 {
+        start = 1u64
+    }
+    if start >= bytes.len() {
+        return .None
+    }
+    let i: u64 = start
+    while i < bytes.len() {
+        if bytes[i] < 0x30u8 || bytes[i] > 0x39u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let digits: str = s[start..s.len()]
+    match calc_func.number_literal(digits) {
+        .Some(n) => .Some(sign * n)
+        .None => .None
+    }
+}
+
+priv fn search_mode_number(
+    arguments: [calc_value.CalcValue],
+    index: u64,
+    default_val: f64,
+) -> Option<f64> needs { calc_soft87.Fpu } {
+    if index >= arguments.len() {
+        return .Some(default_val)
+    }
+    let v: view calc_value.CalcValue = arguments[index]
+    if v.is_missing() {
+        return .Some(default_val)
+    }
+    if v.is_empty() {
+        return .Some(0.0)
+    }
+    match v.as_text() {
+        .Some(t) => search_whole_text(t)
+        .None => match search_number(arguments, index, default_val) {
+            .Some(n) => .Some(calc_func.date_integer_floor(n))
+            .None => .None
+        }
+    }
+}
+
+priv fn search_is_exact(mode: Option<f64>) -> bool {
+    match mode {
+        .Some(m) => m == 0.0 || m == 2.0 || m == 3.0
+        .None => false
+    }
+}
+
+priv fn search_is_nearest(mode: Option<f64>) -> bool {
+    match mode {
+        .Some(m) => m == -1.0 || m == 1.0
+        .None => false
+    }
+}
+
+priv fn search_ends(search: Option<f64>) -> Option<bool> {
+    match search {
+        .Some(s) => {
+            if s == 1.0 {
+                .Some(false)
+            } else if s == -1.0 {
+                .Some(true)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn search_plan(
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+) -> Result<Option<UnreadPlan>, EvalFault> needs { calc_soft87.Fpu } {
+    let name: str = target.spelling()
+    let mode_at: Option<u64> = if name == "XMATCH" {
+        .Some(2u64)
+    } else if name == "XLOOKUP" {
+        .Some(4u64)
+    } else {
+        .None
+    }
+    let probes: bool = if name == "MATCH" {
+        match search_number(arguments, 2u64, 1.0) {
+            .Some(m) => m != 0.0
+            .None => false
+        }
+    } else if name == "XMATCH" || name == "XLOOKUP" {
+        let s_idx: u64 = if name == "XMATCH" { 3u64 } else { 5u64 }
+        match search_mode_number(arguments, s_idx, 1.0) {
+            .Some(s) => s == 2.0 || s == -2.0
+            .None => false
+        }
+    } else if name == "VLOOKUP" || name == "HLOOKUP" {
+        match search_number(arguments, 3u64, 1.0) {
+            .Some(m) => m != 0.0
+            .None => false
+        }
+    } else {
+        name == "LOOKUP"
+    }
+    if probes {
+        let i: u64 = 0u64
+        while i < arguments.len() {
+            let is_given: bool = i == 1u64
+                || ((name == "XLOOKUP" || name == "LOOKUP") && i == 2u64 && (arguments[2u64].as_array() is .Some(_)))
+            if !is_given {
+                match read_unread_one(arguments[i]) {
+                    .Ok(()) => {}
+                    .Err(fault) => return .Err(fault)
+                }
+            }
+            i = i + 1u64
+        }
+        return .Ok(.Some(.AsGiven))
+    }
+    let reverse: bool = if name == "MATCH" {
+        if arguments.len() == 3u64 && search_number(arguments, 2u64, 1.0) == .Some(0.0) {
+            false
+        } else {
+            return .Ok(.None)
+        }
+    } else if name == "XMATCH" || name == "XLOOKUP" {
+        let m_idx: u64 = if name == "XMATCH" { 2u64 } else { 4u64 }
+        let s_idx: u64 = if name == "XMATCH" { 3u64 } else { 5u64 }
+        let m_val: Option<f64> = search_mode_number(arguments, m_idx, 0.0)
+        if !(search_is_exact(m_val) || search_is_nearest(m_val)) {
+            return .Ok(.None)
+        }
+        match search_ends(search_mode_number(arguments, s_idx, 1.0)) {
+            .Some(rev) => rev
+            .None => return .Ok(.None)
+        }
+    } else if name == "VLOOKUP" || name == "HLOOKUP" {
+        if arguments.len() == 4u64 && search_number(arguments, 3u64, 1.0) == .Some(0.0) {
+            false
+        } else {
+            return .Ok(.None)
+        }
+    } else {
+        return .Ok(.None)
+    }
+    if arguments.len() <= 1u64 || arguments[1u64].is_callable() {
+        return .Ok(.None)
+    }
+    let table: view calc_value.CalcValue = arguments[1u64]
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        let is_passed: bool = i == 1u64
+            || (name == "XLOOKUP" && i == 2u64 && (arguments[2u64].as_array() is .Some(_)))
+        if !is_passed {
+            match read_unread_one(arguments[i]) {
+                .Ok(()) => {}
+                .Err(fault) => return .Err(fault)
+            }
+        }
+        i = i + 1u64
+    }
+    let arr: view calc_value.CalcArray = match table.as_array() {
+        .Some(a) => a
+        .None => return .Ok(.Some(.AsGiven))
+    }
+    let sh: calc_value.ArrayShape = arr.shape()
+    let line: Vec<u64> = []
+    if name == "VLOOKUP" {
+        let r: u64 = 0u64
+        while r < sh.rows {
+            line.push(r * sh.cols)
+            r = r + 1u64
+        }
+    } else if name == "HLOOKUP" {
+        let c: u64 = 0u64
+        while c < sh.cols {
+            line.push(c)
+            c = c + 1u64
+        }
+    } else if sh.rows == 1u64 || sh.cols == 1u64 {
+        let total: u64 = sh.rows * sh.cols
+        let idx: u64 = 0u64
+        while idx < total {
+            line.push(idx)
+            idx = idx + 1u64
+        }
+    } else {
+        match read_unread_one(table) {
+            .Ok(()) => {}
+            .Err(fault) => return .Err(fault)
+        }
+        return .Ok(.Some(.AsGiven))
+    }
+    if reverse {
+        line.reverse()
+    }
+    let orig_cells: [calc_value.CalcValue] = arr.cells_view()
+    let first_pos: Option<u64> = .None
+    let li: u64 = 0u64
+    while li < line.len() {
+        if orig_cells[line[li]].unread_cell() is .Some(_) {
+            first_pos = .Some(li)
+            break
+        }
+        li = li + 1u64
+    }
+    let first_idx: u64 = match first_pos {
+        .Some(p) => p
+        .None => return .Ok(.Some(.AsGiven))
+    }
+    let cell: calc_value.CellKey = match orig_cells[line[first_idx]].unread_cell() {
+        .Some(c) => c
+        .None => return .Ok(.Some(.AsGiven))
+    }
+    let held: Vec<calc_value.CalcValue> = Vec.with_capacity(orig_cells.len())
+    let ci: u64 = 0u64
+    while ci < orig_cells.len() {
+        held.push(orig_cells[ci].clone())
+        ci = ci + 1u64
+    }
+    let ri: u64 = first_idx
+    while ri < line.len() {
+        held[line[ri]] = calc_value.CalcValue.unread(cell)
+        ri = ri + 1u64
+    }
+    let given: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    let gi: u64 = 0u64
+    while gi < arguments.len() {
+        given.push(arguments[gi].clone())
+        gi = gi + 1u64
+    }
+    match arr.with_cells(move held) {
+        .Some(next_arr) => given[1u64] = calc_value.CalcValue.array(move next_arr)
+        .None => {}
+    }
+    match mode_at {
+        .Some(at) => {
+            if search_is_nearest(search_mode_number(arguments, at, 0.0)) && at < given.len() {
+                given[at] = calc_value.CalcValue.number(0.0)
+            }
+        }
+        .None => {}
+    }
+    let not_found: calc_value.CalcValue = if name == "XLOOKUP" && arguments.len() > 3u64 && !arguments[3u64].is_missing() {
+        arguments[3u64].clone()
+    } else {
+        calc_value.CalcValue.error(.NA)
+    }
+    .Ok(.Some(.Run {
+        arguments: move given,
+        search: .Some((cell, move not_found)),
+        held: .None,
+    }))
+}
+
+/// Plans how an eager call handles arguments containing unread elements.
+pub fn unread_plan(
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+) -> Result<UnreadPlan, EvalFault> needs { calc_soft87.Fpu } {
+    let any_unread: bool = false
+    let ai: u64 = 0u64
+    while ai < arguments.len() {
+        if first_unread(arguments[ai]) is .Some(_) {
+            any_unread = true
+            break
+        }
+        ai = ai + 1u64
+    }
+    if !any_unread {
+        return .Ok(.AsGiven)
+    }
+    let name: str = target.spelling()
+    if is_stop_at_first_error(name) {
+        match first_error_plan(arguments, is_selector_first(name)) {
+            .Ok(.Some(plan)) => return .Ok(move plan)
+            .Ok(.None) => {}
+            .Err(fault) => return .Err(fault)
+        }
+    }
+    match search_plan(target, arguments) {
+        .Ok(.Some(plan)) => return .Ok(move plan)
+        .Ok(.None) => {}
+        .Err(fault) => return .Err(fault)
+    }
+    if is_element_by_element(name) && arguments.len() == 1u64 && !arguments[0u64].is_callable() {
+        match arguments[0u64].as_array() {
+            .Some(arr) => {
+                let orig: [calc_value.CalcValue] = arr.cells_view()
+                let held: Vec<(u64, calc_value.CalcValue)> = []
+                let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(orig.len())
+                let i: u64 = 0u64
+                while i < orig.len() {
+                    if orig[i].unread_cell() is .Some(_) {
+                        held.push((i, orig[i].clone()))
+                        cells.push(calc_value.CalcValue.empty())
+                    } else {
+                        cells.push(orig[i].clone())
+                    }
+                    i = i + 1u64
+                }
+                match arr.with_cells(move cells) {
+                    .Some(next_arr) => {
+                        let out_args: Vec<calc_value.CalcValue> = [calc_value.CalcValue.array(move next_arr)]
+                        return .Ok(.Run {
+                            arguments: move out_args,
+                            search: .None,
+                            held: .Some(move held),
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    match compared_plan(target, arguments) {
+        .Some(res) => return res
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        if !passes_unread(target, arguments, i) {
+            match read_unread_one(arguments[i]) {
+                .Ok(()) => {}
+                .Err(fault) => return .Err(fault)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(.AsGiven)
+}
+
+// ---------------------------------------------------------------------------
+// EvalRun Unread Resolution Methods
+// ---------------------------------------------------------------------------
+
+/// Converts an own-anchor range argument 0 for `SORTBY`, `FILTER`, `TRANSPOSE`,
+/// `CHOOSECOLS`, `WRAPROWS`, `WRAPCOLS`, `EXPAND`, `SORT`, or `UNIQUE` into a
+/// lazy array when reading lazily yields at least one unread element.
+pub fn EvalRun.lazy_reference(
+    run: EvalRun,
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+) -> Result<Option<Vec<calc_value.CalcValue>>, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let name: str = target.spelling()
+    let eligible: bool = name == "SORTBY"
+        || name == "FILTER"
+        || name == "TRANSPOSE"
+        || name == "CHOOSECOLS"
+        || name == "WRAPROWS"
+        || name == "WRAPCOLS"
+        || name == "EXPAND"
+        || name == "SORT"
+        || name == "UNIQUE"
+    if !eligible || arguments.is_empty() {
+        return .Ok(.None)
+    }
+    let reference: view calc_value.ReferenceLike = match arguments[0u64].as_reference() {
+        .Some(r) => r
+        .None => return .Ok(.None)
+    }
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 {
+        return .Ok(.None)
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    if area.cell_count() < 2u64 || !area.contains(run.instance.anchor.cell()) {
+        return .Ok(.None)
+    }
+    let values: calc_value.CalcValue = match values_of_lazily(run.request, reference)? {
+        .Ok(v) => v
+        .Err(_) => return .Ok(.None)
+    }
+    if first_unread(values) is .None {
+        return .Ok(.None)
+    }
+    let given: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    given.push(move values)
+    let i: u64 = 1u64
+    while i < arguments.len() {
+        given.push(arguments[i].clone())
+        i = i + 1u64
+    }
+    .Ok(.Some(move given))
+}
+
+/// Checks whether `element` (or any deferred operand inside it) depends on a pending producer.
+pub fn EvalRun.wait_for_all(
+    run: EvalRun,
+    element: calc_value.CalcValue,
+) -> Result<(), EvalFault> needs { SheetRead } fails { EvalWait } {
+    let cell: calc_value.CellKey = match element.unread_cell() {
+        .Some(c) => c
+        .None => return .Ok(())
+    }
+    match element.unread_work() {
+        .Some(work_id) => {
+            if work_id.id < run.scratch.deferred.len() {
+                let args: Vec<calc_value.CalcValue> = run.scratch.deferred[work_id.id].arguments.clone()
+                let i: u64 = 0u64
+                while i < args.len() {
+                    match run.wait_for_all(args[i])? {
+                        .Ok(()) => {}
+                        .Err(f) => return .Err(f)
+                    }
+                    i = i + 1u64
+                }
+            }
+            .Ok(())
+        }
+        .None => {
+            if is_pending_producer(run.request, cell) {
+                fail EvalWait { target: cell }
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Forces order-dependent lifted calls (volatile, `WEEKNUM`/`ISOWEEKNUM`, `RangeTurn`)
+/// to wait upfront for any pending producer in lifted arguments.
+pub fn EvalRun.wait_for_order(
+    run: EvalRun,
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+    lifted: [u64],
+    by_turns: bool,
+) -> Result<(), EvalFault> needs { SheetRead } fails { EvalWait } {
+    if !by_turns && !target.traits().volatile && !runs_in_order(target) {
+        return .Ok(())
+    }
+    let li: u64 = 0u64
+    while li < lifted.len() {
+        let arg: view calc_value.CalcValue = arguments[lifted[li]]
+        match arg.as_array() {
+            .Some(arr) => {
+                let cells: [calc_value.CalcValue] = arr.cells_view()
+                let ci: u64 = 0u64
+                while ci < cells.len() {
+                    match run.wait_for_all(cells[ci])? {
+                        .Ok(()) => {}
+                        .Err(f) => return .Err(f)
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            .None => {}
+        }
+        li = li + 1u64
+    }
+    .Ok(())
+}
+
+/// Forces a single unread element (or deferred thunk stored in `run.scratch.deferred`),
+/// memoizing its result in the dense deferred slot so copies never re-run.
+pub fn EvalRun.worked(
+    mut run: EvalRun,
+    element: calc_value.CalcValue,
+) -> Result<calc_value.CalcValue, EvalFault> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} fails { EvalWait } {
+    let cell: calc_value.CellKey = match element.unread_cell() {
+        .Some(c) => c
+        .None => return .Ok(element.clone())
+    }
+    let work_id: calc_value.UnreadWorkId = match element.unread_work() {
+        .Some(w) => w
+        .None => return value_of(run.request, calc_value.ReferenceLike.cell(cell))?
+    }
+    if work_id.id >= run.scratch.deferred.len() {
+        return value_of(run.request, calc_value.ReferenceLike.cell(cell))?
+    }
+    match run.scratch.deferred[work_id.id].result {
+        .Some(cached) => return .Ok(cached.clone())
+        .None => {}
+    }
+    let work_target: calc_func.FunctionCallTarget = run.scratch.deferred[work_id.id].target
+    let raw_args: Vec<calc_value.CalcValue> = run.scratch.deferred[work_id.id].arguments.clone()
+    let work_run: DeferredRun = run.scratch.deferred[work_id.id].run.clone()
+    let args: Vec<calc_value.CalcValue> = Vec.with_capacity(raw_args.len())
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let forced: calc_value.CalcValue = match run.worked(raw_args[i])? {
+            .Ok(v) => v
+            .Err(f) => return .Err(f)
+        }
+        args.push(move forced)
+        i = i + 1u64
+    }
+    let value: calc_value.CalcValue = match work_run {
+        .Lazy { references } => {
+            match run.lazy_element(work_target, args.view_of(), references.view_of())? {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
+            }
+        }
+        .Padded { index } => padded(work_target, args.view_of(), index)
+        .Eager { over_references } => {
+            let track_week: bool = runs_in_order(work_target) && calc_func.WeekState.is_present()
+            if track_week {
+                FmlBridgeControl.set_week_lifting(true)
+            }
+            let raw_res: Result<calc_value.CalcValue, EvalFault> = try {
+                run.eager(work_target, args.view_of(), false)?
+            } catch {
+                EvalWait { target } => {
+                    if track_week {
+                        FmlBridgeControl.set_week_lifting(false)
+                    }
+                    fail EvalWait { target }
+                }
+            }
+            if track_week {
+                FmlBridgeControl.set_week_lifting(false)
+            }
+            let eager_val: calc_value.CalcValue = match raw_res {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
+            }
+            let first_arg: calc_value.CalcValue = if !args.is_empty() {
+                args[0u64].clone()
+            } else {
+                calc_value.CalcValue.empty()
+            }
+            match run.element_result(work_target, first_arg, over_references, move eager_val)? {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
+            }
+        }
+    }
+    if work_id.id < run.scratch.deferred.len() {
+        match run.scratch.deferred[work_id.id].result {
+            .Some(existing) => return .Ok(existing.clone())
+            .None => run.scratch.deferred[work_id.id].result = .Some(value.clone())
+        }
+    }
+    .Ok(move value)
+}
+
+/// Replaces every unread element matching `fault`'s cell in `values` by forcing it once.
+pub fn EvalRun.supplied(
+    mut run: EvalRun,
+    values: [calc_value.CalcValue],
+    fault: EvalFault,
+) -> Result<Vec<calc_value.CalcValue>, EvalFault> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} fails { EvalWait } {
+    let cell: calc_value.CellKey = match fault {
+        .MissingInput { cell: c } => c
+        _ => return .Err(fault.clone())
+    }
+    match value_of(run.request, calc_value.ReferenceLike.cell(cell))? {
+        .Ok(_) => {}
+        .Err(f) => return .Err(f)
+    }
+    let replaced: bool = false
+    let given: Vec<calc_value.CalcValue> = Vec.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        let held: view calc_value.CalcValue = values[i]
+        if held.unread_cell() == .Some(cell) {
+            replaced = true
+            let forced: calc_value.CalcValue = match run.worked(held.clone())? {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
+            }
+            given.push(move forced)
+            i = i + 1u64
+            continue
+        }
+        let handled_arr: bool = false
+        if !held.is_callable() {
+            match held.as_array() {
+                .Some(arr) => {
+                    let orig: [calc_value.CalcValue] = arr.cells_view()
+                    let has_cell: bool = false
+                    let k: u64 = 0u64
+                    while k < orig.len() {
+                        if orig[k].unread_cell() == .Some(cell) {
+                            has_cell = true
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    if has_cell {
+                        replaced = true
+                        handled_arr = true
+                        let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(orig.len())
+                        let j: u64 = 0u64
+                        while j < orig.len() {
+                            if orig[j].unread_cell() == .Some(cell) {
+                                let forced: calc_value.CalcValue = match run.worked(orig[j].clone())? {
+                                    .Ok(v) => v
+                                    .Err(f) => return .Err(f)
+                                }
+                                cells.push(move forced)
+                            } else {
+                                cells.push(orig[j].clone())
+                            }
+                            j = j + 1u64
+                        }
+                        match arr.with_cells(move cells) {
+                            .Some(next_arr) => given.push(calc_value.CalcValue.array(move next_arr))
+                            .None => given.push(held.to_owned())
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !handled_arr {
+            given.push(held.to_owned())
+        }
+        i = i + 1u64
+    }
+    if replaced {
+        .Ok(move given)
+    } else {
+        .Err(.MissingInput { cell })
+    }
+}
+
+/// Single-copy ordered unread resolution (avoids O(N^2) array cloning on 350k-element `SUM`).
+pub fn EvalRun.supplied_in_order(
+    mut run: EvalRun,
+    values: [calc_value.CalcValue],
+    order: [u64],
+    to_first_error: bool,
+    fault: EvalFault,
+) -> Result<Vec<calc_value.CalcValue>, EvalFault> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} fails { EvalWait } {
+    let n: u64 = values.len()
+    let patches: Vec<Vec<(u64, calc_value.CalcValue)>> = Vec.with_capacity(n)
+    let pi: u64 = 0u64
+    while pi < n {
+        patches.push([])
+        pi = pi + 1u64
+    }
+    let any_worked: bool = false
+    let stop: bool = false
+    let oi: u64 = 0u64
+    while oi < order.len() && !stop {
+        let index: u64 = order[oi]
+        let arg: view calc_value.CalcValue = values[index]
+        let is_arr: bool = !arg.is_callable() && (arg.as_array() is .Some(_))
+        if is_arr {
+            match arg.as_array() {
+                .Some(arr) => {
+                    let cells: [calc_value.CalcValue] = arr.cells_view()
+                    let at: u64 = 0u64
+                    while at < cells.len() && !stop {
+                        let elem: view calc_value.CalcValue = cells[at]
+                        match elem.unread_cell() {
+                            .None => {
+                                if to_first_error && is_error_element(elem) {
+                                    stop = true
+                                }
+                            }
+                            .Some(cell) => {
+                                let before: Option<calc_value.CalcValue> = match elem.unread_work() {
+                                    .Some(wid) => {
+                                        if wid.id < run.scratch.deferred.len() {
+                                            run.scratch.deferred[wid.id].result.clone()
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                                let resolved: calc_value.CalcValue = match before {
+                                    .Some(cached) => cached
+                                    .None => {
+                                        match value_of(run.request, calc_value.ReferenceLike.cell(cell))? {
+                                            .Ok(_) => {}
+                                            .Err(f) => return .Err(f)
+                                        }
+                                        match run.worked(elem.clone())? {
+                                            .Ok(v) => v
+                                            .Err(f) => return .Err(f)
+                                        }
+                                    }
+                                }
+                                let is_last: bool = (resolved.unread_cell() is .Some(_))
+                                    || (to_first_error && is_error_element(resolved))
+                                patches[index].push((at, move resolved))
+                                any_worked = true
+                                if is_last {
+                                    stop = true
+                                }
+                            }
+                        }
+                        at = at + 1u64
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            match arg.unread_cell() {
+                .None => {
+                    if to_first_error && is_error_element(arg) {
+                        stop = true
+                    }
+                }
+                .Some(cell) => {
+                    let before: Option<calc_value.CalcValue> = match arg.unread_work() {
+                        .Some(wid) => {
+                            if wid.id < run.scratch.deferred.len() {
+                                run.scratch.deferred[wid.id].result.clone()
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
+                    let resolved: calc_value.CalcValue = match before {
+                        .Some(cached) => cached
+                        .None => {
+                            match value_of(run.request, calc_value.ReferenceLike.cell(cell))? {
+                                .Ok(_) => {}
+                                .Err(f) => return .Err(f)
+                            }
+                            match run.worked(arg.clone())? {
+                                .Ok(v) => v
+                                .Err(f) => return .Err(f)
+                            }
+                        }
+                    }
+                    let is_last: bool = (resolved.unread_cell() is .Some(_))
+                        || (to_first_error && is_error_element(resolved))
+                    patches[index].push((0u64, move resolved))
+                    any_worked = true
+                    if is_last {
+                        stop = true
+                    }
+                }
+            }
+        }
+        oi = oi + 1u64
+    }
+    if !any_worked {
+        return .Err(fault.clone())
+    }
+    let out: Vec<calc_value.CalcValue> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if patches[i].is_empty() {
+            out.push(values[i].clone())
+        } else if !values[i].is_callable() {
+            match values[i].as_array() {
+                .Some(arr) => {
+                    let orig: [calc_value.CalcValue] = arr.cells_view()
+                    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(orig.len())
+                    let ci: u64 = 0u64
+                    while ci < orig.len() {
+                        cells.push(orig[ci].clone())
+                        ci = ci + 1u64
+                    }
+                    let wi: u64 = 0u64
+                    while wi < patches[i].len() {
+                        let (at, val): (u64, calc_value.CalcValue) = patches[i][wi].clone()
+                        cells[at] = move val
+                        wi = wi + 1u64
+                    }
+                    match arr.with_cells(move cells) {
+                        .Some(next_arr) => out.push(calc_value.CalcValue.array(move next_arr))
+                        .None => out.push(values[i].clone())
+                    }
+                }
+                .None => out.push(patches[i][0u64].1.clone())
+            }
+        } else {
+            out.push(patches[i][0u64].1.clone())
+        }
+        i = i + 1u64
+    }
+    .Ok(move out)
+}

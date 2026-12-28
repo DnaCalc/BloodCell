@@ -1,0 +1,2237 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// CompiledPlan IR (28 Instructions), SlotMap PlanCache, FormulaInstance,
+// Zero-Any Closure/Deferred Tables, EvalScratch, EvalObserver & Plan Queries
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/eval/{mod.rs,closure.rs}
+// Reconciled to Blood 0.0.25 per docs/design/calc_fml-audit.md §4.4
+// ---------------------------------------------------------------------------
+
+/// High-bit tag on `calc_value.CallableHandle.id` distinguishing zero-alloc built-in
+/// eta `FunctionValue` handles (bit 63 = 1) from `EvalScratch.closures` slots (bit 63 = 0).
+pub const FUNCTION_VALUE_TAG: u64 = 1u64 << 63u64
+
+/// Default nesting depth limit for LAMBDA calls and defined names.
+pub const MAX_CALL_DEPTH: u64 = 64u64
+
+/// Maximum call depth at which Excel's own recursion budget always ends recursion first.
+pub const EXCEL_CALL_DEPTH: u64 = 32_768u64
+
+/// Excel's recursion budget for nested LAMBDA calls.
+pub const RECURSION_BUDGET: u64 = 16_383u64
+
+/// Fixed per-call unit cost in Excel's recursion budget.
+pub const CALL_COST: u64 = 1u64
+
+/// Construct text for `EvalFault.NotModelled` when call depth exceeds `EvalConfig.call_depth_limit`.
+pub const TOO_DEEP: str = "LAMBDA calls or defined names nested more deeply than this package evaluates"
+
+/// Maximum number of evaluated nodes retained by `NodeRecorder` by default.
+pub const MAX_RECORDED_NODES: u64 = 4096u64
+
+/// Maximum number of name-body invocation records retained per formula evaluation.
+pub const MAX_RECORDED_NAME_INVOCATIONS: u64 = 1024u64
+
+// ---------------------------------------------------------------------------
+// EvalConfig & EvalFault
+// ---------------------------------------------------------------------------
+
+/// Explicit per-evaluation configuration (replaces Rust's thread-local `CALL_DEPTH_LIMIT`).
+@derive(Copy, Eq, Hash, Show)
+pub struct EvalConfig {
+    pub call_depth_limit: u64
+}
+
+pub fn EvalConfig.default_config() -> EvalConfig {
+    EvalConfig { call_depth_limit: MAX_CALL_DEPTH }
+}
+
+impl std.Default for EvalConfig {
+    fn default() -> EvalConfig {
+        EvalConfig.default_config()
+    }
+}
+
+pub fn EvalConfig.with_call_depth_limit(c: EvalConfig, limit: u64) -> EvalConfig {
+    EvalConfig {
+        call_depth_limit: if limit > 1u64 { limit } else { 1u64 },
+    }
+}
+
+/// Why an evaluation produced no value (a refusal to calculate, never a worksheet value).
+pub enum EvalFault {
+    Function { fault: calc_func.FunctionFault }
+    MissingInput { cell: calc_value.CellKey }
+    ReadContract { error: ReadContractError }
+    AreaAsValue { area: calc_value.GridArea }
+    NearZeroFinalSum { result: f64 }
+    NotModelled { construct: str, owner: str }
+    RecursionBudget
+}
+
+/// Whether this fault indicates hitting `EvalConfig.call_depth_limit`.
+pub fn EvalFault.is_call_depth(f: EvalFault) -> bool {
+    match f {
+        .NotModelled { construct, .. } => construct == TOO_DEEP
+        _ => false
+    }
+}
+
+impl std.Eq for EvalFault {
+    fn eq(a: EvalFault, b: EvalFault) -> bool {
+        match (a, b) {
+            (.Function { fault: fa }, .Function { fault: fb }) => fa == fb
+            (.MissingInput { cell: ca }, .MissingInput { cell: cb }) => ca == cb
+            (.ReadContract { error: ea }, .ReadContract { error: eb }) => ea == eb
+            (.AreaAsValue { area: aa }, .AreaAsValue { area: ab }) => aa == ab
+            (.NearZeroFinalSum { result: ra }, .NearZeroFinalSum { result: rb }) => ra == rb
+            (.NotModelled { construct: ca, owner: oa }, .NotModelled { construct: cb, owner: ob }) => {
+                ca == cb && oa == ob
+            }
+            (.RecursionBudget, .RecursionBudget) => true
+            _ => false
+        }
+    }
+}
+
+impl std.Show for EvalFault {
+    fn show(f: EvalFault, mut s: str) {
+        match f {
+            .Function { fault } => {
+                s.push("Function(")
+                std.Show.show(fault, mut s)
+                s.push(")")
+            }
+            .MissingInput { cell } => {
+                s.push("MissingInput(")
+                std.Show.show(cell, mut s)
+                s.push(")")
+            }
+            .ReadContract { error } => {
+                s.push("ReadContract(")
+                std.Show.show(error, mut s)
+                s.push(")")
+            }
+            .AreaAsValue { area } => {
+                s.push("AreaAsValue(")
+                std.Show.show(area, mut s)
+                s.push(")")
+            }
+            .NearZeroFinalSum { result } => {
+                s.push("NearZeroFinalSum(")
+                std.Show.show(result, mut s)
+                s.push(")")
+            }
+            .NotModelled { construct, owner } => {
+                s.push("NotModelled { construct: ")
+                std.Show.show(construct, mut s)
+                s.push(", owner: ")
+                std.Show.show(owner, mut s)
+                s.push(" }")
+            }
+            .RecursionBudget => s.push("RecursionBudget")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admission, Literal, NameTarget, UserFunctionSource & Instruction (28 variants)
+// ---------------------------------------------------------------------------
+
+/// How a call admits a multi-cell range or array passed to a single-value parameter.
+@derive(Copy, Eq, Hash, Show)
+pub enum Admission {
+    Lift
+    LiftUnlessHeld
+    IntersectAll
+    IntersectReferences
+    Refuse
+}
+
+/// A literal operand (numbers stored by exact `u64` IEEE-754 bits for plan hashing/equality).
+@derive(Eq, Hash, Show)
+pub enum Literal {
+    Number { bits: u64 }
+    Text { value: calc_value.ExcelText }
+    Logical { value: bool }
+    Error { code: calc_value.WorksheetErrorCode }
+    Array { rows: u64, cols: u64, cells: Vec<Literal> }
+    Empty
+}
+
+/// The value pushed for an element of an array constant (numbers are ordinary, not `written`).
+pub fn Literal.element(lit: Literal) -> calc_value.CalcValue {
+    match lit {
+        .Empty => calc_value.CalcValue.empty()
+        .Number { bits } => calc_value.CalcValue.number(std.f64.from_bits(bits))
+        .Text { value } => calc_value.CalcValue.text(value.clone())
+        .Logical { value } => calc_value.CalcValue.logical(value)
+        .Error { code } => calc_value.CalcValue.error(code)
+        .Array { rows, cols, cells } => {
+            let out: Vec<calc_value.CalcValue> = Vec.with_capacity(cells.len())
+            let i: u64 = 0u64
+            while i < cells.len() {
+                out.push(cells[i].element())
+                i = i + 1u64
+            }
+            let shape: calc_value.ArrayShape = calc_value.ArrayShape { rows, cols }
+            match calc_value.CalcArray.new(shape, move out) {
+                .Some(arr) => calc_value.CalcValue.array(move arr)
+                .None => calc_value.CalcValue.error(.Value)
+            }
+        }
+    }
+}
+
+/// The value a top-level `Literal` pushes (`Number` uses `CalcValue.written` for `PtgInt`).
+pub fn Literal.value(lit: Literal) -> calc_value.CalcValue {
+    match lit {
+        .Number { bits } => calc_value.CalcValue.written(std.f64.from_bits(bits))
+        _ => lit.element()
+    }
+}
+
+@overflow(wrap)
+priv fn pl_hash_combine(acc: u64, value: u64) -> u64 {
+    (acc ^ value) * std.hash.FNV_PRIME
+}
+
+/// The identifier bound to a defined-name body in a plan.
+@derive(Copy, Eq, Show)
+pub struct NameTarget {
+    pub block: u64
+    pub binding: Option<BoundName>
+    pub definition_sheet: Option<calc_value.SheetId>
+}
+
+impl std.Hash for NameTarget {
+    fn hash(t: NameTarget) -> u64 {
+        let h: u64 = pl_hash_combine(std.hash.FNV_BASIS, t.block)
+        h = match t.binding {
+            .Some(b) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(b))
+            .None => pl_hash_combine(h, 0u64)
+        }
+        h = match t.definition_sheet {
+            .Some(s) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(s))
+            .None => pl_hash_combine(h, 0u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+/// The source identity of a workbook-qualified procedure, preserved in the compiled plan.
+@derive(Eq, Show)
+pub struct UserFunctionSource {
+    pub book: ExternalBookRef
+    pub target: Option<str>
+}
+
+impl std.Hash for UserFunctionSource {
+    fn hash(s: UserFunctionSource) -> u64 {
+        let h: u64 = pl_hash_combine(std.hash.FNV_BASIS, std.Hash.hash(s.book))
+        h = match s.target {
+            .Some(t) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(t))
+            .None => pl_hash_combine(h, 0u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+/// One bytecode instruction of a `CompiledPlan` (all 28 variants matching `eval/mod.rs`).
+@derive(Eq, Show)
+pub enum Instruction {
+    UserCall {
+        name: str
+        binding: Option<calc_func.UserCallableIdentity>
+        source: Option<UserFunctionSource>
+        argc: u64
+    }
+    Literal { value: Literal }
+    Omitted
+    Reference { index: u64 }
+    Reference3D { first: u64, count: u64 }
+    Call {
+        target: calc_func.FunctionCallTarget
+        argc: u64
+        retain: bool
+        synthetic: bool
+        admission: Admission
+    }
+    LazyCall {
+        target: calc_func.FunctionCallTarget
+        first_block: u64
+        argc: u64
+        admission: Admission
+        lifted_admission: Admission
+    }
+    Range
+    Intersect
+    Union { count: u64 }
+    Implicit
+    ThisRow
+    ImplicitReference
+    ImplicitName
+    ImplicitResult
+    HandOn
+    FormulaTextSource { boxed: bool, own_cell: bool }
+    Spill
+    Local { slot: u32 }
+    Store { slot: u32 }
+    Lambda { block: u64, params: u32, required: u32, captured: u32 }
+    Invoke { argc: u64 }
+    Function { target: calc_func.FunctionCallTarget }
+    External { index: u64 }
+    Name { target: NameTarget }
+    Copy { depth: u64 }
+    NearZeroGuard { skip: u64 }
+    NearZeroCheck
+}
+
+impl std.Hash for Instruction {
+    fn hash(insn: Instruction) -> u64 {
+        let h: u64 = std.hash.FNV_BASIS
+        match insn {
+            .UserCall { name, binding, source, argc } => {
+                h = pl_hash_combine(h, 1u64)
+                h = pl_hash_combine(h, std.Hash.hash(name))
+                h = match binding {
+                    .Some(b) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(b))
+                    .None => pl_hash_combine(h, 0u64)
+                }
+                h = match source {
+                    .Some(src) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(src))
+                    .None => pl_hash_combine(h, 0u64)
+                }
+                h = pl_hash_combine(h, argc)
+            }
+            .Literal { value } => {
+                h = pl_hash_combine(pl_hash_combine(h, 2u64), std.Hash.hash(value))
+            }
+            .Omitted => h = pl_hash_combine(h, 3u64)
+            .Reference { index } => h = pl_hash_combine(pl_hash_combine(h, 4u64), index)
+            .Reference3D { first, count } => {
+                h = pl_hash_combine(pl_hash_combine(pl_hash_combine(h, 5u64), first), count)
+            }
+            .Call { target, argc, retain, synthetic, admission } => {
+                h = pl_hash_combine(h, 6u64)
+                h = pl_hash_combine(h, std.Hash.hash(target))
+                h = pl_hash_combine(h, argc)
+                h = pl_hash_combine(h, if retain { 1u64 } else { 0u64 })
+                h = pl_hash_combine(h, if synthetic { 1u64 } else { 0u64 })
+                h = pl_hash_combine(h, std.Hash.hash(admission))
+            }
+            .LazyCall { target, first_block, argc, admission, lifted_admission } => {
+                h = pl_hash_combine(h, 7u64)
+                h = pl_hash_combine(h, std.Hash.hash(target))
+                h = pl_hash_combine(h, first_block)
+                h = pl_hash_combine(h, argc)
+                h = pl_hash_combine(h, std.Hash.hash(admission))
+                h = pl_hash_combine(h, std.Hash.hash(lifted_admission))
+            }
+            .Range => h = pl_hash_combine(h, 8u64)
+            .Intersect => h = pl_hash_combine(h, 9u64)
+            .Union { count } => h = pl_hash_combine(pl_hash_combine(h, 10u64), count)
+            .Implicit => h = pl_hash_combine(h, 11u64)
+            .ThisRow => h = pl_hash_combine(h, 12u64)
+            .ImplicitReference => h = pl_hash_combine(h, 13u64)
+            .ImplicitName => h = pl_hash_combine(h, 14u64)
+            .ImplicitResult => h = pl_hash_combine(h, 15u64)
+            .HandOn => h = pl_hash_combine(h, 16u64)
+            .FormulaTextSource { boxed, own_cell } => {
+                h = pl_hash_combine(h, 17u64)
+                h = pl_hash_combine(h, if boxed { 1u64 } else { 0u64 })
+                h = pl_hash_combine(h, if own_cell { 1u64 } else { 0u64 })
+            }
+            .Spill => h = pl_hash_combine(h, 18u64)
+            .Local { slot } => h = pl_hash_combine(pl_hash_combine(h, 19u64), slot.to_u64())
+            .Store { slot } => h = pl_hash_combine(pl_hash_combine(h, 20u64), slot.to_u64())
+            .Lambda { block, params, required, captured } => {
+                h = pl_hash_combine(h, 21u64)
+                h = pl_hash_combine(h, block)
+                h = pl_hash_combine(h, params.to_u64())
+                h = pl_hash_combine(h, required.to_u64())
+                h = pl_hash_combine(h, captured.to_u64())
+            }
+            .Invoke { argc } => h = pl_hash_combine(pl_hash_combine(h, 22u64), argc)
+            .Function { target } => h = pl_hash_combine(pl_hash_combine(h, 23u64), std.Hash.hash(target))
+            .External { index } => h = pl_hash_combine(pl_hash_combine(h, 24u64), index)
+            .Name { target } => h = pl_hash_combine(pl_hash_combine(h, 25u64), std.Hash.hash(target))
+            .Copy { depth } => h = pl_hash_combine(pl_hash_combine(h, 26u64), depth)
+            .NearZeroGuard { skip } => h = pl_hash_combine(pl_hash_combine(h, 27u64), skip)
+            .NearZeroCheck => h = pl_hash_combine(h, 28u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+/// A source-span mark attached to an instruction by `compile_traced`.
+@derive(Eq, Show)
+pub struct TraceMark {
+    pub block: u64
+    pub at: u64
+    pub span: calc_syntax.TextSpan
+    pub kind: calc_syntax.SyntaxKind
+    pub binding: Option<str>
+}
+
+impl std.Hash for TraceMark {
+    fn hash(m: TraceMark) -> u64 {
+        let h: u64 = pl_hash_combine(std.hash.FNV_BASIS, m.block)
+        h = pl_hash_combine(h, m.at)
+        h = pl_hash_combine(h, std.Hash.hash(m.span))
+        h = pl_hash_combine(h, std.Hash.hash(m.kind))
+        h = match m.binding {
+            .Some(b) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(b))
+            .None => pl_hash_combine(h, 0u64)
+        }
+        std.hash.mix64(h)
+    }
+}
+
+/// A node of the formula a traced plan evaluates (`CompiledPlan.traced_nodes`).
+@derive(Copy, Eq, Hash, Show)
+pub struct TracedNode {
+    span: calc_syntax.TextSpan
+    kind: calc_syntax.SyntaxKind
+}
+
+pub fn TracedNode.span(n: TracedNode) -> calc_syntax.TextSpan { n.span }
+pub fn TracedNode.kind(n: TracedNode) -> calc_syntax.SyntaxKind { n.kind }
+
+// ---------------------------------------------------------------------------
+// Name Memo Screening Types & UserFunctionEffects Telemetry
+// ---------------------------------------------------------------------------
+
+/// Construct that rules out certified reuse of a defined-name body.
+@derive(Copy, Eq, Hash, Show)
+pub enum NameMemoBlocker {
+    Volatile
+    UserFunction
+    ExternalInput
+    CallableValue
+    LocalEnvironment
+    UnclassifiedFunction
+    RecursiveDefinition
+}
+
+/// Result of statically screening a defined-name body for memoization.
+@derive(Copy, Eq, Hash, Show)
+pub enum NameMemoEligibility {
+    RequiresReadCertificate { cell_reads: bool }
+    Ineligible { reason: NameMemoBlocker }
+}
+
+/// Stable identifier of an interned `CompiledPlan` in a `PlanCache`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PlanId {
+    pub raw: u64
+}
+
+/// One defined-name body in one owning plan screened for memoization.
+@derive(Eq, Show)
+pub struct NameMemoCandidate {
+    pub plan_id: PlanId
+    pub name: calc_value.NameId
+    pub body: u64
+    pub eligibility: NameMemoEligibility
+}
+
+/// Three-state volatility request recorded by user functions during one evaluation.
+@derive(Copy, Eq, Hash, Show)
+pub enum UdfVolatility {
+    NoRequest
+    Set { volatile: bool }
+}
+
+impl std.Default for UdfVolatility {
+    fn default() -> UdfVolatility {
+        .NoRequest
+    }
+}
+
+pub fn UdfVolatility.requests_volatile(v: UdfVolatility) -> bool {
+    match v {
+        .Set { volatile } => volatile
+        .NoRequest => false
+    }
+}
+
+pub fn UdfVolatility.decide(v: UdfVolatility, token: bool) -> bool {
+    match v {
+        .Set { volatile } => volatile
+        .NoRequest => token
+    }
+}
+
+/// Summary of a defined-name body's result for evaluation telemetry.
+@derive(Eq, Hash, Show)
+pub enum NameResultKind {
+    Empty
+    Missing
+    Number
+    Text
+    Logical
+    Error { code: calc_value.WorksheetErrorCode }
+    Reference { areas: Vec<calc_value.GridArea>, omitted_areas: u64 }
+    Array { shape: calc_value.ArrayShape }
+    Callable
+    Refused
+}
+
+/// One executed defined-name body record.
+@derive(Eq, Show)
+pub struct NameInvocation {
+    pub ordinal: u64
+    pub parent: Option<u64>
+    pub definition: BoundName
+    pub context: NameEvaluationContext
+    pub body: u64
+    pub result: NameResultKind
+}
+
+/// Execution record of one registered user-function call.
+@derive(Eq, Show)
+pub struct UserCallRecord {
+    pub id: u64
+    pub parent: Option<u64>
+    pub callable: calc_func.UserCallableIdentity
+    pub state_lane: Option<u64>
+    pub call_site: u32
+    pub occurrence: Vec<u32>
+    pub completed: bool
+    pub non_preemptible: bool
+}
+
+/// Out-of-band effects observed while evaluating one formula.
+pub struct UserFunctionEffects {
+    pub calls: u64
+    pub volatility: UdfVolatility
+    pub volatility_from_name: bool
+    pub invocations: Vec<UserCallRecord>
+    pub reevaluation: Option<calc_func.UserReevaluationReason>
+    pub unwound: Option<calc_value.CellKey>
+    pub callable_reads: Vec<CallableBindingProof>
+    pub external_inputs: Vec<calc_func.RtdRead>
+    pub next_name: u64
+    pub name_invocations: Vec<NameInvocation>
+    pub omitted_name_invocations: u64
+}
+
+pub fn UserFunctionEffects.new() -> UserFunctionEffects {
+    UserFunctionEffects {
+        calls: 0u64,
+        volatility: .NoRequest,
+        volatility_from_name: false,
+        invocations: [],
+        reevaluation: .None,
+        unwound: .None,
+        callable_reads: [],
+        external_inputs: [],
+        next_name: 0u64,
+        name_invocations: [],
+        omitted_name_invocations: 0u64,
+    }
+}
+
+impl std.Default for UserFunctionEffects {
+    fn default() -> UserFunctionEffects {
+        UserFunctionEffects.new()
+    }
+}
+
+/// Conservative callback/request evidence, excluding passive definition-body telemetry.
+pub fn UserFunctionEffects.has_observable_effects(e: UserFunctionEffects) -> bool {
+    e.calls != 0u64
+        || (e.volatility != .NoRequest && !e.volatility_from_name)
+        || !e.invocations.is_empty()
+        || (e.reevaluation is .Some(_))
+        || !e.callable_reads.is_empty()
+        || !e.external_inputs.is_empty()
+}
+
+pub fn UserFunctionEffects.name_invocations_view(e: UserFunctionEffects) -> [NameInvocation] {
+    e.name_invocations.view_of()
+}
+
+pub fn UserFunctionEffects.omitted_name_invocations_count(e: UserFunctionEffects) -> u64 {
+    e.omitted_name_invocations
+}
+
+pub fn UserFunctionEffects.external_inputs_view(e: UserFunctionEffects) -> [calc_func.RtdRead] {
+    e.external_inputs.view_of()
+}
+
+pub fn UserFunctionEffects.reevaluation_reason(e: UserFunctionEffects) -> Option<calc_func.UserReevaluationReason> {
+    e.reevaluation
+}
+
+pub fn UserFunctionEffects.callable_reads_view(e: UserFunctionEffects) -> [CallableBindingProof] {
+    e.callable_reads.view_of()
+}
+
+pub fn UserFunctionEffects.invocations_view(e: UserFunctionEffects) -> [UserCallRecord] {
+    e.invocations.view_of()
+}
+
+pub fn UserFunctionEffects.call_count(e: UserFunctionEffects) -> u64 {
+    e.calls
+}
+
+pub fn UserFunctionEffects.volatility_state(e: UserFunctionEffects) -> UdfVolatility {
+    e.volatility
+}
+
+pub fn UserFunctionEffects.volatile(e: UserFunctionEffects) -> bool {
+    e.volatility.requests_volatile()
+}
+
+// ---------------------------------------------------------------------------
+// CompiledPlan & Static Engine Queries (eval/mod.rs:91-729)
+// ---------------------------------------------------------------------------
+
+/// An immutable, anchor-free compiled formula bytecode plan.
+@derive(Eq, Show)
+pub struct CompiledPlan {
+    pub blocks: Vec<Vec<Instruction>>
+    pub references: Vec<ReferenceOperand>
+    pub wrapped: Vec<bool>
+    pub externals: Vec<ExternalOperand>
+    pub form: calc_syntax.FormulaForm
+    pub whole: Vec<bool>
+    pub indirect_spill_anchor: bool
+    pub name_bindings: Vec<NameBindingProof>
+    pub callable_bindings: Vec<CallableBindingProof>
+    pub name_ranges: Vec<(u64, u64)>
+    pub trace: Vec<TraceMark>
+}
+
+priv fn hash_name_binding_proof(p: NameBindingProof) -> u64 {
+    let h: u64 = match p.resolved {
+        .Some(b) => pl_hash_combine(pl_hash_combine(std.hash.FNV_BASIS, 1u64), std.Hash.hash(b))
+        .None => pl_hash_combine(std.hash.FNV_BASIS, 0u64)
+    }
+    h = pl_hash_combine(h, p.probes.len())
+    let i: u64 = 0u64
+    while i < p.probes.len() {
+        h = pl_hash_combine(h, std.Hash.hash(p.probes[i].key))
+        h = match p.probes[i].found {
+            .Some(id) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(id))
+            .None => pl_hash_combine(h, 0u64)
+        }
+        i = i + 1u64
+    }
+    h = match p.parent {
+        .Some(id) => pl_hash_combine(pl_hash_combine(h, 1u64), std.Hash.hash(id))
+        .None => pl_hash_combine(h, 0u64)
+    }
+    std.hash.mix64(h)
+}
+
+impl std.Hash for CompiledPlan {
+    fn hash(p: CompiledPlan) -> u64 {
+        let h: u64 = std.hash.FNV_BASIS
+        h = pl_hash_combine(h, std.Hash.hash(p.blocks))
+        h = pl_hash_combine(h, std.Hash.hash(p.references))
+        h = pl_hash_combine(h, std.Hash.hash(p.wrapped))
+        h = pl_hash_combine(h, std.Hash.hash(p.externals))
+        h = pl_hash_combine(h, std.Hash.hash(p.form))
+        h = pl_hash_combine(h, std.Hash.hash(p.whole))
+        h = pl_hash_combine(h, if p.indirect_spill_anchor { 1u64 } else { 0u64 })
+        h = pl_hash_combine(h, p.name_bindings.len())
+        let ni: u64 = 0u64
+        while ni < p.name_bindings.len() {
+            h = pl_hash_combine(h, hash_name_binding_proof(p.name_bindings[ni]))
+            ni = ni + 1u64
+        }
+        h = pl_hash_combine(h, std.Hash.hash(p.callable_bindings))
+        h = pl_hash_combine(h, p.name_ranges.len())
+        let ri: u64 = 0u64
+        while ri < p.name_ranges.len() {
+            let (first, end): (u64, u64) = p.name_ranges[ri]
+            h = pl_hash_combine(pl_hash_combine(h, first), end)
+            ri = ri + 1u64
+        }
+        h = pl_hash_combine(h, std.Hash.hash(p.trace))
+        std.hash.mix64(h)
+    }
+}
+
+pub fn CompiledPlan.traced_nodes(p: CompiledPlan) -> Vec<TracedNode> {
+    let out: Vec<TracedNode> = Vec.with_capacity(p.trace.len())
+    let i: u64 = 0u64
+    while i < p.trace.len() {
+        out.push(TracedNode {
+            span: p.trace[i].span,
+            kind: p.trace[i].kind,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+/// Returns the sorted slice of `TraceMark`s attached to `(block, at)`.
+pub fn CompiledPlan.marks_at(p: CompiledPlan, block: u64, at: u64) -> [TraceMark] {
+    let ts: [TraceMark] = p.trace.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = ts.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let m: view TraceMark = ts[mid]
+        if m.block < block || (m.block == block && m.at < at) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let end: u64 = lo
+    while end < ts.len() && ts[end].block == block && ts[end].at == at {
+        end = end + 1u64
+    }
+    ts[lo..end]
+}
+
+priv fn plan_name_memo_eligibility(p: CompiledPlan, root: u64) -> NameMemoEligibility {
+    let pending: Vec<(u64, bool)> = [(root, false)]
+    let active: Set<u64> = Set.new()
+    let complete: Set<u64> = Set.new()
+    let cell_reads: bool = false
+    while !pending.is_empty() {
+        let (block, leaving): (u64, bool) = try { pending.pop()? } catch { std.NotFound => break }
+        if leaving {
+            let _rm: bool = active.remove(block)
+            let _ins: bool = complete.insert(block)
+            continue
+        }
+        if complete.contains(block) {
+            continue
+        }
+        if !active.insert(block) {
+            return .Ineligible { reason: .RecursiveDefinition }
+        }
+        pending.push((block, true))
+        let insns: [Instruction] = p.blocks[block].view_of()
+        let i: u64 = 0u64
+        while i < insns.len() {
+            let blocker: Option<NameMemoBlocker> = match insns[i] {
+                .Name { target } => {
+                    pending.push((target.block, false))
+                    .None
+                }
+                .Reference { .. } | .Reference3D { .. } | .Spill => {
+                    cell_reads = true
+                    .None
+                }
+                .Call { target, .. } => {
+                    if target.traits().volatile {
+                        .Some(.Volatile)
+                    } else if target.notation() == .Call {
+                        .Some(.UnclassifiedFunction)
+                    } else {
+                        .None
+                    }
+                }
+                .LazyCall { target, first_block, argc, .. } => {
+                    if target.traits().volatile {
+                        .Some(.Volatile)
+                    } else if target.notation() == .Call {
+                        .Some(.UnclassifiedFunction)
+                    } else {
+                        let b: u64 = first_block
+                        while b < first_block + argc {
+                            pending.push((b, false))
+                            b = b + 1u64
+                        }
+                        .None
+                    }
+                }
+                .UserCall { .. } => .Some(.UserFunction)
+                .External { .. } => .Some(.ExternalInput)
+                .Lambda { .. } | .Invoke { .. } | .Function { .. } => .Some(.CallableValue)
+                .Local { .. } | .Store { .. } => .Some(.LocalEnvironment)
+                _ => .None
+            }
+            match blocker {
+                .Some(reason) => return .Ineligible { reason }
+                .None => {}
+            }
+            i = i + 1u64
+        }
+    }
+    .RequiresReadCertificate { cell_reads }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct NameBodyKey {
+    name: calc_value.NameId
+    body: u64
+}
+
+/// Static preconditions for defined-name memoization candidates in `p`.
+pub fn CompiledPlan.name_memo_candidates(p: CompiledPlan, plan_id: PlanId) -> Vec<NameMemoCandidate> {
+    let seen: Set<NameBodyKey> = Set.new()
+    let out: Vec<NameMemoCandidate> = []
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .Name { target } => match target.binding {
+                    .Some(bound) => {
+                        if seen.insert(NameBodyKey { name: bound.id, body: target.block }) {
+                            out.push(NameMemoCandidate {
+                                plan_id,
+                                name: bound.id,
+                                body: target.block,
+                                eligibility: plan_name_memo_eligibility(p, target.block),
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+pub fn CompiledPlan.callable_bindings(p: CompiledPlan) -> [CallableBindingProof] {
+    p.callable_bindings.view_of()
+}
+
+pub fn CompiledPlan.name_bindings(p: CompiledPlan) -> [NameBindingProof] {
+    p.name_bindings.view_of()
+}
+
+pub fn CompiledPlan.references(p: CompiledPlan) -> [ReferenceOperand] {
+    p.references.view_of()
+}
+
+pub fn CompiledPlan.form(p: CompiledPlan) -> calc_syntax.FormulaForm {
+    p.form
+}
+
+pub fn CompiledPlan.is_indirect_spill_anchor(p: CompiledPlan) -> bool {
+    p.indirect_spill_anchor
+}
+
+pub fn CompiledPlan.reads_external_links(p: CompiledPlan) -> bool {
+    !p.externals.is_empty()
+}
+
+pub fn CompiledPlan.external_references(p: CompiledPlan) -> [ExternalOperand] {
+    p.externals.view_of()
+}
+
+pub fn CompiledPlan.has_user_calls(p: CompiledPlan) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            if block[i] is .UserCall { .. } {
+                return true
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// Every catalogue entry called by `p` (in emission order, including untaken lazy branches & names).
+pub fn CompiledPlan.calls(p: CompiledPlan) -> Vec<calc_func.FunctionCallTarget> {
+    let out: Vec<calc_func.FunctionCallTarget> = []
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .Call { target, .. } | .LazyCall { target, .. } => out.push(target)
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+/// Every catalogue entry named as an eta function value in `p`.
+pub fn CompiledPlan.function_values(p: CompiledPlan) -> Vec<calc_func.FunctionCallTarget> {
+    let out: Vec<calc_func.FunctionCallTarget> = []
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .Function { target } => out.push(target)
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+/// Whether `p` may call a database (`D*`) function whose criteria compile at runtime.
+pub fn CompiledPlan.runs_criteria(p: CompiledPlan) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .Call { target, .. }
+                | .LazyCall { target, .. }
+                | .Function { target } => {
+                    if target.runs_criteria() {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// The innermost defined-name body owning `block`, as its first block; `.None` for formula's own blocks.
+priv fn plan_name_owner(p: CompiledPlan, block: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.name_ranges.len() {
+        let (first, end): (u64, u64) = p.name_ranges[i]
+        if block >= first && block < end {
+            best = match best {
+                .Some(prev) => if first > prev { .Some(first) } else { .Some(prev) }
+                .None => .Some(first)
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn block_has_volatile(block: [Instruction]) -> bool {
+    let i: u64 = 0u64
+    while i < block.len() {
+        match block[i] {
+            .Call { target, .. }
+            | .LazyCall { target, .. }
+            | .Function { target } => {
+                if target.traits().volatile {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether the formula itself carries Excel's volatile token (excluding defined-name bodies).
+pub fn CompiledPlan.volatile(p: CompiledPlan) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        if (plan_name_owner(p, bi) is .None) && block_has_volatile(p.blocks[bi].view_of()) {
+            return true
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// Whether the plan may read volatile inputs anywhere (defined-name bodies included).
+pub fn CompiledPlan.reads_volatile_inputs(p: CompiledPlan) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        if block_has_volatile(p.blocks[bi].view_of()) {
+            return true
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// Whether the plan uses any defined name.
+pub fn CompiledPlan.has_names(p: CompiledPlan) -> bool {
+    !p.name_ranges.is_empty()
+}
+
+/// Whether the defined-name body starting at `body` has a volatile token in its own blocks.
+pub fn CompiledPlan.name_body_volatile(p: CompiledPlan, body: u64) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        if plan_name_owner(p, bi) == .Some(body) && block_has_volatile(p.blocks[bi].view_of()) {
+            return true
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// Whether `block` reads boxed arrays whole (`GROUPBY`/`PIVOTBY`/`INDEX`/`CELL`/`LAMBDA`).
+pub fn CompiledPlan.reads_whole(p: CompiledPlan, block: u64) -> bool {
+    if block < p.whole.len() {
+        p.whole[block]
+    } else {
+        true
+    }
+}
+
+/// Whether the result follows strictly from what the formula reads of cells/names, its place,
+/// and fixed calculation settings (certificate eligibility for pure-result reuse).
+pub fn CompiledPlan.follows_from_reads(p: CompiledPlan) -> bool {
+    let allowed_base: u16 =
+        calc_func.ContextFacility.bit_mask(.NumericMode)
+        | calc_func.ContextFacility.bit_mask(.Cells)
+        | calc_func.ContextFacility.bit_mask(.Environment)
+        | calc_func.ContextFacility.bit_mask(.NumberSeparators)
+        | calc_func.ContextFacility.bit_mask(.LotusEvaluation)
+        | calc_func.ContextFacility.bit_mask(.WeekReset)
+    let host_bit: u16 = calc_func.ContextFacility.bit_mask(.Host)
+
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { .. }
+                | .External { .. }
+                | .Function { .. }
+                | .Lambda { .. }
+                | .Invoke { .. } => return false
+                .Call { target, .. } | .LazyCall { target, .. } => {
+                    if target.traits().volatile || !target.decl.has_context_facilities() {
+                        return false
+                    }
+                    let sp: str = target.spelling()
+                    let place: bool = target.notation() == .Call && (
+                        sp == "MATCH"
+                        || sp == "ROW"
+                        || sp == "COLUMN"
+                        || sp == "COUNTIF"
+                        || sp == "COUNTIFS"
+                        || sp == "SUMIF"
+                        || sp == "SUMIFS"
+                        || sp == "AVERAGEIF"
+                        || sp == "AVERAGEIFS"
+                    )
+                    let allowed: u16 = if place { allowed_base | host_bit } else { allowed_base }
+                    let mask: u16 = target.decl.context_mask()
+                    if (mask & (allowed ^ 0xFFFFu16)) != 0u16 {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    true
+}
+
+/// Conservative parallel call limit across all bound user calls in `p`.
+pub fn CompiledPlan.parallel_call_limit(p: CompiledPlan, functions: CallableBindings) -> Option<u64> {
+    if p.callable_bindings.is_empty() || p.volatile() {
+        return .None
+    }
+    let limit: Option<u64> = .None
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { binding, .. } => {
+                    let handle: calc_func.UserCallableIdentity = match binding {
+                        .Some(h) => h
+                        .None => return .None
+                    }
+                    let next: u64 = functions.max_parallel_calls(handle)
+                    if next <= 1u64 {
+                        return .None
+                    }
+                    limit = match limit {
+                        .Some(held) => .Some(if next < held { next } else { held })
+                        .None => .Some(next)
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    limit
+}
+
+/// Whether `p` calls user functions and all allow concurrent async execution.
+pub fn CompiledPlan.allows_concurrent_async(p: CompiledPlan, functions: CallableBindings) -> bool {
+    let found: bool = false
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { binding, .. } => {
+                    found = true
+                    let ok: bool = match binding {
+                        .Some(h) => functions.allows_concurrent_async(h)
+                        .None => false
+                    }
+                    if !ok {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    found
+}
+
+/// Whether `p` calls user functions and every call uses cached worksheet observations.
+pub fn CompiledPlan.only_cached_user_calls(p: CompiledPlan, bindings: CallableBindings) -> bool {
+    let found: bool = false
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { binding, .. } => {
+                    found = true
+                    let ok: bool = match binding {
+                        .Some(h) => bindings.uses_cached_reads(h)
+                        .None => false
+                    }
+                    if !ok {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    found
+}
+
+/// Whether `p` is non-volatile and every user call permits early execution.
+pub fn CompiledPlan.permits_early_execution(p: CompiledPlan, bindings: CallableBindings) -> bool {
+    if p.volatile() {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { binding, .. } => {
+                    let ok: bool = match binding {
+                        .Some(h) => bindings.permits_early_execution(h)
+                        .None => false
+                    }
+                    if !ok {
+                        return false
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    true
+}
+
+priv fn is_simple_direct_arg(insn: Instruction) -> bool {
+    match insn {
+        .Reference { .. } | .Literal { .. } | .Omitted => true
+        _ => false
+    }
+}
+
+priv fn all_simple_direct_args(block: [Instruction], first: u64, end: u64) -> bool {
+    let k: u64 = first
+    while k < end {
+        if !is_simple_direct_arg(block[k]) {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+/// References used only as direct arguments of provisional-permitting user calls.
+pub fn CompiledPlan.provisional_references(p: CompiledPlan, functions: CallableBindings) -> Vec<u64> {
+    let n: u64 = p.references.len()
+    let direct: Vec<bool> = Vec.with_capacity(n)
+    let ordinary: Vec<bool> = Vec.with_capacity(n)
+    let init_i: u64 = 0u64
+    while init_i < n {
+        direct.push(false)
+        ordinary.push(false)
+        init_i = init_i + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let blen: u64 = block.len()
+        let admitted: Vec<bool> = Vec.with_capacity(blen)
+        let ai: u64 = 0u64
+        while ai < blen {
+            admitted.push(false)
+            ai = ai + 1u64
+        }
+        let at: u64 = 0u64
+        while at < blen {
+            match block[at] {
+                .UserCall { binding: .Some(h), argc, .. } => {
+                    if functions.permits_provisional(h) && at >= argc {
+                        let first: u64 = at - argc
+                        if all_simple_direct_args(block, first, at) {
+                            let k: u64 = first
+                            while k < at {
+                                admitted[k] = true
+                                k = k + 1u64
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at = at + 1u64
+        }
+        let j: u64 = 0u64
+        while j < blen {
+            match block[j] {
+                .Reference { index } => {
+                    if admitted[j] {
+                        direct[index] = true
+                    } else {
+                        ordinary[index] = true
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let out: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        if direct[ri] && !ordinary[ri] {
+            out.push(ri)
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+/// References written only alone as unread-reference arguments of bound user calls.
+pub fn CompiledPlan.unread_reference_arguments(p: CompiledPlan, functions: CallableBindings) -> Vec<u64> {
+    let n: u64 = p.references.len()
+    let unread: Vec<bool> = Vec.with_capacity(n)
+    let ordinary: Vec<bool> = Vec.with_capacity(n)
+    let init_i: u64 = 0u64
+    while init_i < n {
+        unread.push(false)
+        ordinary.push(false)
+        init_i = init_i + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let blen: u64 = block.len()
+        let admitted: Vec<bool> = Vec.with_capacity(blen)
+        let ai: u64 = 0u64
+        while ai < blen {
+            admitted.push(false)
+            ai = ai + 1u64
+        }
+        let at: u64 = 0u64
+        while at < blen {
+            match block[at] {
+                .UserCall { binding: .Some(h), argc, .. } => {
+                    if at >= argc {
+                        let first: u64 = at - argc
+                        if all_simple_direct_args(block, first, at) {
+                            let pos: u64 = 0u64
+                            while pos < argc {
+                                if functions.receives_unread_reference(h, pos) {
+                                    admitted[first + pos] = true
+                                }
+                                pos = pos + 1u64
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at = at + 1u64
+        }
+        let j: u64 = 0u64
+        while j < blen {
+            match block[j] {
+                .Reference { index } => {
+                    if admitted[j] {
+                        unread[index] = true
+                    } else {
+                        ordinary[index] = true
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let out: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        if unread[ri] && !ordinary[ri] {
+            out.push(ri)
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+/// References used solely in `asks_only_which_cells` positions (`ROW`, `COLUMN`, `ROWS`,
+/// `COLUMNS`, `AREAS`, `ISREF`, `OFFSET`).
+pub fn CompiledPlan.place_only_references(p: CompiledPlan) -> Vec<u64> {
+    let n: u64 = p.references.len()
+    let place: Vec<bool> = Vec.with_capacity(n)
+    let ordinary: Vec<bool> = Vec.with_capacity(n)
+    let init_i: u64 = 0u64
+    while init_i < n {
+        place.push(false)
+        ordinary.push(false)
+        init_i = init_i + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let blen: u64 = block.len()
+        let asked: Vec<bool> = Vec.with_capacity(blen)
+        let ai: u64 = 0u64
+        while ai < blen {
+            asked.push(false)
+            ai = ai + 1u64
+        }
+        let at: u64 = 0u64
+        while at < blen {
+            match block[at] {
+                .Call { target, argc, .. } => {
+                    if at >= argc {
+                        let first: u64 = at - argc
+                        if all_simple_direct_args(block, first, at) {
+                            let sp: str = target.spelling()
+                            let pos: u64 = 0u64
+                            while pos < argc {
+                                asked[first + pos] = calc_func.asks_only_which_cells(sp, pos)
+                                pos = pos + 1u64
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at = at + 1u64
+        }
+        let j: u64 = 0u64
+        while j < blen {
+            match block[j] {
+                .Reference { index } => {
+                    if asked[j] {
+                        place[index] = true
+                    } else {
+                        ordinary[index] = true
+                    }
+                }
+                .Reference3D { first, count } => {
+                    let k: u64 = first
+                    while k < first + count {
+                        ordinary[k] = true
+                        k = k + 1u64
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let out: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        if place[ri] && !ordinary[ri] {
+            out.push(ri)
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+/// Checks whether any bound user call in `p` advertises a reevaluation policy.
+pub fn CompiledPlan.has_provisional_calls(p: CompiledPlan, functions: CallableTable) -> bool {
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { binding: .Some(h), .. } => match functions.resolve(h) {
+                    .Some(spec) => {
+                        if spec.reevaluation_policy is .Some(_) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    false
+}
+
+/// User-function names `p` may call (including untaken lazy branches).
+pub fn CompiledPlan.user_calls(p: CompiledPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { name, .. } => out.push(name.clone())
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+/// User-function calls with their optional external-book source identity.
+pub fn CompiledPlan.user_call_sources(p: CompiledPlan) -> Vec<(str, Option<UserFunctionSource>)> {
+    let out: Vec<(str, Option<UserFunctionSource>)> = []
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let i: u64 = 0u64
+        while i < block.len() {
+            match block[i] {
+                .UserCall { name, source, .. } => out.push((name.clone(), source.clone()))
+                _ => {}
+            }
+            i = i + 1u64
+        }
+        bi = bi + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// std.SlotMap-Backed PlanCache & FormulaInstance
+// ---------------------------------------------------------------------------
+
+/// Metadata counts of a `PlanCache`.
+@derive(Copy, Eq, Default, Show)
+pub struct PlanCacheStats {
+    pub entries: u64
+    pub live: u64
+    pub expired: u64
+}
+
+/// Interner for equal `CompiledPlan` normal forms backed by `std.SlotMap<CompiledPlan>`.
+/// Tracks explicit reference counts per `PlanId` for deterministic eviction and O(1) lookup.
+pub struct PlanCache {
+    slots: std.SlotMap<CompiledPlan>
+    refcounts: Map<u64, u64>
+    buckets: Map<u64, Vec<PlanId>>
+}
+
+pub fn PlanCache.new() -> PlanCache {
+    PlanCache {
+        slots: std.SlotMap.new<CompiledPlan>(),
+        refcounts: Map.new(),
+        buckets: Map.new(),
+    }
+}
+
+impl std.Default for PlanCache {
+    fn default() -> PlanCache {
+        PlanCache.new()
+    }
+}
+
+/// Interns `plan`, returning the existing `PlanId` (incrementing its refcount) if an equal
+/// plan is already present, or inserting a new slot and returning its `PlanId`.
+pub fn PlanCache.share(mut cache: PlanCache, move plan: CompiledPlan) -> PlanId {
+    let h: u64 = std.Hash.hash(plan)
+    match cache.buckets.get_view(h) {
+        .Some(ids) => {
+            let i: u64 = 0u64
+            while i < ids.len() {
+                let id: PlanId = ids[i]
+                match std.SlotMap.Key.from_raw<CompiledPlan>(id.raw) {
+                    .Some(key) => match cache.slots.get_view(key) {
+                        .Some(held) => {
+                            let cur: u64 = cache.refcounts.lookup(id.raw) ?? 0u64
+                            if cur > 0u64 && held == plan {
+                                cache.refcounts.insert(id.raw, cur + 1u64)
+                                return id
+                            }
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let key: std.SlotMap.Key<CompiledPlan> = cache.slots.insert(move plan)
+    let id: PlanId = PlanId { raw: key.raw() }
+    cache.refcounts.insert(id.raw, 1u64)
+    cache.buckets.push_entry(h, id)
+    id
+}
+
+pub fn PlanCache.get_view(cache: PlanCache, id: PlanId) -> Option<view CompiledPlan> {
+    let rc: u64 = cache.refcounts.lookup(id.raw) ?? 0u64
+    if rc == 0u64 {
+        return .None
+    }
+    match std.SlotMap.Key.from_raw<CompiledPlan>(id.raw) {
+        .Some(key) => cache.slots.get_view(key)
+        .None => .None
+    }
+}
+
+pub fn PlanCache.get(cache: PlanCache, id: PlanId) -> Option<CompiledPlan> {
+    match cache.get_view(id) {
+        .Some(p) => .Some(p.to_owned())
+        .None => .None
+    }
+}
+
+pub fn PlanCache.retain_plan(mut cache: PlanCache, id: PlanId) {
+    match cache.refcounts.lookup(id.raw) {
+        .Some(c) => {
+            if c > 0u64 {
+                cache.refcounts.insert(id.raw, c + 1u64)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn PlanCache.release_plan(mut cache: PlanCache, id: PlanId) {
+    match cache.refcounts.lookup(id.raw) {
+        .Some(c) => {
+            if c > 0u64 {
+                cache.refcounts.insert(id.raw, c - 1u64)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn PlanCache.stats(cache: PlanCache) -> PlanCacheStats {
+    let entries: u64 = cache.slots.len()
+    let live: u64 = 0u64
+    let ks: [std.SlotMap.Key<CompiledPlan>] = cache.slots.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let rc: u64 = cache.refcounts.lookup(ks[i].raw()) ?? 0u64
+        if rc > 0u64 {
+            live = live + 1u64
+        }
+        i = i + 1u64
+    }
+    PlanCacheStats {
+        entries,
+        live,
+        expired: entries - live,
+    }
+}
+
+/// Removes all plans whose refcount has dropped to `0` and returns the number evicted.
+pub fn PlanCache.evict_expired(mut cache: PlanCache) -> u64 {
+    let expired_keys: Vec<std.SlotMap.Key<CompiledPlan>> = []
+    let ks: [std.SlotMap.Key<CompiledPlan>] = cache.slots.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let rc: u64 = cache.refcounts.lookup(ks[i].raw()) ?? 0u64
+        if rc == 0u64 {
+            expired_keys.push(ks[i])
+        }
+        i = i + 1u64
+    }
+    let evicted: u64 = expired_keys.len()
+    if evicted == 0u64 {
+        return 0u64
+    }
+    let j: u64 = 0u64
+    while j < evicted {
+        let k: std.SlotMap.Key<CompiledPlan> = expired_keys[j]
+        let _rm_p: Option<CompiledPlan> = cache.slots.remove(k)
+        let _rm_r: Option<u64> = cache.refcounts.remove(k.raw())
+        j = j + 1u64
+    }
+    let bucket_hashes: Vec<u64> = cache.buckets.keys()
+    let bi: u64 = 0u64
+    while bi < bucket_hashes.len() {
+        let bh: u64 = bucket_hashes[bi]
+        match cache.buckets.remove(bh) {
+            .Some(ids) => {
+                let kept: Vec<PlanId> = []
+                let ii: u64 = 0u64
+                while ii < ids.len() {
+                    if cache.refcounts.contains(ids[ii].raw) {
+                        kept.push(ids[ii])
+                    }
+                    ii = ii + 1u64
+                }
+                if !kept.is_empty() {
+                    cache.buckets.insert(bh, move kept)
+                }
+            }
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    evicted
+}
+
+/// A `CompiledPlan` placed at a specific `FormulaAnchor`.
+@derive(Show)
+pub struct FormulaInstance {
+    pub plan_id: PlanId
+    pub plan: CompiledPlan
+    pub anchor: FormulaAnchor
+    pub areas: Vec<Result<calc_value.GridArea, PlacementError>>
+}
+
+impl std.Eq for FormulaInstance {
+    fn eq(a: FormulaInstance, b: FormulaInstance) -> bool {
+        if a.plan_id != b.plan_id || a.anchor != b.anchor || a.plan != b.plan || a.areas.len() != b.areas.len() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < a.areas.len() {
+            let same: bool = match (a.areas[i], b.areas[i]) {
+                (.Ok(la), .Ok(lb)) => la == lb
+                (.Err(ea), .Err(eb)) => ea == eb
+                _ => false
+            }
+            if !same {
+                return false
+            }
+            i = i + 1u64
+        }
+        true
+    }
+}
+
+/// The `ReferenceLike` a placed shape names: `.Cell` stays a cell (`is_cell() == true`),
+/// every other shape becomes an area (`is_cell() == false`).
+pub fn placed(shape: ReferenceShape, area: calc_value.GridArea) -> calc_value.ReferenceLike {
+    match shape {
+        .Cell { .. } => calc_value.ReferenceLike.cell(area.first())
+        _ => calc_value.ReferenceLike.area(area)
+    }
+}
+
+pub fn placed_operand(operand: ReferenceOperand, area: calc_value.GridArea) -> calc_value.ReferenceLike {
+    if operand.is_cell() {
+        calc_value.ReferenceLike.cell(area.first())
+    } else {
+        calc_value.ReferenceLike.area(area)
+    }
+}
+
+/// Places `plan` (with `plan_id`) at `anchor`.
+pub fn instantiate_plan(plan: CompiledPlan, plan_id: PlanId, anchor: FormulaAnchor) -> FormulaInstance {
+    let n: u64 = plan.references.len()
+    let areas: Vec<Result<calc_value.GridArea, PlacementError>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let operand: ReferenceOperand = plan.references[i]
+        let is_wrapped: bool = if i < plan.wrapped.len() { plan.wrapped[i] } else { false }
+        let area: Result<calc_value.GridArea, PlacementError> = if is_wrapped {
+            operand.instantiate_wrapped(anchor)
+        } else {
+            operand.instantiate(anchor)
+        }
+        areas.push(area)
+        i = i + 1u64
+    }
+    FormulaInstance {
+        plan_id,
+        plan: plan.clone(),
+        anchor,
+        areas: move areas,
+    }
+}
+
+/// Places `plan` at `anchor` using a fresh unique `PlanId`.
+pub fn instantiate(plan: CompiledPlan, anchor: FormulaAnchor) -> FormulaInstance {
+    instantiate_plan(plan, PlanId { raw: std.sync.next_unique_id() }, anchor)
+}
+
+pub fn FormulaInstance.plan_view(inst: FormulaInstance) -> view CompiledPlan {
+    inst.plan
+}
+
+pub fn FormulaInstance.anchor_of(inst: FormulaInstance) -> FormulaAnchor {
+    inst.anchor
+}
+
+pub fn FormulaInstance.areas_view(inst: FormulaInstance) -> [Result<calc_value.GridArea, PlacementError>] {
+    inst.areas.view_of()
+}
+
+pub fn FormulaInstance.external(inst: FormulaInstance, index: u64) -> view ExternalOperand {
+    inst.plan.externals[index]
+}
+
+/// The value `Instruction.Reference { index }` pushes (written reference, or `#REF!`).
+pub fn FormulaInstance.reference(inst: FormulaInstance, index: u64) -> calc_value.CalcValue {
+    match inst.areas[index] {
+        .Ok(area) => calc_value.CalcValue.written_reference(
+            placed_operand(inst.plan.references[index], area),
+        )
+        .Err(placement) => calc_value.CalcValue.error(placement.worksheet_error())
+    }
+}
+
+/// The 3-D reference `Instruction.Reference3D { first, count }` pushes (or `#REF!`).
+pub fn FormulaInstance.reference_3d(inst: FormulaInstance, first: u64, count: u64) -> calc_value.CalcValue {
+    let areas: Vec<calc_value.GridArea> = Vec.with_capacity(count)
+    let i: u64 = first
+    while i < first + count {
+        match inst.areas[i] {
+            .Ok(area) => areas.push(area)
+            .Err(placement) => return calc_value.CalcValue.error(placement.worksheet_error())
+        }
+        i = i + 1u64
+    }
+    try {
+        let r: calc_value.ReferenceLike = calc_value.ReferenceLike.three_d(move areas)?
+        calc_value.CalcValue.reference(move r)
+    } catch {
+        calc_value.ReferenceError.NoAreas | calc_value.ReferenceError.SheetMismatch { .. } => calc_value.CalcValue.error(.Ref)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Any Closure / FunctionValue & Deferred Tables + EvalScratch
+// ---------------------------------------------------------------------------
+
+/// Dense closure entry stored in `EvalScratch.closures` (replaces `Arc<dyn OpaqueCallable>`).
+@derive(Eq, Show)
+pub struct ClosureEntry {
+    pub plan_id: PlanId
+    pub block: u64
+    pub params: u64
+    pub required: u64
+    pub captured: Vec<calc_value.CalcValue>
+}
+
+/// Constructs a zero-alloc eta `FunctionValue` `CalcValue` using `FUNCTION_VALUE_TAG`.
+pub fn function_value_of_target(target: calc_func.FunctionCallTarget) -> calc_value.CalcValue {
+    let handle: calc_value.CallableHandle = calc_value.CallableHandle {
+        id: FUNCTION_VALUE_TAG | target.decl.entry_idx.to_u64(),
+    }
+    calc_value.CalcValue.callable(calc_value.CallableValue.new(
+        target.arity(),
+        target.spelling(),
+        handle,
+    ))
+}
+
+/// Decodes a built-in eta `FunctionValue` back to its `FunctionCallTarget`, if it is one.
+pub fn target_of_function_value(value: calc_value.CalcValue) -> Option<calc_func.FunctionCallTarget> {
+    match value.callable_value() {
+        .Some(c) => {
+            let id: u64 = c.handle().id
+            if (id & FUNCTION_VALUE_TAG) != 0u64 {
+                let idx: u16 = (id & (FUNCTION_VALUE_TAG ^ std.u64.MAX)).to_u16()
+                .Some(calc_func.FunctionCallTarget {
+                    decl: calc_func.DeclarationRef { entry_idx: idx },
+                })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Decodes a `LAMBDA` closure's slot index into `EvalScratch.closures`, if `value` is a closure.
+pub fn closure_slot_of_value(value: calc_value.CalcValue) -> Option<u64> {
+    match value.callable_value() {
+        .Some(c) => {
+            let id: u64 = c.handle().id
+            if (id & FUNCTION_VALUE_TAG) == 0u64 {
+                .Some(id)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Wraps a `LAMBDA` closure slot index as a `CalcValue`.
+pub fn closure_slot_to_value(slot: u64, required: u64, params: u64) -> calc_value.CalcValue {
+    let arity: calc_value.CallableArityShape = calc_value.CallableArityShape.range(required, params)
+    let handle: calc_value.CallableHandle = calc_value.CallableHandle { id: slot }
+    calc_value.CalcValue.callable(calc_value.CallableValue.new(
+        arity,
+        calc_func.binding_spelling(.Lambda),
+        handle,
+    ))
+}
+
+/// How a deferred unread-element call runs once forced.
+@derive(Eq, Show)
+pub enum DeferredRun {
+    Eager { over_references: bool }
+    Padded { index: u64 }
+    Lazy { references: Vec<calc_value.CalcValue> }
+}
+
+/// Dense deferred-thunk entry stored in `EvalScratch.deferred` (replaces `Arc<dyn Any>` + `OnceLock`).
+@derive(Eq, Show)
+pub struct DeferredEntry {
+    pub target: calc_func.FunctionCallTarget
+    pub arguments: Vec<calc_value.CalcValue>
+    pub run: DeferredRun
+    pub result: Option<calc_value.CalcValue>
+}
+
+/// Separate element-level WEEKNUM/ISOWEEKNUM state for lifted array elements (kept across suspension).
+@derive(Copy, Eq, Default, Show)
+pub struct ElementWeek {
+    pub lifting: bool
+    pub start: Option<Option<Option<u8>>>
+    pub read_fresh: bool
+    pub history: bool
+}
+
+/// Reusable per-evaluation scratch storage (strictly `std.Portable`, zero `Any`).
+pub struct EvalScratch {
+    pub stack: Vec<calc_value.CalcValue>
+    pub calls: Vec<calc_func.FunctionCallScratch>
+    pub locals: Vec<calc_value.CalcValue>
+    pub arguments: Vec<calc_value.CalcValue>
+    pub closures: Vec<ClosureEntry>
+    pub deferred: Vec<DeferredEntry>
+    pub float_status: calc_soft87.FloatStatus
+    pub element_week: ElementWeek
+}
+
+pub fn EvalScratch.new() -> EvalScratch {
+    EvalScratch {
+        stack: [],
+        calls: [],
+        locals: [],
+        arguments: [],
+        closures: [],
+        deferred: [],
+        float_status: calc_soft87.FloatStatus.formula(),
+        element_week: ElementWeek.default(),
+    }
+}
+
+impl std.Default for EvalScratch {
+    fn default() -> EvalScratch {
+        EvalScratch.new()
+    }
+}
+
+/// Resets `s` for a fresh formula evaluation while retaining allocated vector capacities.
+pub fn EvalScratch.reset(mut s: EvalScratch) {
+    s.stack.clear()
+    s.locals.clear()
+    s.arguments.clear()
+    s.closures.clear()
+    s.deferred.clear()
+    let i: u64 = 0u64
+    while i < s.calls.len() {
+        s.calls[i].abandon()
+        i = i + 1u64
+    }
+    let _cleared: bool = s.float_status.take()
+    s.element_week = ElementWeek.default()
+}
+
+/// Allocates a `LAMBDA` closure in `s.closures` and returns its `CalcValue`.
+pub fn EvalScratch.alloc_closure(mut s: EvalScratch, move entry: ClosureEntry) -> calc_value.CalcValue {
+    let slot: u64 = s.closures.len()
+    let required: u64 = entry.required
+    let params: u64 = entry.params
+    s.closures.push(move entry)
+    closure_slot_to_value(slot, required, params)
+}
+
+/// Allocates a deferred unread thunk in `s.deferred` and returns `CalcValue.unread_with_work`.
+pub fn EvalScratch.alloc_deferred(
+    mut s: EvalScratch,
+    cell: calc_value.CellKey,
+    move entry: DeferredEntry,
+) -> calc_value.CalcValue {
+    let slot: u64 = s.deferred.len()
+    s.deferred.push(move entry)
+    calc_value.CalcValue.unread_with_work(cell, calc_value.UnreadWorkId { id: slot })
+}
+
+// ---------------------------------------------------------------------------
+// EvalObserver Service, Sealed Event Structs & NodeRecorder (eval/mod.rs:1375-1659)
+// ---------------------------------------------------------------------------
+
+/// A node the evaluator evaluated, shown to `EvalObserver.evaluated`.
+@derive(Show)
+pub struct EvaluatedNode {
+    span: calc_syntax.TextSpan
+    kind: calc_syntax.SyntaxKind
+    binding: Option<str>
+    value: calc_value.CalcValue
+}
+
+pub fn evaluated_node_new(
+    span: calc_syntax.TextSpan,
+    kind: calc_syntax.SyntaxKind,
+    binding: Option<str>,
+    move value: calc_value.CalcValue,
+) -> EvaluatedNode {
+    EvaluatedNode { span, kind, binding: binding.clone(), value: move value }
+}
+
+pub fn EvaluatedNode.span(n: EvaluatedNode) -> calc_syntax.TextSpan { n.span }
+pub fn EvaluatedNode.kind(n: EvaluatedNode) -> calc_syntax.SyntaxKind { n.kind }
+pub fn EvaluatedNode.binding(n: EvaluatedNode) -> Option<str> { n.binding.clone() }
+pub fn EvaluatedNode.value(n: EvaluatedNode) -> view calc_value.CalcValue { n.value }
+
+/// A run of a LAMBDA body shown to `EvalObserver.lambda_entered`.
+@derive(Eq, Show)
+pub struct LambdaEntry {
+    caller: Option<str>
+    iteration: u64
+}
+
+pub fn lambda_entry_new(caller: Option<str>, iteration: u64) -> LambdaEntry {
+    LambdaEntry { caller: caller.clone(), iteration }
+}
+
+pub fn LambdaEntry.caller(e: LambdaEntry) -> Option<str> { e.caller.clone() }
+pub fn LambdaEntry.iteration(e: LambdaEntry) -> u64 { e.iteration }
+
+/// One catalogue call executed by the evaluator, shown to `EvalObserver.called`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExecutedCall {
+    target: calc_func.FunctionCallTarget
+    synthetic: bool
+}
+
+pub fn executed_call_new(target: calc_func.FunctionCallTarget, synthetic: bool) -> ExecutedCall {
+    ExecutedCall { target, synthetic }
+}
+
+pub fn ExecutedCall.target(c: ExecutedCall) -> calc_func.FunctionCallTarget { c.target }
+pub fn ExecutedCall.synthetic(c: ExecutedCall) -> bool { c.synthetic }
+
+/// An area resolved from reference text (`INDIRECT`), shown to `EvalObserver.resolved`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ResolvedReference {
+    target: calc_func.FunctionCallTarget
+    area: calc_value.GridArea
+}
+
+pub fn resolved_reference_new(
+    target: calc_func.FunctionCallTarget,
+    area: calc_value.GridArea,
+) -> ResolvedReference {
+    ResolvedReference { target, area }
+}
+
+pub fn ResolvedReference.target(r: ResolvedReference) -> calc_func.FunctionCallTarget { r.target }
+pub fn ResolvedReference.area(r: ResolvedReference) -> calc_value.GridArea { r.area }
+
+/// What one evaluation returned, shown to `EvalObserver.returned`.
+/// Fields are private so external callers can inspect but not forge a report.
+@derive(Show)
+pub struct EvaluationReport {
+    anchor: FormulaAnchor
+    numeric: calc_value.NumericMode
+    outcome: Result<calc_value.CalcValue, EvalFault>
+}
+
+pub fn evaluation_report_new(
+    anchor: FormulaAnchor,
+    numeric: calc_value.NumericMode,
+    move outcome: Result<calc_value.CalcValue, EvalFault>,
+) -> EvaluationReport {
+    EvaluationReport {
+        anchor,
+        numeric: numeric.clone(),
+        outcome: move outcome,
+    }
+}
+
+pub fn EvaluationReport.anchor(r: EvaluationReport) -> FormulaAnchor { r.anchor }
+pub fn EvaluationReport.numeric_mode(r: EvaluationReport) -> view calc_value.NumericMode { r.numeric }
+pub fn EvaluationReport.outcome(r: EvaluationReport) -> view Result<calc_value.CalcValue, EvalFault> { r.outcome }
+
+/// The run of a LAMBDA body a `RecordedNode` ran in.
+@derive(Eq, Show)
+pub struct RecordedLambda {
+    pub caller: Option<str>
+    pub iteration: u64
+}
+
+/// A node of a traced evaluation with the value it produced, or `.None` if skipped.
+@derive(Show)
+pub struct RecordedNode {
+    pub span: calc_syntax.TextSpan
+    pub kind: calc_syntax.SyntaxKind
+    pub binding: Option<str>
+    pub value: Option<calc_value.CalcValue>
+    pub lambda: Vec<RecordedLambda>
+}
+
+/// What a `NodeRecorder` kept after `finish`.
+@derive(Default, Show)
+pub struct RecordedNodes {
+    pub nodes: Vec<RecordedNode>
+    pub truncated: bool
+}
+
+/// Bounded observer recording evaluated nodes of a `compile_traced` plan up to `limit`.
+@derive(Show)
+pub struct NodeRecorder {
+    nodes: Vec<RecordedNode>
+    limit: u64
+    truncated: bool
+    lambdas: Vec<RecordedLambda>
+}
+
+pub fn NodeRecorder.with_limit(limit: u64) -> NodeRecorder {
+    NodeRecorder {
+        nodes: [],
+        limit,
+        truncated: false,
+        lambdas: [],
+    }
+}
+
+pub fn NodeRecorder.new() -> NodeRecorder {
+    NodeRecorder.with_limit(MAX_RECORDED_NODES)
+}
+
+impl std.Default for NodeRecorder {
+    fn default() -> NodeRecorder {
+        NodeRecorder.new()
+    }
+}
+
+pub fn NodeRecorder.truncated(r: NodeRecorder) -> bool {
+    r.truncated
+}
+
+pub fn NodeRecorder.wants_nodes(r: NodeRecorder) -> bool {
+    r.nodes.len() < r.limit
+}
+
+pub fn NodeRecorder.record_evaluated(mut r: NodeRecorder, node: EvaluatedNode) {
+    if r.nodes.len() >= r.limit {
+        r.truncated = true
+        return
+    }
+    r.nodes.push(RecordedNode {
+        span: node.span,
+        kind: node.kind,
+        binding: node.binding.clone(),
+        value: .Some(node.value.clone()),
+        lambda: r.lambdas.clone(),
+    })
+}
+
+pub fn NodeRecorder.record_lambda_entered(mut r: NodeRecorder, entry: LambdaEntry) {
+    r.lambdas.push(RecordedLambda {
+        caller: entry.caller.clone(),
+        iteration: entry.iteration,
+    })
+}
+
+pub fn NodeRecorder.record_lambda_left(mut r: NodeRecorder) {
+    let _popped: Option<RecordedLambda> = try { .Some(r.lambdas.pop()?) } catch { std.NotFound => .None }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SpanKindKey {
+    span: calc_syntax.TextSpan
+    kind: calc_syntax.SyntaxKind
+}
+
+/// Returns evaluated nodes in execution order followed by skipped nodes of `plan` sorted by
+/// `(span.start ascending, span.len descending)`. After truncation, no skipped nodes are added.
+pub fn NodeRecorder.finish(move r: NodeRecorder, plan: CompiledPlan) -> RecordedNodes {
+    if r.truncated {
+        return RecordedNodes { nodes: move r.nodes, truncated: true }
+    }
+    let seen: Set<SpanKindKey> = Set.new()
+    let i: u64 = 0u64
+    while i < r.nodes.len() {
+        let _ins: bool = seen.insert(SpanKindKey { span: r.nodes[i].span, kind: r.nodes[i].kind })
+        i = i + 1u64
+    }
+    let skipped: Vec<RecordedNode> = []
+    let traced: Vec<TracedNode> = plan.traced_nodes()
+    let j: u64 = 0u64
+    while j < traced.len() {
+        let tn: TracedNode = traced[j]
+        if !seen.contains(SpanKindKey { span: tn.span(), kind: tn.kind() }) {
+            skipped.push(RecordedNode {
+                span: tn.span(),
+                kind: tn.kind(),
+                binding: .None,
+                value: .None,
+                lambda: [],
+            })
+        }
+        j = j + 1u64
+    }
+    skipped.sort_by { a, b =>
+        if a.span.start < b.span.start {
+            .Less
+        } else if a.span.start > b.span.start {
+            .Greater
+        } else if a.span.len > b.span.len {
+            .Less
+        } else if a.span.len < b.span.len {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let k: u64 = 0u64
+    while k < skipped.len() {
+        r.nodes.push(skipped[k].clone())
+        k = k + 1u64
+    }
+    RecordedNodes { nodes: move r.nodes, truncated: false }
+}
+
+/// Optional compile-time evaluation observer service (zero-cost `.Null` in hot path).
+pub service EvalObserver default EvalObserver.Null {
+    fn is_active() -> bool
+    fn called(call: ExecutedCall)
+    fn resolved(reference: ResolvedReference)
+    fn evaluated(node: EvaluatedNode)
+    fn wants_nodes() -> bool
+    fn lambda_entered(entry: LambdaEntry)
+    fn lambda_left()
+    fn returned(report: EvaluationReport)
+}
+
+pub layer EvalObserver.Null: EvalObserver {
+    fn is_active() -> bool { false }
+    fn called(_call: ExecutedCall) {}
+    fn resolved(_reference: ResolvedReference) {}
+    fn evaluated(_node: EvaluatedNode) {}
+    fn wants_nodes() -> bool { false }
+    fn lambda_entered(_entry: LambdaEntry) {}
+    fn lambda_left() {}
+    fn returned(_report: EvaluationReport) {}
+}
+
+/// Control service paired with `EvalObserver.NodeCapture` to configure limit and extract `NodeRecorder`.
+pub service NodeRecorderControl default NodeRecorderControl.Null {
+    fn set_limit(limit: u64)
+    fn take_recorder() -> NodeRecorder
+}
+
+pub layer NodeRecorderControl.Null: NodeRecorderControl {
+    fn set_limit(_limit: u64) {}
+    fn take_recorder() -> NodeRecorder { NodeRecorder.new() }
+}
+
+/// Stateful `EvalObserver` layer backed by `NodeRecorder` (default limit `MAX_RECORDED_NODES`;
+/// use `NodeRecorderControl.set_limit(n)` to customize).
+pub layer EvalObserver.NodeCapture: EvalObserver, NodeRecorderControl {
+    let rec: std.sync.Shared<std.sync.Mutex<NodeRecorder>> =
+        std.sync.Shared.new_mutex<NodeRecorder>(NodeRecorder.new())
+
+    fn is_active() -> bool { true }
+    fn called(_call: ExecutedCall) {}
+    fn resolved(_reference: ResolvedReference) {}
+    fn evaluated(node: EvaluatedNode) {
+        std.sync.Shared.with_mutex(rec) { mut r => r.record_evaluated(node) }
+    }
+    fn wants_nodes() -> bool {
+        std.sync.Shared.with_mutex(rec) { mut r => r.wants_nodes() }
+    }
+    fn lambda_entered(entry: LambdaEntry) {
+        std.sync.Shared.with_mutex(rec) { mut r => r.record_lambda_entered(entry) }
+    }
+    fn lambda_left() {
+        std.sync.Shared.with_mutex(rec) { mut r => r.record_lambda_left() }
+    }
+    fn returned(_report: EvaluationReport) {}
+    fn set_limit(limit: u64) {
+        std.sync.Shared.with_mutex(rec) { mut r => r.limit = limit }
+    }
+    fn take_recorder() -> NodeRecorder {
+        std.sync.Shared.with_mutex(rec) { mut r => std.mem.take<NodeRecorder>(mut r) }
+    }
+}
+
+/// Parameterized `EvalObserver` layer backed by a caller-owned `Mutex<NodeRecorder>`.
+pub layer EvalObserver.WithRecorder(rec: view std.sync.Mutex<NodeRecorder>): EvalObserver {
+    fn is_active() -> bool { true }
+    fn called(_call: ExecutedCall) {}
+    fn resolved(_reference: ResolvedReference) {}
+    fn evaluated(node: EvaluatedNode) {
+        std.sync.Mutex.with(rec) { mut r => r.record_evaluated(node) }
+    }
+    fn wants_nodes() -> bool {
+        std.sync.Mutex.with(rec) { mut r => r.wants_nodes() }
+    }
+    fn lambda_entered(entry: LambdaEntry) {
+        std.sync.Mutex.with(rec) { mut r => r.record_lambda_entered(entry) }
+    }
+    fn lambda_left() {
+        std.sync.Mutex.with(rec) { mut r => r.record_lambda_left() }
+    }
+    fn returned(_report: EvaluationReport) {}
+}

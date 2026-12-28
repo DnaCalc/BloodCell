@@ -1,0 +1,2653 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Zero-Breakage pkg/calc_func Service Bridges & UserCallContext
+// Ported from $DNACALC_ROOT/crates/calc-fml/src/eval/{cells.rs, run.rs}
+//   (cells.rs L467-765, run.rs L4998-5278, L7854-8448)
+// Reconciled to Blood 0.0.25 per docs/design/calc_fml-audit.md §4.3
+// Zero modifications to pkg/calc_func, zero RefCell, deadlock-free move-out.
+// ---------------------------------------------------------------------------
+
+/// The sentinel error returned by `PendingArguments` when a lazy kernel requests
+/// an unevaluated argument block. Never published.
+pub const ABANDONED: calc_value.WorksheetErrorCode = .Calc
+
+// ---------------------------------------------------------------------------
+// Optional Evaluation Auxiliary Services (all stateless .Null/.None defaults)
+// ---------------------------------------------------------------------------
+
+/// Compile-time service exposing a `CallableTable` and diagnostic sink to the evaluator.
+pub service UserFunctions default UserFunctions.Null {
+    fn is_present() -> bool
+    fn resolve(handle: calc_func.UserCallableIdentity) -> Option<UserFunctionSpec>
+    fn bind(provider: Option<str>, name: str) -> Option<calc_func.UserCallableIdentity>
+    fn is_non_function(name: str) -> bool
+    fn bindings() -> CallableBindings
+    fn record_diagnostic(message: str)
+}
+
+pub layer UserFunctions.Null: UserFunctions {
+    fn is_present() -> bool { false }
+    fn resolve(_handle: calc_func.UserCallableIdentity) -> Option<UserFunctionSpec> { .None }
+    fn bind(_provider: Option<str>, _name: str) -> Option<calc_func.UserCallableIdentity> { .None }
+    fn is_non_function(_name: str) -> bool { false }
+    fn bindings() -> CallableBindings { CallableBindings.new() }
+    fn record_diagnostic(_message: str) {}
+}
+
+pub layer UserFunctions.FromTable(table: view CallableTable): UserFunctions {
+    fn is_present() -> bool { true }
+    fn resolve(handle: calc_func.UserCallableIdentity) -> Option<UserFunctionSpec> {
+        table.resolve(handle)
+    }
+    fn bind(provider: Option<str>, name: str) -> Option<calc_func.UserCallableIdentity> {
+        table.bind(provider, name)
+    }
+    fn is_non_function(name: str) -> bool {
+        table.is_non_function(name)
+    }
+    fn bindings() -> CallableBindings {
+        table.bindings()
+    }
+    fn record_diagnostic(_message: str) {}
+}
+
+pub layer UserFunctions.FromTableWithDiagnostics(
+    table: view CallableTable,
+    diags: view std.sync.Mutex<Vec<str>>,
+): UserFunctions {
+    fn is_present() -> bool { true }
+    fn resolve(handle: calc_func.UserCallableIdentity) -> Option<UserFunctionSpec> {
+        table.resolve(handle)
+    }
+    fn bind(provider: Option<str>, name: str) -> Option<calc_func.UserCallableIdentity> {
+        table.bind(provider, name)
+    }
+    fn is_non_function(name: str) -> bool {
+        table.is_non_function(name)
+    }
+    fn bindings() -> CallableBindings {
+        table.bindings()
+    }
+    fn record_diagnostic(message: str) {
+        std.sync.Mutex.with(diags) { mut xs => xs.push(message.clone()) }
+    }
+}
+
+/// Compile-time service recording out-of-band `UserFunctionEffects` during evaluation.
+pub service UserEffectsSink default UserEffectsSink.Null {
+    fn is_active() -> bool
+    fn reset()
+    fn call_count() -> u64
+    fn has_active_conflict(handle: calc_func.UserCallableIdentity, state_lane: Option<u64>) -> bool
+    fn active_count() -> u64
+    fn begin_invocation(
+        id: u64,
+        parent: Option<u64>,
+        handle: calc_func.UserCallableIdentity,
+        state_lane: Option<u64>,
+        call_site: u32,
+    ) -> u64
+    fn mark_non_preemptible(index: u64)
+    fn mark_completed(index: u64)
+    fn rollback_invocation(index: u64)
+    fn unwound() -> Option<calc_value.CellKey>
+    fn record_unwound(cell: calc_value.CellKey)
+    fn set_volatility(v: UdfVolatility, from_name: bool)
+    fn set_reevaluation(reason: calc_func.UserReevaluationReason)
+    fn record_callable_read(proof: CallableBindingProof)
+    fn record_external_input(read: calc_func.RtdRead)
+    fn next_name_ordinal() -> u64
+    fn record_name_invocation(inv: NameInvocation)
+}
+
+pub layer UserEffectsSink.Null: UserEffectsSink {
+    fn is_active() -> bool { false }
+    fn reset() {}
+    fn call_count() -> u64 { 0u64 }
+    fn has_active_conflict(_handle: calc_func.UserCallableIdentity, _state_lane: Option<u64>) -> bool {
+        false
+    }
+    fn active_count() -> u64 { 0u64 }
+    fn begin_invocation(
+        _id: u64,
+        _parent: Option<u64>,
+        _handle: calc_func.UserCallableIdentity,
+        _state_lane: Option<u64>,
+        _call_site: u32,
+    ) -> u64 {
+        0u64
+    }
+    fn mark_non_preemptible(_index: u64) {}
+    fn mark_completed(_index: u64) {}
+    fn rollback_invocation(_index: u64) {}
+    fn unwound() -> Option<calc_value.CellKey> { .None }
+    fn record_unwound(_cell: calc_value.CellKey) {}
+    fn set_volatility(_v: UdfVolatility, _from_name: bool) {}
+    fn set_reevaluation(_reason: calc_func.UserReevaluationReason) {}
+    fn record_callable_read(_proof: CallableBindingProof) {}
+    fn record_external_input(_read: calc_func.RtdRead) {}
+    fn next_name_ordinal() -> u64 { 0u64 }
+    fn record_name_invocation(_inv: NameInvocation) {}
+}
+
+priv fn rtd_read_eq(a: calc_func.RtdRead, b: calc_func.RtdRead) -> bool {
+    a.topic == b.topic && a.lease == b.lease && a.sequence == b.sequence
+}
+
+pub layer UserEffectsSink.WithEffects(
+    effects: view std.sync.Mutex<UserFunctionEffects>,
+): UserEffectsSink {
+    fn is_active() -> bool { true }
+    fn reset() {
+        std.sync.Mutex.with(effects) { mut e => e = UserFunctionEffects.new() }
+    }
+    fn call_count() -> u64 {
+        std.sync.Mutex.with(effects) { mut e => e.calls }
+    }
+    fn has_active_conflict(handle: calc_func.UserCallableIdentity, state_lane: Option<u64>) -> bool {
+        std.sync.Mutex.with(effects) { mut e =>
+            let i: u64 = 0u64
+            let n: u64 = e.invocations.len()
+            while i < n {
+                let rec: view UserCallRecord = e.invocations[i]
+                if !rec.completed
+                    && (rec.callable == handle
+                        || ((state_lane is .Some(_)) && rec.state_lane == state_lane))
+                {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+    fn active_count() -> u64 {
+        std.sync.Mutex.with(effects) { mut e =>
+            let cnt: u64 = 0u64
+            let i: u64 = 0u64
+            while i < e.invocations.len() {
+                if !e.invocations[i].completed {
+                    cnt = cnt + 1u64
+                }
+                i = i + 1u64
+            }
+            cnt
+        }
+    }
+    fn begin_invocation(
+        id: u64,
+        parent: Option<u64>,
+        handle: calc_func.UserCallableIdentity,
+        state_lane: Option<u64>,
+        call_site: u32,
+    ) -> u64 {
+        std.sync.Mutex.with(effects) { mut e =>
+            e.calls = e.calls + 1u64
+            let idx: u64 = e.invocations.len()
+            let occurrence: Vec<u32> = []
+            match parent {
+                .Some(pid) => {
+                    let i: u64 = 0u64
+                    while i < e.invocations.len() {
+                        if e.invocations[i].id == pid {
+                            occurrence = e.invocations[i].occurrence.clone()
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            occurrence.push(idx.to_u32())
+            e.invocations.push(UserCallRecord {
+                id,
+                parent,
+                callable: handle,
+                state_lane,
+                call_site,
+                occurrence: move occurrence,
+                completed: false,
+                non_preemptible: false,
+            })
+            idx
+        }
+    }
+    fn mark_non_preemptible(index: u64) {
+        std.sync.Mutex.with(effects) { mut e =>
+            if index < e.invocations.len() {
+                e.invocations[index].non_preemptible = true
+            }
+        }
+    }
+    fn mark_completed(index: u64) {
+        std.sync.Mutex.with(effects) { mut e =>
+            if index < e.invocations.len() {
+                e.invocations[index].completed = true
+            }
+        }
+    }
+    fn rollback_invocation(index: u64) {
+        std.sync.Mutex.with(effects) { mut e =>
+            if index < e.invocations.len() {
+                e.invocations.truncate(index)
+            }
+            if e.calls > 0u64 {
+                e.calls = e.calls - 1u64
+            }
+        }
+    }
+    fn unwound() -> Option<calc_value.CellKey> {
+        std.sync.Mutex.with(effects) { mut e => e.unwound }
+    }
+    fn record_unwound(cell: calc_value.CellKey) {
+        std.sync.Mutex.with(effects) { mut e =>
+            if e.unwound is .None {
+                e.unwound = .Some(cell)
+            }
+        }
+    }
+    fn set_volatility(v: UdfVolatility, from_name: bool) {
+        std.sync.Mutex.with(effects) { mut e =>
+            e.volatility = v
+            e.volatility_from_name = from_name
+        }
+    }
+    fn set_reevaluation(reason: calc_func.UserReevaluationReason) {
+        std.sync.Mutex.with(effects) { mut e => e.reevaluation = .Some(reason) }
+    }
+    fn record_callable_read(proof: CallableBindingProof) {
+        std.sync.Mutex.with(effects) { mut e =>
+            let i: u64 = 0u64
+            while i < e.callable_reads.len() {
+                if e.callable_reads[i] == proof {
+                    return
+                }
+                i = i + 1u64
+            }
+            e.callable_reads.push(proof.clone())
+        }
+    }
+    fn record_external_input(read: calc_func.RtdRead) {
+        std.sync.Mutex.with(effects) { mut e =>
+            let i: u64 = 0u64
+            while i < e.external_inputs.len() {
+                if rtd_read_eq(e.external_inputs[i], read) {
+                    return
+                }
+                i = i + 1u64
+            }
+            e.external_inputs.push(calc_func.RtdRead {
+                topic: read.topic.clone(),
+                lease: read.lease,
+                sequence: read.sequence,
+            })
+        }
+    }
+    fn next_name_ordinal() -> u64 {
+        std.sync.Mutex.with(effects) { mut e =>
+            let ord: u64 = e.next_name
+            e.next_name = ord + 1u64
+            ord
+        }
+    }
+    fn record_name_invocation(inv: NameInvocation) {
+        std.sync.Mutex.with(effects) { mut e =>
+            if e.name_invocations.len() >= MAX_RECORDED_NAME_INVOCATIONS {
+                e.omitted_name_invocations = e.omitted_name_invocations + 1u64
+            } else {
+                e.name_invocations.push(inv.clone())
+            }
+        }
+    }
+}
+
+/// Compile-time service bridging retained `Range` handle tracking into `UserCallContext`.
+pub service ReferenceHandlesService default ReferenceHandlesService.Null {
+    fn is_present() -> bool
+    fn retain(
+        reference: calc_value.ReferenceLike,
+    ) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError>
+    fn resolve(
+        reference: calc_func.StoredReference,
+    ) -> Result<calc_value.ReferenceLike, calc_func.ReferenceHandleError>
+}
+
+pub layer ReferenceHandlesService.Null: ReferenceHandlesService {
+    fn is_present() -> bool { false }
+    fn retain(
+        reference: calc_value.ReferenceLike,
+    ) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError> {
+        .Ok(.Inline { reference: reference.clone() })
+    }
+    fn resolve(
+        reference: calc_func.StoredReference,
+    ) -> Result<calc_value.ReferenceLike, calc_func.ReferenceHandleError> {
+        match reference {
+            .Inline { reference: r } => .Ok(r.clone())
+            .Tracked { .. } => .Err(.ForeignWorkbook)
+        }
+    }
+}
+
+pub layer ReferenceHandlesService.WithView(
+    tracker: view std.sync.Mutex<ReferenceTracker>,
+    rv: view std.sync.Mutex<ReferenceView>,
+): ReferenceHandlesService {
+    fn is_present() -> bool { true }
+    fn retain(
+        reference: calc_value.ReferenceLike,
+    ) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError> {
+        std.sync.Mutex.with(tracker) { mut t =>
+            std.sync.Mutex.with(rv) { mut v =>
+                v.retain(mut t, reference)
+            }
+        }
+    }
+    fn resolve(
+        reference: calc_func.StoredReference,
+    ) -> Result<calc_value.ReferenceLike, calc_func.ReferenceHandleError> {
+        std.sync.Mutex.with(tracker) { mut t =>
+            std.sync.Mutex.with(rv) { mut v =>
+                v.resolve(t, reference)
+            }
+        }
+    }
+}
+
+/// Optional cached macro observation reader (for `UserFunctionSpec.cached_reads == true`).
+pub service CachedSheetRead default CachedSheetRead.None {
+    fn is_present() -> bool
+    fn read_cell(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome
+    fn read_area(request: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome
+}
+
+pub layer CachedSheetRead.None: CachedSheetRead {
+    fn is_present() -> bool { false }
+    fn read_cell(_request: ReadRequest, _at: calc_value.CellKey) -> CellReadOutcome { .Blank }
+    fn read_area(_request: ReadRequest, _area: calc_value.GridArea) -> AreaReadOutcome {
+        .Entries { entries: [] }
+    }
+}
+
+/// Stateless default bundle for auxiliary evaluator services (tests and standalone callers).
+pub bundle DefaultEvalAuxServices = {
+    ReadTraceControl.Null,
+    SpillCheck.None,
+    EvalObserver.Null,
+    RtdCut.Null,
+    RtdConnector.Null,
+    UserFunctionHost.Null,
+    UserFunctions.Null,
+    UserEffectsSink.Null,
+    ReferenceHandlesService.Null,
+    CachedSheetRead.None,
+}
+
+/// Complete default bundle for standalone evaluation (excluding `SheetRead` and `calc_soft87.Fpu`).
+pub bundle DefaultEvalServices = {
+    ReferenceCatalog.Empty,
+    ReadTraceControl.Null,
+    SpillCheck.None,
+    EvalObserver.Null,
+    RtdCut.Null,
+    RtdConnector.Null,
+    UserFunctionHost.Null,
+    UserFunctions.Null,
+    UserEffectsSink.Null,
+    ReferenceHandlesService.Null,
+    CachedSheetRead.None,
+    calc_func.HostFacts.Null,
+    calc_func.RandomSource.Null,
+    calc_func.WeekState.Null,
+    calc_func.ConditionalObserver.Null,
+    calc_func.Collation.Cached,
+    calc_func.CubeProvider.Null,
+}
+
+// ---------------------------------------------------------------------------
+// BridgeRefusal Channel & Post-Call Re-Raise
+// ---------------------------------------------------------------------------
+
+/// Side-channel refusal recorded inside `calc_func` service bridges (`FmlCellReader`,
+/// `FmlHostFacts`, `FmlReferenceText`, `FmlCallables`), re-raised immediately after `invoke`.
+pub enum BridgeRefusal {
+    Wait { target: calc_value.CellKey }
+    Missing { cell: calc_value.CellKey }
+    Denied { denial: ReadDenial }
+    RequiresWorkbook
+    Contract { error: ReadContractError }
+    Eval { fault: EvalFault }
+}
+
+pub fn BridgeRefusal.to_eval_fault(move r: BridgeRefusal) -> EvalFault {
+    match r {
+        .Wait { target } => .MissingInput { cell: target }
+        .Missing { cell } => .MissingInput { cell }
+        .Denied { denial } => .NotModelled {
+            construct: move denial.construct,
+            owner: move denial.owner,
+        }
+        .RequiresWorkbook => .NotModelled {
+            construct: "formula requires a workbook",
+            owner: "dc-iopjy",
+        }
+        .Contract { error } => .ReadContract { error }
+        .Eval { fault } => fault
+    }
+}
+
+priv fn record_refusal(
+    refusal: view std.sync.Mutex<Option<BridgeRefusal>>,
+    move value: BridgeRefusal,
+) {
+    std.sync.Mutex.with(refusal) { mut slot =>
+        if slot is .None {
+            slot = .Some(move value)
+        }
+    }
+}
+
+priv fn take_refusal(
+    refusal: view std.sync.Mutex<Option<BridgeRefusal>>,
+) -> Option<BridgeRefusal> {
+    std.sync.Mutex.with(refusal) { mut slot =>
+        std.mem.take<Option<BridgeRefusal>>(mut slot)
+    }
+}
+
+/// Applies the §4.3 post-call re-raise priority after `calc_func.invoke` / `invoke_slice`:
+/// 1. `Wait` -> `MissingInput` under `DiagnosticSnapshot`, else `fail EvalWait`
+/// 2. `Eval` -> return `.Err(fault)`
+/// 3. On `.Ok(v)`: if `Missing` recorded (e.g., `INDIRECT("A1#")` under `DiagnosticSnapshot`),
+///    fail `EvalWait` if pending else `.Err(MissingInput)`; otherwise `.Ok(v)`
+/// 4. On `.Err(fault)`: map `ReferenceUnreadable`, `UnreadElement`, `NotImplemented` + refusal,
+///    and pending `Missing` in exact Rust order.
+pub fn post_call_reraise<T>(
+    request: ReadRequest,
+    move result: Result<T, calc_func.FunctionFault>,
+    move refusal_opt: Option<BridgeRefusal>,
+) -> Result<T, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let ref_after: Option<BridgeRefusal> = match refusal_opt {
+        .Some(r) => match r {
+            .Wait { target } => {
+                if request.policy == .DiagnosticSnapshot {
+                    return .Err(.MissingInput { cell: target })
+                }
+                fail EvalWait { target }
+            }
+            .Eval { fault } => return .Err(move fault)
+            other => .Some(move other)
+        }
+        .None => .None
+    }
+    match result {
+        .Ok(val) => match ref_after {
+            .Some(r) => match r {
+                .Missing { cell } => {
+                    if is_pending_producer(request, cell) {
+                        fail EvalWait { target: cell }
+                    }
+                    .Err(.MissingInput { cell })
+                }
+                _ => .Ok(move val)
+            }
+            .None => .Ok(move val)
+        }
+        .Err(fault) => match fault {
+            .UnreadElement { cell } => .Err(.MissingInput { cell })
+            .ReferenceUnreadable { .. } => match ref_after {
+                .Some(r) => match r {
+                    .Missing { cell } => {
+                        if is_pending_producer(request, cell) {
+                            fail EvalWait { target: cell }
+                        }
+                        .Err(.MissingInput { cell })
+                    }
+                    other => .Err(other.to_eval_fault())
+                }
+                .None => .Err(.Function { fault: fault.clone() })
+            }
+            .NotImplemented { .. } => match ref_after {
+                .Some(r) => match r {
+                    .RequiresWorkbook => .Err(BridgeRefusal.RequiresWorkbook.to_eval_fault())
+                    _ => .Err(.Function { fault: fault.clone() })
+                }
+                .None => .Err(.Function { fault: fault.clone() })
+            }
+            _ => .Err(.Function { fault: fault.clone() })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level EvalBridgeState & FmlBridgeControl (Single Non-Recursive Wrap)
+// ---------------------------------------------------------------------------
+
+/// Shared per-evaluation bridge state backing `FmlCellReader`, `FmlHostFacts`,
+/// `FmlReferenceText`, `FmlWeekState`, and `FmlBridgeControl` so delegating
+/// wrapping layers (`FmlHostFacts`, `FmlWeekState`) wrap outer services ONCE
+/// at `evaluate_slice_inner`, completely outside VM recursion (zero `provider_cycle`).
+pub struct EvalBridgeState {
+    pub request: ReadRequest
+    pub caller: Option<calc_value.CellKey>
+    pub anchor: FormulaAnchor
+    pub refusal: Option<BridgeRefusal>
+    pub resolved: Vec<calc_value.GridArea>
+    pub reference_text_enabled: bool
+    pub element_week: ElementWeek
+}
+
+pub fn EvalBridgeState.new(
+    request: ReadRequest,
+    caller: Option<calc_value.CellKey>,
+    anchor: FormulaAnchor,
+    element_week: ElementWeek,
+) -> EvalBridgeState {
+    EvalBridgeState {
+        request,
+        caller,
+        anchor,
+        refusal: .None,
+        resolved: [],
+        reference_text_enabled: false,
+        element_week,
+    }
+}
+
+priv fn bridge_record_refusal(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+    move value: BridgeRefusal,
+) {
+    std.sync.Mutex.with(bridge) { mut st =>
+        if st.refusal is .None {
+            st.refusal = .Some(move value)
+        }
+    }
+}
+
+/// Control service manipulating the single top-level `EvalBridgeState` without
+/// re-wrapping delegating layers inside the VM recursion.
+pub service FmlBridgeControl default FmlBridgeControl.Null {
+    fn begin_call(
+        ref_text_enabled: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool)
+    fn end_call(
+        move prev_refusal: Option<BridgeRefusal>,
+        move prev_resolved: Vec<calc_value.GridArea>,
+        prev_ref_text: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>)
+    fn record_wait(target: calc_value.CellKey)
+    fn has_refusal() -> bool
+    fn swap_caller(next: Option<calc_value.CellKey>) -> Option<calc_value.CellKey>
+    fn swap_anchor(next: FormulaAnchor) -> FormulaAnchor
+    fn set_week_lifting(on: bool)
+    fn reset_week_start_on_lift()
+    fn week_history() -> bool
+}
+
+pub layer FmlBridgeControl.Null: FmlBridgeControl {
+    fn begin_call(
+        _ref_text_enabled: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) {
+        (.None, [], false)
+    }
+    fn end_call(
+        move _prev_refusal: Option<BridgeRefusal>,
+        move _prev_resolved: Vec<calc_value.GridArea>,
+        _prev_ref_text: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>) {
+        (.None, [])
+    }
+    fn record_wait(_target: calc_value.CellKey) {}
+    fn has_refusal() -> bool { false }
+    fn swap_caller(_next: Option<calc_value.CellKey>) -> Option<calc_value.CellKey> { .None }
+    fn swap_anchor(next: FormulaAnchor) -> FormulaAnchor { next }
+    fn set_week_lifting(_on: bool) {}
+    fn reset_week_start_on_lift() {}
+    fn week_history() -> bool { false }
+}
+
+pub layer FmlBridgeControl.Live(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+): FmlBridgeControl {
+    fn begin_call(
+        ref_text_enabled: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) {
+        std.sync.Mutex.with(bridge) { mut st =>
+            let prev_r: Option<BridgeRefusal> = std.mem.take<Option<BridgeRefusal>>(mut st.refusal)
+            let prev_res: Vec<calc_value.GridArea> = std.mem.take<Vec<calc_value.GridArea>>(mut st.resolved)
+            let prev_rt: bool = st.reference_text_enabled
+            st.reference_text_enabled = ref_text_enabled
+            (move prev_r, move prev_res, prev_rt)
+        }
+    }
+
+    fn end_call(
+        move prev_refusal: Option<BridgeRefusal>,
+        move prev_resolved: Vec<calc_value.GridArea>,
+        prev_ref_text: bool,
+    ) -> (Option<BridgeRefusal>, Vec<calc_value.GridArea>) {
+        std.sync.Mutex.with(bridge) { mut st =>
+            let cur_r: Option<BridgeRefusal> = std.mem.replace<Option<BridgeRefusal>>(mut st.refusal, move prev_refusal)
+            let cur_res: Vec<calc_value.GridArea> = std.mem.replace<Vec<calc_value.GridArea>>(mut st.resolved, move prev_resolved)
+            st.reference_text_enabled = prev_ref_text
+            (move cur_r, move cur_res)
+        }
+    }
+
+    fn record_wait(target: calc_value.CellKey) {
+        bridge_record_refusal(bridge, .Wait { target })
+    }
+
+    fn has_refusal() -> bool {
+        std.sync.Mutex.with(bridge) { mut st => st.refusal is .Some(_) }
+    }
+
+    fn swap_caller(next: Option<calc_value.CellKey>) -> Option<calc_value.CellKey> {
+        std.sync.Mutex.with(bridge) { mut st =>
+            let prev: Option<calc_value.CellKey> = st.caller
+            st.caller = next
+            prev
+        }
+    }
+
+    fn swap_anchor(next: FormulaAnchor) -> FormulaAnchor {
+        std.sync.Mutex.with(bridge) { mut st =>
+            let prev: FormulaAnchor = st.anchor
+            st.anchor = next
+            prev
+        }
+    }
+
+    fn set_week_lifting(on: bool) {
+        std.sync.Mutex.with(bridge) { mut st => st.element_week.lifting = on }
+    }
+
+    fn reset_week_start_on_lift() {
+        std.sync.Mutex.with(bridge) { mut st =>
+            if st.element_week.lifting {
+                st.element_week.start = .Some(.Some(.None))
+            }
+        }
+    }
+
+    fn week_history() -> bool {
+        std.sync.Mutex.with(bridge) { mut st => st.element_week.history }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FmlCellReader (`: calc_func.CellReader needs { SheetRead }`)
+// ---------------------------------------------------------------------------
+
+pub layer FmlCellReader(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+): calc_func.CellReader needs { SheetRead } {
+    fn is_present() -> bool { true }
+    fn reference_positions_known() -> bool { true }
+    fn reference_columns_known() -> bool { true }
+
+    fn read_area(
+        area: calc_value.GridArea,
+    ) -> Result<Vec<calc_func.CellEntry>, calc_func.Unreadable> {
+        let request: ReadRequest = std.sync.Mutex.with(bridge) { mut st => st.request }
+        let outcome: AreaReadOutcome = try {
+            SheetRead.read_area(request, area)?
+        } catch {
+            EvalWait { target } => {
+                if request.policy == .DiagnosticSnapshot {
+                    bridge_record_refusal(bridge, .Missing { cell: target })
+                } else {
+                    bridge_record_refusal(bridge, .Wait { target })
+                }
+                return .Err(calc_func.Unreadable {})
+            }
+        }
+        match outcome {
+            .Entries { entries } => .Ok(move entries)
+            .Missing { cell } => {
+                bridge_record_refusal(bridge, .Missing { cell })
+                .Err(calc_func.Unreadable {})
+            }
+            .Denied { denial } => {
+                bridge_record_refusal(bridge, .Denied { denial })
+                .Err(calc_func.Unreadable {})
+            }
+            .Contract { error } => {
+                bridge_record_refusal(bridge, .Contract { error })
+                .Err(calc_func.Unreadable {})
+            }
+        }
+    }
+
+    fn read_cell(
+        key: calc_value.CellKey,
+    ) -> Result<calc_value.CalcValue, calc_func.Unreadable> {
+        let request: ReadRequest = std.sync.Mutex.with(bridge) { mut st => st.request }
+        let outcome: CellReadOutcome = try {
+            SheetRead.read_cell(request, key)?
+        } catch {
+            EvalWait { target } => {
+                if request.policy == .DiagnosticSnapshot {
+                    bridge_record_refusal(bridge, .Missing { cell: target })
+                } else {
+                    bridge_record_refusal(bridge, .Wait { target })
+                }
+                return .Err(calc_func.Unreadable {})
+            }
+        }
+        match outcome {
+            .Value { value } => .Ok(move value)
+            .Blank => .Ok(calc_value.CalcValue.empty())
+            .Missing => {
+                bridge_record_refusal(bridge, .Missing { cell: key })
+                .Err(calc_func.Unreadable {})
+            }
+            .Denied { denial } => {
+                bridge_record_refusal(bridge, .Denied { denial })
+                .Err(calc_func.Unreadable {})
+            }
+            .Contract { error } => {
+                bridge_record_refusal(bridge, .Contract { error })
+                .Err(calc_func.Unreadable {})
+            }
+        }
+    }
+
+    fn search_line_exact(
+        area: calc_value.GridArea,
+        key: calc_func.ExactLookupKey,
+        from_end: bool,
+    ) -> Option<Option<u64>> {
+        let request: ReadRequest = std.sync.Mutex.with(bridge) { mut st => st.request }
+        match SheetRead.search_line(request, area, key, from_end) {
+            .Some(found) => .Some(found.at)
+            .None => .None
+        }
+    }
+
+    fn shared_sum(area: calc_value.GridArea) -> Option<calc_func.RunningSum> {
+        let request: ReadRequest = std.sync.Mutex.with(bridge) { mut st => st.request }
+        match SheetRead.shared_sum(request, area) {
+            .Some(area_sum) => .Some(area_sum.sum)
+            .None => .None
+        }
+    }
+
+    fn keep_sum(area: calc_value.GridArea, sum: calc_func.RunningSum) {
+        SheetRead.keep_sum(area, AreaSum { sum, blanks: [] })
+    }
+
+    fn rows_hold_a_cell(sheet: calc_value.SheetId, first_row: u32, last_row: u32) -> Option<bool> {
+        SheetRead.rows_hold_a_cell(sheet, first_row, last_row)
+    }
+
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        SheetRead.subtotal_exclusions(area)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FmlHostFacts (`: calc_func.HostFacts needs { SheetRead, calc_func.HostFacts }`)
+// All 29 HostFacts methods, recording exact FactReads & RequiresWorkbook/Denied.
+// ---------------------------------------------------------------------------
+
+priv fn host_record_fact(
+    request: ReadRequest,
+    subject: FactSubject,
+    purpose: ReadPurpose,
+    facets: ObservableFacets,
+    invalidation: FactInvalidation,
+) needs { SheetRead } {
+    SheetRead.read_fact(FactRead {
+        request: ReadRequest {
+            policy: request.policy,
+            purpose,
+            facets,
+        },
+        subject,
+        invalidation,
+    })
+}
+
+priv fn bridge_request(bridge: view std.sync.Mutex<EvalBridgeState>) -> ReadRequest {
+    std.sync.Mutex.with(bridge) { mut st => st.request }
+}
+
+priv fn bridge_check_caller(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+) -> Option<calc_value.CellKey> {
+    std.sync.Mutex.with(bridge) { mut st =>
+        if st.caller is .None {
+            if st.refusal is .None {
+                st.refusal = .Some(.RequiresWorkbook)
+            }
+        }
+        st.caller
+    }
+}
+
+priv fn bridge_record_wb_fact(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+) -> bool needs { SheetRead } {
+    if bridge_check_caller(bridge) is .None {
+        return false
+    }
+    host_record_fact(
+        bridge_request(bridge),
+        .Workbook,
+        .SheetMetadata,
+        .SheetMetadata,
+        .OnNextAuthorizedCalculation,
+    )
+    true
+}
+
+pub layer FmlHostFacts(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+): calc_func.HostFacts needs { SheetRead, calc_func.HostFacts } {
+    fn is_present() -> bool { true }
+
+    fn pivot_data_cell(
+        data_field: str,
+        pivot_table: [calc_value.GridArea],
+        fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup {
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        let value: calc_func.PivotLookup = if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.pivot_data_cell(data_field, pivot_table, fields)
+        } else {
+            .NotModelled
+        }
+        if value == .NotModelled {
+            bridge_record_refusal(bridge, .Denied {
+                denial: ReadDenial {
+                    construct: "GETPIVOTDATA pivot layout",
+                    owner: "dc-8wp",
+                },
+            })
+        }
+        value
+    }
+
+    fn pivot_table_at(areas: [calc_value.GridArea]) -> Option<bool> {
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.pivot_table_at(areas)
+        } else {
+            .None
+        }
+    }
+
+    fn pivot_legacy_cell(
+        name: str,
+        pivot_table: [calc_value.GridArea],
+    ) -> calc_func.PivotLookup {
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        let value: calc_func.PivotLookup = if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.pivot_legacy_cell(name, pivot_table)
+        } else {
+            .NotModelled
+        }
+        if value == .NotModelled {
+            bridge_record_refusal(bridge, .Denied {
+                denial: ReadDenial {
+                    construct: "GETPIVOTDATA legacy name",
+                    owner: "dc-8wp",
+                },
+            })
+        }
+        value
+    }
+
+    fn is_external_sheet(sheet: calc_value.SheetId) -> bool {
+        host_record_fact(bridge_request(bridge), .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+        calc_func.HostFacts.is_present() && calc_func.HostFacts.is_external_sheet(sheet)
+    }
+
+    fn caller() -> Option<calc_value.CellKey> {
+        bridge_check_caller(bridge)
+    }
+
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        host_record_fact(bridge_request(bridge), .Cell { cell }, .FormulaKind, .FormulaKind, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.is_formula(cell)
+        } else {
+            .None
+        }
+    }
+
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        host_record_fact(bridge_request(bridge), .Cell { cell }, .FormulaText, .FormulaText, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.formula_text(cell)
+        } else {
+            .None
+        }
+    }
+
+    fn formula_kinds(area: calc_value.GridArea) -> Option<Vec<bool>> {
+        host_record_fact(bridge_request(bridge), .Area { area }, .FormulaKind, .FormulaKind, .OnChange)
+        if !calc_func.HostFacts.is_present() {
+            return .None
+        }
+        match calc_func.HostFacts.formula_kinds(area) {
+            .Some(v) => .Some(move v)
+            .None => {
+                let cells: Vec<calc_value.CellKey> = calc_func.area_cells(area)
+                let out: Vec<bool> = Vec.with_capacity(cells.len())
+                let i: u64 = 0u64
+                while i < cells.len() {
+                    match calc_func.HostFacts.is_formula(cells[i]) {
+                        .Some(b) => out.push(b)
+                        .None => return .None
+                    }
+                    i = i + 1u64
+                }
+                .Some(move out)
+            }
+        }
+    }
+
+    fn formula_texts(area: calc_value.GridArea) -> Option<Vec<Option<str>>> {
+        host_record_fact(bridge_request(bridge), .Area { area }, .FormulaText, .FormulaText, .OnChange)
+        if !calc_func.HostFacts.is_present() {
+            return .None
+        }
+        match calc_func.HostFacts.formula_texts(area) {
+            .Some(v) => .Some(move v)
+            .None => {
+                let cells: Vec<calc_value.CellKey> = calc_func.area_cells(area)
+                let out: Vec<Option<str>> = Vec.with_capacity(cells.len())
+                let i: u64 = 0u64
+                while i < cells.len() {
+                    match calc_func.HostFacts.formula_text(cells[i]) {
+                        .Some(t) => out.push(move t)
+                        .None => return .None
+                    }
+                    i = i + 1u64
+                }
+                .Some(move out)
+            }
+        }
+    }
+
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        if bridge_check_caller(bridge) is .None {
+            return .None
+        }
+        host_record_fact(bridge_request(bridge), .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.sheet_index(sheet)
+        } else {
+            .None
+        }
+    }
+
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        if bridge_check_caller(bridge) is .None {
+            return .None
+        }
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.sheet_named(name)
+        } else {
+            .None
+        }
+    }
+
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        host_record_fact(bridge_request(bridge), .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.sheet_name(sheet)
+        } else {
+            .None
+        }
+    }
+
+    fn workbook_name() -> Option<str> {
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.workbook_name()
+        } else {
+            .None
+        }
+    }
+
+    fn sheet_count() -> Option<u32> {
+        if bridge_check_caller(bridge) is .None {
+            return .None
+        }
+        host_record_fact(bridge_request(bridge), .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.sheet_count()
+        } else {
+            .None
+        }
+    }
+
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        host_record_fact(bridge_request(bridge), .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .ObservationOnly)
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.last_used_row(sheet)
+        } else {
+            .None
+        }
+    }
+
+    // --- 12 Flattened WorkbookFacts Methods (all record OnNextAuthorizedCalculation) ---
+
+    fn has_workbook_facts() -> bool {
+        if !bridge_record_wb_fact(bridge) {
+            return false
+        }
+        calc_func.HostFacts.is_present() && calc_func.HostFacts.has_workbook_facts()
+    }
+
+    fn cell_format(cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.cell_format(cell)
+        } else {
+            .None
+        }
+    }
+
+    fn column_width(sheet: calc_value.SheetId, column: u32) -> Option<calc_func.ColumnWidth> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.column_width(sheet, column)
+        } else {
+            .None
+        }
+    }
+
+    fn workbook_file() -> Option<calc_func.WorkbookFile> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.workbook_file()
+        } else {
+            .None
+        }
+    }
+
+    fn active_cell() -> Option<calc_value.CellKey> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.active_cell()
+        } else {
+            .None
+        }
+    }
+
+    fn top_left_cell(sheet: calc_value.SheetId) -> Option<calc_value.CellKey> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.top_left_cell(sheet)
+        } else {
+            .None
+        }
+    }
+
+    fn last_formatted_row(sheet: calc_value.SheetId) -> Option<u32> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.last_formatted_row(sheet)
+        } else {
+            .None
+        }
+    }
+
+    fn merged_areas(sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> {
+        if !bridge_record_wb_fact(bridge) {
+            return []
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.merged_areas(sheet)
+        } else {
+            []
+        }
+    }
+
+    fn array_area(cell: calc_value.CellKey) -> Option<calc_value.GridArea> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.array_area(cell)
+        } else {
+            .None
+        }
+    }
+
+    fn calculation_mode() -> Option<calc_func.CalculationMode> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.calculation_mode()
+        } else {
+            .None
+        }
+    }
+
+    fn application_facts() -> Option<calc_func.ApplicationFacts> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.application_facts()
+        } else {
+            .None
+        }
+    }
+
+    fn open_worksheets() -> Option<u32> {
+        if !bridge_record_wb_fact(bridge) {
+            return .None
+        }
+        if calc_func.HostFacts.is_present() {
+            calc_func.HostFacts.open_worksheets()
+        } else {
+            .None
+        }
+    }
+
+    fn cube_connection_kind(connection: str) -> calc_func.CubeConnectionKind {
+        calc_func.HostFacts.cube_connection_kind(connection)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FmlReferenceText (`: calc_func.ReferenceText needs { ReferenceCatalog, SheetRead }`)
+// ---------------------------------------------------------------------------
+
+/// Whether UTF-16 reference text names another workbook (qualifier containing `[`).
+pub fn names_another_workbook(text: [u16]) -> bool {
+    let s: str = std.utf16.utf16_to_utf8_lossy(text)
+    let trimmed: str = std.text.trim_start(s)
+    if !std.text.contains(trimmed, "!") {
+        return false
+    }
+    let qualifier: str = if std.text.starts_with(trimmed, "'") {
+        let rest: str = trimmed[1u64..trimmed.len()].clone()
+        try {
+            let pos: u64 = std.text.find(rest, "'")?
+            rest[0u64..pos].clone()
+        } catch {
+            std.NotFound => rest.clone()
+        }
+    } else {
+        try {
+            let pos: u64 = std.text.find(trimmed, "!")?
+            trimmed[0u64..pos].clone()
+        } catch {
+            std.NotFound => trimmed.clone()
+        }
+    }
+    std.text.contains(qualifier, "[")
+}
+
+pub layer FmlReferenceText(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+): calc_func.ReferenceText needs { ReferenceCatalog, SheetRead } {
+    fn is_present() -> bool {
+        std.sync.Mutex.with(bridge) { mut st => st.reference_text_enabled }
+    }
+
+    fn resolve(text: [u16], a1: bool) -> calc_func.TextReference {
+        let (enabled, request, anchor): (bool, ReadRequest, FormulaAnchor) =
+            std.sync.Mutex.with(bridge) { mut st => (st.reference_text_enabled, st.request, st.anchor) }
+        if !enabled {
+            return .NotModelled
+        }
+        let notation: ReferenceNotation = if a1 { .A1 } else { .R1C1 }
+        let bound: calc_func.TextReference = try {
+            bind_text_with_spill(text, notation, anchor)?
+        } catch {
+            EvalWait { target } => {
+                if request.policy == .DiagnosticSnapshot {
+                    bridge_record_refusal(bridge, .Missing { cell: target })
+                } else {
+                    bridge_record_refusal(bridge, .Wait { target })
+                }
+                return .Invalid
+            }
+        }
+        match bound {
+            .Area { area } => {
+                std.sync.Mutex.with(bridge) { mut st => st.resolved.push(area) }
+            }
+            .NotModelled => {
+                if names_another_workbook(text) {
+                    return .Invalid
+                }
+            }
+            .Invalid => {}
+        }
+        bound
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FmlWeekState (`: calc_func.WeekState needs { calc_func.WeekState }`)
+// ---------------------------------------------------------------------------
+
+pub layer FmlWeekState(
+    bridge: view std.sync.Mutex<EvalBridgeState>,
+): calc_func.WeekState needs { calc_func.WeekState } {
+    fn is_present() -> bool {
+        calc_func.WeekState.is_present()
+    }
+
+    fn week_start() -> Option<Option<u8>> {
+        let is_lifting: bool = std.sync.Mutex.with(bridge) { mut st => st.element_week.lifting }
+        if !is_lifting {
+            return calc_func.WeekState.week_start()
+        }
+        std.sync.Mutex.with(bridge) { mut st =>
+            match st.element_week.start {
+                .Some(s) => s
+                .None => {
+                    st.element_week.read_fresh = true
+                    .Some(.None)
+                }
+            }
+        }
+    }
+
+    fn set_week_start(start: Option<Option<u8>>) {
+        let is_lifting: bool = std.sync.Mutex.with(bridge) { mut st => st.element_week.lifting }
+        if !is_lifting {
+            calc_func.WeekState.set_week_start(start)
+            return
+        }
+        std.sync.Mutex.with(bridge) { mut st =>
+            let sets_real: bool = match start {
+                .Some(.Some(_)) | .None => true
+                .Some(.None) => false
+            }
+            if st.element_week.read_fresh && sets_real {
+                st.element_week.history = true
+            }
+            st.element_week.start = .Some(start)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Non-Reentrant EvaluatedArguments & PendingArguments
+// ---------------------------------------------------------------------------
+
+/// Eager evaluated arguments adapter for `calc_func.PreparedArguments`.
+pub struct EvaluatedArguments {
+    pub values: Vec<calc_value.CalcValue>
+}
+
+pub fn EvaluatedArguments.from_slice(slice: [calc_value.CalcValue]) -> EvaluatedArguments {
+    let values: Vec<calc_value.CalcValue> = Vec.with_capacity(slice.len())
+    let i: u64 = 0u64
+    while i < slice.len() {
+        values.push(slice[i].clone())
+        i = i + 1u64
+    }
+    EvaluatedArguments { values: move values }
+}
+
+impl calc_func.PreparedArguments for EvaluatedArguments {
+    fn count(p: EvaluatedArguments) -> u64 {
+        p.values.len()
+    }
+    fn argument(mut p: EvaluatedArguments, index: u64) -> calc_value.CalcValue {
+        p.values[index].clone()
+    }
+}
+
+/// Pure non-reentrant lazy arguments adapter (`IF`, `IFERROR`, `IFNA`, `CHOOSE`).
+/// Never re-enters `EvalRun`; records the first unevaluated branch index in `wanted`.
+pub struct PendingArguments {
+    pub values: Vec<Option<calc_value.CalcValue>>
+    pub wanted: Option<u64>
+}
+
+pub fn PendingArguments.new(values: [Option<calc_value.CalcValue>]) -> PendingArguments {
+    let copied: Vec<Option<calc_value.CalcValue>> = Vec.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        copied.push(values[i].clone())
+        i = i + 1u64
+    }
+    PendingArguments {
+        values: move copied,
+        wanted: .None,
+    }
+}
+
+impl calc_func.PreparedArguments for PendingArguments {
+    fn count(p: PendingArguments) -> u64 {
+        p.values.len()
+    }
+    fn argument(mut p: PendingArguments, index: u64) -> calc_value.CalcValue {
+        match p.values[index] {
+            .Some(v) => v.clone()
+            .None => {
+                if p.wanted is .None {
+                    p.wanted = .Some(index)
+                }
+                calc_value.CalcValue.error(ABANDONED)
+            }
+        }
+    }
+    fn selected_before(p: PendingArguments, index: u64) -> bool {
+        index > 0u64 && (p.values[index] is .Some(_))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadlock-Free Move-Out FmlCallables (`: calc_func.CallableInvoker`)
+// ---------------------------------------------------------------------------
+
+/// Mutable state owned across one `eager_with_callables` invocation (outside `run_mtx`).
+pub struct CallableBridgeState {
+    pub fault: Option<EvalFault>
+    pub pending: Option<u64>
+    pub iterations: u64
+    pub remaining: u64
+    pub caller_name: str
+    pub criteria: Vec<(calc_value.CellKey, CompiledPlan)>
+    pub ran_lambda: bool
+}
+
+priv fn callables_slice_impl(
+    run_mtx: view std.sync.Mutex<Option<EvalRun>>,
+    state_mtx: view std.sync.Mutex<CallableBridgeState>,
+    callable: calc_value.CalcValue,
+    arguments: [calc_value.CalcValue],
+    value_result: bool,
+) -> Result<Option<calc_value.CalcValue>, calc_func.CallAbandoned> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    if FmlBridgeControl.has_refusal() {
+        return .Err(calc_func.CallAbandoned {})
+    }
+    let (already_faulted, pending_id, iterations, remaining, caller_name): (
+        bool,
+        Option<u64>,
+        u64,
+        u64,
+        str,
+    ) = std.sync.Mutex.with(state_mtx) { mut st =>
+        if st.fault is .Some(_) {
+            (true, .None, st.iterations, st.remaining, st.caller_name.clone())
+        } else {
+            (false, st.pending, st.iterations, st.remaining, st.caller_name.clone())
+        }
+    }
+    if already_faulted {
+        return .Err(calc_func.CallAbandoned {})
+    }
+    // Move EvalRun OUT of run_mtx and unlock BEFORE executing any LAMBDA/nested HOF!
+    let run_opt: Option<EvalRun> = std.sync.Mutex.with(run_mtx) { mut slot =>
+        std.mem.take<Option<EvalRun>>(mut slot)
+    }
+    let run: EvalRun = match run_opt {
+        .Some(r) => r
+        .None => return .Err(calc_func.CallAbandoned {})
+    }
+    let mut_pending: Option<u64> = pending_id
+    let mut_iterations: u64 = iterations
+    let mut_remaining: u64 = remaining
+    let ran_lambda: bool = false
+    let res: Result<Option<calc_value.CalcValue>, EvalFault> = try {
+        let out_res: Result<Option<calc_value.CalcValue>, EvalFault> = match mut_pending {
+            .None => {
+                if mut_remaining == 0u64 {
+                    .Ok(.None)
+                } else {
+                    if calc_soft87.is_cleared_per_lambda(caller_name)
+                        && (closure_slot_of_value(callable) is .Some(_))
+                    {
+                        run.calling_lambda_clear_status()
+                    }
+                    let args_vec: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+                    let ai: u64 = 0u64
+                    while ai < arguments.len() {
+                        args_vec.push(arguments[ai].clone())
+                        ai = ai + 1u64
+                    }
+                    match run.prepare_closure(callable, move args_vec) {
+                        .Ok(.Value { value }) => .Ok(.Some(move value))
+                        .Ok(.Block { block }) => {
+                            let call_block: PendingBlock = move block
+                            call_block.lambda = .Some(LambdaMark {
+                                caller: .Some(caller_name),
+                                iteration: mut_iterations,
+                            })
+                            mut_iterations = mut_iterations + 1u64
+                            if call_block.called is .None {
+                                ran_lambda = true
+                            }
+                            let bid: u64 = run.arena.alloc_block(move call_block)
+                            mut_pending = .Some(bid)
+                            match run.child_slice(mut mut_pending, mut mut_remaining, value_result)? {
+                                .Ok(true) => {
+                                    let popped: calc_value.CalcValue = try {
+                                        run.scratch.stack.pop()?
+                                    } catch {
+                                        std.NotFound => calc_value.CalcValue.empty()
+                                    }
+                                    .Ok(.Some(move popped))
+                                }
+                                .Ok(false) => .Ok(.None)
+                                .Err(f) => .Err(f.clone())
+                            }
+                        }
+                        .Err(f) => .Err(f)
+                    }
+                }
+            }
+            .Some(bid) => {
+                if run.arena.blocks[bid].called is .None {
+                    ran_lambda = true
+                }
+                match run.child_slice(mut mut_pending, mut mut_remaining, value_result)? {
+                    .Ok(true) => {
+                        let popped: calc_value.CalcValue = try {
+                            run.scratch.stack.pop()?
+                        } catch {
+                            std.NotFound => calc_value.CalcValue.empty()
+                        }
+                        .Ok(.Some(move popped))
+                    }
+                    .Ok(false) => .Ok(.None)
+                    .Err(f) => .Err(f.clone())
+                }
+            }
+        }
+        out_res
+    } catch {
+        EvalWait { target } => {
+            if run.request.policy == .DiagnosticSnapshot {
+                .Err(.MissingInput { cell: target })
+            } else {
+                FmlBridgeControl.record_wait(target)
+                .Err(.MissingInput { cell: target })
+            }
+        }
+    }
+    // Move EvalRun BACK into run_mtx before returning!
+    std.sync.Mutex.with(run_mtx) { mut slot => slot = .Some(move run) }
+    match res {
+        .Ok(opt_val) => {
+            std.sync.Mutex.with(state_mtx) { mut st =>
+                st.pending = mut_pending
+                st.iterations = mut_iterations
+                st.remaining = mut_remaining
+                if ran_lambda {
+                    st.ran_lambda = true
+                }
+            }
+            .Ok(move opt_val)
+        }
+        .Err(fault) => {
+            std.sync.Mutex.with(state_mtx) { mut st =>
+                st.pending = mut_pending
+                st.iterations = mut_iterations
+                st.remaining = mut_remaining
+                if ran_lambda {
+                    st.ran_lambda = true
+                }
+                if st.fault is .None {
+                    st.fault = .Some(move fault)
+                }
+            }
+            .Err(calc_func.CallAbandoned {})
+        }
+    }
+}
+
+pub layer FmlCallables(
+    run_mtx: view std.sync.Mutex<Option<EvalRun>>,
+    state_mtx: view std.sync.Mutex<CallableBridgeState>,
+): calc_func.CallableInvoker needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    fn is_present() -> bool { true }
+
+    fn call_slice(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<Option<calc_value.CalcValue>, calc_func.CallAbandoned> {
+        callables_slice_impl(run_mtx, state_mtx, callable, arguments, true)
+    }
+
+    fn call_slice_keeping_reference(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<Option<calc_value.CalcValue>, calc_func.CallAbandoned> {
+        callables_slice_impl(run_mtx, state_mtx, callable, arguments, false)
+    }
+
+    fn call(
+        callable: calc_value.CalcValue,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, calc_func.CallAbandoned> {
+        if FmlBridgeControl.has_refusal() {
+            return .Err(calc_func.CallAbandoned {})
+        }
+        let already_faulted: bool = std.sync.Mutex.with(state_mtx) { mut st => st.fault is .Some(_) }
+        if already_faulted {
+            return .Err(calc_func.CallAbandoned {})
+        }
+        let run_opt: Option<EvalRun> = std.sync.Mutex.with(run_mtx) { mut slot =>
+            std.mem.take<Option<EvalRun>>(mut slot)
+        }
+        let run: EvalRun = match run_opt {
+            .Some(r) => r
+            .None => return .Err(calc_func.CallAbandoned {})
+        }
+        let args_vec: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+        let ai: u64 = 0u64
+        while ai < arguments.len() {
+            args_vec.push(arguments[ai].clone())
+            ai = ai + 1u64
+        }
+        let res: Result<calc_value.CalcValue, EvalFault> = try {
+            match run.call_closure(callable, move args_vec)? {
+                .Ok(val) => match val.core() {
+                    .Reference { value: reference } => {
+                        let areas: [calc_value.GridArea] = reference.areas()
+                        if areas.len() == 1u64 && areas[0u64].cell_count() == 1u64 {
+                            value_of(run.request, reference)?
+                        } else {
+                            values_of(run.request, reference)?
+                        }
+                    }
+                    _ => .Ok(move val)
+                }
+                .Err(f) => .Err(f)
+            }
+        } catch {
+            EvalWait { target } => {
+                if run.request.policy == .DiagnosticSnapshot {
+                    .Err(.MissingInput { cell: target })
+                } else {
+                    FmlBridgeControl.record_wait(target)
+                    .Err(.MissingInput { cell: target })
+                }
+            }
+        }
+        std.sync.Mutex.with(run_mtx) { mut slot => slot = .Some(move run) }
+        match res {
+            .Ok(val) => {
+                std.sync.Mutex.with(state_mtx) { mut st => st.ran_lambda = true }
+                .Ok(move val)
+            }
+            .Err(fault) => {
+                std.sync.Mutex.with(state_mtx) { mut st =>
+                    st.ran_lambda = true
+                    if st.fault is .None {
+                        st.fault = .Some(move fault)
+                    }
+                }
+                .Err(calc_func.CallAbandoned {})
+            }
+        }
+    }
+
+    fn criterion(
+        cell: calc_value.CellKey,
+        records: calc_value.GridArea,
+        record: u32,
+        labels: [Vec<u16>],
+        mut status: calc_soft87.FloatStatus,
+    ) -> Result<Option<calc_value.CalcValue>, calc_func.CallAbandoned> {
+        if FmlBridgeControl.has_refusal() {
+            return .Err(calc_func.CallAbandoned {})
+        }
+        let (already_faulted, cached_plan): (bool, Option<CompiledPlan>) =
+            std.sync.Mutex.with(state_mtx) { mut st =>
+                if st.fault is .Some(_) {
+                    (true, .None)
+                } else {
+                    let found: Option<CompiledPlan> = .None
+                    let i: u64 = 0u64
+                    while i < st.criteria.len() {
+                        if st.criteria[i].0 == cell {
+                            found = .Some(st.criteria[i].1.clone())
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                    (false, move found)
+                }
+            }
+        if already_faulted {
+            return .Err(calc_func.CallAbandoned {})
+        }
+        let run_opt: Option<EvalRun> = std.sync.Mutex.with(run_mtx) { mut slot =>
+            std.mem.take<Option<EvalRun>>(mut slot)
+        }
+        let run: EvalRun = match run_opt {
+            .Some(r) => r
+            .None => return .Err(calc_func.CallAbandoned {})
+        }
+        let plan: CompiledPlan = match cached_plan {
+            .Some(p) => p
+            .None => {
+                let formula_opt: Option<CellFormula> = ReferenceCatalog.cell_formula(cell)
+                match formula_opt {
+                    .None => {
+                        std.sync.Mutex.with(run_mtx) { mut slot => slot = .Some(move run) }
+                        return .Ok(.None)
+                    }
+                    .Some(formula) => {
+                        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula.text)
+                        let bindings: CallableBindings = UserFunctions.bindings()
+                        let env: calc_func.EvalEnv = run.make_eval_env(status)
+                        match compile_criterion(tree, formula.anchor, labels, bindings, env) {
+                            .Ok(compiled) => {
+                                let copy_plan: CompiledPlan = compiled.clone()
+                                std.sync.Mutex.with(state_mtx) { mut st =>
+                                    st.criteria.push((cell, move copy_plan))
+                                }
+                                compiled
+                            }
+                            .Err(_) => {
+                                std.sync.Mutex.with(run_mtx) { mut slot => slot = .Some(move run) }
+                                std.sync.Mutex.with(state_mtx) { mut st =>
+                                    if st.fault is .None {
+                                        st.fault = .Some(not_modelled_by(
+                                            "a D function's criterion that does not compile",
+                                            "dc-bto1m",
+                                        ))
+                                    }
+                                }
+                                return .Err(calc_func.CallAbandoned {})
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let res: Result<calc_value.CalcValue, EvalFault> = try {
+            run.eval_criterion(plan, cell, records, record, mut status)?
+        } catch {
+            EvalWait { target } => {
+                if run.request.policy == .DiagnosticSnapshot {
+                    .Err(.MissingInput { cell: target })
+                } else {
+                    FmlBridgeControl.record_wait(target)
+                    .Err(.MissingInput { cell: target })
+                }
+            }
+        }
+        std.sync.Mutex.with(run_mtx) { mut slot => slot = .Some(move run) }
+        match res {
+            .Ok(val) => .Ok(.Some(move val))
+            .Err(fault) => {
+                std.sync.Mutex.with(state_mtx) { mut st =>
+                    if st.fault is .None {
+                        st.fault = .Some(move fault)
+                    }
+                }
+                .Err(calc_func.CallAbandoned {})
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UserCallContext (run.rs:7854-8448) — RTD, Provisional, XLL Status 64, EVALUATE
+// ---------------------------------------------------------------------------
+
+/// Execution context for one registered user-function call (`UserCallContext`).
+pub struct UserCallContext {
+    pub callable: calc_func.UserCallableIdentity
+    pub provisional_arguments: Vec<calc_value.GridArea>
+    pub reevaluation: Option<calc_func.UserReevaluationReason>
+    pub async_result: Option<(u64, calc_value.CalcValue)>
+    pub cached: bool
+    pub fault: Option<EvalFault>
+    pub frame: Option<UserInvocationFrame>
+}
+
+pub fn UserCallContext.new(
+    callable: calc_func.UserCallableIdentity,
+    move provisional_arguments: Vec<calc_value.GridArea>,
+    reevaluation: Option<calc_func.UserReevaluationReason>,
+    cached: bool,
+    frame: Option<UserInvocationFrame>,
+    move async_result: Option<(u64, calc_value.CalcValue)>,
+) -> UserCallContext {
+    UserCallContext {
+        callable,
+        provisional_arguments: move provisional_arguments,
+        reevaluation,
+        async_result: move async_result,
+        cached,
+        fault: .None,
+        frame,
+    }
+}
+
+priv fn format_eval_fault(fault: EvalFault) -> str {
+    let s: str = ""
+    std.Show.show(fault, mut s)
+    s
+}
+
+pub fn UserCallContext.refuse_by(mut ctx: UserCallContext, reason: str, owner: str) -> str {
+    let fault: EvalFault = not_modelled_by(reason, owner)
+    let text: str = format_eval_fault(fault)
+    if ctx.fault is .None {
+        ctx.fault = .Some(move fault)
+    }
+    text
+}
+
+pub fn UserCallContext.refuse(mut ctx: UserCallContext, reason: str) -> str {
+    ctx.refuse_by(reason, "dc-snz")
+}
+
+pub fn UserCallContext.callable_identity(ctx: UserCallContext) -> calc_func.UserCallableIdentity {
+    ctx.callable
+}
+
+pub fn UserCallContext.invocation(ctx: UserCallContext) -> Option<UserInvocationFrame> {
+    ctx.frame
+}
+
+pub fn UserCallContext.take_async_result(
+    mut ctx: UserCallContext,
+    request: u64,
+) -> Option<calc_value.CalcValue> {
+    let matches_req: bool = match ctx.async_result {
+        .Some((r, _)) => r == request
+        .None => false
+    }
+    if !matches_req {
+        return .None
+    }
+    match std.mem.take<Option<(u64, calc_value.CalcValue)>>(mut ctx.async_result) {
+        .Some((_, val)) => .Some(move val)
+        .None => .None
+    }
+}
+
+pub fn UserCallContext.user_view(_ctx: UserCallContext, run: EvalRun) -> Option<calc_func.UserView> {
+    run.user_view.clone()
+}
+
+pub fn UserCallContext.caller(_ctx: UserCallContext, run: EvalRun) -> Option<calc_value.CellKey> {
+    run.caller
+}
+
+pub fn UserCallContext.caller_area(
+    _ctx: UserCallContext,
+    run: EvalRun,
+) -> Option<calc_value.GridArea> needs { calc_func.HostFacts } {
+    let at: calc_value.CellKey = match run.caller {
+        .Some(c) => c
+        .None => return .None
+    }
+    if calc_func.HostFacts.is_present() {
+        match calc_func.HostFacts.array_area(at) {
+            .Some(area) => return .Some(area)
+            .None => {}
+        }
+    }
+    .Some(calc_value.GridArea.cell(at))
+}
+
+pub fn UserCallContext.environment(
+    _ctx: UserCallContext,
+    run: EvalRun,
+) -> Option<calc_func.CalcEnvironment> {
+    run.environment.clone()
+}
+
+pub fn UserCallContext.set_volatile(_ctx: UserCallContext, volatile: bool) needs { UserEffectsSink } {
+    if UserEffectsSink.is_active() {
+        UserEffectsSink.set_volatility(.Set { volatile }, false)
+    }
+}
+
+pub fn UserCallContext.request_reevaluation(
+    mut ctx: UserCallContext,
+    reason: calc_func.UserReevaluationReason,
+) -> Result<(), str> needs { UserEffectsSink } {
+    if ctx.reevaluation != .Some(reason) || !UserEffectsSink.is_active() {
+        return .Err(ctx.refuse_by(
+            "a reevaluation reason not authorized by this registration",
+            "dc-hsa5.4",
+        ))
+    }
+    UserEffectsSink.set_reevaluation(reason)
+    .Ok(())
+}
+
+pub fn UserCallContext.rtd_value(
+    mut ctx: UserCallContext,
+    topic: calc_func.TopicKey,
+    lease: calc_func.RtdLease,
+) -> Result<Option<calc_func.RtdEntry>, str> needs { RtdCut, UserEffectsSink } {
+    if !RtdCut.is_present() {
+        return .Err(ctx.refuse_by("RTD input without an admitted input view", "dc-hsa5.4"))
+    }
+    let entry: Option<calc_func.RtdEntry> = match RtdCut.get(topic) {
+        .Some(e) => if e.lease == lease { .Some(move e) } else { .None }
+        .None => .None
+    }
+    if UserEffectsSink.is_active() {
+        let seq: u64 = match entry {
+            .Some(e) => e.sequence
+            .None => 0u64
+        }
+        UserEffectsSink.record_external_input(calc_func.RtdRead {
+            topic: topic.clone(),
+            lease,
+            sequence: seq,
+        })
+    }
+    .Ok(move entry)
+}
+
+pub fn UserCallContext.read_topic(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    topic: calc_func.TopicKey,
+    declared: bool,
+) -> Result<calc_func.RtdTopicRead, str> needs { RtdCut, RtdConnector, UserEffectsSink } {
+    let caller: calc_value.CellKey = match run.caller {
+        .Some(c) => c
+        .None => return .Err(ctx.refuse_by("RTD read without a worksheet caller", "dc-snz.23"))
+    }
+    let (seen, read): (calc_func.RtdTopicRead, calc_func.RtdRead) = try {
+        read_topic(topic, caller, declared)?
+    } catch {
+        RtdReadError.NoCut => {
+            return .Err(ctx.refuse_by("RTD input without an admitted input view", "dc-hsa5.4"))
+        }
+        RtdReadError.NoConnector => {
+            return .Err(ctx.refuse_by("RTD without an owner connector", "dc-snz.23"))
+        }
+        RtdReadError.Connect { message } => {
+            let msg: str = calc_func.RTD_CONNECT_FAILED.clone()
+            msg.push(message)
+            return .Err(move msg)
+        }
+    }
+    if UserEffectsSink.is_active() {
+        UserEffectsSink.record_external_input(read)
+    }
+    .Ok(move seen)
+}
+
+/// Shared RTD call evaluation (`read_rtd_call` from `calc-func/src/udf.rs:128-162`).
+pub fn read_rtd_call_ctx(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    values: [calc_value.CalcValue],
+    declared: bool,
+) -> Result<calc_func.RtdCallRead, str> needs { RtdCut, RtdConnector, UserEffectsSink } {
+    if values.len() < 3u64 {
+        return .Err(ctx.refuse_by("RTD without a ProgID, a server and a topic", "dc-snz.23"))
+    }
+    let topic: calc_func.TopicKey = match calc_func.rtd_arguments(values) {
+        .Shown { value } => return .Ok(calc_func.RtdCallRead { value: move value, lease: .None })
+        .NotModelled { reason, .. } => return .Err(ctx.refuse_by(reason, "dc-snz.23"))
+        .Topic { topic: t } => t
+    }
+    if !topic.server.is_empty() {
+        return .Err(ctx.refuse_by("RTD from a named (remote) server", "dc-snz.23"))
+    }
+    match ctx.read_topic(run, topic, declared) {
+        .Ok(seen) => {
+            let val: calc_value.CalcValue = match seen.value {
+                .Some((_, v)) => if v.is_empty() { calc_value.CalcValue.number(0.0) } else { v }
+                .None => calc_value.CalcValue.error(.NA)
+            }
+            .Ok(calc_func.RtdCallRead { value: move val, lease: .Some(seen.lease) })
+        }
+        .Err(why) => {
+            if std.text.starts_with(why, calc_func.RTD_CONNECT_FAILED) {
+                .Ok(calc_func.RtdCallRead {
+                    value: calc_value.CalcValue.error(.NA),
+                    lease: .None,
+                })
+            } else {
+                .Err(move why)
+            }
+        }
+    }
+}
+
+pub fn UserCallContext.sheet_name(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    sheet: calc_value.SheetId,
+) -> Result<str, str> needs { SheetRead, calc_func.HostFacts } {
+    host_record_fact(run.request, .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+    if calc_func.HostFacts.is_present() {
+        match calc_func.HostFacts.sheet_name(sheet) {
+            .Some(name) => return .Ok(move name)
+            .None => {}
+        }
+    }
+    .Err(ctx.refuse("sheet names without an admitted metadata view"))
+}
+
+pub fn UserCallContext.reference_qualifier(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    sheet: calc_value.SheetId,
+) -> Result<str, str> needs { SheetRead, calc_func.HostFacts } {
+    host_record_fact(run.request, .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+    if calc_func.HostFacts.is_present() && calc_func.HostFacts.is_external_sheet(sheet) {
+        return .Err(ctx.refuse("external workbook reference names"))
+    }
+    host_record_fact(run.request, .Workbook, .SheetMetadata, .SheetMetadata, .OnChange)
+    let book: str = if calc_func.HostFacts.is_present() {
+        match calc_func.HostFacts.workbook_name() {
+            .Some(b) => b
+            .None => "Book1"
+        }
+    } else {
+        "Book1"
+    }
+    host_record_fact(run.request, .Sheet { sheet }, .SheetMetadata, .SheetMetadata, .OnChange)
+    if calc_func.HostFacts.is_present() {
+        match calc_func.HostFacts.sheet_name(sheet) {
+            .Some(sh_name) => return .Ok(format_workbook_sheet_qualifier(book, sh_name))
+            .None => {}
+        }
+    }
+    .Err(ctx.refuse("reference names without an admitted metadata view"))
+}
+
+pub fn UserCallContext.retain_reference(
+    _ctx: UserCallContext,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.StoredReference, calc_func.ReferenceHandleError> needs { ReferenceHandlesService } {
+    ReferenceHandlesService.retain(reference)
+}
+
+pub fn UserCallContext.resolve_reference(
+    _ctx: UserCallContext,
+    reference: calc_func.StoredReference,
+) -> Result<calc_value.ReferenceLike, calc_func.ReferenceHandleError> needs { ReferenceHandlesService } {
+    ReferenceHandlesService.resolve(reference)
+}
+
+priv fn read_values_via_cached(
+    request: ReadRequest,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, EvalFault> needs { CachedSheetRead } {
+    let obs_req: ReadRequest = ReadRequest {
+        purpose: .FormulaValue,
+        policy: .CachedMacroObservation,
+        facets: .Value,
+    }
+    let _unused: ReadRequest = request
+    let areas: [calc_value.GridArea] = reference.areas()
+    if areas.len() != 1u64 {
+        return .Ok(calc_value.CalcValue.error(.Value))
+    }
+    let area: calc_value.GridArea = areas[0u64]
+    if area.cell_count() == 1u64 {
+        let at: calc_value.CellKey = area.first()
+        return match CachedSheetRead.read_cell(obs_req, at) {
+            .Value { value } => .Ok(move value)
+            .Blank => .Ok(calc_value.CalcValue.empty())
+            .Missing => .Err(.MissingInput { cell: at })
+            .Denied { denial } => .Err(.NotModelled {
+                construct: denial.construct,
+                owner: denial.owner,
+            })
+            .Contract { error } => .Err(.ReadContract { error })
+        }
+    }
+    if area.cell_count() > MAX_LIFTED_CELLS {
+        return .Err(too_large_to_lift())
+    }
+    let entries: Vec<calc_func.CellEntry> = match CachedSheetRead.read_area(obs_req, area) {
+        .Entries { entries } => entries
+        .Missing { cell } => return .Err(.MissingInput { cell })
+        .Denied { denial } => return .Err(.NotModelled {
+            construct: denial.construct,
+            owner: denial.owner,
+        })
+        .Contract { error } => return .Err(.ReadContract { error })
+    }
+    let rows: u32 = area.row_count()
+    let cols: u32 = area.column_count()
+    let cols64: u64 = cols.to_u64()
+    let total: u64 = rows.to_u64() * cols64
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+    let init_i: u64 = 0u64
+    while init_i < total {
+        cells.push(calc_value.CalcValue.empty())
+        init_i = init_i + 1u64
+    }
+    let first: calc_value.CellKey = area.first()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let r_off: u32 = entries[i].key.row() - first.row()
+        let c_off: u32 = entries[i].key.column() - first.column()
+        cells[r_off.to_u64() * cols64 + c_off.to_u64()] = entries[i].value.clone()
+        i = i + 1u64
+    }
+    let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+        rows: rows.to_u64(),
+        cols: cols64,
+    }
+    match calc_value.CalcArray.new(shape, move cells) {
+        .Some(arr) => .Ok(calc_value.CalcValue.array(move arr))
+        .None => .Err(.ReadContract { error: ReadContractError { area, covered: 0u64 } })
+    }
+}
+
+/// XLL status-64 (`XllUncalcedUnwind`) reference read (`run.rs:7870-7894`).
+pub fn UserCallContext.read_uncalced(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.ReferenceRead, str> needs { SheetRead, UserEffectsSink } {
+    let read_res: Result<calc_value.CalcValue, EvalFault> = try {
+        values_of(run.request, reference)?
+    } catch {
+        EvalWait { target } => .Err(.MissingInput { cell: target })
+    }
+    match read_res {
+        .Ok(val) => .Ok(.Value { value: move val })
+        .Err(fault) => match fault {
+            .MissingInput { cell } => {
+                if UserEffectsSink.is_active() && is_pending_producer(run.request, cell) {
+                    match ctx.request_reevaluation(.XllUncalcedUnwind) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    UserEffectsSink.record_unwound(cell)
+                    return .Ok(.Pending)
+                }
+                let f2: EvalFault = .MissingInput { cell }
+                let text: str = format_eval_fault(f2)
+                if ctx.fault is .None {
+                    ctx.fault = .Some(move f2)
+                }
+                .Err(move text)
+            }
+            other_fault => {
+                let text: str = format_eval_fault(other_fault)
+                if ctx.fault is .None {
+                    ctx.fault = .Some(move other_fault)
+                }
+                .Err(move text)
+            }
+        }
+    }
+}
+
+pub fn UserCallContext.argument_values_of(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, str> needs { SheetRead, UserEffectsSink } {
+    let read_res: Result<calc_value.CalcValue, EvalFault> = try {
+        values_of(run.request, reference)?
+    } catch {
+        EvalWait { target } => .Err(.MissingInput { cell: target })
+    }
+    match read_res {
+        .Ok(val) => .Ok(move val)
+        .Err(fault) => match fault {
+            .MissingInput { cell } => {
+                if ctx.reevaluation == .Some(.ProvisionalArguments)
+                    && is_pending_producer(run.request, cell)
+                {
+                    match ctx.request_reevaluation(.ProvisionalArguments) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    return .Ok(calc_value.CalcValue.empty())
+                }
+                let f2: EvalFault = .MissingInput { cell }
+                let text: str = format_eval_fault(f2)
+                if ctx.fault is .None {
+                    ctx.fault = .Some(move f2)
+                }
+                .Err(move text)
+            }
+            other_fault => {
+                let text: str = format_eval_fault(other_fault)
+                if ctx.fault is .None {
+                    ctx.fault = .Some(move other_fault)
+                }
+                .Err(move text)
+            }
+        }
+    }
+}
+
+pub fn UserCallContext.values_of(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_value.CalcValue, str> needs { SheetRead, CachedSheetRead, UserEffectsSink } {
+    let read_res: Result<calc_value.CalcValue, EvalFault> = if ctx.cached && CachedSheetRead.is_present() {
+        read_values_via_cached(run.request, reference)
+    } else {
+        try {
+            values_of(run.request, reference)?
+        } catch {
+            EvalWait { target } => .Err(.MissingInput { cell: target })
+        }
+    }
+    match read_res {
+        .Ok(val) => {
+            if ctx.cached && ctx.reevaluation == .Some(.ProvisionalArguments) {
+                let areas: [calc_value.GridArea] = reference.areas()
+                let explicit: bool = true
+                let i: u64 = 0u64
+                while i < areas.len() {
+                    let read_area: calc_value.GridArea = areas[i]
+                    let inside_any: bool = false
+                    let j: u64 = 0u64
+                    while j < ctx.provisional_arguments.len() {
+                        let arg_area: calc_value.GridArea = ctx.provisional_arguments[j]
+                        if arg_area.contains(read_area.first()) && arg_area.contains(read_area.last()) {
+                            inside_any = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if !inside_any {
+                        explicit = false
+                        break
+                    }
+                    i = i + 1u64
+                }
+                let pending: bool = if explicit {
+                    SheetRead.provisional_argument_pending(reference)
+                } else {
+                    SheetRead.provisional_observation_pending(reference)
+                }
+                if pending {
+                    match ctx.request_reevaluation(.ProvisionalArguments) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            .Ok(move val)
+        }
+        .Err(fault) => {
+            let text: str = format_eval_fault(fault)
+            if ctx.fault is .None {
+                ctx.fault = .Some(move fault)
+            }
+            .Err(move text)
+        }
+    }
+}
+
+pub fn UserCallContext.read_reference(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.ReferenceRead, str> needs { SheetRead, CachedSheetRead, UserEffectsSink } {
+    if ctx.cached || ctx.reevaluation != .Some(.XllUncalcedUnwind) {
+        return match ctx.values_of(run, reference) {
+            .Ok(v) => .Ok(.Value { value: move v })
+            .Err(e) => .Err(e)
+        }
+    }
+    ctx.read_uncalced(run, reference)
+}
+
+pub fn UserCallContext.read_argument(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    reference: calc_value.ReferenceLike,
+) -> Result<calc_func.ReferenceRead, str> needs { SheetRead, UserEffectsSink } {
+    if ctx.reevaluation != .Some(.XllUncalcedUnwind) {
+        return match ctx.argument_values_of(run, reference) {
+            .Ok(v) => .Ok(.Value { value: move v })
+            .Err(e) => .Err(e)
+        }
+    }
+    ctx.read_uncalced(run, reference)
+}
+
+priv fn value_contains_callable(root: calc_value.CalcValue) -> bool {
+    let pending: Vec<calc_value.CalcValue> = [root.clone()]
+    while !pending.is_empty() {
+        let cell: calc_value.CalcValue = try { pending.pop()? } catch { std.NotFound => break }
+        if cell.is_callable() {
+            return true
+        }
+        match cell.as_array() {
+            .Some(arr) => {
+                let cs: [calc_value.CalcValue] = arr.cells_view()
+                let i: u64 = 0u64
+                while i < cs.len() {
+                    pending.push(cs[i].clone())
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Evaluates a constant formula expression (`EVALUATE`, `run.rs:8253-8387`) using `compile_with`.
+pub fn UserCallContext.evaluate_constant_expression(
+    mut ctx: UserCallContext,
+    run: EvalRun,
+    expression: str,
+    owner: str,
+) -> Result<calc_value.CalcValue, str> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    let anchor: FormulaAnchor = run.instance.anchor
+    let trimmed: str = std.text.trim(expression)
+    let text: str = if std.text.starts_with(trimmed, "=") {
+        trimmed.clone()
+    } else {
+        let s: str = "="
+        s.push(trimmed)
+        s
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let bindings: CallableBindings = UserFunctions.bindings()
+    let plan: CompiledPlan = match compile_with(tree, anchor, .Dynamic, false, bindings) {
+        .Ok(p) => p
+        .Err(.Rejected { .. }) => return .Ok(calc_value.CalcValue.error(.Value))
+        .Err(_) => return .Err(ctx.refuse_by("expression rejected by the formula compiler", owner))
+    }
+    let has_name_insn: bool = false
+    let bi: u64 = 0u64
+    while bi < plan.blocks.len() && !has_name_insn {
+        let blk: [Instruction] = plan.blocks[bi].view_of()
+        let ii: u64 = 0u64
+        while ii < blk.len() {
+            if blk[ii] is .Name { .. } {
+                has_name_insn = true
+                break
+            }
+            ii = ii + 1u64
+        }
+        bi = bi + 1u64
+    }
+    if !plan.references.is_empty()
+        || plan.reads_external_links()
+        || !plan.name_bindings.is_empty()
+        || plan.has_user_calls()
+        || plan.volatile()
+        || has_name_insn
+    {
+        return .Err(ctx.refuse_by(
+            "EVALUATE with references, names, user calls or volatile functions",
+            owner,
+        ))
+    }
+    let inst: FormulaInstance = instantiate(plan, anchor)
+    let child_run: EvalRun = EvalRun {
+        instance: move inst,
+        scratch: EvalScratch.new(),
+        arena: CursorArena.new(),
+        base: 0u64,
+        depth: run.depth + 1u64,
+        budget: run.budget,
+        block_base: 0u64,
+        call_depth_limit: run.call_depth_limit,
+        numeric: run.numeric.clone(),
+        environment: run.environment.clone(),
+        lotus_evaluation: run.lotus_evaluation,
+        request: run.request,
+        workbookless: run.workbookless,
+        caller: run.caller,
+        invocation: ctx.frame,
+        user_view: run.user_view.clone(),
+        current_name: run.current_name,
+        name_blocks: run.name_blocks.clone(),
+        held: .None,
+        criterion: run.criterion,
+        criterion_status: run.criterion_status,
+        whole: false,
+    }
+    child_run.scratch.float_status = run.scratch.float_status
+    let root_cursor: u64 = child_run.arena.alloc_cursor()
+    let remaining: u64 = std.u64.MAX
+    let block_res: Result<Option<calc_value.CalcValue>, EvalFault> =
+        child_run.block_slice(0u64, root_cursor, mut remaining)
+    let final_res: Result<calc_value.CalcValue, EvalFault> = match block_res {
+        .Ok(.Some(val)) => {
+            if value_contains_callable(val) {
+                .Err(not_modelled_by("a callable returned by an expression callback", owner))
+            } else {
+                .Ok(move val)
+            }
+        }
+        .Ok(.None) => .Err(not_modelled_by(
+            "an expression callback requiring a continuation",
+            owner,
+        ))
+        .Err(fault) => .Err(fault)
+    }
+    match final_res {
+        .Ok(val) => .Ok(move val)
+        .Err(fault) => {
+            let msg: str = format_eval_fault(fault)
+            if ctx.fault is .None {
+                ctx.fault = .Some(move fault)
+            }
+            .Err(move msg)
+        }
+    }
+}
+
+/// Calls a worksheet function on behalf of a user-defined function (`run.rs:8389-8447`).
+pub fn UserCallContext.worksheet_function_for(
+    mut ctx: UserCallContext,
+    mut run: EvalRun,
+    name: str,
+    arguments: [calc_value.CalcValue],
+    owner: str,
+) -> Result<calc_value.CalcValue, str> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    if calc_func.ascii_eq_ignore_case(name, "RTD") {
+        let vals: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+        let i: u64 = 0u64
+        while i < arguments.len() {
+            match arguments[i].as_reference() {
+                .Some(r) => match ctx.argument_values_of(run, r) {
+                    .Ok(v) => vals.push(move v)
+                    .Err(e) => return .Err(e)
+                }
+                .None => vals.push(arguments[i].clone())
+            }
+            i = i + 1u64
+        }
+        return match read_rtd_call_ctx(mut ctx, run, vals.view_of(), true) {
+            .Ok(r) => .Ok(move r.value)
+            .Err(e) => .Err(e)
+        }
+    }
+    let upper: str = calc_func.ascii_to_upper(name)
+    let target: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Call, upper) {
+        .Ok(t) => t
+        .Err(_) => return .Err(ctx.refuse_by("an unknown worksheet callback", owner))
+    }
+    let admitted: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        if target.parameter_class(i) == .Some(.Value) {
+            if arguments[i].as_array() is .Some(_) {
+                let fault: EvalFault = not_modelled_by(
+                    "an array in a scalar worksheet callback position",
+                    owner,
+                )
+                let msg: str = format_eval_fault(fault)
+                if ctx.fault is .None {
+                    ctx.fault = .Some(move fault)
+                }
+                return .Err(move msg)
+            }
+            let av: Result<calc_value.CalcValue, EvalFault> = try {
+                run.admit_value(arguments[i].clone(), .Refuse)?
+            } catch {
+                EvalWait { target: cell } => .Err(.MissingInput { cell })
+            }
+            match av {
+                .Ok(v) => admitted.push(move v)
+                .Err(fault) => {
+                    let msg: str = format_eval_fault(fault)
+                    if ctx.fault is .None {
+                        ctx.fault = .Some(move fault)
+                    }
+                    return .Err(move msg)
+                }
+            }
+        } else {
+            admitted.push(arguments[i].clone())
+        }
+        i = i + 1u64
+    }
+    let eager_res: Result<calc_value.CalcValue, EvalFault> = try {
+        run.eager(target, admitted.view_of(), false)?
+    } catch {
+        EvalWait { target: cell } => .Err(.MissingInput { cell })
+    }
+    match eager_res {
+        .Ok(v) => .Ok(move v)
+        .Err(fault) => {
+            let msg: str = format_eval_fault(fault)
+            if ctx.fault is .None {
+                ctx.fault = .Some(move fault)
+            }
+            .Err(move msg)
+        }
+    }
+}
+
+pub fn UserCallContext.worksheet_function(
+    mut ctx: UserCallContext,
+    mut run: EvalRun,
+    name: str,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    ctx.worksheet_function_for(mut run, name, arguments, "dc-snz")
+}
+
+/// Nested user-function callback (`run.rs:8007-8062`).
+pub fn UserCallContext.call_user_function(
+    mut ctx: UserCallContext,
+    mut run: EvalRun,
+    name: str,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs {
+    SheetRead,
+    ReadTraceControl,
+    SpillCheck,
+    ReferenceCatalog,
+    EvalObserver,
+    RtdCut,
+    RtdConnector,
+    UserFunctionHost,
+    UserFunctions,
+    UserEffectsSink,
+    ReferenceHandlesService,
+    CachedSheetRead,
+    FmlBridgeControl,
+    calc_soft87.Fpu,
+    calc_func.CellReader,
+    calc_func.HostFacts,
+    calc_func.ReferenceText,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_func.Collation,
+    calc_func.CubeProvider,
+} {
+    if !UserEffectsSink.is_active() {
+        return .Err(ctx.refuse_by("nested user callbacks without an effect owner", "dc-hsa5.4"))
+    }
+    let binding: Option<calc_func.UserCallableIdentity> = if UserFunctions.is_present() {
+        UserFunctions.bind(.None, name)
+    } else {
+        .None
+    }
+    let non_fn: bool = UserFunctions.is_present() && UserFunctions.is_non_function(name)
+    UserEffectsSink.record_callable_read(CallableBindingProof {
+        provider: .None,
+        name: name.clone(),
+        bound: binding,
+        non_function: non_fn,
+    })
+    let base: u64 = run.scratch.stack.len()
+    let i: u64 = 0u64
+    while i < arguments.len() {
+        run.scratch.stack.push(arguments[i].clone())
+        i = i + 1u64
+    }
+    let parent: Option<UserInvocationFrame> = run.invocation
+    run.invocation = ctx.frame
+    let pending: Option<u64> = .None
+    let step_res: Result<bool, EvalFault> = try {
+        run.user_call_slice(name, binding, arguments.len(), std.u32.MAX.to_u64(), mut pending, std.u64.MAX)?
+    } catch {
+        EvalWait { target } => .Err(.MissingInput { cell: target })
+    }
+    run.invocation = parent
+    let val_res: Result<calc_value.CalcValue, EvalFault> = match step_res {
+        .Ok(true) => {
+            let popped: calc_value.CalcValue = try {
+                run.scratch.stack.pop()?
+            } catch {
+                std.NotFound => calc_value.CalcValue.empty()
+            }
+            .Ok(move popped)
+        }
+        .Ok(false) => .Err(not_modelled_by(
+            "a nested user callback requiring an owning continuation",
+            "dc-hsa5.4",
+        ))
+        .Err(fault) => .Err(fault.clone())
+    }
+    run.scratch.stack.truncate(base)
+    match val_res {
+        .Ok(val) => .Ok(move val)
+        .Err(fault) => {
+            let msg: str = format_eval_fault(fault)
+            if ctx.fault is .None {
+                ctx.fault = .Some(move fault)
+            }
+            .Err(move msg)
+        }
+    }
+}

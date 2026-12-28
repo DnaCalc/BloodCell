@@ -1,0 +1,1171 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Editor Assistance: Display Normalization, Highlighting, Completion & Call Help
+// Ported from crates/calc-fml/src/assist.rs
+// Every offset is in UTF-16 code units, matching calc_syntax.TextSpan.
+// ---------------------------------------------------------------------------
+
+/// Stored formula text as Excel shows it to a person, outside any table.
+pub fn display_formula(text: str) -> str {
+    display_formula_in(text, .None)
+}
+
+/// Stored formula text as the formula bar shows it, optionally inside `own_table`.
+/// Strips file function/parameter prefixes, displays `@`/`#`/trim operators, and
+/// normalizes structured table references.
+pub fn display_formula_in(text: str, own_table: Option<str>) -> str {
+    let shown: str = display_saved_reference_operators(display_formula_functions(text))
+    match display_table_references(shown, own_table) {
+        .Some(t) => t
+        .None => shown
+    }
+}
+
+/// Stored formula text with only its function and parameter names normalized for display.
+pub fn display_formula_functions(text: str) -> str {
+    display_formula_tokens(text, false)
+}
+
+/// A formula as read by worksheet `FORMULATEXT`, returning `.None` (`#N/A`) when the
+/// displayed source exceeds 8,192 UTF-16 code units including its leading `=`.
+pub fn worksheet_formula_display(
+    text: str,
+    legacy: bool,
+    own_table: Option<str>,
+) -> Option<str> {
+    let limit: u64 = 8_192u64
+    let ops_shown: str = display_saved_reference_operators(text)
+    let shown: str = display_formula_tokens(ops_shown, true)
+    if legacy && std.text.contains(shown, ":") {
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(shown)
+        let is_whole_range: bool = match tree.expression_id() {
+            .Some(eid) => tree.node_view(eid).kind == .RangeExpr
+            .None => false
+        }
+        if is_whole_range {
+            match explicit_legacy_intersections(shown, { _ => .None }) {
+                .Some(explicit) => shown = explicit
+                .None => {}
+            }
+        }
+    }
+    match display_table_references(shown, own_table) {
+        .Some(tables) => shown = tables
+        .None => {}
+    }
+    if shown.len() <= limit / MAX_ENTRY_NUMBER_DISPLAY_LEN {
+        return .Some(shown)
+    }
+    let expanded_opt: Option<str> = canonicalize_entry_numbers(calc_syntax.parse_formula(shown))
+    let measured: str = match expanded_opt {
+        .Some(exp) => exp
+        .None => shown.clone()
+    }
+    let utf16_len: u64 = std.utf16.utf8_to_utf16(measured).len()
+    if utf16_len <= limit {
+        .Some(shown)
+    } else {
+        .None
+    }
+}
+
+/// A shown formula without the `_xll.` prefix before XLL functions that `loaded` recognizes.
+/// Returns `.None` when nothing changes.
+pub fn shown_add_in_calls(text: str, loaded: str -> bool) -> Option<str> {
+    let prefix: str = XLL_CALL_PREFIX
+    if !contains_ascii_ci(text, prefix) {
+        return .None
+    }
+    renamed_calls(text, { name: str =>
+        match calc_func.strip_ascii_prefix(name, prefix) {
+            .Some(own) => {
+                if loaded(own) { .Some(own) } else { .None }
+            }
+            .None => .None
+        }
+    })
+}
+
+/// A formula with `_xll.` before each call of an XLL function registered by `own`.
+/// Skips built-in functions, binding forms, and names also used as identifiers in the formula.
+/// Returns `.None` when nothing changes.
+pub fn stored_add_in_calls(text: str, own: str -> Option<str>) -> Option<str> {
+    if !std.text.contains(text, "(") {
+        return .None
+    }
+    renamed_calls(text, { name: str =>
+        if (function_named(name) is .Some(_)) || (binding_call(name) is .Some(_)) {
+            return .None
+        }
+        match own(name) {
+            .Some(reg) => {
+                let out: str = XLL_CALL_PREFIX
+                out.push(reg)
+                .Some(out)
+            }
+            .None => .None
+        }
+    })
+}
+
+priv fn assist_child_nodes(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> Vec<calc_syntax.SyntaxNodeId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    let out: Vec<calc_syntax.SyntaxNodeId> = []
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match node.children[i] {
+            .Node(cid) => out.push(cid)
+            .Token(_) => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn renamed_calls(text: str, renamed: str -> Option<str>) -> Option<str> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return .None
+    }
+    let calls: Map<u64, (str, str)> = Map.new<u64, (str, str)>()
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .CallExpr && !node.children.is_empty() {
+            match node.children[0u64] {
+                .Token(tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(tid)
+                    match renamed(tv.text) {
+                        .Some(new_name) => {
+                            calls.insert(tv.span.start, (tv.text.clone(), move new_name))
+                        }
+                        .None => {}
+                    }
+                }
+                .Node(_) => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, nid)
+        let i: u64 = 0u64
+        while i < kids.len() {
+            pending.push(kids[i])
+            i += 1u64
+        }
+    }
+    let tids: Vec<calc_syntax.TokenId> = tree.token_ids()
+    let ti: u64 = 0u64
+    while ti < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[ti])
+        if tv.kind == .Identifier && !(calls.get_view(tv.span.start) is .Some(_)) {
+            let clash_text: str = tv.text.clone()
+            let remove_keys: Vec<u64> = []
+            calls.for_each { k, pair =>
+                if std.text.eq_ignore_ascii_case(pair.0, clash_text) {
+                    remove_keys.push(k)
+                }
+            }
+            let ri: u64 = 0u64
+            while ri < remove_keys.len() {
+                let _rem = calls.remove(remove_keys[ri])
+                ri += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    if calls.is_empty() {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[i])
+        let li: u64 = 0u64
+        while li < tv.leading_trivia.len() {
+            out.push_str(tv.leading_trivia[li].text)
+            li += 1u64
+        }
+        match calls.get_view(tv.span.start) {
+            .Some(pair) => out.push_str(pair.1)
+            .None => out.push_str(tv.text)
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn display_formula_tokens(text: str, normalize_sheet_qualifiers: bool) -> str {
+    if !std.text.starts_with(std.text.trim_start(text), "=") {
+        return text.clone()
+    }
+    let has_any_prefix: bool = false
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        if contains_ascii_ci(text, calc_func.FILE_NAME_PREFIXES[pi]) {
+            has_any_prefix = true
+            break
+        }
+        pi += 1u64
+    }
+    if !has_any_prefix && !(normalize_sheet_qualifiers && std.text.contains(text, "'")) {
+        return text.clone()
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return text.clone()
+    }
+    let changes: Map<u64, str> = Map.new<u64, str>()
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .QualifiedReferenceExpr && !node.children.is_empty() {
+            match node.children[0u64] {
+                .Token(qtid) => {
+                    let qtok: view calc_syntax.Token = tree.token_view(qtid)
+                    let shown_q: str = if normalize_sheet_qualifiers && qtok.kind == .QuotedIdentifier {
+                        match qualified_name(tree, nid) {
+                            .Some((sheet, _)) => format_sheet_qualifier(sheet)
+                            .None => qtok.text.clone()
+                        }
+                    } else {
+                        qtok.text.clone()
+                    }
+                    changes.insert(qtok.span.start, move shown_q)
+                }
+                .Node(_) => {}
+            }
+        }
+        if node.kind == .CallExpr && !node.children.is_empty() {
+            match node.children[0u64] {
+                .Token(tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(tid)
+                    let spelling: str = tv.text.clone()
+                    // Strip ONE `_xludf.` prefix from forced user-function calls.
+                    match without_prefix(spelling, calc_func.USER_DEFINED_FUNCTION_PREFIX) {
+                        .Some(shown_udf) => {
+                            changes.insert(tv.span.start, move shown_udf)
+                            let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, nid)
+                            let ki: u64 = 0u64
+                            while ki < kids.len() {
+                                pending.push(kids[ki])
+                                ki += 1u64
+                            }
+                            continue
+                        }
+                        .None => {}
+                    }
+                    let named: str = file_unprefixed(spelling)
+                    let friendly: str = match without_prefix(named, calc_func.WORKSHEET_FUNCTION_PREFIX) {
+                        .Some(rest) => rest
+                        .None => named
+                    }
+                    if friendly != spelling
+                        && ((function_named(friendly) is .Some(_)) || (binding_call(friendly) is .Some(_)))
+                    {
+                        changes.insert(tv.span.start, move friendly)
+                    }
+                }
+                .Node(_) => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, nid)
+        let ki: u64 = 0u64
+        while ki < kids.len() {
+            pending.push(kids[ki])
+            ki += 1u64
+        }
+    }
+    let tids: Vec<calc_syntax.TokenId> = tree.token_ids()
+    let ti: u64 = 0u64
+    while ti < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[ti])
+        if tv.kind == .Identifier && !(changes.get_view(tv.span.start) is .Some(_)) {
+            let spelling: str = tv.text.clone()
+            match without_prefix(spelling, calc_func.PARAMETER_PREFIX) {
+                .Some(name) => {
+                    if !name.is_empty() {
+                        changes.insert(tv.span.start, move name)
+                    }
+                }
+                .None => match without_prefix(spelling, calc_func.OPTIONAL_PARAMETER_PREFIX) {
+                    .Some(name) => {
+                        if !name.is_empty() {
+                            let bracketed: str = "["
+                            bracketed.push(name)
+                            bracketed.push("]")
+                            changes.insert(tv.span.start, move bracketed)
+                        }
+                    }
+                    .None => match without_prefix(spelling, calc_func.FUNCTION_VALUE_PREFIX) {
+                        .Some(name) => {
+                            if function_named(name) is .Some(_) {
+                                changes.insert(tv.span.start, move name)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        ti += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[i])
+        let li: u64 = 0u64
+        while li < tv.leading_trivia.len() {
+            out.push_str(tv.leading_trivia[li].text)
+            li += 1u64
+        }
+        match changes.get_view(tv.span.start) {
+            .Some(rep) => out.push_str(rep)
+            .None => out.push_str(tv.text)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Syntax Highlighting
+// ---------------------------------------------------------------------------
+
+/// What a run of formula text is, for syntax highlighting.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenRole {
+    /// A name followed by `(`: a function call's name.
+    Function
+    /// Any other unquoted or quoted name: a reference, a defined name, `TRUE`, a sheet name.
+    Name
+    /// A numeric literal.
+    Number
+    /// A string literal, quotes included.
+    Text
+    /// A worksheet error literal such as `#N/A`.
+    Error
+    /// An operator: `=` `+` `-` `*` `/` `^` `&` `%` `:` `!` `@` `#` `.` and comparisons.
+    Operator
+    /// `(` `)` `,` `;` `{` `}`.
+    Delimiter
+    /// Whitespace between formula tokens.
+    Whitespace
+    /// A character the lexer does not recognize.
+    Unknown
+}
+
+/// One token of the formula text and its editor classification.
+@derive(Eq, Show)
+pub struct HighlightRun {
+    pub span: calc_syntax.TextSpan
+    pub text: str
+    pub role: TokenRole
+}
+
+/// Splits `text` into `HighlightRun`s covering the exact input text in order.
+pub fn highlight(text: str) -> Vec<HighlightRun> {
+    let tokens: Vec<calc_syntax.Token> = calc_syntax.lex(text)
+    let runs: Vec<HighlightRun> = Vec.with_capacity<HighlightRun>(tokens.len())
+    let i: u64 = 0u64
+    let n: u64 = tokens.len()
+    while i < n {
+        let tok: view calc_syntax.Token = tokens[i]
+        if tok.kind == .Eof {
+            i += 1u64
+            continue
+        }
+        let role: TokenRole = match tok.kind {
+            .Identifier => {
+                let next_is_lparen: bool = false
+                let j: u64 = i + 1u64
+                while j < n {
+                    let nk: calc_syntax.TokenKind = tokens[j].kind
+                    if nk != .Whitespace {
+                        next_is_lparen = nk == .LParen
+                        break
+                    }
+                    j += 1u64
+                }
+                if next_is_lparen { .Function } else { .Name }
+            }
+            .QuotedIdentifier | .BracketedQualifier => .Name
+            .Number => .Number
+            .StringLiteral => .Text
+            .ErrorLiteral => .Error
+            .LParen | .RParen | .Comma | .Semicolon | .LBrace | .RBrace => .Delimiter
+            .Whitespace => .Whitespace
+            .Unknown => .Unknown
+            .Equals
+            | .NotEqual
+            | .Less
+            | .LessEqual
+            | .Greater
+            | .GreaterEqual
+            | .Colon
+            | .Ampersand
+            | .Plus
+            | .Minus
+            | .Percent
+            | .Caret
+            | .Star
+            | .Slash
+            | .Dot
+            | .At
+            | .Hash
+            | .Bang => .Operator
+            .Eof => .Unknown
+        }
+        runs.push(HighlightRun {
+            span: tok.span,
+            text: tok.text.clone(),
+            role,
+        })
+        i += 1u64
+    }
+    runs
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue Lookups for Editor Assistance
+// ---------------------------------------------------------------------------
+
+/// The catalogue's named function that a call written `spelling` calls (after `_xlfn.`/`_xlws.`).
+pub fn function_named(spelling: str) -> Option<calc_func.FunctionCallTarget> {
+    match calc_func.catalogue_resolve_surface(.Call, file_unprefixed(spelling)) {
+        .Ok(target) => .Some(target)
+        .Err(_) => .None
+    }
+}
+
+/// The binding form (`LET` or `LAMBDA`) a call written `spelling` introduces (after `_xlfn.`/`_xlws.`).
+pub fn binding_form(spelling: str) -> Option<calc_func.BindingForm> {
+    calc_func.binding_form(file_unprefixed(spelling))
+}
+
+/// A call's name without the prefixes a file stores before it (`_xlfn.`, then `_xlws.`).
+pub fn unprefixed(spelling: str) -> str {
+    file_unprefixed(spelling)
+}
+
+// ---------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------
+
+/// Source category of a completion proposal.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProposalKind {
+    Function
+    Registered
+    Name
+    Local
+}
+
+priv fn proposal_kind_rank(k: ProposalKind) -> u8 {
+    match k {
+        .Function => 0u8
+        .Registered => 1u8
+        .Name => 2u8
+        .Local => 3u8
+    }
+}
+
+/// Caller-owned names and registered functions offered by completion alongside the catalogue.
+@derive(Eq, Default, Show)
+pub struct Scope {
+    pub names: Vec<str>
+    pub functions: Vec<str>
+    pub described: Vec<CallableDescriptor>
+}
+
+/// The descriptor of the registered function `name` (ASCII case-insensitive), if documented.
+pub fn Scope.descriptor(scope: Scope, name: str) -> Option<CallableDescriptor> {
+    let i: u64 = 0u64
+    while i < scope.described.len() {
+        if std.text.eq_ignore_ascii_case(scope.described[i].name, name) {
+            return .Some(scope.described[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// One completion candidate: a built-in function, registered function, defined name, or local.
+@derive(Eq, Show)
+pub struct Proposal {
+    pub kind: ProposalKind
+    pub target: Option<calc_func.FunctionCallTarget>
+    pub descriptor: Option<CallableDescriptor>
+    priv label_str: str
+}
+
+priv fn proposal_for_function(target: calc_func.FunctionCallTarget) -> Proposal {
+    Proposal {
+        kind: .Function,
+        target: .Some(target),
+        descriptor: .None,
+        label_str: target.spelling(),
+    }
+}
+
+/// The spelling the completion list shows.
+pub fn Proposal.label(p: Proposal) -> str {
+    p.label_str.clone()
+}
+
+/// Whether accepting `p` writes a call (`Name(`).
+pub fn Proposal.is_call(p: Proposal) -> bool {
+    p.kind == .Function || p.kind == .Registered
+}
+
+/// The text that replaces the typed prefix.
+pub fn Proposal.insert_text(p: Proposal) -> str {
+    if p.is_call() {
+        let s: str = p.label_str.clone()
+        s.push("(")
+        s
+    } else {
+        p.label_str.clone()
+    }
+}
+
+/// Human-readable kind description.
+pub fn Proposal.kind_name(p: Proposal) -> str {
+    match p.kind {
+        .Function => "function"
+        .Registered => "registered function"
+        .Name => "defined name"
+        .Local => "local name"
+    }
+}
+
+/// Completions at a caret position (UTF-16 code units).
+@derive(Eq, Show)
+pub struct Completion {
+    pub replace: calc_syntax.TextSpan
+    pub prefix: str
+    pub proposals: Vec<Proposal>
+}
+
+/// Applies `proposal` to `text`, reusing an existing `(` after optional whitespace.
+/// Returns `(new_text, new_utf16_caret)`.
+pub fn Completion.apply(c: Completion, text: str, proposal: Proposal) -> (str, u64) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let ulen: u64 = units.len()
+    let start: u64 = if c.replace.start < ulen { c.replace.start } else { ulen }
+    let tokens: Vec<calc_syntax.Token> = calc_syntax.lex(text)
+    let end: u64 = c.replace.end()
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let tok: view calc_syntax.Token = tokens[ti]
+        if tok.kind == .Identifier && tok.span.start == start && tok.span.end() >= c.replace.end() {
+            end = tok.span.end()
+            break
+        }
+        ti += 1u64
+    }
+    if end > ulen {
+        end = ulen
+    }
+    let spaces: u64 = 0u64
+    while end + spaces < ulen {
+        let u: u16 = units[end + spaces]
+        if u == 9u16 || u == 10u16 || u == 12u16 || u == 13u16 || u == 32u16 {
+            spaces += 1u64
+        } else {
+            break
+        }
+    }
+    let has_open: bool = end + spaces < ulen && units[end + spaces] == 40u16 // '('
+    let reuse: bool = has_open && proposal.is_call()
+    let insert: str = if reuse || !proposal.is_call() {
+        proposal.label()
+    } else {
+        proposal.insert_text()
+    }
+    let out: Vec<u16> = Vec.with_capacity<u16>(ulen + insert.len())
+    let i: u64 = 0u64
+    while i < start {
+        out.push(units[i])
+        i += 1u64
+    }
+    std.utf16.utf8_to_utf16_into(insert, mut out)
+    let caret: u64 = out.len() + if reuse { spaces + 1u64 } else { 0u64 }
+    let j: u64 = end
+    while j < ulen {
+        out.push(units[j])
+        j += 1u64
+    }
+    (std.utf16.utf16_to_utf8_lossy(out.view_of()), caret)
+}
+
+/// Completions at `caret` (UTF-16 code units) using an empty caller `Scope`.
+pub fn complete(text: str, caret: u64) -> Option<Completion> {
+    complete_in(text, caret, std.Default.default())
+}
+
+/// Completions at `caret` (UTF-16 code units) including caller-owned `scope`.
+pub fn complete_in(text: str, caret: u64, scope: Scope) -> Option<Completion> {
+    if !std.text.starts_with(std.text.trim_start(text), "=") {
+        return .None
+    }
+    let tokens: Vec<calc_syntax.Token> = calc_syntax.lex(text)
+    let at_opt: Option<u64> = .None
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let tok: view calc_syntax.Token = tokens[ti]
+        if tok.kind == .Identifier && tok.span.start < caret && caret <= tok.span.end() {
+            at_opt = .Some(ti)
+            break
+        }
+        ti += 1u64
+    }
+    let at: u64 = match at_opt {
+        .Some(idx) => idx
+        .None => return .None
+    }
+    let tok: view calc_syntax.Token = tokens[at]
+    let tok_units: Vec<u16> = std.utf16.utf8_to_utf16(tok.text)
+    let want_len: u64 = caret - tok.span.start
+    let prefix_len: u64 = if want_len < tok_units.len() { want_len } else { tok_units.len() }
+    let prefix: str = try {
+        std.utf16.utf16_to_utf8_strict(tok_units.view_of()[0u64..prefix_len])?
+    } catch {
+        std.Malformed => return .None
+    }
+    if prefix.is_empty() {
+        return .None
+    }
+    let first: std.text.Decoded = std.text.decode_char(prefix, 0u64)
+    if !(std.text.is_alphabetic(first.c) || first.c == 95u32 || first.c == 92u32)
+        || std.text.contains(prefix, "$")
+    {
+        return .None
+    }
+    if at > 0u64 {
+        let pk: calc_syntax.TokenKind = tokens[at - 1u64].kind
+        if pk == .Bang || pk == .BracketedQualifier {
+            return .None
+        }
+    }
+    let wanted: str = std.text.ascii_upper_str(file_unprefixed(prefix))
+    let proposals: Vec<Proposal> = []
+    let entries: Vec<calc_func.FunctionCallTarget> = calc_func.catalogue_entries()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let target: calc_func.FunctionCallTarget = entries[ei]
+        if target.notation() == .Call {
+            let sp: str = target.spelling()
+            if (function_named(sp) is .Some(_)) && std.text.starts_with(sp, wanted) {
+                proposals.push(proposal_for_function(target))
+            }
+        }
+        ei += 1u64
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let locals: Vec<str> = locals_at(tree, text, caret)
+    let li: u64 = 0u64
+    while li < locals.len() {
+        let local_name: str = locals[li].clone()
+        // Exclude the name currently being declared.
+        if !(std.text.eq_ignore_ascii_case(local_name, prefix) && prefix_len == tok.span.len) {
+            add_extra_proposal(mut proposals, .Local, local_name, wanted, scope)
+        }
+        li += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < scope.names.len() {
+        add_extra_proposal(mut proposals, .Name, scope.names[ni], wanted, scope)
+        ni += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < scope.functions.len() {
+        add_extra_proposal(mut proposals, .Registered, scope.functions[fi], wanted, scope)
+        fi += 1u64
+    }
+    proposals.sort_by { a, b =>
+        let ua: str = std.text.ascii_upper_str(a.label_str)
+        let ub: str = std.text.ascii_upper_str(b.label_str)
+        let ord: Ordering = std.text.cmp(ua, ub)
+        if ord != .Equal {
+            ord
+        } else {
+            let ra: u8 = proposal_kind_rank(a.kind)
+            let rb: u8 = proposal_kind_rank(b.kind)
+            if ra < rb {
+                .Less
+            } else if ra > rb {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    .Some(Completion {
+        replace: calc_syntax.TextSpan.new(tok.span.start, prefix_len),
+        prefix,
+        proposals,
+    })
+}
+
+priv fn add_extra_proposal(
+    mut proposals: Vec<Proposal>,
+    kind: ProposalKind,
+    name: str,
+    wanted: str,
+    scope: Scope,
+) {
+    if name.is_empty() || !std.text.starts_with(std.text.ascii_upper_str(name), wanted) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < proposals.len() {
+        if proposals[i].kind == kind && std.text.eq_ignore_ascii_case(proposals[i].label_str, name) {
+            return
+        }
+        i += 1u64
+    }
+    let descriptor: Option<CallableDescriptor> = if kind == .Registered {
+        scope.descriptor(name)
+    } else {
+        .None
+    }
+    let label_str: str = match descriptor {
+        .Some(d) => d.name.clone()
+        .None => name.clone()
+    }
+    proposals.push(Proposal {
+        kind,
+        target: .None,
+        descriptor,
+        label_str,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local Bindings (`LET` / `LAMBDA`) & Signature Help (`CallSite`)
+// ---------------------------------------------------------------------------
+
+/// A local name in scope at a caret: a `LET` name with its value text, or a `LAMBDA` parameter.
+@derive(Eq, Show)
+pub struct LocalBinding {
+    pub name: str
+    pub value: Option<str>
+}
+
+/// The `LET` names and `LAMBDA` parameters visible at `caret`, innermost first (deduplicated).
+pub fn locals_at(tree: calc_syntax.SyntaxTree, text: str, caret: u64) -> Vec<str> {
+    let bindings: Vec<LocalBinding> = local_bindings_at(tree, text, caret)
+    let found: Vec<str> = []
+    let i: u64 = bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cand: str = bindings[i].name.clone()
+        let exists: bool = false
+        let j: u64 = 0u64
+        while j < found.len() {
+            if std.text.eq_ignore_ascii_case(found[j], cand) {
+                exists = true
+                break
+            }
+            j += 1u64
+        }
+        if !exists {
+            found.push(move cand)
+        }
+    }
+    found
+}
+
+priv fn argument_list_of(
+    tree: calc_syntax.SyntaxTree,
+    call_nid: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.SyntaxNodeId> {
+    let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, call_nid)
+    let i: u64 = 0u64
+    while i < kids.len() {
+        if tree.node_view(kids[i]).kind == .ArgumentList {
+            return .Some(kids[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn closing_paren_span(
+    tree: calc_syntax.SyntaxTree,
+    args_nid: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.TextSpan> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(args_nid)
+    if node.children.is_empty() {
+        return .None
+    }
+    match node.children[node.children.len() - 1u64] {
+        .Token(tid) => {
+            let tv: view calc_syntax.Token = tree.token_view(tid)
+            if tv.kind == .RParen && !tv.is_missing() {
+                .Some(tv.span)
+            } else {
+                .None
+            }
+        }
+        .Node(_) => .None
+    }
+}
+
+priv fn valid_local_binding_name(raw: str) -> Option<str> {
+    let s: str = std.text.trim(raw)
+    while std.text.starts_with(s, "[") {
+        s = try { std.text.strip_prefix(s, "[")? } catch { NotFound { .. } => break }
+    }
+    while std.text.ends_with(s, "]") {
+        s = try { std.text.strip_suffix(s, "]")? } catch { NotFound { .. } => break }
+    }
+    s = std.text.trim(s)
+    let unpref: str = match without_prefix(s, calc_func.PARAMETER_PREFIX) {
+        .Some(r) => r
+        .None => match without_prefix(s, calc_func.OPTIONAL_PARAMETER_PREFIX) {
+            .Some(r) => r
+            .None => s
+        }
+    }
+    if unpref.is_empty() {
+        return .None
+    }
+    let first: std.text.Decoded = std.text.decode_char(unpref, 0u64)
+    if !(std.text.is_alphabetic(first.c) || first.c == 95u32) {
+        return .None
+    }
+    let at: u64 = first.len
+    let n: u64 = unpref.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(unpref, at)
+        if !(std.text.is_alphanumeric(d.c) || d.c == 95u32 || d.c == 46u32) {
+            return .None
+        }
+        at += d.len
+    }
+    .Some(unpref)
+}
+
+/// Bindings in scope at `caret`, outermost enclosing call first and in declaration order within it.
+pub fn local_bindings_at(
+    tree: calc_syntax.SyntaxTree,
+    text: str,
+    caret: u64,
+) -> Vec<LocalBinding> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let ulen: u64 = units.len()
+    let calls: Vec<(u64, calc_syntax.SyntaxNodeId)> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        let sp: calc_syntax.TextSpan = node.span
+        if !(caret >= sp.start && caret <= sp.end() + 1u64) {
+            continue
+        }
+        if node.kind == .CallExpr {
+            match argument_list_of(tree, nid) {
+                .Some(args_nid) => {
+                    let args_node: view calc_syntax.SyntaxNodeData = tree.node_view(args_nid)
+                    let open_end: Option<u64> = if !args_node.children.is_empty() {
+                        match args_node.children[0u64] {
+                            .Token(tid) => {
+                                let tv: view calc_syntax.Token = tree.token_view(tid)
+                                if tv.kind == .LParen { .Some(tv.span.end()) } else { .None }
+                            }
+                            .Node(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    let close_opt: Option<calc_syntax.TextSpan> = closing_paren_span(tree, args_nid)
+                    let after_open: bool = match open_end {
+                        .Some(e) => caret >= e
+                        .None => false
+                    }
+                    let before_close: bool = match close_opt {
+                        .Some(cl) => caret <= cl.start
+                        .None => true
+                    }
+                    if after_open && before_close {
+                        calls.push((sp.len, nid))
+                    }
+                }
+                .None => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, nid)
+        let ki: u64 = 0u64
+        while ki < kids.len() {
+            pending.push(kids[ki])
+            ki += 1u64
+        }
+    }
+    // Outermost first: widest span first.
+    calls.sort_by { a, b =>
+        if a.0 > b.0 {
+            .Less
+        } else if a.0 < b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let found: Vec<LocalBinding> = []
+    let ci: u64 = 0u64
+    while ci < calls.len() {
+        let call_nid: calc_syntax.SyntaxNodeId = calls[ci].1
+        let call_node: view calc_syntax.SyntaxNodeData = tree.node_view(call_nid)
+        if call_node.children.is_empty() {
+            ci += 1u64
+            continue
+        }
+        let callee_tid: calc_syntax.TokenId = match call_node.children[0u64] {
+            .Token(t) => t
+            .Node(_) => {
+                ci += 1u64
+                continue
+            }
+        }
+        let form: calc_func.BindingForm = match binding_form(tree.token_view(callee_tid).text) {
+            .Some(f) => f
+            .None => {
+                ci += 1u64
+                continue
+            }
+        }
+        let args_nid: calc_syntax.SyntaxNodeId = match argument_list_of(tree, call_nid) {
+            .Some(a) => a
+            .None => {
+                ci += 1u64
+                continue
+            }
+        }
+        let args_node: view calc_syntax.SyntaxNodeData = tree.node_view(args_nid)
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let active: u64 = 0u64
+        let ch_i: u64 = 0u64
+        while ch_i < args_node.children.len() {
+            match args_node.children[ch_i] {
+                .Token(tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(tid)
+                    if tv.kind == .LParen && starts.is_empty() {
+                        starts.push(tv.span.end())
+                    } else if tv.kind == .Comma {
+                        ends.push(tv.span.start)
+                        starts.push(tv.span.end())
+                        if tv.span.start < caret {
+                            active += 1u64
+                        }
+                    }
+                }
+                .Node(_) => {}
+            }
+            ch_i += 1u64
+        }
+        let close_pos: u64 = match closing_paren_span(tree, args_nid) {
+            .Some(cl) => cl.start
+            .None => ulen
+        }
+        ends.push(close_pos)
+        let count: u64 = if starts.len() < ends.len() { starts.len() } else { ends.len() }
+        if form == .Let {
+            let idx: u64 = 0u64
+            while idx + 1u64 < active && idx + 1u64 < count {
+                let s0: u64 = if starts[idx] < ulen { starts[idx] } else { ulen }
+                let e0: u64 = if ends[idx] < ulen { ends[idx] } else { ulen }
+                let s1: u64 = if starts[idx + 1u64] < ulen { starts[idx + 1u64] } else { ulen }
+                let e1: u64 = if ends[idx + 1u64] < ulen { ends[idx + 1u64] } else { ulen }
+                if s0 <= e0 && s1 <= e1 {
+                    let raw_name: Option<str> = try {
+                        .Some(std.utf16.utf16_to_utf8_strict(units.view_of()[s0..e0])?)
+                    } catch {
+                        std.Malformed => .None
+                    }
+                    let raw_val: Option<str> = try {
+                        .Some(std.utf16.utf16_to_utf8_strict(units.view_of()[s1..e1])?)
+                    } catch {
+                        std.Malformed => .None
+                    }
+                    match (raw_name, raw_val) {
+                        (.Some(rn), .Some(rv)) => match valid_local_binding_name(rn) {
+                            .Some(valid_n) => {
+                                found.push(LocalBinding {
+                                    name: move valid_n,
+                                    value: .Some(std.text.trim(rv)),
+                                })
+                            }
+                            .None => {}
+                        }
+                        _ => {}
+                    }
+                }
+                idx += 2u64
+            }
+        } else if active + 1u64 == count && active >= 1u64 {
+            let idx: u64 = 0u64
+            while idx < active {
+                let s0: u64 = if starts[idx] < ulen { starts[idx] } else { ulen }
+                let e0: u64 = if ends[idx] < ulen { ends[idx] } else { ulen }
+                if s0 <= e0 {
+                    let raw_name: Option<str> = try {
+                        .Some(std.utf16.utf16_to_utf8_strict(units.view_of()[s0..e0])?)
+                    } catch {
+                        std.Malformed => .None
+                    }
+                    match raw_name {
+                        .Some(rn) => match valid_local_binding_name(rn) {
+                            .Some(valid_n) => {
+                                found.push(LocalBinding {
+                                    name: move valid_n,
+                                    value: .None,
+                                })
+                            }
+                            .None => {}
+                        }
+                        .None => {}
+                    }
+                }
+                idx += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    found
+}
+
+/// The named call the caret is inside, for signature help.
+@derive(Eq, Show)
+pub struct CallSite {
+    pub callee: str
+    pub callee_span: calc_syntax.TextSpan
+    pub call_span: calc_syntax.TextSpan
+    pub active_argument: u64
+    pub target: Option<calc_func.FunctionCallTarget>
+    pub registered: Option<CallableDescriptor>
+}
+
+/// The innermost named call whose argument list `caret` is inside (with empty caller `Scope`).
+pub fn call_at(tree: calc_syntax.SyntaxTree, caret: u64) -> Option<CallSite> {
+    call_in(tree, caret, std.Default.default())
+}
+
+/// The innermost named call whose argument list `caret` is inside, resolving registered functions in `scope`.
+pub fn call_in(
+    tree: calc_syntax.SyntaxTree,
+    caret: u64,
+    scope: Scope,
+) -> Option<CallSite> {
+    let best: Option<(u64, calc_syntax.SyntaxNodeId)> = .None
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        let sp: calc_syntax.TextSpan = node.span
+        let inside: bool = caret >= sp.start && caret <= sp.end()
+        let one_past: bool = caret == sp.end() + 1u64
+        if !inside && !one_past {
+            continue
+        }
+        if node.kind == .CallExpr {
+            match argument_list_of(tree, nid) {
+                .Some(args_nid) => {
+                    let args_node: view calc_syntax.SyntaxNodeData = tree.node_view(args_nid)
+                    let open_end: Option<u64> = if !args_node.children.is_empty() {
+                        match args_node.children[0u64] {
+                            .Token(tid) => {
+                                let tv: view calc_syntax.Token = tree.token_view(tid)
+                                if tv.kind == .LParen { .Some(tv.span.end()) } else { .None }
+                            }
+                            .Node(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    let close_opt: Option<calc_syntax.TextSpan> = closing_paren_span(tree, args_nid)
+                    let after_open: bool = match open_end {
+                        .Some(e) => caret >= e
+                        .None => false
+                    }
+                    let before_close: bool = match close_opt {
+                        .Some(cl) => caret <= cl.start
+                        .None => true
+                    }
+                    let reaches: bool = inside || (close_opt is .None)
+                    if after_open && before_close && reaches {
+                        let take: bool = match best {
+                            .Some((cur_len, _)) => sp.len <= cur_len
+                            .None => true
+                        }
+                        if take {
+                            best = .Some((sp.len, nid))
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = assist_child_nodes(tree, nid)
+        let ki: u64 = 0u64
+        while ki < kids.len() {
+            pending.push(kids[ki])
+            ki += 1u64
+        }
+    }
+    let call_nid: calc_syntax.SyntaxNodeId = match best {
+        .Some((_, id)) => id
+        .None => return .None
+    }
+    let call_node: view calc_syntax.SyntaxNodeData = tree.node_view(call_nid)
+    if call_node.children.is_empty() {
+        return .None
+    }
+    let name_tid: calc_syntax.TokenId = match call_node.children[0u64] {
+        .Token(t) => t
+        .Node(_) => return .None
+    }
+    let args_nid: calc_syntax.SyntaxNodeId = match argument_list_of(tree, call_nid) {
+        .Some(a) => a
+        .None => return .None
+    }
+    let args_node: view calc_syntax.SyntaxNodeData = tree.node_view(args_nid)
+    let active_argument: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args_node.children.len() {
+        match args_node.children[i] {
+            .Token(tid) => {
+                let tv: view calc_syntax.Token = tree.token_view(tid)
+                if tv.kind == .Comma && tv.span.start < caret {
+                    active_argument += 1u64
+                }
+            }
+            .Node(_) => {}
+        }
+        i += 1u64
+    }
+    let name_tok: view calc_syntax.Token = tree.token_view(name_tid)
+    let target: Option<calc_func.FunctionCallTarget> = function_named(name_tok.text)
+    let registered: Option<CallableDescriptor> = match target {
+        .Some(_) => .None
+        .None => scope.descriptor(name_tok.text)
+    }
+    .Some(CallSite {
+        callee: name_tok.text.clone(),
+        callee_span: name_tok.span,
+        call_span: call_node.span,
+        active_argument,
+        target,
+        registered,
+    })
+}

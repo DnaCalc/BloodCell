@@ -1,0 +1,1164 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// Formula Entry Validation, Built-In Classification & Number Canonicalization
+// Ported from crates/calc-fml/src/eval/{builtins.rs, entry.rs} and shared
+// syntax/binding helpers from eval/compile.rs.
+// Dual A1/R1C1 reading (`reading_names`, `ReadingNames`, `ReadingLeaf`) lives
+// in `ref_transform.blood` and is reused directly here.
+// ---------------------------------------------------------------------------
+
+/// Maximum width Excel uses for fixed-point numeric literals at formula entry
+/// before switching to signed scientific notation (`E+nn` / `E-nn`).
+pub const MAX_ENTRY_NUMBER_DISPLAY_LEN: u64 = 21u64
+
+/// Significant digits Excel keeps of a number literal it reads.
+pub const ENTRY_SIGNIFICANT_DIGITS: u64 = 15u64
+
+// `is_builtin(name: str) -> bool` is already exported in `namespace calc_fml` by `ref_bind.blood`
+// (`calc_func.catalogue_resolve_surface(.Call, name) is .Ok(_)`).
+
+// ---------------------------------------------------------------------------
+// Shared Syntax & Prefix Helpers (used by entry, legacy, array_form, assist, compile)
+// ---------------------------------------------------------------------------
+
+/// Calls that introduce local bindings rather than dispatching through the catalogue.
+@derive(Copy, Eq, Hash, Show)
+pub enum BindingCall {
+    Let
+    Lambda
+}
+
+/// Returns the binding form (`LET` or `LAMBDA`) if `spelling` resolves to a binding call.
+pub fn binding_call(spelling: str) -> Option<BindingCall> {
+    let target: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Call, spelling) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    match target.kind() {
+        .Binding { form: .Let } => .Some(.Let)
+        .Binding { form: .Lambda } => .Some(.Lambda)
+        _ => .None
+    }
+}
+
+/// `spelling` without a leading `_xlfn.`, and without a `_xlws.` right after that,
+/// matched ASCII-case-insensitively.
+pub fn file_unprefixed(spelling: str) -> str {
+    calc_func.file_unprefixed(spelling)
+}
+
+/// The invariant catalogue spelling for the way a file writes the call.
+pub fn file_function(spelling: str) -> str {
+    calc_func.invariant_call_spelling(spelling)
+}
+
+/// The rest of `text` when its first bytes are the ASCII `prefix` in any ASCII case.
+pub fn without_prefix(text: str, prefix: str) -> Option<str> {
+    calc_func.strip_ascii_prefix(text, prefix)
+}
+
+/// Whether a loaded file's call written `spelling` of `target` is missing its required file prefix.
+pub fn unknown_on_load(spelling: str, target: calc_func.FunctionCallTarget) -> bool {
+    calc_func.missing_file_prefix(spelling, target.id())
+}
+
+/// The name a LET or LAMBDA declaration spells, without its brackets (`[y]`) or file prefix
+/// (`_xlop.y`, `_xlpm.x`), and whether it is an optional parameter.
+pub fn declared_spelling(text: str) -> (str, bool) {
+    let bracketed: Option<str> = try {
+        let a: str = std.text.strip_prefix(text, "[")?
+        let b: str = std.text.strip_suffix(a, "]")?
+        .Some(b)
+    } catch {
+        NotFound { .. } => .None
+    }
+    match bracketed {
+        .Some(inner) => (inner, true)
+        .None => match without_prefix(text, calc_func.OPTIONAL_PARAMETER_PREFIX) {
+            .Some(inner) => (inner, true)
+            .None => match without_prefix(text, calc_func.PARAMETER_PREFIX) {
+                .Some(inner) => (inner, false)
+                .None => (text.clone(), false)
+            }
+        }
+    }
+}
+
+/// Whether Excel declares `text` as a LET name or LAMBDA parameter:
+/// - characters of Excel's name classes (`calc_syntax.name_character`),
+/// - no `.` (`a.b`, `a.`, `[a.b]` refused),
+/// - at most 249 UTF-16 code units (255 less the 6 of `_xlpm.`),
+/// - not `TRUE` or `FALSE` in any ASCII case.
+pub fn is_declarable_name(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return false
+    }
+    let at: u64 = 0u64
+    let first: bool = true
+    let utf16_units: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let cp: u32 = d.c
+        if first {
+            if !calc_syntax.name_character(cp, true) {
+                return false
+            }
+            first = false
+        } else {
+            if cp == 46u32 || !calc_syntax.name_character(cp, false) {
+                return false
+            }
+        }
+        if cp >= 0x10000u32 {
+            utf16_units += 2u64
+        } else {
+            utf16_units += 1u64
+        }
+        if utf16_units > 249u64 {
+            return false
+        }
+        at += d.len
+    }
+    if std.text.eq_ignore_ascii_case(text, "TRUE") || std.text.eq_ignore_ascii_case(text, "FALSE") {
+        return false
+    }
+    true
+}
+
+/// Simple Unicode case-folded parameter key (stripping leading `_xlpm.` if present).
+pub fn parameter_key(text: str) -> str {
+    let unpref: str = match without_prefix(text, calc_func.PARAMETER_PREFIX) {
+        .Some(rest) => rest
+        .None => text.clone()
+    }
+    calc_value.fold_parameter_name(unpref)
+}
+
+/// The token of a syntax node that holds exactly one child which is a token.
+pub fn only_token(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.TokenId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    if node.children.len() != 1u64 {
+        return .None
+    }
+    match node.children[0u64] {
+        .Token(tid) => .Some(tid)
+        .Node(_) => .None
+    }
+}
+
+/// Collects direct child node IDs of `node_id` in source order.
+priv fn entry_child_nodes(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Vec<calc_syntax.SyntaxNodeId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(node_id)
+    let out: Vec<calc_syntax.SyntaxNodeId> = []
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match node.children[i] {
+            .Node(cid) => out.push(cid)
+            .Token(_) => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether `haystack` contains `needle` ASCII-case-insensitively (for ASCII `needle`).
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 {
+        return true
+    }
+    if hn < nn {
+        return false
+    }
+    let limit: u64 = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < nn {
+            if std.text.ascii_lower(hb[i + j]) != std.text.ascii_lower(nb[j]) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// GrammarRule, Rejection & EntryRejection
+// ---------------------------------------------------------------------------
+
+/// A formula rule of the grammar that Excel's entry refuses.
+@derive(Copy, Eq, Hash, Show)
+pub enum GrammarRule {
+    Syntax
+    BindingArguments
+    DuplicateLetName
+    DuplicateLambdaParameter
+    DeclaredName
+    NotCallable
+    OperatorCall
+    SpacedRowRange
+    IntersectionOperand
+    NumberLiteral
+    ErrorLiteral
+    A1Reading
+    R1C1Reading
+}
+
+/// Why Excel's entry refuses a formula: a rule of the grammar, or a rule of one function's entry
+/// signature.
+@derive(Copy, Eq, Hash)
+pub enum Rejection {
+    Grammar { rule: GrammarRule }
+    Function { function: calc_func.FunctionId, rule: calc_func.EntryRule }
+}
+
+/// Whether the rule is a measured Excel entry rule rather than a generic parser diagnostic.
+pub fn Rejection.is_measured(r: Rejection) -> bool {
+    r != .Grammar { rule: .Syntax }
+}
+
+priv fn grammar_rule_detail(rule: GrammarRule) -> str {
+    match rule {
+        .Syntax => "syntax Excel does not accept"
+        .BindingArguments => "LET or LAMBDA without its arguments"
+        .DuplicateLetName => "a LET declares a name twice"
+        .DuplicateLambdaParameter => "a LAMBDA declares a parameter twice"
+        .DeclaredName => "a LET or LAMBDA name Excel does not take"
+        .NotCallable => "a call of an operand that cannot be called"
+        .OperatorCall => "a call of an operator's name"
+        .SpacedRowRange => "a row range with a space at its colon"
+        .IntersectionOperand => "an intersection of an operand that is no reference"
+        .NumberLiteral => "a number literal outside Excel's range"
+        .ErrorLiteral => "an error a formula cannot write"
+        .A1Reading => "a formula that does not read in A1 notation"
+        .R1C1Reading => "a formula that does not read in R1C1 notation"
+    }
+}
+
+pub fn rejection_detail(r: Rejection) -> str {
+    match r {
+        .Grammar { rule } => grammar_rule_detail(rule)
+        .Function { function, rule } => {
+            let spelling: str = match calc_func.catalogue_resolve_opt(function) {
+                .Some(target) => target.spelling()
+                .None => "a function"
+            }
+            let out: str = spelling.clone()
+            out.push(": ")
+            std.Show.show(rule, mut out)
+            out
+        }
+    }
+}
+
+impl std.Show for Rejection {
+    fn show(r: Rejection, mut s: str) {
+        s.push(rejection_detail(r))
+    }
+}
+
+/// A formula Excel's entry refuses: the rule, UTF-16 span, human detail, and full `Rejection`.
+@derive(Eq, Show)
+pub struct EntryRejection {
+    pub rule: GrammarRule
+    pub span: calc_syntax.TextSpan
+    pub detail: str
+    pub rejection: Rejection
+}
+
+/// Whether this rejection comes from a measured Excel entry rule rather than generic syntax.
+pub fn EntryRejection.is_measured(r: EntryRejection) -> bool {
+    r.rejection.is_measured()
+}
+
+priv fn make_entry_rejection(span: calc_syntax.TextSpan, rejection: Rejection) -> EntryRejection {
+    let rule: GrammarRule = match rejection {
+        .Grammar { rule: g } => g
+        .Function { .. } => .Syntax
+    }
+    EntryRejection {
+        rule,
+        span,
+        detail: rejection_detail(rejection),
+        rejection,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry Gate: check_entry, check_entry_in, entry_notation
+// ---------------------------------------------------------------------------
+
+/// Whether Excel's entry takes the formula `tree`.
+/// When `loaded` is `true`, reads as stored in a file (missing `_xlfn.` is an unknown name,
+/// and dual A1/R1C1 reading checks are skipped). When `loaded` is `false`, checks A1 notation.
+pub fn check_entry(tree: calc_syntax.SyntaxTree, loaded: bool) -> Result<(), EntryRejection> {
+    check_entry_in(tree, loaded, .A1)
+}
+
+/// Whether Excel's entry takes `tree` read in `notation` (when `loaded` is `false`).
+/// When `loaded` is `true`, validates file-stored grammar/function rules without notation checks.
+pub fn check_entry_in(
+    tree: calc_syntax.SyntaxTree,
+    loaded: bool,
+    notation: ReferenceNotation,
+) -> Result<(), EntryRejection> {
+    match check_rules(tree, loaded) {
+        .Ok(()) => {}
+        .Err(rej) => return .Err(rej)
+    }
+    if loaded {
+        return .Ok(())
+    }
+    let names: ReadingNames = reading_names(tree)
+    match names.fails(notation) {
+        .Some(span) => {
+            let g: GrammarRule = match notation {
+                .A1 => .A1Reading
+                .R1C1 => .R1C1Reading
+            }
+            .Err(make_entry_rejection(span, .Grammar { rule: g }))
+        }
+        .None => .Ok(())
+    }
+}
+
+/// The notation Excel's entry reads the typed formula `tree` in: A1, or R1C1 when it does not
+/// read in A1; returns the A1 reading's rejection when it reads in neither.
+pub fn entry_notation(tree: calc_syntax.SyntaxTree) -> Result<ReferenceNotation, EntryRejection> {
+    match check_entry_in(tree, false, .A1) {
+        .Ok(()) => .Ok(.A1)
+        .Err(rej) => {
+            if rej.rejection == (.Grammar { rule: .A1Reading }) {
+                match check_entry_in(tree, false, .R1C1) {
+                    .Ok(()) => .Ok(.R1C1)
+                    .Err(_) => .Err(rej)
+                }
+            } else {
+                .Err(rej)
+            }
+        }
+    }
+}
+
+/// Whether a formula may write the error as a literal (`GrammarRule.ErrorLiteral`).
+priv fn written_error(code: calc_value.WorksheetErrorCode) -> bool {
+    match code {
+        .Null | .Div0 | .Value | .Ref | .Name | .Num | .NA | .GettingData => true
+        _ => false
+    }
+}
+
+/// The rules of Excel's entry that do not depend on notation.
+priv fn check_rules(tree: calc_syntax.SyntaxTree, loaded: bool) -> Result<(), EntryRejection> {
+    if !tree.diagnostics.is_empty() {
+        let first: calc_syntax.SyntaxDiagnostic = tree.diagnostics[0u64]
+        return .Err(make_entry_rejection(first.span, .Grammar { rule: .Syntax }))
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => {
+            let root_span: calc_syntax.TextSpan = tree.node_view(tree.root_id()).span
+            return .Err(make_entry_rejection(root_span, .Grammar { rule: .Syntax }))
+        }
+    }
+    let tids: Vec<calc_syntax.TokenId> = tree.token_ids()
+    let ti: u64 = 0u64
+    while ti < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[ti])
+        match tv.error_code() {
+            .Some(code) => {
+                if !written_error(code) {
+                    return .Err(make_entry_rejection(tv.span, .Grammar { rule: .ErrorLiteral }))
+                }
+            }
+            .None => {}
+        }
+        ti += 1u64
+    }
+    // Iterative source-order walk (push children in reverse).
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [expr_id]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        match check_node(tree, nid, loaded) {
+            .Ok(()) => {}
+            .Err(rej) => {
+                let nspan: calc_syntax.TextSpan = tree.node_view(nid).span
+                return .Err(make_entry_rejection(nspan, rej))
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+        let k: u64 = kids.len()
+        while k > 0u64 {
+            k -= 1u64
+            pending.push(kids[k])
+        }
+    }
+    .Ok(())
+}
+
+/// An operator written as a call.
+@derive(Copy, Eq)
+priv enum EntryOperator {
+    /// `SINGLE` (`@`): entered with or without `_xlfn.`, read from a file with it.
+    Single
+    /// `ANCHORARRAY` (`#`) and `_TRO_LEADING`/`_TRO_TRAILING`/`_TRO_ALL`: file-only spellings.
+    FileOnly
+}
+
+/// The operator a call written `written` writes, if any.
+priv fn operator_call(written: str, loaded: bool) -> Option<EntryOperator> {
+    let spelling: str = file_unprefixed(written)
+    let prefixed: bool = spelling.len() != written.len()
+    let is_single: bool = match calc_func.operator_file_spelling(calc_func.IMPLICIT_INTERSECTION_ID) {
+        .Some(sp) => std.text.eq_ignore_ascii_case(spelling, file_unprefixed(sp))
+        .None => false
+    }
+    if loaded && !prefixed && !is_single {
+        return .None
+    }
+    match calc_func.catalogue_resolve_operator_alias(spelling) {
+        .Some(op) => match op.notation() {
+            .Prefix => .Some(.Single)
+            .Postfix => .Some(.FileOnly)
+            _ => .None
+        }
+        .None => {
+            if calc_func.trim_reference_file_mode(spelling) is .Some(_) {
+                .Some(.FileOnly)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// The catalogue entry a named call written `written` calls, or `.None` if non-catalogue / unheld / unknown on load.
+priv fn catalogue_call(written: str, loaded: bool) -> Option<calc_func.FunctionCallTarget> {
+    let target: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Call, file_function(written)) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let is_unmeasured: bool = match target.implementation() {
+        .NotHeld { .. } | .Deferred { .. } => true
+        _ => false
+    }
+    if is_unmeasured && target.availability() != .MacroSheetOnly {
+        return .None
+    }
+    if loaded && unknown_on_load(written, target) {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Validates a single AST node against Excel's entry rules.
+priv fn check_node(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    loaded: bool,
+) -> Result<(), Rejection> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .CallExpr => {
+            if node.children.len() != 2u64 {
+                return .Ok(())
+            }
+            let (name_tid, list_nid): (calc_syntax.TokenId, calc_syntax.SyntaxNodeId) =
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(ln)) => (nt, ln)
+                    _ => return .Ok(())
+                }
+            let args: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, list_nid)
+            let name_text: str = tree.token_view(name_tid).text.clone()
+            let spelling: str = file_unprefixed(name_text)
+            match binding_call(spelling) {
+                .Some(.Let) => return check_let(tree, args.view_of())
+                .Some(.Lambda) => return check_lambda(tree, args.view_of())
+                .None => {}
+            }
+            match operator_call(name_text, loaded) {
+                .Some(op) => {
+                    if op == .FileOnly && !loaded {
+                        return .Err(.Grammar { rule: .OperatorCall })
+                    }
+                    if args.len() != 1u64 {
+                        return .Err(.Grammar { rule: .OperatorCall })
+                    }
+                    return .Ok(())
+                }
+                .None => {}
+            }
+            let target: calc_func.FunctionCallTarget = match catalogue_call(name_text, loaded) {
+                .Some(t) => t
+                .None => return .Ok(())
+            }
+            let operands: Vec<calc_func.OperandForm> = Vec.with_capacity<calc_func.OperandForm>(args.len())
+            let i: u64 = 0u64
+            while i < args.len() {
+                operands.push(operand_form(tree, args[i], loaded))
+                i += 1u64
+            }
+            match target.check_entry(operands.view_of()) {
+                .Ok(()) => .Ok(())
+                .Err(rule) => .Err(.Function { function: target.id(), rule })
+            }
+        }
+        .InvokeExpr => {
+            let callee: calc_syntax.SyntaxNodeId = match tree.first_child_node(nid) {
+                .Some(c) => c
+                .None => return .Ok(())
+            }
+            match operand_form(tree, callee, loaded) {
+                .Call { id } => match calc_func.catalogue_resolve_opt(id) {
+                    .Some(target) => match target.check_called() {
+                        .Ok(()) => .Ok(())
+                        .Err(rule) => .Err(.Function { function: id, rule })
+                    }
+                    .None => .Ok(())
+                }
+                .Constant | .ArrayConstant | .Expression | .Missing => {
+                    .Err(.Grammar { rule: .NotCallable })
+                }
+                .Reference | .Lambda | .Let | .Name | .Invocation => .Ok(())
+            }
+        }
+        .RangeExpr => {
+            if node.children.len() != 3u64 {
+                return .Ok(())
+            }
+            let (left_id, colon_tid, right_id): (calc_syntax.SyntaxNodeId, calc_syntax.TokenId, calc_syntax.SyntaxNodeId) =
+                match (node.children[0u64], node.children[1u64], node.children[2u64]) {
+                    (.Node(l), .Token(c), .Node(r)) => (l, c, r)
+                    _ => return .Ok(())
+                }
+            let left_span: calc_syntax.TextSpan = tree.node_view(left_id).span
+            let colon_span: calc_syntax.TextSpan = tree.token_view(colon_tid).span
+            let right_span: calc_syntax.TextSpan = tree.node_view(right_id).span
+            let spaced: bool = (left_span.start + left_span.len != colon_span.start)
+                || (colon_span.start + colon_span.len != right_span.start)
+            if spaced {
+                let lk: calc_syntax.SyntaxKind = tree.node_view(left_id).kind
+                let rk: calc_syntax.SyntaxKind = tree.node_view(right_id).kind
+                if lk == .NumberLiteralExpr || rk == .NumberLiteralExpr {
+                    return .Err(.Grammar { rule: .SpacedRowRange })
+                }
+            }
+            .Ok(())
+        }
+        .IntersectionExpr => {
+            let ops: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+            let oi: u64 = 0u64
+            while oi < ops.len() {
+                let op_id: calc_syntax.SyntaxNodeId = ops[oi]
+                let inner: calc_syntax.SyntaxNodeId = op_id
+                loop {
+                    let ik: calc_syntax.SyntaxKind = tree.node_view(inner).kind
+                    if ik != .GroupingExpr && ik != .PrefixExpr {
+                        break
+                    }
+                    match tree.first_child_node(inner) {
+                        .Some(next_id) => inner = next_id
+                        .None => break
+                    }
+                }
+                let bare_function: bool = if tree.node_view(inner).kind == .IdentifierExpr {
+                    match only_token(tree, inner) {
+                        .Some(tid) => catalogue_call(tree.token_view(tid).text, loaded) is .Some(_)
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                let form_refused: bool = match operand_form(tree, op_id, loaded) {
+                    .Constant | .ArrayConstant => true
+                    .Call { id } => match calc_func.catalogue_resolve_opt(id) {
+                        .Some(target) => !target.result_form().may_be_reference_or_callable()
+                        .None => false
+                    }
+                    _ => false
+                }
+                if bare_function || form_refused {
+                    return .Err(.Grammar { rule: .IntersectionOperand })
+                }
+                oi += 1u64
+            }
+            .Ok(())
+        }
+        .NumberLiteralExpr => {
+            match only_token(tree, nid) {
+                .Some(tid) => {
+                    if !calc_func.literal_scale_is_readable(tree.token_view(tid).text) {
+                        return .Err(.Grammar { rule: .NumberLiteral })
+                    }
+                }
+                .None => {}
+            }
+            .Ok(())
+        }
+        _ => .Ok(())
+    }
+}
+
+/// `LET(name1, value1, [name2, value2, ...], calculation)`: odd count >= 3, declarable names, no duplicates.
+priv fn check_let(
+    tree: calc_syntax.SyntaxTree,
+    arguments: [calc_syntax.SyntaxNodeId],
+) -> Result<(), Rejection> {
+    let count: u64 = arguments.len()
+    if count < 3u64 || (count % 2u64) == 0u64 {
+        return .Err(.Grammar { rule: .BindingArguments })
+    }
+    let names: Vec<calc_syntax.SyntaxNodeId> = []
+    let i: u64 = 0u64
+    while i + 1u64 < count {
+        let name_id: calc_syntax.SyntaxNodeId = arguments[i]
+        if !declares_a_name(tree, name_id) {
+            return .Err(.Grammar { rule: .DeclaredName })
+        }
+        names.push(name_id)
+        i += 2u64
+    }
+    if declares_twice(tree, names.view_of()) {
+        return .Err(.Grammar { rule: .DuplicateLetName })
+    }
+    .Ok(())
+}
+
+/// `LAMBDA([parameter1, ...], calculation)`: at least the calculation, declarable names,
+/// no duplicates, and optional parameters must trail required parameters.
+priv fn check_lambda(
+    tree: calc_syntax.SyntaxTree,
+    arguments: [calc_syntax.SyntaxNodeId],
+) -> Result<(), Rejection> {
+    let count: u64 = arguments.len()
+    if count == 0u64 {
+        return .Err(.Grammar { rule: .BindingArguments })
+    }
+    let param_count: u64 = count - 1u64
+    let params: Vec<calc_syntax.SyntaxNodeId> = Vec.with_capacity<calc_syntax.SyntaxNodeId>(param_count)
+    let i: u64 = 0u64
+    while i < param_count {
+        let pid: calc_syntax.SyntaxNodeId = arguments[i]
+        if !declares_a_name(tree, pid) {
+            return .Err(.Grammar { rule: .DeclaredName })
+        }
+        params.push(pid)
+        i += 1u64
+    }
+    if declares_twice(tree, params.view_of()) {
+        return .Err(.Grammar { rule: .DuplicateLambdaParameter })
+    }
+    let seen_optional: bool = false
+    let j: u64 = 0u64
+    while j < params.len() {
+        let pid: calc_syntax.SyntaxNodeId = params[j]
+        if tree.node_view(pid).kind == .IdentifierExpr {
+            match only_token(tree, pid) {
+                .Some(tid) => {
+                    let (_sp, opt): (str, bool) = declared_spelling(tree.token_view(tid).text)
+                    if opt {
+                        seen_optional = true
+                    } else if seen_optional {
+                        return .Err(.Grammar { rule: .Syntax })
+                    }
+                }
+                .None => {}
+            }
+        }
+        j += 1u64
+    }
+    .Ok(())
+}
+
+/// Whether a declaration node that is an `IdentifierExpr` declares a valid Excel name.
+priv fn declares_a_name(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    if tree.node_view(nid).kind != .IdentifierExpr {
+        return true
+    }
+    match only_token(tree, nid) {
+        .Some(tid) => {
+            let (name, _opt): (str, bool) = declared_spelling(tree.token_view(tid).text)
+            is_declarable_name(name)
+        }
+        .None => true
+    }
+}
+
+/// Whether two declaration nodes declare the same folded parameter name.
+priv fn declares_twice(
+    tree: calc_syntax.SyntaxTree,
+    names: [calc_syntax.SyntaxNodeId],
+) -> bool {
+    let keys: Vec<str> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nid: calc_syntax.SyntaxNodeId = names[i]
+        if tree.node_view(nid).kind != .IdentifierExpr {
+            i += 1u64
+            continue
+        }
+        let tid: calc_syntax.TokenId = match only_token(tree, nid) {
+            .Some(t) => t
+            .None => {
+                i += 1u64
+                continue
+            }
+        }
+        let (sp, _opt): (str, bool) = declared_spelling(tree.token_view(tid).text)
+        let key: str = parameter_key(sp)
+        let j: u64 = 0u64
+        while j < keys.len() {
+            if keys[j] == key {
+                return true
+            }
+            j += 1u64
+        }
+        keys.push(move key)
+        i += 1u64
+    }
+    false
+}
+
+/// The form of an operand from its syntax alone: parentheses are transparent.
+/// `#REF!` is `OperandForm.Reference`; other errors are `OperandForm.Constant`.
+pub fn operand_form(
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+    loaded: bool,
+) -> calc_func.OperandForm {
+    let cur: calc_syntax.SyntaxNodeId = node_id
+    loop {
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(cur)
+        match node.kind {
+            .GroupingExpr => match tree.first_child_node(cur) {
+                .Some(inner) => {
+                    cur = inner
+                    continue
+                }
+                .None => return .Expression
+            }
+            .ErrorLiteralExpr => {
+                match only_token(tree, cur) {
+                    .Some(tid) => {
+                        if tree.token_view(tid).error_code() == .Some(.Ref) {
+                            return .Reference
+                        }
+                    }
+                    .None => {}
+                }
+                return .Constant
+            }
+            .NumberLiteralExpr | .StringLiteralExpr => return .Constant
+            .ArrayLiteralExpr => return .ArrayConstant
+            .OmittedArgExpr => return .Missing
+            .IdentifierExpr => {
+                let text: str = match only_token(tree, cur) {
+                    .Some(tid) => tree.token_view(tid).text.clone()
+                    .None => ""
+                }
+                if std.text.eq_ignore_ascii_case(text, "TRUE") || std.text.eq_ignore_ascii_case(text, "FALSE") {
+                    return .Constant
+                }
+                return .Name
+            }
+            .QuotedIdentifierExpr => return .Name
+            .QualifiedReferenceExpr
+            | .SheetSpan3DReferenceExpr
+            | .RangeExpr
+            | .TrimRangeExpr
+            | .IntersectionExpr
+            | .UnionExpr => return .Reference
+            .PrefixExpr => {
+                if node.children.len() == 2u64 {
+                    match node.children[0u64] {
+                        .Token(op_tid) => {
+                            if tree.token_view(op_tid).kind == .At {
+                                return .Reference
+                            }
+                        }
+                        .Node(_) => {}
+                    }
+                }
+                return .Expression
+            }
+            .PostfixExpr => {
+                if node.children.len() == 2u64 {
+                    match node.children[1u64] {
+                        .Token(op_tid) => {
+                            if tree.token_view(op_tid).kind == .Hash {
+                                return .Reference
+                            }
+                        }
+                        .Node(_) => {}
+                    }
+                }
+                return .Expression
+            }
+            .BinaryExpr => return .Expression
+            .InvokeExpr => return .Invocation
+            .CallExpr => {
+                if node.children.len() == 2u64 {
+                    match node.children[0u64] {
+                        .Token(name_tid) => {
+                            let name_text: str = tree.token_view(name_tid).text.clone()
+                            match binding_call(file_unprefixed(name_text)) {
+                                .Some(.Let) => return .Let
+                                .Some(.Lambda) => return .Lambda
+                                .None => {
+                                    if operator_call(name_text, loaded) is .Some(_) {
+                                        return .Reference
+                                    }
+                                    match catalogue_call(name_text, loaded) {
+                                        .Some(target) => return .Call { id: target.id() }
+                                        .None => return .Invocation
+                                    }
+                                }
+                            }
+                        }
+                        .Node(_) => return .Invocation
+                    }
+                }
+                return .Invocation
+            }
+            .MissingExpr | .UnsupportedExpr | .FormulaRoot | .ArgumentList => return .Name
+        }
+    }
+    .Name
+}
+
+// ---------------------------------------------------------------------------
+// Forced User-Function Call Doubling & Un-Doubling
+// ---------------------------------------------------------------------------
+
+/// A typed formula with each call written `_xludf.X(...)` stored as `_xludf._xludf.X(...)`.
+pub fn literal_forced_calls(text: str) -> Option<str> {
+    let prefix: str = calc_func.USER_DEFINED_FUNCTION_PREFIX
+    if !contains_ascii_ci(text, prefix) {
+        return .None
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let edits: Vec<(u64, u64, str)> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .CallExpr && !node.children.is_empty() {
+            match node.children[0u64] {
+                .Token(name_tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(name_tid)
+                    if without_prefix(tv.text, prefix) is .Some(_) {
+                        edits.push((tv.span.start, tv.span.start, prefix.clone()))
+                    }
+                }
+                .Node(_) => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+        let i: u64 = 0u64
+        while i < kids.len() {
+            pending.push(kids[i])
+            i += 1u64
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    apply_readback_edits(text, move edits)
+}
+
+/// A stored formula with each literal-name call (`_xludf._xludf.X(...)`) written back as `_xludf.X(...)`.
+pub fn saved_forced_calls(text: str) -> Option<str> {
+    let prefix: str = calc_func.USER_DEFINED_FUNCTION_PREFIX
+    let doubled: str = prefix.clone()
+    doubled.push(prefix)
+    if !contains_ascii_ci(text, doubled) {
+        return .None
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let edits: Vec<(u64, u64, str)> = []
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if node.kind == .CallExpr && !node.children.is_empty() {
+            match node.children[0u64] {
+                .Token(name_tid) => {
+                    let tv: view calc_syntax.Token = tree.token_view(name_tid)
+                    let has_double: bool = match without_prefix(tv.text, prefix) {
+                        .Some(rest) => without_prefix(rest, prefix) is .Some(_)
+                        .None => false
+                    }
+                    if has_double {
+                        edits.push((tv.span.start, tv.span.start + prefix.len(), ""))
+                    }
+                }
+                .Node(_) => {}
+            }
+        }
+        let kids: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+        let i: u64 = 0u64
+        while i < kids.len() {
+            pending.push(kids[i])
+            i += 1u64
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    apply_readback_edits(text, move edits)
+}
+
+// ---------------------------------------------------------------------------
+// Canonicalizing Entry Numbers (15 sig digits, 21-char fixed-point threshold)
+// ---------------------------------------------------------------------------
+
+/// Canonical numeric spellings in an admitted worksheet formula, when its text changes.
+/// Preserves row references, string contents, and non-literal operators intact.
+pub fn canonicalize_entry_numbers(tree: calc_syntax.SyntaxTree) -> Option<str> {
+    if !tree.diagnostics.is_empty() {
+        return .None
+    }
+    let edits: Map<u64, str> = Map.new<u64, str>()
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    provide { calc_soft87.SoftAmdFpu } {
+        while !pending.is_empty() {
+            let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { NotFound { .. } => break }
+            let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+            match node.kind {
+                .NumberLiteralExpr => {
+                    match only_token(tree, nid) {
+                        .Some(tid) => canonicalize_number(tree, tid, .None, mut edits)
+                        .None => {}
+                    }
+                    continue
+                }
+                .PrefixExpr => {
+                    if node.children.len() == 2u64 {
+                        match (node.children[0u64], node.children[1u64]) {
+                            (.Token(sign_tid), .Node(num_nid)) => {
+                                let sk: calc_syntax.TokenKind = tree.token_view(sign_tid).kind
+                                if (sk == .Plus || sk == .Minus) && tree.node_view(num_nid).kind == .NumberLiteralExpr {
+                                    match only_token(tree, num_nid) {
+                                        .Some(num_tid) => {
+                                            canonicalize_number(tree, num_tid, .Some(sign_tid), mut edits)
+                                            continue
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .RangeExpr | .TrimRangeExpr => {
+                    // Bare numbers here denote whole rows.
+                    let kids: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+                    let ki: u64 = 0u64
+                    while ki < kids.len() {
+                        if tree.node_view(kids[ki]).kind != .NumberLiteralExpr {
+                            pending.push(kids[ki])
+                        }
+                        ki += 1u64
+                    }
+                    continue
+                }
+                .ArrayLiteralExpr => {
+                    // Excel reprints array constants without whitespace between elements.
+                    let atids: Vec<calc_syntax.TokenId> = tree.node_token_ids(nid)
+                    let ai: u64 = 1u64
+                    while ai < atids.len() {
+                        omit_leading_trivia(tree, atids[ai], mut edits)
+                        ai += 1u64
+                    }
+                }
+                .ArgumentList => {
+                    // Excel keeps space after an argument separator and drops space before it.
+                    let ci: u64 = 0u64
+                    while ci < node.children.len() {
+                        match node.children[ci] {
+                            .Token(tid) => {
+                                if tree.token_view(tid).kind == .Comma {
+                                    omit_leading_trivia(tree, tid, mut edits)
+                                }
+                            }
+                            .Node(_) => {}
+                        }
+                        ci += 1u64
+                    }
+                }
+                _ => {}
+            }
+            let kids: Vec<calc_syntax.SyntaxNodeId> = entry_child_nodes(tree, nid)
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                pending.push(kids[ki])
+                ki += 1u64
+            }
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tids: Vec<calc_syntax.TokenId> = tree.token_ids()
+    let i: u64 = 0u64
+    while i < tids.len() {
+        let tv: view calc_syntax.Token = tree.token_view(tids[i])
+        let ti: u64 = 0u64
+        while ti < tv.leading_trivia.len() {
+            let tr_start: u64 = tv.leading_trivia[ti].span.start
+            match edits.get_view(tr_start) {
+                .Some(rep) => out.push_str(rep)
+                .None => out.push_str(tv.leading_trivia[ti].text)
+            }
+            ti += 1u64
+        }
+        match edits.get_view(tv.span.start) {
+            .Some(rep) => out.push_str(rep)
+            .None => out.push_str(tv.text)
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn omit_leading_trivia(
+    tree: calc_syntax.SyntaxTree,
+    tid: calc_syntax.TokenId,
+    mut edits: Map<u64, str>,
+) {
+    let tv: view calc_syntax.Token = tree.token_view(tid)
+    let i: u64 = 0u64
+    while i < tv.leading_trivia.len() {
+        edits.insert(tv.leading_trivia[i].span.start, "")
+        i += 1u64
+    }
+}
+
+priv fn canonicalize_number(
+    tree: calc_syntax.SyntaxTree,
+    tid: calc_syntax.TokenId,
+    sign_opt: Option<calc_syntax.TokenId>,
+    mut edits: Map<u64, str>,
+) needs { calc_soft87.Fpu } {
+    let tv: view calc_syntax.Token = tree.token_view(tid)
+    let value: f64 = match calc_func.number_literal(tv.text) {
+        .Some(v) => v
+        .None => return
+    }
+    match sign_opt {
+        .Some(sign_tid) => {
+            let sv: view calc_syntax.Token = tree.token_view(sign_tid)
+            if sv.span.end() == tv.span.start && (sv.kind == .Plus || value == 0.0) {
+                edits.insert(sv.span.start, "")
+            }
+        }
+        .None => {}
+    }
+    let printed: str = if value == 0.0 {
+        "0"
+    } else {
+        format_entry_number(value)
+    }
+    if printed != tv.text {
+        edits.insert(tv.span.start, move printed)
+    }
+}
+
+/// Formats a positive finite normal `f64` with Excel's 15 significant digits and 21-char fixed-point cutoff.
+priv fn format_entry_number(value: f64) -> str {
+    let ed: calc_func.ExactDecimal = calc_func.number_text_decimal(std.f64.abs(value))
+    let raw_digits: str = ed.coefficient.digits()
+    let raw_bytes: [u8] = raw_digits
+    if raw_bytes.is_empty() || (raw_bytes.len() == 1u64 && raw_bytes[0u64] == 48u8) {
+        return "0"
+    }
+    let sci_exp: i32 = ed.exponent + (raw_bytes.len().to_i32() - 1i32)
+    // Trim trailing zeros while keeping at least 1 digit.
+    let kept: u64 = raw_bytes.len()
+    while kept > 1u64 && raw_bytes[kept - 1u64] == 48u8 {
+        kept -= 1u64
+    }
+    let digits: str = slice_bytes_str(raw_digits, 0u64, kept)
+    let point: i32 = sci_exp + 1i32
+    let width: u64 = if point <= 0i32 {
+        (2i32 - point).to_u64() + kept
+    } else if point.to_u64() >= kept {
+        point.to_u64()
+    } else {
+        kept + 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    if width > MAX_ENTRY_NUMBER_DISPLAY_LEN {
+        // Scientific notation: `d[.ddd]E+nn` / `d[.ddd]E-nn` (minimum 2 exponent digits).
+        let dbytes: [u8] = digits
+        out.push_byte(dbytes[0u64])
+        if kept > 1u64 {
+            out.push_byte(46u8) // '.'
+            out.push_bytes(dbytes[1u64..kept])
+        }
+        out.push_byte(69u8) // 'E'
+        if sci_exp < 0i32 {
+            out.push_byte(45u8) // '-'
+        } else {
+            out.push_byte(43u8) // '+'
+        }
+        let mag: u64 = calc_soft87.i32_unsigned_abs(sci_exp).to_u64()
+        if mag < 10u64 {
+            out.push_byte(48u8) // '0'
+        }
+        out.push_u64(mag)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    if point <= 0i32 {
+        out.push_str("0.")
+        let zeros: u64 = (0i32 - point).to_u64()
+        let zi: u64 = 0u64
+        while zi < zeros {
+            out.push_byte(48u8)
+            zi += 1u64
+        }
+        out.push_str(digits)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let pu: u64 = point.to_u64()
+    let dbytes: [u8] = digits
+    if pu < kept {
+        out.push_bytes(dbytes[0u64..pu])
+        out.push_byte(46u8) // '.'
+        out.push_bytes(dbytes[pu..kept])
+    } else {
+        out.push_bytes(dbytes[0u64..kept])
+        let zeros: u64 = pu - kept
+        let zi: u64 = 0u64
+        while zi < zeros {
+            out.push_byte(48u8)
+            zi += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
