@@ -1,0 +1,1551 @@
+namespace calc_ffi
+
+// ---------------------------------------------------------------------------
+// Shared Layer 2 + Layer 3 Formula Kernel Helpers
+// Ported from $DNACALC_ROOT/crates/calc-formula-kernel/src/{parts,entry,result,display}.rs
+// and $DNACALC_ROOT/crates/calc-session-types/src/address.rs.
+//
+// Reused directly by both `formula_session.blood` (Wave B1b) and
+// `workbook.blood` (Wave B1c: `dna_enter`, `dna_workbook_steps`, `dna_workbook_part`).
+// ---------------------------------------------------------------------------
+
+/// Maximum number of trace steps emitted by `dna_formula_steps` / `dna_workbook_steps`.
+pub const MAX_TRACE_STEPS: u64 = 120u64
+
+/// Maximum number of cells written as an array constant in `formula_literal`.
+priv const LITERAL_CELLS: u64 = 1u64 << 16u64
+
+// ---------------------------------------------------------------------------
+// UTF-16 Formula Places & Slice Helpers
+// ---------------------------------------------------------------------------
+
+/// UTF-16 code unit length of a formula text for clamping spans and carets.
+@derive(Copy, Eq, Show)
+pub struct Places {
+    pub units: u64
+}
+
+pub fn Places.of(text: str) -> Places {
+    Places { units: std.utf16.utf8_to_utf16(text).len() }
+}
+
+pub fn Places.unit(p: Places, place: u32) -> u64 {
+    let q: u64 = place.to_u64()
+    if q < p.units { q } else { p.units }
+}
+
+pub fn Places.push(p: Places, mut rows: TableBuilder, start: u64, length: u64) {
+    let from: u64 = if start < p.units { start } else { p.units }
+    let end_raw: u64 = if length > p.units - from { p.units } else { from + length }
+    let to: u64 = if end_raw < p.units { end_raw } else { p.units }
+    rows.add_u32(from.to_u32())
+    rows.add_u32((to - from).to_u32())
+}
+
+/// Slices `units[start..start+len]` and decodes strict UTF-16 to `str`.
+pub fn utf16_slice_str(units: [u16], start: u64, len: u64) -> Option<str> {
+    if start > units.len() || len > units.len() - start {
+        return .None
+    }
+    let slice: Vec<u16> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        slice.push(units[start + i])
+        i = i + 1u64
+    }
+    try {
+        .Some(std.utf16.utf16_to_utf8_strict(slice.view_of())?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let sum: u64 = a.to_u64() + b.to_u64()
+    if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// Address & Sheet Display Formatting (`calc-session-types/src/address.rs`)
+// ---------------------------------------------------------------------------
+
+/// A column's A1 letters: `1 -> "A"`, `26 -> "Z"`, `27 -> "AA"`, `16384 -> "XFD"`.
+pub fn column_letters(column: u32) -> str {
+    let rev: Vec<u8> = []
+    let col: u32 = column
+    while col > 0u32 {
+        let digit: u32 = (col - 1u32) % 26u32
+        rev.push((65u32 + digit).to_u8())
+        col = (col - 1u32) / 26u32
+    }
+    let out: str = ""
+    let i: u64 = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        std.text.push_scalar(mut out, rev[i].to_u32())
+    }
+    out
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn cell_like_upper(upper: str) -> bool {
+    let bs: [u8] = upper
+    let n: u64 = bs.len()
+    let split: u64 = n
+    while split > 0u64 && is_ascii_digit(bs[split - 1u64]) {
+        split = split - 1u64
+    }
+    if split == 0u64 || split > 3u64 || split == n {
+        return false
+    }
+    let col: u32 = 0u32
+    let i: u64 = 0u64
+    while i < split {
+        let b: u8 = bs[i]
+        if b < 65u8 || b > 90u8 {
+            return false
+        }
+        col = col * 26u32 + (b - 65u8).to_u32() + 1u32
+        i = i + 1u64
+    }
+    if col < 1u32 || col > calc_value.MAX_COLUMNS {
+        return false
+    }
+    let row_str: str = upper[split..].clone()
+    let row: u64 = try {
+        std.text.parse_u64(row_str)?
+    } catch {
+        std.Malformed | std.Overflow => return false
+    }
+    row >= 1u64 && row <= calc_value.MAX_ROWS.to_u64()
+}
+
+/// Formats a sheet name for A1 reference text (quoting with doubled `''` whenever
+/// non-plain, cell-like, or R1C1-like).
+pub fn quoted_sheet(name: str) -> str {
+    let bs: [u8] = name
+    let plain: bool = if bs.len() == 0u64 {
+        false
+    } else if !(is_ascii_alpha(bs[0u64]) || bs[0u64] == 95u8) {
+        false
+    } else {
+        let ok: bool = true
+        let i: u64 = 1u64
+        while i < bs.len() {
+            let b: u8 = bs[i]
+            if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8) {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+        ok
+    }
+    let upper: str = std.text.ascii_upper_str(name)
+    let ubs: [u8] = upper
+    let r1c1_like: bool = if upper == "R" || upper == "C" {
+        true
+    } else if ubs.len() >= 1u64 && ubs[0u64] == 82u8 {
+        let ok: bool = true
+        let i: u64 = 1u64
+        while i < ubs.len() {
+            let b: u8 = ubs[i]
+            if !(is_ascii_digit(b) || b == 67u8) {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+        ok
+    } else {
+        false
+    }
+    if plain && !cell_like_upper(upper) && !r1c1_like {
+        return name.clone()
+    }
+    let out: str = "'"
+    let i: u64 = 0u64
+    let n: u64 = name.len()
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(name, i)
+        if d.c == 39u32 {
+            out.push("''")
+        } else {
+            std.text.push_scalar(mut out, d.c)
+        }
+        i = i + d.len
+    }
+    out.push("'")
+    out
+}
+
+/// Formats an area on its own worksheet: `A1` for one cell, `A1:B3` otherwise.
+pub fn display_local_area(area: calc_value.GridArea) -> str {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let out: str = column_letters(first.column())
+    out.push_u64(first.row().to_u64())
+    if first == last {
+        return out
+    }
+    out.push(":")
+    out.push(column_letters(last.column()))
+    out.push_u64(last.row().to_u64())
+    out
+}
+
+/// Formats a cell with its sheet qualifier: `Sheet1!B3` or `'Q2 Data'!B3`.
+pub fn display_cell_with(sheet_name: Option<str>, cell: calc_value.CellKey) -> str {
+    let out: str = match sheet_name {
+        .Some(name) => quoted_sheet(name)
+        .None => "(no sheet)"
+    }
+    out.push("!")
+    out.push(column_letters(cell.column()))
+    out.push_u64(cell.row().to_u64())
+    out
+}
+
+/// Formats an area with its sheet qualifier: `Sheet1!A1:A3` or `Sheet1!B1`.
+pub fn display_area_with(sheet_name: Option<str>, area: calc_value.GridArea) -> str {
+    let out: str = match sheet_name {
+        .Some(name) => quoted_sheet(name)
+        .None => "(no sheet)"
+    }
+    out.push("!")
+    out.push(display_local_area(area))
+    out
+}
+
+/// Formats a UTF-16 `TextSpan` as `start..end`.
+pub fn display_span(span: calc_syntax.TextSpan) -> str {
+    let out: str = ""
+    out.push_u64(span.start)
+    out.push("..")
+    out.push_u64(span.end())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Value Display, `shown`, `formatted_text`, & `formula_literal`
+// Ported from `calc-formula-kernel/src/{display,result}.rs`.
+// ---------------------------------------------------------------------------
+
+priv fn format_f64_shortest(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+/// A value alone without its type (`7`, `ax`, `TRUE`, `#N/A`, `""` for blank).
+pub fn display_plain(value: view calc_value.CalcValue) -> str {
+    if value.is_excel_overflow() {
+        let num: f64 = value.as_number() ?? 0.0
+        let prof: calc_func.FormatProfile = calc_func.format_profile(.EnUs)
+        return calc_func.format_general(prof, num)
+    }
+    match value.core() {
+        .Number { value: n } => format_f64_shortest(n)
+        .Text { value: t } => t.to_string_lossy()
+        .Logical { value: b } => if b { "TRUE" } else { "FALSE" }
+        .Error { code } => code.excel_spelling()
+        .Empty => ""
+        .Missing => "(omitted)"
+        .Array { value: arr } => {
+            let sh: calc_value.ArrayShape = arr.shape()
+            let out: str = "{"
+            out.push_u64(sh.rows)
+            out.push("x")
+            out.push_u64(sh.cols)
+            out.push(" array}")
+            out
+        }
+        .Reference { .. } => "(reference)"
+    }
+}
+
+/// A value as a cell of Excel's standard column width shows it under `profile`.
+pub fn display_shown(
+    value: view calc_value.CalcValue,
+    profile: Option<calc_func.FormatProfile>,
+) -> str {
+    match value.core() {
+        .Number { value: n } => match profile {
+            .Some(prof) => calc_func.format_general(prof, n)
+            .None => display_plain(value)
+        }
+        _ => display_plain(value)
+    }
+}
+
+/// Formats one scalar `CalcValue` under Excel number format `code` (`result.rs:589-604`).
+pub fn formatted_text(
+    value: view calc_value.CalcValue,
+    profile: calc_func.FormatProfile,
+    code: str,
+    date_system: calc_func.DateSystem,
+) -> Result<str, str> needs { calc_soft87.Fpu, calc_func.Collation } {
+    let is_num_or_txt: bool = match value.core() {
+        .Number { .. } | .Text { .. } => true
+        _ => false
+    }
+    if !is_num_or_txt {
+        return .Ok(display_shown(value, .Some(profile.clone())))
+    }
+    let res: Result<str, calc_func.CellFormatError> =
+        calc_func.format_cell_text_localized(profile, date_system, value.clone(), code)
+    match res {
+        .Ok(s) => .Ok(s.clone())
+        .Err(.Unshowable) => .Err("This value cannot be shown in that format")
+        .Err(.NotModelled) => .Err("This number format is not modelled")
+    }
+}
+
+priv fn escape_excel_quotes(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if d.c == 34u32 {
+            out.push("\"\"")
+        } else {
+            std.text.push_scalar(mut out, d.c)
+        }
+        i = i + d.len
+    }
+    out
+}
+
+/// A value with its type (`number 7`, `text "ax"`, `logical TRUE`, `error #N/A`, `blank`).
+pub fn display_value_typed(value: view calc_value.CalcValue) -> str {
+    match value.core() {
+        .Number { value: n } => {
+            let out: str = "number "
+            out.push(format_f64_shortest(n))
+            out
+        }
+        .Text { value: t } => {
+            let out: str = "text \""
+            out.push(escape_excel_quotes(t.to_string_lossy()))
+            out.push("\"")
+            out
+        }
+        .Logical { value: b } => if b { "logical TRUE" } else { "logical FALSE" }
+        .Error { code } => {
+            let out: str = "error "
+            out.push(code.excel_spelling())
+            out
+        }
+        .Empty => "blank"
+        .Missing => "omitted argument"
+        .Array { value: arr } => {
+            let sh: calc_value.ArrayShape = arr.shape()
+            let out: str = "array of "
+            out.push_u64(sh.rows)
+            out.push(" rows by ")
+            out.push_u64(sh.cols)
+            out.push(" columns")
+            out
+        }
+        .Reference { .. } => "reference"
+    }
+}
+
+priv fn scalar_formula_literal(value: view calc_value.CalcValue) -> Result<str, str> {
+    match value.core() {
+        .Number { value: n } => {
+            if !std.f64.is_finite(n) {
+                return .Err("a number a formula cannot write")
+            }
+            .Ok(format_f64_shortest(n))
+        }
+        .Text { value: t } => {
+            let out: str = "\""
+            out.push(escape_excel_quotes(t.to_string_lossy()))
+            out.push("\"")
+            .Ok(out)
+        }
+        .Logical { value: b } => .Ok(if b { "TRUE" } else { "FALSE" })
+        .Error { code } => .Ok(code.excel_spelling())
+        .Empty => .Ok("0")
+        .Missing => .Err("an omitted argument has no value")
+        .Reference { .. } => .Err("a reference has no value to write")
+        .Array { .. } => .Err("an array inside an array")
+    }
+}
+
+/// A value written as Excel formula constant text (`7`, `"ax"`, `TRUE`, `#N/A`, `{1,2;3,4}`).
+pub fn formula_literal(value: view calc_value.CalcValue) -> Result<str, str> {
+    match value.core() {
+        .Array { value: arr } => {
+            let count: u64 = arr.cell_count()
+            if count > LITERAL_CELLS {
+                let msg: str = "an array of more than "
+                msg.push_u64(LITERAL_CELLS)
+                msg.push(" values is too large to write in a formula")
+                return .Err(msg)
+            }
+            let sh: calc_value.ArrayShape = arr.shape()
+            let cells: [calc_value.CalcValue] = arr.cells_view()
+            let out: str = "{"
+            let r: u64 = 0u64
+            while r < sh.rows {
+                if r > 0u64 {
+                    out.push(";")
+                }
+                let c: u64 = 0u64
+                while c < sh.cols {
+                    if c > 0u64 {
+                        out.push(",")
+                    }
+                    let idx: u64 = r * sh.cols + c
+                    let lit: str = match scalar_formula_literal(cells[idx]) {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(e)
+                    }
+                    out.push(lit)
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            out.push("}")
+            .Ok(out)
+        }
+        _ => scalar_formula_literal(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic & Refusal Display (`calc-formula-kernel/src/display.rs`)
+// ---------------------------------------------------------------------------
+
+/// A diagnostic emitted by formula compilation or evaluation.
+pub enum FormulaDiagnostic {
+    UserFunction { message: str }
+    Syntax { diagnostic: calc_syntax.SyntaxDiagnostic }
+    Compile { error: calc_fml.CompileError }
+    Eval { fault: calc_fml.EvalFault }
+}
+
+/// Uppercases the function prefix before `": "` while keeping runtime detail intact.
+pub fn user_function_diagnostic(message: str) -> str {
+    let bs: [u8] = message
+    let i: u64 = 0u64
+    while i + 1u64 < bs.len() {
+        if bs[i] == 58u8 && bs[i + 1u64] == 32u8 {
+            let prefix: str = std.text.ascii_upper_str(message[..i].clone())
+            prefix.push(": ")
+            prefix.push(message[i + 2u64..].clone())
+            return prefix
+        }
+        i = i + 1u64
+    }
+    message.clone()
+}
+
+/// Typed work-package owner of a compile error (determines `DNA_NOT_MODELLED` vs `DNA_REFUSED`).
+pub fn compile_owner(error: calc_fml.CompileError) -> Option<str> {
+    error.owner()
+}
+
+/// Typed work-package owner of an evaluation fault (determines `DNA_NOT_MODELLED` vs `DNA_REFUSED`).
+pub fn eval_owner(fault: calc_fml.EvalFault) -> Option<str> {
+    match fault {
+        .Function { fault: .NotHeld { owner, .. } } => .Some(owner.clone())
+        .Function { fault: .Deferred { class, .. } } => .Some(class.owner())
+        .NotModelled { owner, .. } => .Some(owner.clone())
+        _ => .None
+    }
+}
+
+pub fn display_bind_error(error: calc_fml.BindError) -> str {
+    match error {
+        .OutsideGrid => "it lies outside the grid"
+        .UnknownSheet { name } => {
+            let s: str = "there is no sheet named "
+            s.push(name)
+            s
+        }
+        .ExternalWorkbook => "a reference to another workbook is not modelled (bead dc-b1l)"
+        .SheetSpan => "a run of sheets is not bound without the workbook's sheet order (bead dc-b1l)"
+        .UnknownTable { name } => {
+            let s: str = "there is no table named "
+            s.push(name)
+            s
+        }
+        .UnknownColumn { name } => {
+            let s: str = "the table has no column named "
+            s.push(name)
+            s
+        }
+        .TablesNotModelled => "a structured reference needs the workbook's tables (bead dc-b1l)"
+        .StructuredReference => "this combination of table sections is not bound (bead dc-b1l)"
+        .QualifiedNonReference => "a sheet qualifier stands before something that is not a reference"
+        .LoneRowOrColumn => "a lone row or column with $ is no A1 reference"
+        .InArrayConstant => "an array constant holds constants only"
+        .UnsupportedSyntax => "the parser does not support this syntax"
+    }
+}
+
+pub fn display_compile_error(error: calc_fml.CompileError) -> str {
+    match error {
+        .Rejected { span, rule: .Grammar { rule: .Syntax } } => {
+            let s: str = "syntax at "
+            s.push(display_span(span))
+            s.push(": the formula does not parse")
+            s
+        }
+        .Rejected { span, rule } => {
+            let s: str = "Excel refuses this formula at "
+            s.push(display_span(span))
+            s.push(": ")
+            s.push(calc_fml.rejection_detail(rule))
+            s
+        }
+        .Reference { span, error: berr } => {
+            let s: str = "reference at "
+            s.push(display_span(span))
+            s.push(" refused: ")
+            s.push(display_bind_error(berr))
+            s
+        }
+        .NotModelled { span, gap: .Construct { construct, owner } } => {
+            let s: str = "not compiled yet at "
+            s.push(display_span(span))
+            s.push(": ")
+            s.push(construct)
+            s.push(" (bead ")
+            s.push(owner)
+            s.push(")")
+            s
+        }
+        .NotModelled { span, gap: .UnknownFunction { spelling } } => {
+            let s: str = "unknown function at "
+            s.push(display_span(span))
+            s.push(": ")
+            s.push(spelling)
+            s
+        }
+        .NotModelled { span, gap: .NumberLiteral } => {
+            let s: str = "number at "
+            s.push(display_span(span))
+            s.push(": its Excel value is not modelled (bead dc-b1l)")
+            s
+        }
+    }
+}
+
+priv fn function_label(id: calc_func.FunctionId) -> str {
+    match calc_func.catalogue_resolve_opt(id) {
+        .Some(target) => match target.notation() {
+            .Call => target.spelling()
+            .Prefix => {
+                let s: str = "the prefix "
+                s.push(target.spelling())
+                s.push(" operator")
+                s
+            }
+            .Infix => {
+                let s: str = "the "
+                s.push(target.spelling())
+                s.push(" operator")
+                s
+            }
+            .Postfix => {
+                let s: str = "the postfix "
+                s.push(target.spelling())
+                s.push(" operator")
+                s
+            }
+        }
+        .None => {
+            let s: str = "function "
+            std.Show.show(id, mut s)
+            s
+        }
+    }
+}
+
+pub fn display_function_fault(fault: calc_func.FunctionFault) -> str {
+    match fault {
+        .NotHeld { id, owner } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": not modelled (work package ")
+            s.push(owner)
+            s.push(")")
+            s
+        }
+        .Deferred { id, class } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": deferred (work package ")
+            s.push(class.owner())
+            s.push(")")
+            s
+        }
+        .Binding { id } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": this form requires formula evaluation")
+            s
+        }
+        .ContinuationTarget { expected, received } => {
+            let s: str = "function fault: a pending "
+            s.push(function_label(expected))
+            s.push(" call cannot continue as ")
+            s.push(function_label(received))
+            s
+        }
+        .ArityMismatch { id, supplied } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": ")
+            s.push_u64(supplied)
+            s.push(" arguments, which it does not admit")
+            s
+        }
+        .ReferenceArgument { id, index } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": argument ")
+            s.push_u64(index + 1u64)
+            s.push(" is a reference where a value is needed")
+            s
+        }
+        .ReferenceRequired { id, index } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": argument ")
+            s.push_u64(index + 1u64)
+            s.push(" must be a reference")
+            s
+        }
+        .ReferenceUnreadable { id, index } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": the reference of argument ")
+            s.push_u64(index + 1u64)
+            s.push(" could not be read")
+            s
+        }
+        .NotImplemented { id, argument } => match argument {
+            .Some(index) => {
+                let s: str = "function fault in "
+                s.push(function_label(id))
+                s.push(": Excel's result is not modelled for argument ")
+                s.push_u64(index + 1u64)
+                s
+            }
+            .None => {
+                let s: str = "function fault in "
+                s.push(function_label(id))
+                s.push(": Excel's result is not modelled for this call")
+                s
+            }
+        }
+        .ExactUnavailable { id } => {
+            let s: str = "function fault in "
+            s.push(function_label(id))
+            s.push(": no Exact implementation")
+            s
+        }
+        .UnreadElement { cell } => {
+            let s: str = "function fault: an element from "
+            std.Show.show(cell, mut s)
+            s.push(" was used before it was read")
+            s
+        }
+    }
+}
+
+pub fn display_eval_fault(
+    fault: calc_fml.EvalFault,
+    sheet_lookup: |calc_value.SheetId| -> Option<str> from { sheet_lookup },
+) -> str {
+    match fault {
+        .Function { fault: ff } => display_function_fault(ff)
+        .MissingInput { cell } => {
+            let s: str = "missing input: "
+            s.push(display_cell_with(sheet_lookup(cell.sheet()), cell))
+            s.push(" has no input")
+            s
+        }
+        .ReadContract { error } => {
+            let s: str = "reader fault: its runs for "
+            s.push(display_area_with(sheet_lookup(error.area.sheet()), error.area))
+            s.push(" covered ")
+            s.push_u64(error.covered)
+            s.push(" cells")
+            s
+        }
+        .AreaAsValue { area } => {
+            let s: str = "range as value: "
+            s.push(display_area_with(sheet_lookup(area.sheet()), area))
+            s.push(" is more than one cell where a legacy formula takes one value at a place not modelled (bead dc-b1l)")
+            s
+        }
+        .NotModelled { construct, owner } => {
+            let s: str = "not modelled: "
+            s.push(construct)
+            s.push(" (work package ")
+            s.push(owner)
+            s.push(")")
+            s
+        }
+        .NearZeroFinalSum { result } => {
+            let s: str = "near-zero sum: the final + or - gave "
+            s.push(format_f64_shortest(result))
+            s.push(", a result Excel adjusts by a rule not modelled yet (bead dc-b1l)")
+            s
+        }
+        .RecursionBudget => {
+            "recursion budget: the LAMBDA calls in progress went past Excel's budget, which makes the formula #NUM!"
+        }
+    }
+}
+
+pub fn display_diagnostic_with(
+    diag: FormulaDiagnostic,
+    sheet_lookup: |calc_value.SheetId| -> Option<str> from { sheet_lookup },
+) -> str {
+    match diag {
+        .UserFunction { message } => user_function_diagnostic(message)
+        .Syntax { diagnostic } => {
+            let s: str = "syntax at "
+            s.push(display_span(diagnostic.span))
+            s.push(": ")
+            s.push(diagnostic.message)
+            s
+        }
+        .Compile { error } => display_compile_error(error)
+        .Eval { fault } => display_eval_fault(fault, sheet_lookup)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step Trace Extraction & F9 Subexpression Evaluation (`parts.rs` + `lib.rs`)
+// Shared with Wave B1c (`dna_workbook_steps`, `dna_workbook_part`).
+// ---------------------------------------------------------------------------
+
+/// One step of an evaluation trace (UTF-16 spans, nesting depth, skipped flag).
+pub struct TraceStep {
+    pub start: u64
+    pub len: u64
+    pub depth: u64
+    pub text: str
+    pub skipped: bool
+}
+
+/// Extracted single-pass trace steps and summary note.
+pub struct Trace {
+    pub steps: Vec<TraceStep>
+    pub note: str
+}
+
+/// Whether a syntax node kind is worth a step of its own (`parts.rs:132-144`).
+priv fn steps_for(kind: calc_syntax.SyntaxKind) -> bool {
+    match kind {
+        .FormulaRoot
+        | .ArgumentList
+        | .NumberLiteralExpr
+        | .StringLiteralExpr
+        | .ErrorLiteralExpr
+        | .OmittedArgExpr
+        | .MissingExpr
+        | .UnsupportedExpr => false
+        _ => true
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SpanBounds {
+    start: u64
+    end: u64
+}
+
+/// Extracts single-pass trace steps from `recorded` (`parts.rs:211-394`):
+/// - `MAX_TRACE_STEPS = 120` cap
+/// - hides `REDUCE` LAMBDA body steps & `iteration > 0` LAMBDA repeats
+/// - computes nesting `depth` from distinct `(start, end)` spans across all recorded nodes
+/// - marks untaken branches (`node.value is .None`) as `skipped: true`.
+pub fn trace_steps(formula: str, recorded: view calc_fml.RecordedNodes) -> Trace {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+    if !tree.diagnostics_view().is_empty() {
+        return Trace {
+            steps: [],
+            note: "The formula has a syntax error; there is nothing to trace.",
+        }
+    }
+    let root_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return Trace { steps: [], note: "" }
+    }
+    let root_kind: calc_syntax.SyntaxKind = tree.node_view(root_id).kind
+    let only_a_constant: bool = root_kind != .GroupingExpr && !steps_for(root_kind)
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(formula)
+
+    // Distinct (start, end) spans across all recorded nodes.
+    let distinct_set: Set<SpanBounds> = Set.new()
+    let distinct: Vec<SpanBounds> = []
+    let root_start: u64 = 0u64
+    let has_root_start: bool = false
+    let ni: u64 = 0u64
+    while ni < recorded.nodes.len() {
+        let sp: calc_syntax.TextSpan = recorded.nodes[ni].span
+        if !has_root_start || sp.start < root_start {
+            root_start = sp.start
+            has_root_start = true
+        }
+        let b: SpanBounds = SpanBounds { start: sp.start, end: sp.end() }
+        if distinct_set.insert(b) {
+            distinct.push(b)
+        }
+        ni = ni + 1u64
+    }
+
+    let wanted_indices: Vec<u64> = []
+    let hidden_reduce: bool = false
+    let hidden_repeat: bool = false
+    let i: u64 = 0u64
+    while i < recorded.nodes.len() {
+        let node: view calc_fml.RecordedNode = recorded.nodes[i]
+        let keep_kind: bool = steps_for(node.kind) || (only_a_constant && node.span.start == root_start)
+        if keep_kind {
+            let is_reduce: bool = false
+            let is_repeat: bool = false
+            let li: u64 = 0u64
+            while li < node.lambda.len() {
+                let run: view calc_fml.RecordedLambda = node.lambda[li]
+                match run.caller {
+                    .Some(c) => {
+                        if calc_func.ascii_eq_ignore_case(c, "REDUCE") {
+                            is_reduce = true
+                        }
+                    }
+                    .None => {}
+                }
+                if run.iteration > 0u64 {
+                    is_repeat = true
+                }
+                li = li + 1u64
+            }
+            if is_reduce {
+                hidden_reduce = true
+            } else if is_repeat {
+                hidden_repeat = true
+            } else {
+                wanted_indices.push(i)
+            }
+        }
+        i = i + 1u64
+    }
+
+    let steps: Vec<TraceStep> = []
+    let note: str = "Each part of the formula with the value it gave. A part the formula did not need, such as the branch IF did not take, is not evaluated."
+    let wi: u64 = 0u64
+    while wi < wanted_indices.len() {
+        if steps.len() >= MAX_TRACE_STEPS {
+            note.push(" The formula has ")
+            note.push_u64(wanted_indices.len())
+            note.push(" parts; the first ")
+            note.push_u64(steps.len())
+            note.push(" are listed.")
+            break
+        }
+        let node: view calc_fml.RecordedNode = recorded.nodes[wanted_indices[wi]]
+        let slice_opt: Option<str> = utf16_slice_str(units.view_of(), node.span.start, node.span.len)
+        match slice_opt {
+            .Some(slice) => {
+                let n_start: u64 = node.span.start
+                let n_end: u64 = node.span.end()
+                let depth: u64 = 0u64
+                let di: u64 = 0u64
+                while di < distinct.len() {
+                    let d: SpanBounds = distinct[di]
+                    if d.start <= n_start
+                        && d.end >= n_end
+                        && !(d.start == n_start && d.end == n_end)
+                    {
+                        depth = depth + 1u64
+                    }
+                    di = di + 1u64
+                }
+                steps.push(TraceStep {
+                    start: n_start,
+                    len: node.span.len,
+                    depth,
+                    text: std.text.trim(slice),
+                    skipped: node.value is .None,
+                })
+            }
+            .None => {}
+        }
+        wi = wi + 1u64
+    }
+    if hidden_reduce {
+        note.push(" The parts inside REDUCE's LAMBDA are not listed.")
+    }
+    if hidden_repeat {
+        note.push(" A LAMBDA that ran more than once is listed for its first run only.")
+    }
+    if recorded.truncated {
+        note.push(" The formula ran more than ")
+        note.push_u64(recorded.nodes.len())
+        note.push(" parts; these are the first of them.")
+    }
+    Trace { steps: move steps, note }
+}
+
+/// Builds the 4-column `DnaTable` (`start, length, depth, value_or_DNA_MISSING`) for
+/// `dna_formula_steps` and `dna_workbook_steps` (`calc-ffi-formulas/src/lib.rs:87-117`).
+pub fn build_steps_table(
+    formula: str,
+    recorded: view calc_fml.RecordedNodes,
+) -> Result<std.ffi.Ptr<DnaTable>, DnaFault> needs { std.Unsafe, CAlloc } {
+    let tr: Trace = trace_steps(formula, recorded)
+    let places: Places = Places.of(formula)
+    let rows: TableBuilder = TableBuilder.with_capacity(tr.steps.len() * 4u64)
+    let si: u64 = 0u64
+    while si < tr.steps.len() {
+        let step: view TraceStep = tr.steps[si]
+        places.push(mut rows, step.start, step.len)
+        rows.add_u32(step.depth.to_u32())
+        if step.skipped {
+            rows.add_missing(0u16)
+        } else {
+            let found_idx: Option<u64> = .None
+            let ni: u64 = 0u64
+            while ni < recorded.nodes.len() {
+                let rn: view calc_fml.RecordedNode = recorded.nodes[ni]
+                if rn.span.start == step.start
+                    && rn.span.len == step.len
+                    && (rn.value is .Some(_))
+                {
+                    found_idx = .Some(ni)
+                    break
+                }
+                ni = ni + 1u64
+            }
+            match found_idx {
+                .Some(idx) => match recorded.nodes[idx].value {
+                    .Some(val) => match rows.push_calc(val, 0u16) {
+                        .Ok(()) => {}
+                        .Err(why) => {
+                            let _ = rows.build_list(4u32)
+                            return .Err(dna_not_modelled(why))
+                        }
+                    }
+                    .None => rows.add_missing(0u16)
+                }
+                .None => rows.add_missing(0u16)
+            }
+        }
+        si = si + 1u64
+    }
+    match rows.build_list(4u32) {
+        .Ok(tbl) => .Ok(tbl)
+        .Err(why) => .Err(dna_failed(why))
+    }
+}
+
+/// Computes the evaluable formula text (`=<part>` or `=LET(...,<part>)`) for F9
+/// evaluation of `formula[start..start+len]` in UTF-16 code units (`parts.rs:59-128`).
+/// Refuses parts referencing a `LAMBDA` parameter.
+pub fn evaluable_part_text(formula: str, start: u64, len: u64) -> Result<str, str> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(formula)
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+    let part: str = match utf16_slice_str(units.view_of(), start, len) {
+        .Some(s) => s
+        .None => return .Err("The selection is outside the formula")
+    }
+    let text: str = std.text.trim(part)
+    if start == 0u64 {
+        if std.text.starts_with(text, "=") {
+            text = std.text.trim(text[1u64..].clone())
+        }
+    }
+    if text.is_empty() {
+        return .Err("Select the part of the formula to evaluate")
+    }
+    let part_units_len: u64 = std.utf16.utf8_to_utf16(part).len()
+    let trim_start_len: u64 = std.utf16.utf8_to_utf16(std.text.trim_start(part)).len()
+    let lead: u64 = part_units_len - trim_start_len
+    let bindings: Vec<calc_fml.LocalBinding> = calc_fml.local_bindings_at(tree, formula, start + lead)
+    if bindings.is_empty() {
+        let out: str = "="
+        out.push(text)
+        return .Ok(out)
+    }
+
+    let probe: str = "="
+    probe.push(text)
+    let toks: Vec<calc_syntax.Token> = calc_syntax.lex(probe)
+    let used: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        if toks[ti].kind == .Identifier {
+            used.push(std.text.ascii_lower_str(toks[ti].text))
+        }
+        ti = ti + 1u64
+    }
+
+    // Last binding of a name is the one in scope.
+    let ui: u64 = 0u64
+    while ui < used.len() {
+        let uname: str = used[ui].clone()
+        let bi: u64 = bindings.len()
+        while bi > 0u64 {
+            bi = bi - 1u64
+            if calc_func.ascii_eq_ignore_case(bindings[bi].name, uname) {
+                if bindings[bi].value is .None {
+                    let msg: str = bindings[bi].name.clone()
+                    msg.push(" is a LAMBDA parameter: it has a value only when the LAMBDA is called")
+                    return .Err(msg)
+                }
+                break
+            }
+        }
+        ui = ui + 1u64
+    }
+
+    let needs_let: bool = false
+    let bi: u64 = 0u64
+    while bi < bindings.len() {
+        if bindings[bi].value is .Some(_) {
+            let b_low: str = std.text.ascii_lower_str(bindings[bi].name)
+            let k: u64 = 0u64
+            while k < used.len() {
+                if used[k] == b_low {
+                    needs_let = true
+                    break
+                }
+                k = k + 1u64
+            }
+            if needs_let {
+                break
+            }
+        }
+        bi = bi + 1u64
+    }
+    if !needs_let {
+        let out: str = "="
+        out.push(text)
+        return .Ok(out)
+    }
+
+    let wrapped: str = "=LET("
+    let wi: u64 = 0u64
+    while wi < bindings.len() {
+        match bindings[wi].value {
+            .Some(val_src) => {
+                wrapped.push(bindings[wi].name)
+                wrapped.push(",")
+                wrapped.push(val_src)
+                wrapped.push(",")
+            }
+            .None => {}
+        }
+        wi = wi + 1u64
+    }
+    wrapped.push(text)
+    wrapped.push(")")
+    .Ok(wrapped)
+}
+
+/// Evaluates an F9 part of `formula` (`start`, `length` in UTF-16 code units) using `evaluate`
+/// and returns its `DnaTable` (`calc-ffi-formulas/src/lib.rs:120-144`).
+/// Shared by `dna_formula_part` (L2) and `dna_workbook_part` (L3).
+pub fn build_part_table(
+    formula: str,
+    start: u32,
+    length: u32,
+    evaluate: |str| -> Result<calc_value.CalcValue, str> from { evaluate },
+) -> Result<std.ffi.Ptr<DnaTable>, DnaFault> needs { std.Unsafe, CAlloc } {
+    let places: Places = Places.of(formula)
+    let from: u64 = places.unit(start)
+    let to: u64 = places.unit(sat_add_u32(start, length))
+    let to_eval: str = match evaluable_part_text(formula, from, to - from) {
+        .Ok(s) => s
+        .Err(why) => return .Err(dna_refused(why))
+    }
+    let val: calc_value.CalcValue = match evaluate(to_eval) {
+        .Ok(v) => v
+        .Err(why) => return .Err(dna_refused(why))
+    }
+    match table_of_calc_value(val) {
+        .Ok(tbl) => .Ok(tbl)
+        .Err(why) => .Err(dna_not_modelled(why))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Excel Cell Entry Parser (`calc-formula-kernel/src/entry.rs:138-410`)
+// Shared with Wave B1c (`dna_enter`).
+// ---------------------------------------------------------------------------
+
+/// A typed authored cell entry, independent of the workbook document model.
+@derive(Eq, Show)
+pub enum Entry {
+    Number { value: f64 }
+    Text { value: calc_value.ExcelText }
+    Logical { value: bool }
+    Error { code: calc_value.WorksheetErrorCode }
+    Formula { value: calc_value.ExcelText }
+}
+
+/// Why `read_entry_in` gives no input for a text.
+@derive(Eq, Show)
+pub enum EntryRefusal {
+    EmptyFormula
+    TooLong { units: u64 }
+    NumberShaped { text: str }
+    Signed { text: str }
+    Malformed
+    UnknownFunction
+    Rejected { span: calc_syntax.TextSpan, rule: calc_fml.Rejection }
+}
+
+pub fn EntryRefusal.display(r: EntryRefusal) -> str {
+    match r {
+        .EmptyFormula => "the entry is a formula with no text"
+        .TooLong { units } => {
+            let s: str = "the entry is "
+            s.push_u64(units)
+            s.push(" UTF-16 code units, longer than a cell holds")
+            s
+        }
+        .NumberShaped { text } => {
+            let s: str = "Excel may read "
+            s.push(debug_quote_str(text))
+            s.push(" as a number, date, time or formula under its locale; that reading is not modelled (dc-r6b20)")
+            s
+        }
+        .Signed { text } => {
+            let s: str = "Excel may read "
+            s.push(debug_quote_str(text))
+            s.push(" as a formula; start it with = for a formula or with ' for text")
+            s
+        }
+        .Malformed => "there's a problem with this formula"
+        .UnknownFunction => "That function isn't valid."
+        .Rejected { rule, .. } => {
+            let s: str = "there's a problem with this formula: "
+            s.push(calc_fml.rejection_detail(rule))
+            s
+        }
+    }
+}
+
+/// Whether `text` is a plain decimal number (`entry.rs:300-333`).
+pub fn is_plain_number(text: str) -> bool {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    let at: u64 = 0u64
+    if at < n && (bs[at] == 43u8 || bs[at] == 45u8) {
+        at = at + 1u64
+    }
+    let digits: u64 = 0u64
+    let point: bool = false
+    while at < n {
+        let b: u8 = bs[at]
+        if is_ascii_digit(b) {
+            digits = digits + 1u64
+        } else if b == 46u8 && !point {
+            point = true
+        } else {
+            break
+        }
+        at = at + 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    if at < n && (bs[at] == 101u8 || bs[at] == 69u8) {
+        at = at + 1u64
+        if at < n && (bs[at] == 43u8 || bs[at] == 45u8) {
+            at = at + 1u64
+        }
+        let start: u64 = at
+        while at < n && is_ascii_digit(bs[at]) {
+            at = at + 1u64
+        }
+        if at == start {
+            return false
+        }
+    }
+    at == n
+}
+
+priv fn find_ascii_byte(s: str, b1: u8, b2: u8) -> Option<u64> {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == b1 || bs[i] == b2 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0i64 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+/// Excel's entry reader for a plain number: cuts (never rounds) to 15 significant
+/// digits; `>= 1e308` or `< 1e-309` returns `.None`; subnormals down to `1e-309`
+/// flush to `+0.0` (`entry.rs:340-373`).
+pub fn typed_number(text: str) -> Option<f64> {
+    let (mantissa_raw, exp_raw): (str, str) = match find_ascii_byte(text, 101u8, 69u8) {
+        .Some(pos) => (text[..pos].clone(), text[pos + 1u64..].clone())
+        .None => (text.clone(), "0")
+    }
+    let negative: bool = std.text.starts_with(mantissa_raw, "-")
+    let mantissa: str = mantissa_raw
+    while std.text.starts_with(mantissa, "+") || std.text.starts_with(mantissa, "-") {
+        mantissa = mantissa[1u64..].clone()
+    }
+    let (whole, fraction): (str, str) = match find_ascii_byte(mantissa, 46u8, 46u8) {
+        .Some(pos) => {
+            let w: str = mantissa[..pos].clone()
+            let f: str = mantissa[pos + 1u64..].clone()
+            (w, f)
+        }
+        .None => (mantissa.clone(), "")
+    }
+    let all: str = whole.clone()
+    all.push(fraction)
+    let abs: [u8] = all
+    let leading: u64 = 0u64
+    while leading < abs.len() && abs[leading] == 48u8 {
+        leading = leading + 1u64
+    }
+    if leading == abs.len() {
+        return .Some(if negative { -0.0 } else { 0.0 })
+    }
+    let digits: str = all[leading..].clone()
+    let exp_trim: str = exp_raw.clone()
+    while std.text.starts_with(exp_trim, "+") {
+        exp_trim = exp_trim[1u64..].clone()
+    }
+    let exponent: i64 = try {
+        std.text.parse_i64(exp_trim)?
+    } catch {
+        std.Malformed | std.Overflow => {
+            if std.text.starts_with(exp_raw, "-") { std.i64.MIN / 4i64 } else { std.i64.MAX / 4i64 }
+        }
+    }
+    let kept: u64 = if digits.len() < 15u64 { digits.len() } else { 15u64 }
+    let point: i64 = sat_add_i64(whole.len().to_i64() - leading.to_i64(), exponent)
+    let last_digit: i64 = sat_sub_i64(point, kept.to_i64())
+    let num_str: str = digits[..kept].clone()
+    num_str.push("e")
+    std.text.push_i64(mut num_str, last_digit)
+    let value: f64 = try {
+        std.num.parse_f64(num_str)?
+    } catch {
+        std.Malformed => return .None
+    }
+    let size: f64 = std.f64.abs(value)
+    if size >= 1.0e308 {
+        return .None
+    }
+    if size >= std.f64.MIN_POSITIVE {
+        return .Some(if negative { -value } else { value })
+    }
+    if size >= 1.0e-309 {
+        return .Some(0.0)
+    }
+    .None
+}
+
+priv fn cell_text_entry(text: str) -> Result<Entry, EntryRefusal> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let count: u64 = units.len()
+    if count > calc_value.EXCEL_TEXT_MAX_UTF16_CODE_UNITS {
+        return .Err(.TooLong { units: count })
+    }
+    .Ok(.Text { value: calc_value.ExcelText.from_utf16_code_units(move units) })
+}
+
+priv fn error_literal_entry(text: str) -> Option<Entry> {
+    let up: str = std.text.ascii_upper_str(text)
+    if up == "#NULL!" { return .Some(.Error { code: .Null }) }
+    if up == "#DIV/0!" { return .Some(.Error { code: .Div0 }) }
+    if up == "#VALUE!" { return .Some(.Error { code: .Value }) }
+    if up == "#REF!" { return .Some(.Error { code: .Ref }) }
+    if up == "#NAME?" { return .Some(.Error { code: .Name }) }
+    if up == "#NUM!" { return .Some(.Error { code: .Num }) }
+    if up == "#N/A" || up == "#GETTING_DATA" { return .Some(.Error { code: .NA }) }
+    .None
+}
+
+priv fn formula_entry_from(formula: str) -> Entry {
+    let with_eq: str = "="
+    with_eq.push(formula)
+    let final_src: str = match calc_fml.literal_forced_calls(with_eq) {
+        .Some(lit) => if std.text.starts_with(lit, "=") { lit[1u64..].clone() } else { formula.clone() }
+        .None => formula.clone()
+    }
+    .Formula {
+        value: calc_value.ExcelText.from_utf16_code_units(std.utf16.utf8_to_utf16(final_src)),
+    }
+}
+
+priv fn read_formula_from_tree(tree: calc_syntax.SyntaxTree, formula: str) -> Entry {
+    let src: str = match calc_fml.canonicalize_entry_numbers(tree) {
+        .Some(canon) => if std.text.starts_with(canon, "=") { canon[1u64..].clone() } else { formula.clone() }
+        .None => formula.clone()
+    }
+    formula_entry_from(src)
+}
+
+/// The entry of a formula `text` (with its leading `=`) after canonicalizing numbers & `_xludf.`.
+pub fn read_formula_entry(text: str) -> Entry {
+    let formula: str = if std.text.starts_with(text, "=") { text[1u64..].clone() } else { text.clone() }
+    read_formula_from_tree(calc_syntax.parse_formula(text), formula)
+}
+
+priv fn unmarked_entry(text: str) -> Result<Option<Entry>, EntryRefusal> {
+    if std.text.starts_with(text, "=") {
+        let formula: str = text[1u64..].clone()
+        if formula.is_empty() {
+            return .Err(.EmptyFormula)
+        }
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+        return match calc_fml.check_entry(tree, false) {
+            .Ok(()) => .Ok(.Some(read_formula_from_tree(tree, formula)))
+            .Err(rej) => {
+                if rej.is_measured() {
+                    .Err(.Rejected { span: rej.span, rule: rej.rejection })
+                } else {
+                    .Ok(.Some(formula_entry_from(formula)))
+                }
+            }
+        }
+    }
+    if std.text.starts_with(text, "'") {
+        let forced: str = text[1u64..].clone()
+        return match cell_text_entry(forced) {
+            .Ok(e) => .Ok(.Some(e))
+            .Err(err) => .Err(err)
+        }
+    }
+    if calc_func.ascii_eq_ignore_case(text, "TRUE") {
+        return .Ok(.Some(.Logical { value: true }))
+    }
+    if calc_func.ascii_eq_ignore_case(text, "FALSE") {
+        return .Ok(.Some(.Logical { value: false }))
+    }
+    .Ok(error_literal_entry(text))
+}
+
+priv fn number_shaped(text: str) -> bool {
+    if text.len() > 1u64 && (std.text.starts_with(text, "+") || std.text.starts_with(text, "-")) {
+        return true
+    }
+    let has_digit: bool = false
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        let c: u32 = d.c
+        if c >= 48u32 && c <= 57u32 {
+            has_digit = true
+        } else {
+            let allowed: bool = c == 32u32   // ' '
+                || c == 46u32                // '.'
+                || c == 44u32                // ','
+                || c == 37u32                // '%'
+                || c == 36u32                // '$'
+                || c == 47u32                // '/'
+                || c == 58u32                // ':'
+                || c == 40u32                // '('
+                || c == 41u32                // ')'
+                || c == 45u32                // '-'
+                || c == 43u32                // '+'
+                || c == 101u32 || c == 69u32 // 'e' | 'E'
+                || c == 97u32 || c == 65u32  // 'a' | 'A'
+                || c == 112u32 || c == 80u32 // 'p' | 'P'
+                || c == 109u32 || c == 77u32 // 'm' | 'M'
+                || c == 0x00A3u32            // £
+                || c == 0x20ACu32            // €
+                || c == 0x00A5u32            // ¥
+            if !allowed {
+                return false
+            }
+        }
+        i = i + d.len
+    }
+    has_digit
+}
+
+/// Reads cell entry text under `environment`, returning the authored `Entry` and
+/// the General-cell `EntryFormat` Excel assigns (`entry.rs:138-179`).
+pub fn read_entry_in(
+    text: str,
+    environment: Option<calc_func.CalcEnvironment>,
+) -> Result<Option<(Entry, calc_func.EntryFormat)>, EntryRefusal> needs { calc_soft87.Fpu } {
+    if text.is_empty() {
+        return .Ok(.None)
+    }
+    let allows_point: bool = match environment {
+        .Some(env) => match env.profile {
+            .Some(prof) => prof.decimal_separator == "."
+            .None => true
+        }
+        .None => true
+    }
+    let has_dot: bool = find_ascii_byte(text, 46u8, 46u8) is .Some(_)
+    if is_plain_number(text) && (!has_dot || allows_point) {
+        let fmt: calc_func.EntryFormat = if find_ascii_byte(text, 101u8, 69u8) is .Some(_) {
+            .Code { code: "0.00E+00" }
+        } else {
+            .General
+        }
+        return match typed_number(text) {
+            .Some(num) => .Ok(.Some((.Number { value: num }, move fmt)))
+            .None => match cell_text_entry(text) {
+                .Ok(e) => .Ok(.Some((move e, move fmt)))
+                .Err(err) => .Err(err)
+            }
+        }
+    }
+    match unmarked_entry(text) {
+        .Ok(.Some(entry)) => return .Ok(.Some((move entry, .General)))
+        .Ok(.None) => {}
+        .Err(err) => return .Err(err)
+    }
+    match environment {
+        .Some(env) => match env.profile {
+            .Some(prof) => {
+                let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+                let ctx: calc_func.ReadContext = calc_func.ReadContext.new(prof, env.date_system, env.now)
+                return match calc_func.value_text_read_entry(units.view_of(), ctx) {
+                    .Ok((num, fmt)) => {
+                        if std.f64.is_finite(num) {
+                            .Ok(.Some((.Number { value: num }, move fmt)))
+                        } else {
+                            .Err(.NumberShaped { text: text.clone() })
+                        }
+                    }
+                    .Err(.NotModelled) => .Err(.NumberShaped { text: text.clone() })
+                    .Err(.Rejected) => {
+                        if text.len() > 1u64
+                            && (std.text.starts_with(text, "+") || std.text.starts_with(text, "-"))
+                        {
+                            .Err(.Signed { text: text.clone() })
+                        } else {
+                            match cell_text_entry(text) {
+                                .Ok(e) => .Ok(.Some((move e, .General)))
+                                .Err(err) => .Err(err)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    if number_shaped(text) {
+        return .Err(.NumberShaped { text: text.clone() })
+    }
+    match cell_text_entry(text) {
+        .Ok(e) => .Ok(.Some((move e, .General)))
+        .Err(err) => .Err(err)
+    }
+}
+
+/// `read_entry_in` without the `EntryFormat`.
+pub fn interpret_entry_in(
+    text: str,
+    environment: Option<calc_func.CalcEnvironment>,
+) -> Result<Option<Entry>, EntryRefusal> needs { calc_soft87.Fpu } {
+    match read_entry_in(text, environment) {
+        .Ok(.Some((entry, _))) => .Ok(.Some(move entry))
+        .Ok(.None) => .Ok(.None)
+        .Err(err) => .Err(err)
+    }
+}
+
+/// `read_entry_in` for programmatic cell writes (`+abc`, `-A1` stay text).
+pub fn program_entry_in(
+    text: str,
+    environment: Option<calc_func.CalcEnvironment>,
+) -> Result<Option<(Entry, calc_func.EntryFormat)>, EntryRefusal> needs { calc_soft87.Fpu } {
+    match read_entry_in(text, environment) {
+        .Err(.Signed { .. }) => match cell_text_entry(text) {
+            .Ok(e) => .Ok(.Some((move e, .General)))
+            .Err(err) => .Err(err)
+        }
+        other => other
+    }
+}
+
+/// Interactive signed-formula coercion (`+A1 -> =+A1`, `--5 -> =--5`; refuses `+1:30`, `+$5`, `@abc`).
+pub fn signed_formula(text: str) -> Result<Option<str>, EntryRefusal> {
+    if std.text.starts_with(text, "@") && text.len() > 1u64 {
+        let d: std.text.Decoded = std.text.decode_char(text, 1u64)
+        if std.text.is_alphabetic(d.c) {
+            return .Err(.UnknownFunction)
+        }
+    }
+    let bs: [u8] = text
+    let sign_end: u64 = 0u64
+    while sign_end < bs.len() && (bs[sign_end] == 43u8 || bs[sign_end] == 45u8) {
+        sign_end = sign_end + 1u64
+    }
+    if sign_end == 0u64 || sign_end == bs.len() {
+        return .Ok(.None)
+    }
+    let rest: str = text[sign_end..].clone()
+    let rbs: [u8] = rest
+    let dig_end: u64 = 0u64
+    while dig_end < rbs.len() && is_ascii_digit(rbs[dig_end]) {
+        dig_end = dig_end + 1u64
+    }
+    let rows: bool = dig_end > 0u64
+        && dig_end < rbs.len()
+        && rbs[dig_end] == 58u8
+        && bs[sign_end - 1u64] == 43u8
+    let dollars: bool = rbs.len() > 1u64
+        && rbs[0u64] == 36u8
+        && is_ascii_digit(rbs[1u64])
+        && (find_ascii_byte(rest, 58u8, 58u8) is .None)
+    if rows || dollars {
+        return .Err(.Malformed)
+    }
+    let out: str = "="
+    out.push(text)
+    .Ok(.Some(out))
+}

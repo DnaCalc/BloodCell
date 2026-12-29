@@ -1,0 +1,861 @@
+namespace calc_ffi
+
+// ---------------------------------------------------------------------------
+// Engine Lifecycle, Two-Tier `std.hot` Handle Store, Clock, RNG & FPU Dispatch
+// Implements docs/design/calc_ffi-audit.md §2.2 B2-1, B2-3, B2-4, B2-6, B2-7
+// and Guardrails #2, #4, #5, #7.
+// ---------------------------------------------------------------------------
+
+/// Error returned across internal FFI helpers: C status code + UTF-8 message
+/// (written to `dna_last_error` in UTF-16 by `on_engine`).
+pub struct DnaFault {
+    pub status: i32
+    pub message: str
+}
+
+pub fn dna_bad(why: str) -> DnaFault {
+    DnaFault { status: DNA_BAD_ARGUMENT, message: why.clone() }
+}
+
+pub fn dna_refused(why: str) -> DnaFault {
+    DnaFault { status: DNA_REFUSED, message: why.clone() }
+}
+
+pub fn dna_not_modelled(why: str) -> DnaFault {
+    DnaFault { status: DNA_NOT_MODELLED, message: why.clone() }
+}
+
+pub fn dna_failed(why: str) -> DnaFault {
+    DnaFault { status: DNA_FAILED, message: why.clone() }
+}
+
+/// One C UDF registered via `dna_define(engine, name, function, user)`.
+pub struct DefinedFn {
+    pub name: str
+    pub callback_raw: u64
+    pub user_raw: u64
+}
+
+pub fn DefinedFn.dup(f: view DefinedFn) -> DefinedFn {
+    DefinedFn {
+        name: f.name.clone(),
+        callback_raw: f.callback_raw,
+        user_raw: f.user_raw,
+    }
+}
+
+/// Tiny `Copy` handle stored in `std.hot` and handed to C as `dna_engine*`.
+/// Always checked out for nanoseconds and immediately restored; retired FIRST
+/// on `dna_engine_free`.
+@derive(Copy)
+pub struct EngineSlot {
+    pub header_ptr: u64
+    pub inner_handle: u64
+}
+
+/// Mutable engine-owned metadata stored in its own independent `std.hot` box.
+/// Holds ONLY child `std.hot` slot handles (`formula_slots`, `workbook_slots`) —
+/// NEVER `FormulaSession`/`WorkbookSession` values — and is NEVER held open
+/// across `calc_fml`/`calc_engine` evaluation (eliminates `BoxClaim.Busy` deadlocks).
+pub struct EngineInner {
+    pub locale: str
+    pub formula_slots: Vec<u64>
+    pub workbook_slots: Vec<u64>
+    pub defined_functions: Vec<DefinedFn>
+    pub macro_security: calc_fml.MacroSecurity
+    pub had_workbook: bool
+}
+
+/// Ephemeral `std.hot` box allocated strictly around each C `dna_function` callback
+/// so `dna_answer(call, value)` touches ONLY this box (zero engine lock contention).
+pub struct CallContextBox {
+    pub answer: Option<calc_value.CalcValue>
+}
+
+priv const ENG_SLOT_KEY: std.hot.BoxKey<EngineSlot> = std.hot.box_key<EngineSlot>()
+priv const ENG_INNER_KEY: std.hot.BoxKey<EngineInner> = std.hot.box_key<EngineInner>()
+pub const CALL_CTX_KEY: std.hot.BoxKey<CallContextBox> = std.hot.box_key<CallContextBox>()
+
+// --- Hardware x87 Detection & FPU Layer Dispatch (B1-4, B2-7, Guardrail #4) ---
+
+/// True iff hardware x87 execution is available on this host (`x86_64`).
+pub fn hw_x87_available() -> bool needs { calc_x87_hw.X87Shim } {
+    calc_x87_hw.is_hw_x87_available()
+}
+
+/// Maps a resolved engine processor (`1=THIS`, `2=INTEL`, `3=AMD`) to `NumericMode`.
+pub fn engine_numeric_mode(resolved_processor: u32) -> calc_value.NumericMode {
+    if resolved_processor == DNA_PROCESSOR_INTEL {
+        .Model { model: .Intel }
+    } else if resolved_processor == DNA_PROCESSOR_AMD {
+        .Model { model: .Amd }
+    } else {
+        .Fast
+    }
+}
+
+/// Maps a resolved engine processor (`1=THIS`, `2=INTEL`, `3=AMD`) to `calc_value.Processor`.
+pub fn engine_processor_enum(resolved_processor: u32) -> calc_value.Processor {
+    if resolved_processor == DNA_PROCESSOR_THIS {
+        .This
+    } else if resolved_processor == DNA_PROCESSOR_INTEL {
+        .Intel
+    } else {
+        .Amd
+    }
+}
+
+// --- Portable Local Excel Serial Clock (B2-4, Guardrail #5) ---
+
+/// Local date and time as an Excel 1900-system serial number (`NOW()` / `TODAY()`),
+/// computed via `std.sys.Clock` (`wall()` + `zone_offset(t)`).
+pub fn system_clock_with_clock() -> f64 needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    let secs_whole: i64 = std.i64.div_floor(ts.ns, 1_000_000_000i64)
+    let nanos_rem: i64 = ts.ns - secs_whole * 1_000_000_000i64
+    let ahead: i64 = try {
+        std.sys.Clock.zone_offset(ts)?
+    } catch {
+        std.sys.IoError => 0i64
+    }
+    let local_secs: f64 = (secs_whole + ahead).to_f64() + (nanos_rem.to_f64() / 1_000_000_000.0)
+    local_secs / 86_400.0 + 25_569.0
+}
+
+// --- `EngineHeader` Helpers ---
+
+/// Reads the immutable UTF-8 locale stored on `EngineHeader` without locking `EngineInner`.
+pub fn engine_locale_str(header_ptr: u64) -> str needs { std.Unsafe, HdrShim } {
+    let len: u64 = HdrShim.engine_locale_len(header_ptr)
+    let ptr_opt: Option<std.ffi.Ptr<u8>> = HdrShim.engine_locale_ptr(header_ptr)
+    let p: std.ffi.Ptr<u8> = match ptr_opt {
+        .Some(ptr) => ptr
+        .None => return "en-US"
+    }
+    if len == 0u64 {
+        return "en-US"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(p.read_at(i))
+        i = i + 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed => "en-US"
+    }
+}
+
+/// Builds the `CalcEnvironment` for Layer 1 / Layer 2 calculations (Guardrail #5:
+/// applies `- 1462.0` epoch offset when `date_1904` and live clock is used).
+pub fn engine_environment(
+    header_ptr: u64,
+) -> calc_func.CalcEnvironment needs { std.Unsafe, std.sys.Clock, HdrShim } {
+    let date_1904: bool = HdrShim.engine_date_1904(header_ptr) != 0u32
+    let epoch: f64 = if date_1904 { 1462.0 } else { 0.0 }
+    let now_val: f64 = if HdrShim.engine_has_now(header_ptr) != 0u32 {
+        std.f64.from_bits(HdrShim.engine_now_bits(header_ptr))
+    } else {
+        system_clock_with_clock() - epoch
+    }
+    let ver_num: u32 = HdrShim.engine_excel_version(header_ptr)
+    let excel_version: calc_func.ExcelVersion =
+        calc_func.ExcelVersion.named(ver_num) ?? calc_func.EXCEL_VERSION_NEWEST
+    let locale: str = engine_locale_str(header_ptr)
+    calc_func.CalcEnvironment {
+        compatibility_version: 1u32,
+        excel_version,
+        date_system: if date_1904 { .System1904 } else { .System1900 },
+        profile: calc_func.FormatProfile.for_culture(locale),
+        now: .Some(now_val),
+    }
+}
+
+/// Next uniform `[0, 1)` sample from the engine's shared `splitmix64` stream.
+pub fn engine_random_next_unit(header_ptr: u64) -> f64 needs { HdrShim } {
+    let bits: u64 = HdrShim.engine_rng_next_u64(header_ptr)
+    bits.to_f64() / 9007199254740992.0
+}
+
+/// Writes `msg` (NUL-terminated UTF-16, internal NULs replaced by spaces) to `EngineHeader`.
+pub fn engine_set_error_str(header_ptr: u64, msg: str) needs { std.Unsafe, HdrShim, CAlloc } {
+    let buf: Option<std.ffi.MutPtr<u16>> = alloc_terminated_error(msg)
+    match buf {
+        .Some(p) => HdrShim.engine_set_error(header_ptr, .Some(p))
+        .None => {}
+    }
+}
+
+/// True iff this call is re-entering from inside a `dna_function` callback (`running_depth > 1`).
+pub fn engine_is_calculating(header_ptr: u64) -> bool needs { HdrShim } {
+    HdrShim.engine_running_depth(header_ptr) > 1u32
+}
+
+// --- `std.hot` Handle Checkout (ALWAYS `try_box_ticket` + `box_open`, NEVER `try_box_lease`) ---
+
+/// Claims `EngineSlot` from its `std.hot` handle, spinning briefly then yielding on `.Busy`
+/// until `.Claimed` or `.Invalid`. `EngineSlot` is only held open for nanoseconds (never
+/// across evaluation or callbacks), so `.Busy` is strictly transient.
+priv fn claim_engine_slot_ticket(raw: u64) -> Option<std.hot.BoxTicket<EngineSlot>> needs { HdrShim } {
+    if raw == 0u64 {
+        return .None
+    }
+    let spins: u32 = 0u32
+    while true {
+        match std.hot.try_box_ticket<EngineSlot>(raw, ENG_SLOT_KEY) {
+            .Invalid => return .None
+            .Busy => {
+                if spins < 32u32 {
+                    spins = spins + 1u32
+                } else {
+                    HdrShim.yield_thread()
+                }
+            }
+            .Claimed { value: ticket } => return .Some(move ticket)
+        }
+    }
+    .None
+}
+
+/// Reads the `Copy` `EngineSlot` from its `std.hot` handle and restores it immediately.
+pub fn peek_engine_slot(raw: u64) -> Option<EngineSlot> needs { HdrShim } {
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(raw) {
+        .Some(t) => move t
+        .None => return .None
+    }
+    let (lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+    std.hot.box_restore<EngineSlot>(move lease, slot)
+    .Some(slot)
+}
+
+/// Reads `EngineSlot` and verifies creator-thread ownership while holding `EngineSlot` open,
+/// preventing concurrent `dna_engine_free` from freeing `BcEngineHeader` during foreign reads.
+pub fn peek_engine_slot_if_owner(raw: u64) -> Result<EngineSlot, i32> needs { HdrShim } {
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(raw) {
+        .Some(t) => move t
+        .None => return .Err(DNA_BAD_ARGUMENT)
+    }
+    let (lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+    let is_owner: bool = HdrShim.engine_creator_tid(slot.header_ptr) == std.perf.thread_id()
+    std.hot.box_restore<EngineSlot>(move lease, slot)
+    if !is_owner {
+        return .Err(DNA_WRONG_THREAD)
+    }
+    .Ok(slot)
+}
+
+/// Checks out `EngineInner` briefly, runs `f`, and restores it immediately.
+/// NEVER hold `EngineInner` open across formula/workbook evaluation!
+pub fn with_engine_inner<R>(
+    inner_handle: u64,
+    f: |mut EngineInner| -> R from { f },
+) -> Option<R> {
+    if inner_handle == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_ticket<EngineInner>(inner_handle, ENG_INNER_KEY) {
+        .Invalid | .Busy => .None
+        .Claimed { value: ticket } => {
+            let (lease, inner): (std.hot.BoxLease<EngineInner>, EngineInner) =
+                std.hot.box_open<EngineInner>(move ticket)
+            let out: R = f(mut inner)
+            std.hot.box_restore<EngineInner>(move lease, move inner)
+            .Some(move out)
+        }
+    }
+}
+
+// --- Engine Child Slot & Metadata Helpers (For Wave B1b & B1c) ---
+
+pub fn engine_register_formula_slot(slot: EngineSlot, formula_slot_handle: u64) -> bool {
+    match with_engine_inner<bool>(slot.inner_handle, |mut inner: EngineInner| -> bool {
+        inner.formula_slots.push(formula_slot_handle)
+        true
+    }) {
+        .Some(ok) => ok
+        .None => false
+    }
+}
+
+pub fn engine_unregister_formula_slot(slot: EngineSlot, formula_slot_handle: u64) {
+    let _: Option<()> = with_engine_inner<()>(slot.inner_handle, |mut inner: EngineInner| {
+        let kept: Vec<u64> = Vec.with_capacity(inner.formula_slots.len())
+        let i: u64 = 0u64
+        while i < inner.formula_slots.len() {
+            if inner.formula_slots[i] != formula_slot_handle {
+                kept.push(inner.formula_slots[i])
+            }
+            i = i + 1u64
+        }
+        inner.formula_slots = move kept
+    })
+}
+
+pub fn engine_register_workbook_slot(slot: EngineSlot, workbook_slot_handle: u64) -> bool {
+    match with_engine_inner<bool>(slot.inner_handle, |mut inner: EngineInner| -> bool {
+        inner.had_workbook = true
+        inner.workbook_slots.push(workbook_slot_handle)
+        true
+    }) {
+        .Some(ok) => ok
+        .None => false
+    }
+}
+
+pub fn engine_unregister_workbook_slot(slot: EngineSlot, workbook_slot_handle: u64) {
+    let _: Option<()> = with_engine_inner<()>(slot.inner_handle, |mut inner: EngineInner| {
+        let kept: Vec<u64> = Vec.with_capacity(inner.workbook_slots.len())
+        let i: u64 = 0u64
+        while i < inner.workbook_slots.len() {
+            if inner.workbook_slots[i] != workbook_slot_handle {
+                kept.push(inner.workbook_slots[i])
+            }
+            i = i + 1u64
+        }
+        inner.workbook_slots = move kept
+    })
+}
+
+pub fn engine_had_workbook(slot: EngineSlot) -> bool {
+    match with_engine_inner<bool>(slot.inner_handle, |mut inner: EngineInner| -> bool {
+        inner.had_workbook
+    }) {
+        .Some(v) => v
+        .None => false
+    }
+}
+
+pub fn engine_set_macro_security(slot: EngineSlot, level: calc_fml.MacroSecurity) {
+    let _: Option<()> = with_engine_inner<()>(slot.inner_handle, |mut inner: EngineInner| {
+        inner.macro_security = level
+    })
+}
+
+pub fn engine_macro_security(slot: EngineSlot) -> calc_fml.MacroSecurity {
+    match with_engine_inner<calc_fml.MacroSecurity>(
+        slot.inner_handle,
+        |mut inner: EngineInner| -> calc_fml.MacroSecurity { inner.macro_security },
+    ) {
+        .Some(v) => v
+        .None => .Off
+    }
+}
+
+pub fn engine_defined_functions_snapshot(slot: EngineSlot) -> Vec<DefinedFn> {
+    match with_engine_inner<Vec<DefinedFn>>(
+        slot.inner_handle,
+        |mut inner: EngineInner| -> Vec<DefinedFn> {
+            let out: Vec<DefinedFn> = Vec.with_capacity(inner.defined_functions.len())
+            let i: u64 = 0u64
+            while i < inner.defined_functions.len() {
+                out.push(DefinedFn.dup(inner.defined_functions[i]))
+                i = i + 1u64
+            }
+            out
+        },
+    ) {
+        .Some(v) => v
+        .None => []
+    }
+}
+
+/// Atomically updates `defined_functions` and propagates to all live formulas &
+/// workbooks via the pinned hooks, rolling back completely if any sync fails.
+/// Caller (`dna_define`) MUST validate the UDF name and check `!engine_is_calculating`
+/// before calling this helper (Guardrail #2).
+pub fn engine_apply_defined_function(
+    slot: EngineSlot,
+    name: str,
+    callback_raw: u64,
+    user_raw: u64,
+) -> Result<(), DnaFault> needs { HdrShim } {
+    let snap_opt: Option<(Vec<DefinedFn>, Vec<DefinedFn>, Vec<u64>, Vec<u64>)> =
+        with_engine_inner<(Vec<DefinedFn>, Vec<DefinedFn>, Vec<u64>, Vec<u64>)>(
+            slot.inner_handle,
+            |mut inner: EngineInner| -> (Vec<DefinedFn>, Vec<DefinedFn>, Vec<u64>, Vec<u64>) {
+                let before: Vec<DefinedFn> = Vec.with_capacity(inner.defined_functions.len())
+                let updated: Vec<DefinedFn> = Vec.with_capacity(inner.defined_functions.len() + 1u64)
+                let i: u64 = 0u64
+                while i < inner.defined_functions.len() {
+                    let f: view DefinedFn = inner.defined_functions[i]
+                    before.push(DefinedFn.dup(f))
+                    if !calc_func.ascii_eq_ignore_case(f.name, name) {
+                        updated.push(DefinedFn.dup(f))
+                    }
+                    i = i + 1u64
+                }
+                updated.push(DefinedFn {
+                    name: name.clone(),
+                    callback_raw,
+                    user_raw,
+                })
+                let fslots: Vec<u64> = Vec.with_capacity(inner.formula_slots.len())
+                let fi: u64 = 0u64
+                while fi < inner.formula_slots.len() {
+                    fslots.push(inner.formula_slots[fi])
+                    fi = fi + 1u64
+                }
+                let wslots: Vec<u64> = Vec.with_capacity(inner.workbook_slots.len())
+                let wi: u64 = 0u64
+                while wi < inner.workbook_slots.len() {
+                    wslots.push(inner.workbook_slots[wi])
+                    wi = wi + 1u64
+                }
+                (before, updated, fslots, wslots)
+            },
+        )
+    let (before, updated, fslots, wslots): (Vec<DefinedFn>, Vec<DefinedFn>, Vec<u64>, Vec<u64>) =
+        match snap_opt {
+            .Some(s) => s
+            .None => return .Err(dna_failed("engine state unavailable"))
+        }
+
+    // Propagate while EngineInner is NOT held open.
+    let err_opt: Option<str> = .None
+    let fi: u64 = 0u64
+    while fi < fslots.len() {
+        match sync_formula_functions(fslots[fi], updated.view_of()) {
+            .Ok(()) => {}
+            .Err(msg) => {
+                err_opt = .Some(msg)
+                break
+            }
+        }
+        fi = fi + 1u64
+    }
+    if err_opt is .None {
+        let wi: u64 = 0u64
+        while wi < wslots.len() {
+            match sync_workbook_functions(wslots[wi], updated.view_of()) {
+                .Ok(()) => {}
+                .Err(msg) => {
+                    err_opt = .Some(msg)
+                    break
+                }
+            }
+            wi = wi + 1u64
+        }
+    }
+
+    match err_opt {
+        .None => {
+            match std.hot.try_box_ticket<EngineInner>(slot.inner_handle, ENG_INNER_KEY) {
+                .Claimed { value: ticket } => {
+                    let (lease, inner): (std.hot.BoxLease<EngineInner>, EngineInner) =
+                        std.hot.box_open<EngineInner>(move ticket)
+                    inner.defined_functions = move updated
+                    std.hot.box_restore<EngineInner>(move lease, move inner)
+                }
+                .Invalid | .Busy => {}
+            }
+            .Ok(())
+        }
+        .Some(msg) => {
+            // Roll back all children to `before`.
+            let rfi: u64 = 0u64
+            while rfi < fslots.len() {
+                let _ = sync_formula_functions(fslots[rfi], before.view_of())
+                rfi = rfi + 1u64
+            }
+            let rwi: u64 = 0u64
+            while rwi < wslots.len() {
+                let _ = sync_workbook_functions(wslots[rwi], before.view_of())
+                rwi = rwi + 1u64
+            }
+            .Err(dna_refused(msg))
+        }
+    }
+}
+
+// --- FPU-Guarded Creator-Thread Wrapper (`on_engine`) ---
+
+/// Runs one call on `engine`: validates handle & creator thread (`DNA_WRONG_THREAD`
+/// without mutating engine state), increments `running_depth`, saves/restores x86
+/// host FPU state, and records any `DnaFault` message in `dna_last_error`.
+pub fn on_engine(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    body: |EngineSlot| -> Result<(), DnaFault> from { body },
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    let ep: std.ffi.MutPtr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let slot: EngineSlot = match peek_engine_slot_if_owner(ep.raw()) {
+        .Ok(s) => s
+        .Err(status) => return status
+    }
+    let _depth: u32 = HdrShim.engine_enter(slot.header_ptr)
+    let saved_fpu: BcFpuState = BcFpuState { x87: [0u32; 7], sse: 0u32 }
+    FpuGuard.take(mut saved_fpu)
+    let res: Result<(), DnaFault> = body(slot)
+    FpuGuard.restore(saved_fpu)
+    let _after: u32 = HdrShim.engine_leave(slot.header_ptr)
+    match res {
+        .Ok(()) => DNA_OK
+        .Err(fault) => {
+            engine_set_error_str(slot.header_ptr, fault.message)
+            fault.status
+        }
+    }
+}
+
+/// Runs one call on a child (`formula`/`workbook`) given its parent `EngineSlot`.
+pub fn on_engine_slot(
+    slot: EngineSlot,
+    body: |EngineSlot| -> Result<(), DnaFault> from { body },
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    if HdrShim.engine_creator_tid(slot.header_ptr) != std.perf.thread_id() {
+        return DNA_WRONG_THREAD
+    }
+    let _depth: u32 = HdrShim.engine_enter(slot.header_ptr)
+    let saved_fpu: BcFpuState = BcFpuState { x87: [0u32; 7], sse: 0u32 }
+    FpuGuard.take(mut saved_fpu)
+    let res: Result<(), DnaFault> = body(slot)
+    FpuGuard.restore(saved_fpu)
+    let _after: u32 = HdrShim.engine_leave(slot.header_ptr)
+    match res {
+        .Ok(()) => DNA_OK
+        .Err(fault) => {
+            engine_set_error_str(slot.header_ptr, fault.message)
+            fault.status
+        }
+    }
+}
+
+// --- Versioned `dna_settings` Reader (B1-3) ---
+
+/// Reads a caller's versioned `dna_settings` (`32 <= size <= 4096`), never reading
+/// past `size`, zero-filling omitted trailing fields when `size < 40`, and returning
+/// `DNA_REFUSED` if any byte in `bytes[40..size]` is non-zero.
+priv fn read_versioned_settings(
+    ptr: std.ffi.Ptr<DnaSettings>,
+) -> Result<DnaSettings, i32> needs { std.Unsafe } {
+    let base_u32: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw<u32>(ptr.raw())
+    let size_u32: u32 = base_u32.read()
+    let size: u64 = size_u32.to_u64()
+    if size < FIRST_SETTINGS_SIZE || size > MAX_SETTINGS_SIZE {
+        return .Err(DNA_BAD_ARGUMENT)
+    }
+    let bytes: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(ptr.raw())
+    if size > CURRENT_SETTINGS_SIZE {
+        let i: u64 = CURRENT_SETTINGS_SIZE
+        while i < size {
+            if bytes.read_at(i) != 0u8 {
+                return .Err(DNA_REFUSED)
+            }
+            i = i + 1u64
+        }
+    }
+    // Bytes 0..32 are guaranteed present (`size >= FIRST_SETTINGS_SIZE == 32`).
+    let date_1904: u32 = base_u32.read_at(1u64)
+    let locale_raw: u64 = std.ffi.Ptr.from_raw<u64>(ptr.raw() + 8u64).read()
+    let now: f64 = std.ffi.Ptr.from_raw<f64>(ptr.raw() + 16u64).read()
+    let seed: u64 = std.ffi.Ptr.from_raw<u64>(ptr.raw() + 24u64).read()
+
+    // Bytes 32..36 (`processor`): zero-filled if truncated.
+    let processor: u32 = 0u32
+    let p_end: u64 = if size < 36u64 { size } else { 36u64 }
+    let pi: u64 = 32u64
+    while pi < p_end {
+        let b: u32 = bytes.read_at(pi).to_u32()
+        processor = processor | (b << ((pi - 32u64).to_u32() * 8u32))
+        pi = pi + 1u64
+    }
+
+    // Bytes 36..40 (`excel_version`): zero-filled if truncated.
+    let excel_version: u32 = 0u32
+    let v_end: u64 = if size < 40u64 { size } else { 40u64 }
+    let vi: u64 = 36u64
+    while vi < v_end {
+        let b: u32 = bytes.read_at(vi).to_u32()
+        excel_version = excel_version | (b << ((vi - 36u64).to_u32() * 8u32))
+        vi = vi + 1u64
+    }
+
+    .Ok(DnaSettings {
+        size: size_u32,
+        date_1904,
+        locale: std.ffi.Ptr.from_raw<u16>(locale_raw),
+        now,
+        seed,
+        processor,
+        excel_version,
+    })
+}
+
+// --- Engine Create / Free / Introspection Implementations ---
+
+pub fn engine_new_impl(
+    settings_opt: Option<std.ffi.Ptr<DnaSettings>>,
+    engine_out_opt: Option<std.ffi.MutPtr<std.ffi.MutPtr<DnaEngine>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim } {
+    let out_ptr: std.ffi.MutPtr<std.ffi.MutPtr<DnaEngine>> = match engine_out_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let given_opt: Option<DnaSettings> = match settings_opt {
+        .None => .None
+        .Some(sp) => match read_versioned_settings(sp) {
+            .Ok(s) => .Some(s)
+            .Err(status) => return status
+        }
+    }
+
+    let locale: str = match given_opt {
+        .Some(g) => {
+            if g.locale.is_null() {
+                "en-US"
+            } else {
+                match read_api_text(.Some(g.locale)) {
+                    .Ok(s) => s
+                    .Err(_) => return DNA_BAD_ARGUMENT
+                }
+            }
+        }
+        .None => "en-US"
+    }
+    if calc_func.FormatProfile.for_culture(locale) is .None {
+        return DNA_BAD_ARGUMENT
+    }
+
+    let req_proc: u32 = match given_opt {
+        .Some(g) => g.processor
+        .None => DNA_PROCESSOR_DEFAULT
+    }
+    let resolved_proc: u32 = if req_proc == DNA_PROCESSOR_DEFAULT {
+        if hw_x87_available() { DNA_PROCESSOR_THIS } else { DNA_PROCESSOR_AMD }
+    } else if req_proc == DNA_PROCESSOR_THIS {
+        if hw_x87_available() { DNA_PROCESSOR_THIS } else { return DNA_REFUSED }
+    } else if req_proc == DNA_PROCESSOR_INTEL {
+        DNA_PROCESSOR_INTEL
+    } else if req_proc == DNA_PROCESSOR_AMD {
+        DNA_PROCESSOR_AMD
+    } else {
+        return DNA_REFUSED
+    }
+
+    let date_1904: u32 = match given_opt {
+        .Some(g) => if g.date_1904 != 0u32 { 1u32 } else { 0u32 }
+        .None => 0u32
+    }
+
+    let has_now: u32 = 0u32
+    let now_bits: u64 = 0u64
+    match given_opt {
+        .Some(g) => {
+            if !std.f64.is_finite(g.now) {
+                return DNA_BAD_ARGUMENT
+            }
+            // Guardrail #5: `settings.now == 0.0` (including `-0.0`) means live clock.
+            if g.now != 0.0 {
+                has_now = 1u32
+                now_bits = std.f64.to_bits(g.now)
+            }
+        }
+        .None => {}
+    }
+
+    let req_ver: u32 = match given_opt {
+        .Some(g) => g.excel_version
+        .None => 0u32
+    }
+    let excel_ver: calc_func.ExcelVersion = if req_ver == 0u32 {
+        calc_func.EXCEL_VERSION_NEWEST
+    } else {
+        match calc_func.ExcelVersion.named(req_ver) {
+            .Some(v) => v
+            .None => return DNA_REFUSED
+        }
+    }
+
+    let req_seed: u64 = match given_opt {
+        .Some(g) => g.seed
+        .None => 0u64
+    }
+    let rng_init: u64 = if req_seed != 0u64 {
+        req_seed
+    } else {
+        std.f64.to_bits(system_clock_with_clock())
+    }
+
+    let tid: u64 = std.perf.thread_id()
+    let locale_bytes: [u8] = locale
+    let hdr: u64 = HdrShim.engine_new(
+        tid,
+        resolved_proc,
+        req_proc,
+        excel_ver.name(),
+        date_1904,
+        has_now,
+        now_bits,
+        req_seed,
+        rng_init,
+        locale_bytes,
+    )
+    if hdr == 0u64 {
+        return DNA_FAILED
+    }
+
+    let inner: EngineInner = EngineInner {
+        locale: move locale,
+        formula_slots: [],
+        workbook_slots: [],
+        defined_functions: [],
+        macro_security: .Off,
+        had_workbook: false,
+    }
+    let inner_handle: u64 = match std.hot.try_box_new_shared_with_key<EngineInner>(
+        move inner,
+        ENG_INNER_KEY,
+    ) {
+        .Ok(h) => h
+        .Err(_) => {
+            HdrShim.engine_free(hdr)
+            return DNA_FAILED
+        }
+    }
+
+    let slot: EngineSlot = EngineSlot {
+        header_ptr: hdr,
+        inner_handle,
+    }
+    let slot_handle: u64 = match std.hot.try_box_new_shared_with_key<EngineSlot>(
+        slot,
+        ENG_SLOT_KEY,
+    ) {
+        .Ok(h) => h
+        .Err(_) => {
+            match std.hot.try_box_ticket<EngineInner>(inner_handle, ENG_INNER_KEY) {
+                .Claimed { value: t } => {
+                    let (lease, _): (std.hot.BoxLease<EngineInner>, EngineInner) =
+                        std.hot.box_open<EngineInner>(move t)
+                    std.hot.box_retire<EngineInner>(move lease)
+                }
+                .Invalid | .Busy => {}
+            }
+            HdrShim.engine_free(hdr)
+            return DNA_FAILED
+        }
+    }
+
+    out_ptr.write(std.ffi.MutPtr.from_raw<DnaEngine>(slot_handle))
+    DNA_OK
+}
+
+pub fn engine_free_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+) needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    let ep: std.ffi.MutPtr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return
+    }
+    let raw: u64 = ep.raw()
+    if raw == 0u64 {
+        return
+    }
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(raw) {
+        .Some(t) => move t
+        .None => return
+    }
+    let (slot_lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+
+    // Wrong thread: silent no-op without touching engine state.
+    if HdrShim.engine_creator_tid(slot.header_ptr) != std.perf.thread_id() {
+        std.hot.box_restore<EngineSlot>(move slot_lease, slot)
+        return
+    }
+    // Actively calculating (inside a UDF callback): record error and do NOT free.
+    if HdrShim.engine_running_depth(slot.header_ptr) > 0u32 {
+        engine_set_error_str(slot.header_ptr, "the engine is calculating")
+        std.hot.box_restore<EngineSlot>(move slot_lease, slot)
+        return
+    }
+
+    // Retire EngineSlot FIRST (B2-1) so no further access can observe this handle.
+    std.hot.box_retire<EngineSlot>(move slot_lease)
+
+    let saved_fpu: BcFpuState = BcFpuState { x87: [0u32; 7], sse: 0u32 }
+    FpuGuard.take(mut saved_fpu)
+
+    match std.hot.try_box_ticket<EngineInner>(slot.inner_handle, ENG_INNER_KEY) {
+        .Claimed { value: it } => {
+            let (inner_lease, inner): (std.hot.BoxLease<EngineInner>, EngineInner) =
+                std.hot.box_open<EngineInner>(move it)
+            let fi: u64 = 0u64
+            while fi < inner.formula_slots.len() {
+                retire_formula_slot(inner.formula_slots[fi])
+                fi = fi + 1u64
+            }
+            let wi: u64 = 0u64
+            while wi < inner.workbook_slots.len() {
+                retire_workbook_slot(inner.workbook_slots[wi])
+                wi = wi + 1u64
+            }
+            std.hot.box_retire<EngineInner>(move inner_lease)
+        }
+        .Invalid | .Busy => {}
+    }
+
+    FpuGuard.restore(saved_fpu)
+    HdrShim.engine_free(slot.header_ptr)
+}
+
+pub fn engine_processor_impl(engine_opt: Option<std.ffi.Ptr<DnaEngine>>) -> u32 needs { HdrShim } {
+    let ep: std.ffi.Ptr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return 0u32
+    }
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(ep.raw()) {
+        .Some(t) => move t
+        .None => return 0u32
+    }
+    let (lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+    let proc: u32 = HdrShim.engine_processor(slot.header_ptr)
+    std.hot.box_restore<EngineSlot>(move lease, slot)
+    proc
+}
+
+pub fn engine_excel_version_impl(engine_opt: Option<std.ffi.Ptr<DnaEngine>>) -> u32 needs { HdrShim } {
+    let ep: std.ffi.Ptr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return 0u32
+    }
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(ep.raw()) {
+        .Some(t) => move t
+        .None => return 0u32
+    }
+    let (lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+    let ver: u32 = HdrShim.engine_excel_version(slot.header_ptr)
+    std.hot.box_restore<EngineSlot>(move lease, slot)
+    ver
+}
+
+pub fn engine_last_error_impl(
+    engine_opt: Option<std.ffi.Ptr<DnaEngine>>,
+) -> Option<std.ffi.Ptr<u16>> needs { HdrShim } {
+    let ep: std.ffi.Ptr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return HdrShim.err_no_engine()
+    }
+    let ticket: std.hot.BoxTicket<EngineSlot> = match claim_engine_slot_ticket(ep.raw()) {
+        .Some(t) => move t
+        .None => return HdrShim.err_no_engine()
+    }
+    let (lease, slot): (std.hot.BoxLease<EngineSlot>, EngineSlot) =
+        std.hot.box_open<EngineSlot>(move ticket)
+    let out: Option<std.ffi.Ptr<u16>> =
+        if HdrShim.engine_creator_tid(slot.header_ptr) != std.perf.thread_id() {
+            HdrShim.err_other_thread()
+        } else {
+            HdrShim.engine_last_error(slot.header_ptr)
+        }
+    std.hot.box_restore<EngineSlot>(move lease, slot)
+    out
+}

@@ -43,6 +43,19 @@ BLOOD_BIN = REPO_ROOT / "target" / "blood" / "parity_driver"
 MODEL_CACHE_DIR = REPO_ROOT / "target" / "model-cache"
 RUST_SYNC_MD = REPO_ROOT / "docs" / "RUST_SYNC.md"
 MILESTONE_FILE = REPO_ROOT / ".parity-milestone"
+FFI_SO_PATH = REPO_ROOT / "target" / "blood" / "libdnacalc.so"
+FFI_A_PATH = REPO_ROOT / "target" / "blood" / "libdnacalc.a"
+FFI_HEADER_PATH = REPO_ROOT / "target" / "blood" / "dnacalc_blood.h"
+FFI_CLI_BIN = REPO_ROOT / "target" / "blood" / "dnacalc"
+FFI_TESTS_C_DIR = REPO_ROOT / "pkg" / "calc_ffi" / "tests_c"
+FFI_RT_PREFIX = "dnacalc_rt"
+FFI_EXPECTED_RT_HOOKS: frozenset[str] = frozenset({
+    f"{FFI_RT_PREFIX}_cdylib_last_trap",
+    f"{FFI_RT_PREFIX}_last_trap_code",
+    f"{FFI_RT_PREFIX}_last_trap_msg",
+    f"{FFI_RT_PREFIX}_thread_enter",
+    f"{FFI_RT_PREFIX}_thread_leave",
+})
 
 REPRESENTATIVE_EXPORTS = [
     "crates/calc-func/tests/captures/hjd/oracle.capture.json",
@@ -295,11 +308,11 @@ def ensure_rust_driver(dnacalc_root: Path, env: dict[str, str], force_rebuild: b
 
 
 def ensure_blood_driver(env: dict[str, str], force_rebuild: bool) -> None:
-    """Incrementally build target/blood/parity_driver, watching workspace, driver, and all pkg/* sources."""
+    """Incrementally build target/blood/parity_driver, watching workspace, driver, and its pkg/* deps."""
     watch_paths = [
         REPO_ROOT / "workspace.blood",
         BLOOD_DRIVER_SRC,
-        REPO_ROOT / "pkg",
+        *(REPO_ROOT / "pkg" / p for p in MILESTONE_PACKAGES["chunk4"]),
     ]
     needs_build = force_rebuild or not BLOOD_BIN.is_file()
     if not needs_build:
@@ -1254,6 +1267,9 @@ def run_planted_fault_checks(
     witness_paired_jsonl: Path | None = None,
     fml_jsonl: Path | None = None,
     engine_jsonl: Path | None = None,
+    include_ffi_faults: bool = False,
+    dnacalc_root: Path | None = None,
+    compact: bool = False,
 ) -> CheckResult:
     """Run in-driver verify-fault-detection PLUS file-level negative checks.
 
@@ -1264,6 +1280,8 @@ def run_planted_fault_checks(
     negative probes on real `fml-captures` output rows.
     When `engine_jsonl` is provided (Chunk 4+), also runs 1-ULP and missing-row
     negative probes on real `engine-captures` output rows.
+    When `include_ffi_faults` is True (Chunk 5+), also runs planted symbol, C11 layout,
+    and CLI branding negative fault probes.
     """
     t0 = time.monotonic()
     ok = True
@@ -1583,8 +1601,51 @@ def run_planted_fault_checks(
                 ok = False
                 details.append(f"PLANTED FAULT MISSED [eng missing-row]: rc={pe2.returncode}, out={se2}")
 
+    # Optional Chunk 5 FFI & branding negative probes (symbol leak/missing, C11 layout, branding)
+    caught_ffi_checks = 0
+    total_ffi_checks = 0
+    if include_ffi_faults:
+        if dnacalc_root is None:
+            ok = False
+            details.append("include_ffi_faults requires dnacalc_root")
+        else:
+            ffi_ok, caught_ffi_checks, total_ffi_checks, ffi_det = _run_ffi_planted_fault_probes(
+                dnacalc_root, env, tmp
+            )
+            if not ffi_ok:
+                ok = False
+                details.extend(ffi_det)
+
     dt = time.monotonic() - t0
-    if witness_paired_jsonl is not None and fml_jsonl is not None and engine_jsonl is not None:
+    if (
+        witness_paired_jsonl is not None
+        and fml_jsonl is not None
+        and engine_jsonl is not None
+        and include_ffi_faults
+    ):
+        if compact:
+            msg = (
+                f"drv={vrep.get('caught', 0)}/4 x87={caught_file_checks}/4 "
+                f"w={caught_wit_checks}/2 f={caught_fml_checks}/2 "
+                f"e={caught_eng_checks}/2 ffi={caught_ffi_checks}/{total_ffi_checks}"
+            )
+        else:
+            msg = (
+                f"drv={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} "
+                f"x87={caught_file_checks}/4 wit={caught_wit_checks}/2 "
+                f"fml={caught_fml_checks}/2 eng={caught_eng_checks}/2 "
+                f"ffi={caught_ffi_checks}/{total_ffi_checks} caught"
+            )
+        all_caught = (
+            ok
+            and caught_file_checks == 4
+            and caught_wit_checks == 2
+            and caught_fml_checks == 2
+            and caught_eng_checks == 2
+            and total_ffi_checks > 0
+            and caught_ffi_checks == total_ffi_checks
+        )
+    elif witness_paired_jsonl is not None and fml_jsonl is not None and engine_jsonl is not None:
         msg = (
             f"drv={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} "
             f"x87={caught_file_checks}/4 wit={caught_wit_checks}/2 "
@@ -4418,6 +4479,946 @@ def run_chunk4_checks(
     return all(r.passed for r in results), results, elapsed
 
 
+_UPSTREAM_DNA_EXPORT_RE = re.compile(
+    r'\bpub\s+(?:unsafe\s+)?extern\s+"(?:system|C)"\s+fn\s+(dna_[A-Za-z0-9_]+)\b'
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_RED_RES = (
+    re.compile(r"\x1b\[(?:[0-9;]*;)?(?:31|91|41|101)(?:;[0-9;]*)?m"),
+    re.compile(r"\x1b\[(?:38|48);2;(?:1[5-9][0-9]|2[0-5][0-9]);[0-4]?[0-9];[0-4]?[0-9]m"),
+    re.compile(r"\x1b\[(?:38|48);5;(?:1|9|52|88|124|160|196)m"),
+)
+_BRAND_VERSION_PLAIN_RE = re.compile(
+    r"^DNA Calc (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) "
+    r"\(BloodCell Edition, Blood (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\)\n$"
+)
+_BRAND_ABOUT_VER_RE = re.compile(
+    r"^Version: (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) \([0-9a-f]{7,40}\)$"
+)
+_BRAND_ABOUT_RT_RE = re.compile(
+    r"^Runtime: Blood (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$"
+)
+
+
+def _ffi_newest_source_mtime() -> float:
+    """Return newest mtime of workspace.blood and pkg/* sources feeding calc_ffi (excluding tests_c)."""
+    latest = 0.0
+    ws = REPO_ROOT / "workspace.blood"
+    if ws.is_file():
+        latest = max(latest, ws.stat().st_mtime)
+    pkg_root = REPO_ROOT / "pkg"
+    if pkg_root.is_dir():
+        for child in pkg_root.rglob("*"):
+            if not child.is_file():
+                continue
+            rel_parts = child.relative_to(pkg_root).parts
+            if "tests_c" in rel_parts or "__pycache__" in rel_parts:
+                continue
+            latest = max(latest, child.stat().st_mtime)
+    return latest
+
+
+def _ffi_include_flags(dnacalc_root: Path) -> list[str]:
+    return [
+        "-I",
+        str(dnacalc_root / "crates" / "calc-ffi-functions" / "include"),
+        "-I",
+        str(dnacalc_root / "crates" / "calc-ffi-formulas" / "include"),
+        "-I",
+        str(dnacalc_root / "crates" / "calc-hosting-ffi" / "include"),
+        "-I",
+        str(FFI_HEADER_PATH.parent),
+    ]
+
+
+def run_chunk5_ffi_build(
+    env: dict[str, str],
+    force_rebuild: bool,
+    quick: bool = False,
+) -> CheckResult:
+    """Gate G3: Build (or verify freshness of) libdnacalc.so, dnacalc_blood.h, libdnacalc.a, and dnacalc CLI."""
+    t0 = time.monotonic()
+    src_mtime = _ffi_newest_source_mtime()
+    details: list[str] = []
+    ok = True
+
+    def _check_fresh(path: Path) -> str | None:
+        if not path.is_file():
+            return f"missing artifact: {path.relative_to(REPO_ROOT)}"
+        st = path.stat()
+        if st.st_size <= 0:
+            return f"empty artifact: {path.relative_to(REPO_ROOT)}"
+        if st.st_mtime < src_mtime:
+            return (
+                f"stale artifact: {path.relative_to(REPO_ROOT)} "
+                f"(mtime={st.st_mtime:.1f} < src_mtime={src_mtime:.1f})"
+            )
+        return None
+
+    targets: list[tuple[str, list[Path], list[str]]] = [
+        (
+            "cdylib",
+            [FFI_SO_PATH, FFI_HEADER_PATH],
+            [
+                "blood",
+                "build",
+                "calc_ffi",
+                "--release",
+                "--emit",
+                "cdylib",
+                "--emit-header",
+                str(FFI_HEADER_PATH),
+                "--rt-prefix",
+                FFI_RT_PREFIX,
+                "-o",
+                str(FFI_SO_PATH),
+            ],
+        ),
+        (
+            "staticlib",
+            [FFI_A_PATH],
+            [
+                "blood",
+                "build",
+                "calc_ffi",
+                "--release",
+                "--emit",
+                "staticlib",
+                "--rt-prefix",
+                FFI_RT_PREFIX,
+                "-o",
+                str(FFI_A_PATH),
+            ],
+        ),
+        (
+            "cli",
+            [FFI_CLI_BIN],
+            [
+                "blood",
+                "build",
+                "calc_ffi.main",
+                "--release",
+                "-o",
+                str(FFI_CLI_BIN),
+            ],
+        ),
+    ]
+
+    rebuilt: list[str] = []
+    if quick and not force_rebuild:
+        for _label, outs, _cmd in targets:
+            for out in outs:
+                err = _check_fresh(out)
+                if err is not None:
+                    ok = False
+                    details.append(f"{err} (run --suite ffi or --milestone chunk5 to rebuild)")
+    else:
+        FFI_SO_PATH.parent.mkdir(parents=True, exist_ok=True)
+        for label, outs, cmd in targets:
+            needs = force_rebuild or any(_check_fresh(out) is not None for out in outs)
+            if not needs:
+                continue
+            proc = run_cmd(cmd, env=env, cwd=REPO_ROOT)
+            if proc.returncode != 0:
+                ok = False
+                combined = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+                details.append(f"blood build {label} failed (rc={proc.returncode}): {combined[:300]}")
+            else:
+                rebuilt.append(label)
+        for _label, outs, _cmd in targets:
+            for out in outs:
+                err = _check_fresh(out)
+                if err is not None:
+                    ok = False
+                    details.append(err)
+
+    if ok:
+        if not os.access(FFI_CLI_BIN, os.X_OK):
+            ok = False
+            details.append(f"CLI binary is not executable: {FFI_CLI_BIN.relative_to(REPO_ROOT)}")
+        header_text = FFI_HEADER_PATH.read_text(encoding="utf-8", errors="replace")
+        dna_macros = re.findall(r"^\s*#\s*define\s+DNA_[A-Za-z0-9_]+", header_text, re.M)
+        if dna_macros:
+            ok = False
+            details.append(f"dnacalc_blood.h leaked DNA_* macros: {dna_macros[:5]}")
+
+    dt = time.monotonic() - t0
+    if ok:
+        if quick:
+            msg = "fresh (.so/.a/.h/cli)"
+        elif rebuilt:
+            msg = f"ok (built {','.join(rebuilt)}; .so/.a/.h/cli fresh)"
+        else:
+            msg = "ok (.so/.a/.h/cli fresh, 0 macro collisions)"
+    else:
+        msg = f"FAIL ({len(details)} issue(s))"
+    return CheckResult("ffi-build", ok, msg, dt, details)
+
+
+def _load_upstream_dna_symbols(dnacalc_root: Path) -> tuple[frozenset[str], list[str]]:
+    """Extract portable native dna_* exports from upstream Rust FFI crates (excluding wasm32 dna_define_number)."""
+    sources = [
+        dnacalc_root / "crates" / "calc-ffi-functions" / "src" / "lib.rs",
+        dnacalc_root / "crates" / "calc-ffi-formulas" / "src" / "lib.rs",
+        dnacalc_root / "crates" / "calc-hosting-ffi" / "src" / "lib.rs",
+    ]
+    syms: set[str] = set()
+    errs: list[str] = []
+    for src in sources:
+        if not src.is_file():
+            errs.append(f"missing upstream FFI source: {src}")
+            continue
+        text = src.read_text(encoding="utf-8")
+        for m in _UPSTREAM_DNA_EXPORT_RE.finditer(text):
+            name = m.group(1)
+            if name == "dna_define_number":
+                continue
+            syms.add(name)
+    if not errs and len(syms) < 51:
+        errs.append(f"expected >= 51 upstream native dna_* symbols, found {len(syms)}")
+    return frozenset(syms), errs
+
+
+def _parse_nm_defined_symbols(nm_output: str) -> list[tuple[str, str]]:
+    """Parse defined symbol (type, name) pairs from `nm -D --defined-only` or `nm -g --defined-only`."""
+    entries: list[tuple[str, str]] = []
+    for raw_line in nm_output.splitlines():
+        line = raw_line.strip()
+        if not line or line.endswith(":"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sym_type = parts[-2]
+        sym_name = parts[-1]
+        entries.append((sym_type, sym_name))
+    return entries
+
+
+def _audit_nm_symbols(
+    nm_output: str,
+    expected_dna: frozenset[str],
+    expected_rt: frozenset[str],
+) -> tuple[bool, dict[str, Any]]:
+    """Verify exact dna_* + dnacalc_rt_* symbol set with zero leaks or unexpected symbol types."""
+    dna_syms: set[str] = set()
+    rt_syms: set[str] = set()
+    leaked: list[str] = []
+    bad_type: list[str] = []
+
+    rt_prefix = f"{FFI_RT_PREFIX}_"
+    for sym_type, sym_name in _parse_nm_defined_symbols(nm_output):
+        if sym_name.startswith("dna_"):
+            dna_syms.add(sym_name)
+            if sym_type not in ("T", "W"):
+                bad_type.append(f"{sym_type}:{sym_name}")
+        elif sym_name.startswith(rt_prefix):
+            rt_syms.add(sym_name)
+            if sym_type not in ("T", "W"):
+                bad_type.append(f"{sym_type}:{sym_name}")
+        else:
+            leaked.append(f"{sym_type}:{sym_name}")
+
+    missing_dna = sorted(expected_dna - dna_syms)
+    extra_dna = sorted(dna_syms - expected_dna)
+    missing_rt = sorted(expected_rt - rt_syms)
+    extra_rt = sorted(rt_syms - expected_rt)
+    leaked.sort()
+    bad_type.sort()
+
+    ok = not (missing_dna or extra_dna or missing_rt or extra_rt or leaked or bad_type)
+    report: dict[str, Any] = {
+        "dna_count": len(dna_syms),
+        "expected_dna_count": len(expected_dna),
+        "rt_count": len(rt_syms),
+        "expected_rt_count": len(expected_rt),
+        "missing_dna": missing_dna,
+        "extra_dna": extra_dna,
+        "missing_rt": missing_rt,
+        "extra_rt": extra_rt,
+        "leaked": leaked,
+        "bad_type": bad_type,
+    }
+    return ok, report
+
+
+def run_chunk5_ffi_symbols(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    quick: bool = False,
+) -> CheckResult:
+    """Gate G4: Verify exact 51/51 dna_* + 5/5 dnacalc_rt_* + 0 leaked symbols on .so and .a."""
+    t0 = time.monotonic()
+    details: list[str] = []
+    expected_dna, up_errs = _load_upstream_dna_symbols(dnacalc_root)
+    if up_errs:
+        return CheckResult("ffi-symbols", False, "FAIL (upstream symbol scan)", time.monotonic() - t0, up_errs)
+
+    ok = True
+    checks: list[tuple[str, Path, list[str]]] = [
+        (".so", FFI_SO_PATH, ["nm", "-D", "--defined-only", str(FFI_SO_PATH)]),
+        (".a", FFI_A_PATH, ["nm", "-g", "--defined-only", str(FFI_A_PATH)]),
+    ]
+    for label, path, cmd in checks:
+        if not path.is_file():
+            ok = False
+            details.append(f"missing {label} library: {path.relative_to(REPO_ROOT)}")
+            continue
+        proc = run_cmd(cmd, env=env, cwd=REPO_ROOT)
+        if proc.returncode != 0:
+            ok = False
+            details.append(f"nm failed on {label} (rc={proc.returncode}): {proc.stderr.strip()}")
+            continue
+        sym_ok, rep = _audit_nm_symbols(proc.stdout, expected_dna, FFI_EXPECTED_RT_HOOKS)
+        if not sym_ok:
+            ok = False
+            details.append(
+                f"{label} symbol mismatch: dna={rep['dna_count']}/{rep['expected_dna_count']} "
+                f"rt={rep['rt_count']}/{rep['expected_rt_count']} "
+                f"missing_dna={rep['missing_dna'][:5]} extra_dna={rep['extra_dna'][:5]} "
+                f"missing_rt={rep['missing_rt']} extra_rt={rep['extra_rt']} "
+                f"leaked={rep['leaked'][:5]} bad_type={rep['bad_type'][:5]}"
+            )
+
+    dt = time.monotonic() - t0
+    n_dna = len(expected_dna)
+    n_rt = len(FFI_EXPECTED_RT_HOOKS)
+    if ok:
+        if quick:
+            msg = f"{n_dna}/{n_dna} dna_* + {n_rt}/{n_rt} rt (0 leaks)"
+        else:
+            msg = f"{n_dna}/{n_dna} dna_* + {n_rt}/{n_rt} {FFI_RT_PREFIX}_* (.so & .a, 0 leaks)"
+    else:
+        msg = f"FAIL ({len(details)} issue(s))"
+    return CheckResult("ffi-symbols", ok, msg, dt, details)
+
+
+def _compile_and_run_c11(
+    label: str,
+    src_path: Path,
+    inc_flags: list[str],
+    link_flags: list[str],
+    out_bin: Path,
+    env: dict[str, str],
+    expected_stdout_bytes: bytes | None = None,
+    expected_stdout_label: str = "",
+) -> tuple[bool, list[str]]:
+    """Compile a C11 program with strict flags, run it, and optionally verify byte-exact stdout."""
+    details: list[str] = []
+    cc_cmd = [
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        "-pthread",
+        *inc_flags,
+        str(src_path),
+        *link_flags,
+        "-o",
+        str(out_bin),
+    ]
+    cproc = run_cmd(cc_cmd, env=env, cwd=REPO_ROOT)
+    if cproc.returncode != 0:
+        err_txt = "\n".join(x for x in (cproc.stdout.strip(), cproc.stderr.strip()) if x)
+        details.append(f"[{label}] cc failed (rc={cproc.returncode}): {err_txt[:300]}")
+        return False, details
+
+    try:
+        rproc = subprocess.run(
+            [str(out_bin)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        details.append(f"[{label}] execution timed out (>60s)")
+        return False, details
+
+    if rproc.returncode != 0:
+        stderr_txt = rproc.stderr.decode("utf-8", errors="replace").strip()
+        stdout_txt = rproc.stdout.decode("utf-8", errors="replace").strip()
+        details.append(
+            f"[{label}] exited rc={rproc.returncode}: {(stderr_txt or stdout_txt)[:300]}"
+        )
+        return False, details
+
+    if expected_stdout_bytes is not None:
+        if rproc.stdout != expected_stdout_bytes:
+            exp_preview = expected_stdout_bytes.decode("utf-8", errors="replace")[:160]
+            act_preview = rproc.stdout.decode("utf-8", errors="replace")[:160]
+            details.append(
+                f"[{label}] stdout mismatch vs {expected_stdout_label} "
+                f"(expected {len(expected_stdout_bytes)}B, got {len(rproc.stdout)}B): "
+                f"exp={exp_preview!r} act={act_preview!r}"
+            )
+            return False, details
+
+    return True, details
+
+
+def run_chunk5_ffi_c11_abi(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+    quick: bool = False,
+) -> CheckResult:
+    """Gate G5: Compile & run C11 -pedantic -pthread harness + verbatim upstream C examples against .so (and .a)."""
+    t0 = time.monotonic()
+    details: list[str] = []
+    inc_flags = _ffi_include_flags(dnacalc_root)
+    so_flags = [
+        "-L",
+        str(FFI_SO_PATH.parent),
+        f"-Wl,-rpath,{FFI_SO_PATH.parent}",
+        "-ldnacalc",
+        "-lm",
+        "-lpthread",
+    ]
+    a_flags = [str(FFI_A_PATH), "-lm", "-lpthread", "-ldl"]
+
+    layout_c = FFI_TESTS_C_DIR / "test_layout_assert.c"
+    abi_full_c = FFI_TESTS_C_DIR / "test_abi_full.c"
+    loan_mem_c = FFI_TESTS_C_DIR / "loan_in_memory.c"
+    examples_dir = dnacalc_root / "crates" / "calc-hosting-ffi" / "examples"
+    mortgage_c = examples_dir / "mortgage.c"
+    mortgage_exp = examples_dir / "expected" / "mortgage.c.txt"
+    explain_c = examples_dir / "explain.c"
+    explain_exp = examples_dir / "expected" / "explain.c.txt"
+    loan_exp = examples_dir / "expected" / "loan.c.txt"
+
+    required_files = [
+        FFI_SO_PATH,
+        FFI_HEADER_PATH,
+        layout_c,
+        abi_full_c,
+        loan_mem_c,
+        mortgage_c,
+        mortgage_exp,
+        explain_c,
+        explain_exp,
+        loan_exp,
+    ]
+    if not quick:
+        required_files.append(FFI_A_PATH)
+
+    missing_files = [p for p in required_files if not p.is_file()]
+    if missing_files:
+        for p in missing_files:
+            details.append(f"missing required C11 ABI input: {p}")
+        return CheckResult(
+            "ffi-c11-abi",
+            False,
+            f"FAIL ({len(missing_files)} missing file(s))",
+            time.monotonic() - t0,
+            details,
+        )
+
+    loan_in_mem_expected = "".join(
+        loan_exp.read_text(encoding="utf-8").splitlines(keepends=True)[:7]
+    ).encode("utf-8")
+
+    # Programs: (slug, src, expected_stdout_bytes_or_None, exp_label, run_static_in_full)
+    programs: list[tuple[str, Path, bytes | None, str, bool]] = [
+        ("test_layout_assert", layout_c, None, "", False),
+        ("test_abi_full", abi_full_c, None, "", True),
+        ("loan_in_memory", loan_mem_c, loan_in_mem_expected, "loan.c.txt[1..7]", True),
+        ("mortgage", mortgage_c, mortgage_exp.read_bytes(), "mortgage.c.txt", True),
+        ("explain", explain_c, explain_exp.read_bytes(), "explain.c.txt", True),
+    ]
+
+    c_build_dir = tmp / "ffi_c11"
+    c_build_dir.mkdir(parents=True, exist_ok=True)
+    passed_runs = 0
+    total_runs = 0
+
+    for slug, src, exp_bytes, exp_label, run_static in programs:
+        modes: list[tuple[str, list[str]]] = [("so", so_flags)]
+        if not quick and run_static:
+            modes.append(("a", a_flags))
+        for mode, lflags in modes:
+            total_runs += 1
+            out_bin = c_build_dir / f"{slug}_{mode}"
+            run_ok, run_det = _compile_and_run_c11(
+                f"{slug}.{mode}",
+                src,
+                inc_flags,
+                lflags,
+                out_bin,
+                env,
+                expected_stdout_bytes=exp_bytes,
+                expected_stdout_label=exp_label,
+            )
+            if run_ok:
+                passed_runs += 1
+            else:
+                details.extend(run_det)
+
+    ok = passed_runs == total_runs and total_runs > 0
+    dt = time.monotonic() - t0
+    if ok:
+        if quick:
+            msg = f"{passed_runs}/{total_runs} C11 .so PASS (0d)"
+        else:
+            msg = f"{passed_runs}/{total_runs} C11 (.so & .a, mortgage+explain+loan byte-exact)"
+    else:
+        msg = f"FAIL ({passed_runs}/{total_runs} C11 runs passed)"
+    return CheckResult("ffi-c11-abi", ok, msg, dt, details)
+
+
+def _validate_branding_output(
+    kind: str,
+    output: str,
+    color_mode: str,
+    plain_ref: str | None = None,
+    version_pair: tuple[str, str] | None = None,
+) -> list[str]:
+    """Validate CLI branding output against EDITION_BRANDING.md §3.4 (plain, truecolor, 256color)."""
+    errs: list[str] = []
+
+    for red_re in _ANSI_RED_RES:
+        if red_re.search(output):
+            errs.append(f"[{kind}/{color_mode}] forbidden ANSI red sequence emitted: {output!r}")
+            break
+
+    if "Blood Cell" in output or "Bloodcell" in output:
+        errs.append(f"[{kind}/{color_mode}] invalid edition capitalization (must be one-word BloodCell)")
+
+    if color_mode == "plain":
+        if "\x1b" in output:
+            errs.append(f"[{kind}/{color_mode}] unexpected ANSI escape in plain mode: {output!r}")
+        stripped = output
+    elif color_mode == "truecolor":
+        expected_seq = "\x1b[38;2;255;179;1mBloodCell Edition\x1b[0m"
+        if expected_seq not in output:
+            errs.append(
+                f"[{kind}/{color_mode}] missing 24-bit Amber sequence {expected_seq!r} in {output!r}"
+            )
+        stripped = _ANSI_ESCAPE_RE.sub("", output)
+    elif color_mode == "256color":
+        expected_seq = "\x1b[38;5;214mBloodCell Edition\x1b[0m"
+        if expected_seq not in output:
+            errs.append(
+                f"[{kind}/{color_mode}] missing 256-color Amber sequence {expected_seq!r} in {output!r}"
+            )
+        stripped = _ANSI_ESCAPE_RE.sub("", output)
+    else:
+        errs.append(f"unknown branding color_mode: {color_mode}")
+        stripped = _ANSI_ESCAPE_RE.sub("", output)
+
+    if plain_ref is not None and stripped != plain_ref:
+        errs.append(
+            f"[{kind}/{color_mode}] ANSI-stripped text differs from plain reference: "
+            f"got={stripped!r} exp={plain_ref!r}"
+        )
+
+    if kind == "version":
+        if not _BRAND_VERSION_PLAIN_RE.match(stripped):
+            errs.append(f"[{kind}/{color_mode}] --version format mismatch: {stripped!r}")
+    elif kind == "about":
+        if not stripped.endswith("\n"):
+            errs.append(f"[{kind}/{color_mode}] --about missing trailing newline")
+        lines = stripped.splitlines()
+        if len(lines) != 6:
+            errs.append(f"[{kind}/{color_mode}] --about expected 6 lines, got {len(lines)}: {lines!r}")
+        else:
+            if lines[0] != "DNA Calc \u2014 BloodCell Edition":
+                errs.append(f"[{kind}/{color_mode}] line 1 mismatch: {lines[0]!r}")
+            m_ver = _BRAND_ABOUT_VER_RE.match(lines[1])
+            if not m_ver:
+                errs.append(f"[{kind}/{color_mode}] line 2 mismatch: {lines[1]!r}")
+            m_rt = _BRAND_ABOUT_RT_RE.match(lines[2])
+            if not m_rt:
+                errs.append(f"[{kind}/{color_mode}] line 3 mismatch: {lines[2]!r}")
+            if lines[3] != "Target:  Excel for Windows compatibility":
+                errs.append(f"[{kind}/{color_mode}] line 4 mismatch (col-9 alignment): {lines[3]!r}")
+            if lines[4] != "Licence: MIT":
+                errs.append(f"[{kind}/{color_mode}] line 5 mismatch (must be British Licence: MIT): {lines[4]!r}")
+            if lines[5] != "Web:     https://dnacalc.com":
+                errs.append(f"[{kind}/{color_mode}] line 6 mismatch (col-9 alignment): {lines[5]!r}")
+            if version_pair is not None and m_ver and m_rt:
+                if (m_ver.group(1), m_rt.group(1)) != version_pair:
+                    errs.append(
+                        f"[{kind}/{color_mode}] version/runtime mismatch vs --version: "
+                        f"about={(m_ver.group(1), m_rt.group(1))} version={version_pair}"
+                    )
+    elif kind == "help":
+        if not stripped.startswith("DNA Calc \u2014 BloodCell Edition\n"):
+            errs.append(f"[{kind}/{color_mode}] --help header mismatch: {stripped[:80]!r}")
+        for flag in ("--version", "--about", "--help"):
+            if flag not in stripped:
+                errs.append(f"[{kind}/{color_mode}] --help missing {flag}")
+    return errs
+
+
+def _run_in_pty(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
+    """Run a CLI command attached to a real POSIX pseudo-terminal and return (rc, decoded_output)."""
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+        )
+    except Exception:
+        os.close(master)
+        os.close(slave)
+        raise
+    os.close(slave)
+
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + 10.0
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                break
+            rlist, _, _ = select.select([master], [], [], min(rem, 1.0))
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                data = os.read(master, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+            except OSError:
+                break
+    finally:
+        os.close(master)
+    rc = proc.wait(timeout=5)
+    text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return rc, text
+
+
+def run_chunk5_cli_branding(env: dict[str, str], quick: bool = False) -> CheckResult:
+    """Gate G7: Verify dnacalc CLI --version/-V/--about/--help piped + 5 PTY color/no-color modes."""
+    t0 = time.monotonic()
+    details: list[str] = []
+    if not FFI_CLI_BIN.is_file() or not os.access(FFI_CLI_BIN, os.X_OK):
+        return CheckResult(
+            "cli-branding",
+            False,
+            "FAIL (missing dnacalc binary)",
+            time.monotonic() - t0,
+            [f"missing executable CLI binary: {FFI_CLI_BIN.relative_to(REPO_ROOT)}"],
+        )
+
+    clean_env = {k: v for k, v in env.items() if k not in ("NO_COLOR", "COLORTERM", "TERM")}
+
+    # 1. Piped (non-TTY) checks
+    piped_ver = run_cmd([str(FFI_CLI_BIN), "--version"], env=clean_env, cwd=REPO_ROOT)
+    piped_v_short = run_cmd([str(FFI_CLI_BIN), "-V"], env=clean_env, cwd=REPO_ROOT)
+    piped_about = run_cmd([str(FFI_CLI_BIN), "--about"], env=clean_env, cwd=REPO_ROOT)
+    piped_help = run_cmd([str(FFI_CLI_BIN), "--help"], env=clean_env, cwd=REPO_ROOT)
+    piped_bad = run_cmd([str(FFI_CLI_BIN), "--invalid-flag"], env=clean_env, cwd=REPO_ROOT)
+
+    for label, proc in [
+        ("--version", piped_ver),
+        ("-V", piped_v_short),
+        ("--about", piped_about),
+        ("--help", piped_help),
+    ]:
+        if proc.returncode != 0:
+            details.append(f"piped {label} exited rc={proc.returncode}: {proc.stderr.strip()}")
+    if piped_ver.stdout != piped_v_short.stdout:
+        details.append(f"piped -V differs from --version: {piped_v_short.stdout!r} != {piped_ver.stdout!r}")
+    if piped_bad.returncode == 0:
+        details.append("unknown flag --invalid-flag unexpectedly exited 0")
+
+    m_ver = _BRAND_VERSION_PLAIN_RE.match(piped_ver.stdout)
+    ver_pair = (m_ver.group(1), m_ver.group(2)) if m_ver else None
+    details.extend(_validate_branding_output("version", piped_ver.stdout, "plain"))
+    details.extend(
+        _validate_branding_output("about", piped_about.stdout, "plain", version_pair=ver_pair)
+    )
+    details.extend(_validate_branding_output("help", piped_help.stdout, "plain"))
+
+    # 2. Interactive PTY checks across all 5 color/no-color env matrices
+    pty_matrix: list[tuple[str, dict[str, str], str]] = [
+        ("NO_COLOR=1", {"NO_COLOR": "1", "COLORTERM": "truecolor", "TERM": "xterm-256color"}, "plain"),
+        ("NO_COLOR=''", {"NO_COLOR": "", "COLORTERM": "truecolor", "TERM": "xterm-256color"}, "plain"),
+        ("TERM=dumb", {"TERM": "dumb"}, "plain"),
+        ("truecolor", {"COLORTERM": "truecolor", "TERM": "xterm-256color"}, "truecolor"),
+        ("256color", {"TERM": "xterm-256color"}, "256color"),
+    ]
+    for mode_label, extra_env, expected_mode in pty_matrix:
+        case_env = dict(clean_env)
+        case_env.update(extra_env)
+        for kind, flag, plain_ref in [
+            ("version", "--version", piped_ver.stdout),
+            ("about", "--about", piped_about.stdout),
+        ]:
+            rc, out = _run_in_pty([str(FFI_CLI_BIN), flag], case_env)
+            if rc != 0:
+                details.append(f"PTY {mode_label} {flag} exited rc={rc}: {out!r}")
+                continue
+            errs = _validate_branding_output(
+                kind, out, expected_mode, plain_ref=plain_ref, version_pair=ver_pair
+            )
+            for e in errs:
+                details.append(f"PTY[{mode_label}] {e}")
+
+    ok = len(details) == 0
+    dt = time.monotonic() - t0
+    if ok:
+        if quick:
+            msg = "piped+5 PTY PASS (Amber, 0 red)"
+        else:
+            msg = "piped+5 PTY modes PASS (Amber #FFB301/214, Licence: MIT, 0 red)"
+    else:
+        msg = f"FAIL ({len(details)} branding violation(s))"
+    return CheckResult("cli-branding", ok, msg, dt, details)
+
+
+def _run_ffi_planted_fault_probes(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+) -> tuple[bool, int, int, list[str]]:
+    """Run 6 genuine negative planted-fault probes on FFI symbols, C11 layout, and CLI branding."""
+    details: list[str] = []
+    caught = 0
+    total = 6
+
+    expected_dna, up_errs = _load_upstream_dna_symbols(dnacalc_root)
+    if up_errs:
+        return False, 0, total, up_errs
+
+    # Build a clean synthetic nm table matching the live 51 dna_* + 5 rt hooks, then plant faults.
+    valid_lines = [f"0000000000001000 T {s}" for s in sorted(expected_dna)] + [
+        f"0000000000002000 T {s}" for s in sorted(FFI_EXPECTED_RT_HOOKS)
+    ]
+
+    # Probe 1: Missing dna_* symbol (drop dna_version)
+    missing_nm = "\n".join(ln for ln in valid_lines if not ln.endswith(" dna_version"))
+    ok1, rep1 = _audit_nm_symbols(missing_nm, expected_dna, FFI_EXPECTED_RT_HOOKS)
+    if not ok1 and "dna_version" in rep1["missing_dna"]:
+        caught += 1
+    else:
+        details.append(f"PLANTED FAULT MISSED [ffi missing symbol]: ok={ok1} rep={rep1}")
+
+    # Probe 2: Leaked non-dna/non-rt symbol (blood_internal_leak)
+    leaked_nm = "\n".join(valid_lines + ["0000000000003000 T blood_internal_leak"])
+    ok2, rep2 = _audit_nm_symbols(leaked_nm, expected_dna, FFI_EXPECTED_RT_HOOKS)
+    if not ok2 and "T:blood_internal_leak" in rep2["leaked"]:
+        caught += 1
+    else:
+        details.append(f"PLANTED FAULT MISSED [ffi leaked symbol]: ok={ok2} rep={rep2}")
+
+    # Probe 3: Broken C11 _Static_assert layout mismatch must fail cc non-zero
+    bad_layout_c = tmp / "planted_bad_layout.c"
+    bad_layout_obj = tmp / "planted_bad_layout.o"
+    bad_layout_c.write_text(
+        "#include <dnacalc.h>\n"
+        '_Static_assert(sizeof(dna_value) == 24, "planted ABI size mismatch");\n'
+        "int main(void) { return 0; }\n",
+        encoding="utf-8",
+    )
+    cc_proc = run_cmd(
+        [
+            "cc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-c",
+            *_ffi_include_flags(dnacalc_root),
+            str(bad_layout_c),
+            "-o",
+            str(bad_layout_obj),
+        ],
+        env=env,
+        cwd=REPO_ROOT,
+    )
+    if cc_proc.returncode != 0:
+        caught += 1
+    else:
+        details.append("PLANTED FAULT MISSED [c11 broken layout]: cc unexpectedly exited 0")
+
+    # Probe 4: Forbidden ANSI red in truecolor output
+    bad_red = "DNA Calc 0.1.0 (\x1b[31mBloodCell Edition\x1b[0m, Blood 0.0.25)\n"
+    plain_ver = "DNA Calc 0.1.0 (BloodCell Edition, Blood 0.0.25)\n"
+    errs4 = _validate_branding_output("version", bad_red, "truecolor", plain_ref=plain_ver)
+    if errs4:
+        caught += 1
+    else:
+        details.append("PLANTED FAULT MISSED [branding ANSI red]")
+
+    # Probe 5: American spelling "License: MIT" instead of British "Licence: MIT"
+    bad_about = (
+        "DNA Calc \u2014 BloodCell Edition\n"
+        "Version: 0.1.0 (13b1350)\n"
+        "Runtime: Blood 0.0.25\n"
+        "Target:  Excel for Windows compatibility\n"
+        "License: MIT\n"
+        "Web:     https://dnacalc.com\n"
+    )
+    errs5 = _validate_branding_output("about", bad_about, "plain")
+    if errs5:
+        caught += 1
+    else:
+        details.append("PLANTED FAULT MISSED [branding American License]")
+
+    # Probe 6: ANSI escape leaked when plain / NO_COLOR expected
+    bad_nocolor = "DNA Calc 0.1.0 (\x1b[38;2;255;179;1mBloodCell Edition\x1b[0m, Blood 0.0.25)\n"
+    errs6 = _validate_branding_output("version", bad_nocolor, "plain")
+    if errs6:
+        caught += 1
+    else:
+        details.append("PLANTED FAULT MISSED [branding NO_COLOR escape leak]")
+
+    return caught == total and not details, caught, total, details
+
+
+def run_chunk5_ffi_planted_faults(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+) -> CheckResult:
+    """Standalone planted-fault check for `--suite ffi` (symbols, C11 layout, CLI branding)."""
+    t0 = time.monotonic()
+    ok, caught, total, details = _run_ffi_planted_fault_probes(dnacalc_root, env, tmp)
+    dt = time.monotonic() - t0
+    msg = (
+        f"{caught}/{total} caught (missing-sym, leaked-sym, c11-layout, red, licence, no-color)"
+        if ok
+        else f"FAIL ({caught}/{total} caught)"
+    )
+    return CheckResult("ffi-planted-faults (neg)", ok, msg, dt, details)
+
+
+def run_chunk5_checks(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+    quick: bool,
+    milestone: str = "chunk5",
+) -> tuple[bool, list[CheckResult], float]:
+    t_start = time.monotonic()
+    ensure_drivers(dnacalc_root, env, force_rebuild)
+    results: list[CheckResult] = []
+    results.extend(run_blood_workspace_checks(env, include_test=not quick, milestone=milestone))
+
+    with tempfile.TemporaryDirectory(prefix="bloodcell-chunk5-") as td:
+        tmp = Path(td)
+        if not quick:
+            r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+            results.append(r_x87)
+            results.append(run_chunk1_x87_hw(dnacalc_root, env))
+            results.append(run_chunk1_arm_batch(dnacalc_root, env, tmp))
+            results.append(run_chunk1_intel_batch_amd(dnacalc_root, env, tmp))
+            results.append(run_chunk1_intel_batch_intel(dnacalc_root, env, tmp))
+            results.append(run_chunk1_syntax_diff(dnacalc_root, env, tmp))
+            results.append(run_chunk2_sweep_check(dnacalc_root, env, tmp))
+            r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=True)
+            results.append(r_wit)
+            results.append(
+                run_chunk2_func_captures(
+                    dnacalc_root,
+                    env,
+                    tmp,
+                    force_rebuild=force_rebuild,
+                    compare_rust=True,
+                )
+            )
+            r_fml_cap, blood_fml_jsonl = run_chunk3_fml_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(r_fml_cap)
+            results.append(run_chunk3_fml_diff(dnacalc_root, env, tmp))
+            r_eng_cap, blood_eng_jsonl = run_chunk4_engine_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(r_eng_cap)
+            results.append(run_chunk4_s1_s8(env, tmp))
+            results.append(run_chunk4_dag_fuzz(env, tmp, num_dags=1000))
+            results.append(
+                run_planted_fault_checks(
+                    blood_x87_jsonl,
+                    env,
+                    tmp,
+                    witness_paired_jsonl=blood_wit_jsonl,
+                    fml_jsonl=blood_fml_jsonl,
+                    engine_jsonl=blood_eng_jsonl,
+                    include_ffi_faults=True,
+                    dnacalc_root=dnacalc_root,
+                )
+            )
+            results.append(run_chunk5_ffi_build(env, force_rebuild=force_rebuild, quick=False))
+            results.append(run_chunk5_ffi_symbols(dnacalc_root, env, quick=False))
+            results.append(run_chunk5_ffi_c11_abi(dnacalc_root, env, tmp, quick=False))
+            results.append(run_chunk5_cli_branding(env, quick=False))
+        else:
+            # Fast (< 10s target, < 25s limit, <= 1,450 B) Chunk 5 quick-status gate
+            r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+            results.append(CheckResult("x87 (AMD)", r_x87.passed, "252/252 (0d)" if r_x87.passed else r_x87.summary, r_x87.elapsed_s, r_x87.details))
+            r_arm = run_chunk1_arm_batch(dnacalc_root, env, tmp)
+            results.append(CheckResult("arm-batch", r_arm.passed, "224/224 (0d)" if r_arm.passed else r_arm.summary, r_arm.elapsed_s, r_arm.details))
+            r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=False)
+            results.append(CheckResult("witnesses", r_wit.passed, "41030/41030 (13p)" if r_wit.passed else r_wit.summary, r_wit.elapsed_s, r_wit.details))
+            r_fml_cap, blood_fml_jsonl = run_chunk3_fml_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(CheckResult("fml-captures", r_fml_cap.passed, "323/323 (0d)" if r_fml_cap.passed else r_fml_cap.summary, r_fml_cap.elapsed_s, r_fml_cap.details))
+            r_eng_cap, blood_eng_jsonl = run_chunk4_engine_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(CheckResult("engine-captures", r_eng_cap.passed, "1719/1719 (mm=0, Rust 0d)" if r_eng_cap.passed else r_eng_cap.summary, r_eng_cap.elapsed_s, r_eng_cap.details))
+            r_s18 = run_chunk4_s1_s8(env, tmp)
+            results.append(CheckResult("engine-s1-s8", r_s18.passed, "8/8 PASS" if r_s18.passed else r_s18.summary, r_s18.elapsed_s, r_s18.details))
+            r_dag = run_chunk4_dag_fuzz(env, tmp, num_dags=50)
+            results.append(CheckResult("engine-dag (50)", r_dag.passed, "50/50 ser==par==Rust (0d)" if r_dag.passed else r_dag.summary, r_dag.elapsed_s, r_dag.details))
+            r_flt = run_planted_fault_checks(
+                blood_x87_jsonl,
+                env,
+                tmp,
+                witness_paired_jsonl=blood_wit_jsonl,
+                fml_jsonl=blood_fml_jsonl,
+                engine_jsonl=blood_eng_jsonl,
+                include_ffi_faults=True,
+                dnacalc_root=dnacalc_root,
+                compact=True,
+            )
+            results.append(CheckResult("planted faults", r_flt.passed, r_flt.summary, r_flt.elapsed_s, r_flt.details))
+            results.append(run_chunk5_ffi_build(env, force_rebuild=force_rebuild, quick=True))
+            results.append(run_chunk5_ffi_symbols(dnacalc_root, env, quick=True))
+            results.append(run_chunk5_ffi_c11_abi(dnacalc_root, env, tmp, quick=True))
+            results.append(run_chunk5_cli_branding(env, quick=True))
+
+    elapsed = time.monotonic() - t_start
+    return all(r.passed for r in results), results, elapsed
+
+
 def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_rebuild: bool) -> int:
     t_start = time.monotonic()
     ms = resolve_milestone_name(ms_arg)
@@ -4474,6 +5475,21 @@ def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force
             )
             return 1
         _all_ok, results, elapsed = run_chunk4_checks(dnacalc_root, env, force_rebuild, quick=True)
+        ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed, compact=True)
+        return 0 if ok else 1
+
+    if ms in ("chunk5", "all"):
+        missing = missing_milestone_packages(ms)
+        if missing:
+            print(
+                f"=== BloodCell Quick Status ({ms}) ===\n"
+                f"  [FAIL] milestone {ms:<20} not yet implemented (missing packages: {', '.join(missing)})\n"
+                f"RESULT: FAIL (milestone {ms} not yet implemented, BLOOD_NO_VERDICT_CACHE=1, {time.monotonic() - t_start:.2f}s)"
+            )
+            return 1
+        _all_ok, results, elapsed = run_chunk5_checks(
+            dnacalc_root, env, force_rebuild, quick=True, milestone=ms
+        )
         ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed, compact=True)
         return 0 if ok else 1
 
@@ -4573,6 +5589,12 @@ def cmd_milestone(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_re
         _all_ok, results, elapsed = run_chunk4_checks(dnacalc_root, env, force_rebuild, quick=False)
         ok = print_results_table("BloodCell Parity Gate --milestone chunk4", results, elapsed)
         return 0 if ok else 1
+    if ms in ("chunk5", "all"):
+        _all_ok, results, elapsed = run_chunk5_checks(
+            dnacalc_root, env, force_rebuild, quick=False, milestone=ms
+        )
+        ok = print_results_table(f"BloodCell Parity Gate --milestone {ms}", results, elapsed)
+        return 0 if ok else 1
     print(f"RESULT: FAIL — full runner for milestone {ms} not yet wired")
     return 1
 
@@ -4580,18 +5602,31 @@ def cmd_milestone(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_re
 def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild: bool) -> int:
     t_start = time.monotonic()
     if suite == "ffi":
-        print(
-            "=== BloodCell Parity Gate --suite ffi ===\n"
-            "  [FAIL] calc_ffi                      not yet implemented (Chunk 5)\n"
-            "RESULT: FAIL (suite ffi not yet implemented, BLOOD_NO_VERDICT_CACHE=1)"
-        )
-        return 1
+        missing = missing_milestone_packages("chunk5")
+        if missing:
+            print(
+                f"=== BloodCell Parity Gate --suite ffi ===\n"
+                f"  [FAIL] calc_ffi                      not yet implemented (missing packages: {', '.join(missing)})\n"
+                f"RESULT: FAIL (suite ffi not yet implemented, BLOOD_NO_VERDICT_CACHE=1)"
+            )
+            return 1
+        results_ffi: list[CheckResult] = []
+        with tempfile.TemporaryDirectory(prefix="bloodcell-ffi-") as td:
+            tmp = Path(td)
+            results_ffi.append(run_chunk5_ffi_build(env, force_rebuild=force_rebuild, quick=False))
+            results_ffi.append(run_chunk5_ffi_symbols(dnacalc_root, env, quick=False))
+            results_ffi.append(run_chunk5_ffi_c11_abi(dnacalc_root, env, tmp, quick=False))
+            results_ffi.append(run_chunk5_cli_branding(env, quick=False))
+            results_ffi.append(run_chunk5_ffi_planted_faults(dnacalc_root, env, tmp))
+        ok = print_results_table("BloodCell Parity Gate --suite ffi", results_ffi, time.monotonic() - t_start)
+        return 0 if ok else 1
 
     ensure_drivers(dnacalc_root, env, force_rebuild)
     has_chunk1 = not missing_milestone_packages("chunk1")
     has_chunk2 = not missing_milestone_packages("chunk2")
     has_chunk3 = not missing_milestone_packages("chunk3")
     has_chunk4 = not missing_milestone_packages("chunk4")
+    has_chunk5 = not missing_milestone_packages("chunk5")
     results: list[CheckResult] = []
     with tempfile.TemporaryDirectory(prefix="bloodcell-suite-") as td:
         tmp = Path(td)
@@ -4674,6 +5709,12 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
             else:
                 r, _, _ = run_capture_crate("func", dnacalc_root, env, tmp, check_comparator=False)
                 results.append(r)
+        if suite == "all" and has_chunk5:
+            results.append(run_chunk5_ffi_build(env, force_rebuild=force_rebuild, quick=False))
+            results.append(run_chunk5_ffi_symbols(dnacalc_root, env, quick=False))
+            results.append(run_chunk5_ffi_c11_abi(dnacalc_root, env, tmp, quick=False))
+            results.append(run_chunk5_cli_branding(env, quick=False))
+            results.append(run_chunk5_ffi_planted_faults(dnacalc_root, env, tmp))
 
     if not results:
         print(f"RESULT: FAIL — unknown suite '{suite}'")

@@ -1,0 +1,2185 @@
+namespace calc_ffi
+
+// ---------------------------------------------------------------------------
+// Layer 2 Formula Session, Independent `std.hot` Handle Store,
+// C UDF `@indirect` Callback Bridge & Pinned Engine Hooks
+// Ported from $DNACALC_ROOT/crates/calc-ffi-formulas/src/{lib,session}.rs
+// and $DNACALC_ROOT/crates/calc-formula-host/src/{session,fixture,display}.rs.
+//
+// Invariants enforced:
+//   - B2-1: Independent `FormulaSlot`/`FormulaHeader`/`FormulaInner` `std.hot`
+//           boxes using `try_box_ticket` + `box_open` + `box_restore`/`box_retire`
+//           (NEVER `try_box_lease`!). `EngineInner` is NEVER held across eval.
+//   - B2-7: Lexical 3-way `SoftIntelFpu`/`HardFpu`/`SoftAmdFpu` dispatch at every
+//           `calc_fml` compile/evaluate/format site.
+//   - B2-9: `@indirect` C callback invoked via nested
+//           `provide { std.Unsafe } { provide { DnaFuncCb } { ... } }` +
+//           ephemeral `CallContextBox` (`CALL_CTX_KEY`).
+//   - Guardrail #2: `dna_define` validates UDF name (`DNA_REFUSED`) BEFORE
+//           checking `engine_is_calculating` (`DNA_BAD_ARGUMENT`).
+// ---------------------------------------------------------------------------
+
+/// Maximum compiled plan entries cached per `FormulaInner` (`session.rs:278`).
+priv const COMPILED_TEXTS_CAP: u64 = 256u64
+
+/// Maximum sheet name length in UTF-16 code units (`session.rs:284`).
+priv const MAX_SHEET_NAME_UNITS: u64 = 31u64
+
+// --- C Callback `@indirect` Service & Shared UDF Host Bridge ---
+
+/// Indirect C callback trampoline for `dna_function`:
+/// `void (*)(void *user, dna_call_context *call, const dna_value *arguments, uint32_t count)`
+/// Provided at export/test boundaries inside nested `provide { std.Unsafe } { provide { DnaFuncCb } { ... } }`.
+pub shareable extern service DnaFuncCb {
+    @indirect fn call(
+        f: u64,
+        user: Option<std.ffi.MutPtr<()>>,
+        call: Option<std.ffi.MutPtr<DnaCallContext>>,
+        arguments: Option<std.ffi.Ptr<DnaValue>>,
+        count: u32,
+    )
+}
+
+/// Builds a `calc_fml.CallableTable` registering every `DefinedFn` with `host_token = index`.
+/// Shared with Wave B1c (`workbook.blood`).
+pub fn build_callable_table(fns: [DefinedFn]) -> Result<calc_fml.CallableTable, str> {
+    let table: calc_fml.CallableTable = calc_fml.CallableTable.new()
+    let i: u64 = 0u64
+    while i < fns.len() {
+        let f: view DefinedFn = fns[i]
+        match table.register(f.name, calc_fml.UserFunctionSpec.new(i)) {
+            .Ok(()) => {}
+            .Err(why) => return .Err(why)
+        }
+        i = i + 1u64
+    }
+    .Ok(move table)
+}
+
+/// Invokes a C `dna_function` callback registered in `fns[host_token]` using an ephemeral
+/// `CallContextBox` (`CALL_CTX_KEY`) and `DnaFuncCb`.
+/// Returns `#VALUE!` (`2015`) if the callback does not call `dna_answer`.
+/// Shared with Wave B1c (`workbook.blood`).
+pub fn invoke_c_udf(
+    fns: [DefinedFn],
+    host_token: u64,
+    arguments: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs { std.Unsafe, CAlloc, DnaFuncCb } {
+    if host_token >= fns.len() {
+        return .Err("unknown user function")
+    }
+    let cb_raw: u64 = fns[host_token].callback_raw
+    let user_raw: u64 = fns[host_token].user_raw
+    if cb_raw == 0u64 {
+        return .Err("the function is null")
+    }
+
+    // Marshal arguments into a temporary 1 x N C `DnaTable`.
+    let b: TableBuilder = TableBuilder.with_capacity(arguments.len())
+    let ai: u64 = 0u64
+    while ai < arguments.len() {
+        match b.push_calc(arguments[ai], 0u16) {
+            .Ok(()) => {}
+            .Err(why) => {
+                // Drain/free any already-allocated nested arrays via build+free.
+                let _ = match b.build_table(1u32, ai.to_u32()) {
+                    .Ok(t) => free_c_table(.Some(t))
+                    .Err(_) => {}
+                }
+                return .Err(why)
+            }
+        }
+        ai = ai + 1u64
+    }
+    let arg_count: u32 = arguments.len().to_u32()
+    let args_tbl: std.ffi.Ptr<DnaTable> = match b.build_table(1u32, arg_count) {
+        .Ok(t) => t
+        .Err(why) => return .Err(why)
+    }
+    let args_cells: std.ffi.Ptr<DnaValue> = args_tbl.read().cells
+
+    // Allocate ephemeral `CallContextBox` strictly around the callback.
+    let ctx_handle: u64 = match std.hot.try_box_new_shared_with_key<CallContextBox>(
+        CallContextBox { answer: .None },
+        CALL_CTX_KEY,
+    ) {
+        .Ok(h) => h
+        .Err(_) => {
+            free_c_table(.Some(args_tbl))
+            return .Err("out of memory")
+        }
+    }
+
+    let user_ptr: Option<std.ffi.MutPtr<()>> = if user_raw == 0u64 {
+        .None
+    } else {
+        .Some(std.ffi.MutPtr.from_raw<()>(user_raw))
+    }
+    let ctx_ptr: Option<std.ffi.MutPtr<DnaCallContext>> =
+        .Some(std.ffi.MutPtr.from_raw<DnaCallContext>(ctx_handle))
+    let args_ptr: Option<std.ffi.Ptr<DnaValue>> = .Some(args_cells)
+
+    DnaFuncCb.call(cb_raw, user_ptr, ctx_ptr, args_ptr, arg_count)
+
+    let answered: Option<calc_value.CalcValue> =
+        match std.hot.try_box_ticket<CallContextBox>(ctx_handle, CALL_CTX_KEY) {
+            .Claimed { value: ticket } => {
+                let (lease, box_val): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
+                    std.hot.box_open<CallContextBox>(move ticket)
+                std.hot.box_retire<CallContextBox>(move lease)
+                box_val.answer
+            }
+            .Invalid | .Busy => .None
+        }
+
+    free_c_table(.Some(args_tbl))
+    .Ok(answered ?? calc_value.CalcValue.error(.Value))
+}
+
+/// Frame pushed onto `ActiveUdfTable` during a Layer 2 `FormulaSession` evaluation,
+/// holding both the active `DefinedFn` snapshot and the session's sheets/inputs used
+/// to dereference `CalcValue.Reference` arguments passed to C `dna_function` callbacks
+/// (matching Rust `UserFunction::call_with_context` -> `argument_values_of` -> `values_of`).
+priv struct FormulaUdfFrame {
+    pub fns: Vec<DefinedFn>
+    pub sheets: Vec<(str, calc_value.SheetId)>
+    pub inputs: Map<calc_value.CellKey, calc_value.CalcValue>
+    pub others_empty: bool
+    pub reads: Vec<calc_value.GridArea>
+}
+
+/// Dereferences a `CalcValue.Reference` argument against the active `FormulaSession`
+/// snapshot, matching Rust `UserFunction::call_with_context` -> `cells.rs:values_of`:
+/// - Non-reference -> cloned unchanged.
+/// - Multi-area / 3D reference (`areas.len() != 1`) -> `#VALUE!`.
+/// - Missing / unknown sheet or out-of-range coordinate -> `#REF!`.
+/// - Single-cell reference -> cell value (or `Empty` if unset when `others_empty`), recording the read.
+/// - Multi-cell range reference -> row-major `CalcValue.Array` (blank cells -> `Empty`, capped at `MAX_LIFTED_CELLS`), recording the read.
+priv fn deref_formula_udf_argument(
+    sheets: [(str, calc_value.SheetId)],
+    inputs: view Map<calc_value.CellKey, calc_value.CalcValue>,
+    others_empty: bool,
+    mut reads: Vec<calc_value.GridArea>,
+    arg: view calc_value.CalcValue,
+) -> Result<calc_value.CalcValue, str> {
+    match arg.as_reference() {
+        .None => .Ok(arg.to_owned())
+        .Some(r) => {
+            let areas: [calc_value.GridArea] = r.areas()
+            if areas.len() != 1u64 {
+                return .Ok(calc_value.CalcValue.error(.Value))
+            }
+            let area: calc_value.GridArea = areas[0u64]
+            if sheet_name_of_list(sheets, area.sheet()) is .None {
+                return .Ok(calc_value.CalcValue.error(.Ref))
+            }
+            let total: u64 = area.cell_count()
+            if total == 1u64 {
+                let cell: calc_value.CellKey = area.first()
+                reads.push(calc_value.GridArea.cell(cell))
+                match inputs.get_view(cell) {
+                    .Some(cv) => {
+                        if cv.is_empty() {
+                            return .Ok(calc_value.CalcValue.empty())
+                        }
+                        return .Ok(cv.to_owned())
+                    }
+                    .None => {
+                        if others_empty {
+                            return .Ok(calc_value.CalcValue.empty())
+                        }
+                        return .Err("missing input cell")
+                    }
+                }
+            }
+            if total > calc_fml.MAX_LIFTED_CELLS {
+                return .Err("reference argument is too large")
+            }
+            reads.push(area)
+            let rows: u32 = area.row_count()
+            let cols: u32 = area.column_count()
+            let first: calc_value.CellKey = area.first()
+            let vals: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+            let r_off: u32 = 0u32
+            while r_off < rows {
+                let c_off: u32 = 0u32
+                while c_off < cols {
+                    let key_opt: Option<calc_value.CellKey> = try {
+                        .Some(calc_value.CellKey.new(area.sheet(), first.row() + r_off, first.column() + c_off)?)
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => .None
+                    }
+                    let cv: calc_value.CalcValue = match key_opt {
+                        .Some(at) => match inputs.get_view(at) {
+                            .Some(found) => {
+                                if found.is_empty() {
+                                    calc_value.CalcValue.empty()
+                                } else {
+                                    found.to_owned()
+                                }
+                            }
+                            .None => {
+                                if others_empty {
+                                    calc_value.CalcValue.empty()
+                                } else {
+                                    return .Err("missing input cell")
+                                }
+                            }
+                        }
+                        .None => return .Ok(calc_value.CalcValue.error(.Ref))
+                    }
+                    vals.push(move cv)
+                    c_off = c_off + 1u32
+                }
+                r_off = r_off + 1u32
+            }
+            let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+                rows: rows.to_u64(),
+                cols: cols.to_u64(),
+            }
+            match calc_value.CalcArray.new(shape, move vals) {
+                .Some(arr) => .Ok(calc_value.CalcValue.array(move arr))
+                .None => .Err("invalid reference array shape")
+            }
+        }
+    }
+}
+
+/// Scoped UDF + cell-snapshot stack paired with `CDefinedUserFunctionHost` so `@export` /
+/// `test` roots provide `CDefinedUserFunctionHost` once while L2 (`formula_session.blood`)
+/// pushes/pops its active `DefinedFn` + session snapshot around evaluation.
+pub service ActiveUdfTable {
+    fn push_frame(
+        fns: [DefinedFn],
+        move sheets: Vec<(str, calc_value.SheetId)>,
+        move inputs: Map<calc_value.CellKey, calc_value.CalcValue>,
+        others_empty: bool,
+    )
+    fn pop_frame() -> Vec<calc_value.GridArea>
+}
+
+/// Layer 2 `calc_fml.UserFunctionHost` + `ActiveUdfTable` layer: dereferences
+/// `CalcValue.Reference` arguments against the active `FormulaSession` cell snapshot
+/// before dispatching registered C `dna_function` callbacks via `DnaFuncCb`.
+pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable needs {
+    std.Unsafe,
+    CAlloc,
+    DnaFuncCb,
+} {
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<FormulaUdfFrame>>> =
+        std.sync.Shared.new_mutex<Vec<FormulaUdfFrame>>([])
+
+    fn push_frame(
+        fns: [DefinedFn],
+        move sheets: Vec<(str, calc_value.SheetId)>,
+        move inputs: Map<calc_value.CellKey, calc_value.CalcValue>,
+        others_empty: bool,
+    ) {
+        let snap: Vec<DefinedFn> = Vec.with_capacity(fns.len())
+        let i: u64 = 0u64
+        while i < fns.len() {
+            snap.push(DefinedFn.dup(fns[i]))
+            i = i + 1u64
+        }
+        std.sync.Shared.with_mutex(frames) { mut st =>
+            st.push(FormulaUdfFrame {
+                fns: move snap,
+                sheets: move sheets,
+                inputs: move inputs,
+                others_empty,
+                reads: [],
+            })
+        }
+    }
+
+    fn pop_frame() -> Vec<calc_value.GridArea> {
+        std.sync.Shared.with_mutex(frames) { mut st =>
+            let popped: Option<FormulaUdfFrame> =
+                try { .Some(st.pop()?) } catch { std.NotFound => .None }
+            match popped {
+                .Some(f) => f.reads
+                .None => []
+            }
+        }
+    }
+
+    fn is_present() -> bool { true }
+    fn call(
+        _handle: calc_func.UserCallableIdentity,
+        spec: calc_fml.UserFunctionSpec,
+        arguments: [calc_value.CalcValue],
+    ) -> Result<calc_value.CalcValue, str> {
+        let pair: (Vec<DefinedFn>, Result<Vec<calc_value.CalcValue>, str>) =
+            std.sync.Shared.with_mutex(frames) { mut st =>
+                if st.is_empty() {
+                    let raw_args: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+                    let i: u64 = 0u64
+                    while i < arguments.len() {
+                        raw_args.push(arguments[i].clone())
+                        i = i + 1u64
+                    }
+                    ([], .Ok(move raw_args))
+                } else {
+                    let top_idx: u64 = st.len() - 1u64
+                    let out_fns: Vec<DefinedFn> = Vec.with_capacity(st[top_idx].fns.len())
+                    let fi: u64 = 0u64
+                    while fi < st[top_idx].fns.len() {
+                        out_fns.push(DefinedFn.dup(st[top_idx].fns[fi]))
+                        fi = fi + 1u64
+                    }
+                    let resolved: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
+                    let new_reads: Vec<calc_value.GridArea> = []
+                    let err_msg: Option<str> = .None
+                    let ai: u64 = 0u64
+                    while ai < arguments.len() {
+                        match deref_formula_udf_argument(
+                            st[top_idx].sheets.view_of(),
+                            st[top_idx].inputs,
+                            st[top_idx].others_empty,
+                            mut new_reads,
+                            arguments[ai],
+                        ) {
+                            .Ok(v) => resolved.push(move v)
+                            .Err(why) => {
+                                err_msg = .Some(why)
+                                break
+                            }
+                        }
+                        ai = ai + 1u64
+                    }
+                    let ri: u64 = 0u64
+                    while ri < new_reads.len() {
+                        st[top_idx].reads.push(new_reads[ri])
+                        ri = ri + 1u64
+                    }
+                    let res_args: Result<Vec<calc_value.CalcValue>, str> = match err_msg {
+                        .Some(why) => .Err(why)
+                        .None => .Ok(move resolved)
+                    }
+                    (move out_fns, move res_args)
+                }
+            }
+        let resolved_args: Vec<calc_value.CalcValue> = match pair.1 {
+            .Ok(v) => move v
+            .Err(why) => return .Err(why)
+        }
+        invoke_c_udf(pair.0.view_of(), spec.host_token, resolved_args.view_of())
+    }
+    fn start(
+        _handle: calc_func.UserCallableIdentity,
+        _spec: calc_fml.UserFunctionSpec,
+        _arguments: [calc_value.CalcValue],
+    ) -> Result<Option<u64>, str> {
+        .Ok(.None)
+    }
+    fn resume(
+        _activation: u64,
+        _quantum: u64,
+    ) -> Result<calc_func.UserFunctionStep, str> {
+        .Err("synchronous user function host has no async activations")
+    }
+    fn cancel(_activation: u64) {}
+}
+
+// --- Two-Tier Independent `FormulaSlot` / `FormulaInner` Storage (B2-1) ---
+
+/// Tiny `Copy` handle stored in `std.hot` and handed to C as `dna_formula*`.
+@derive(Copy)
+pub struct FormulaSlot {
+    pub engine_slot_handle: u64
+    pub engine_header_ptr: u64
+    pub formula_header_ptr: u64
+    pub inner_handle: u64
+}
+
+/// Standalone Level-0 formula session stored in its own independent `std.hot` box.
+pub struct FormulaInner {
+    pub sheets: Vec<(str, calc_value.SheetId)>
+    pub next_sheet_slot: u32
+    pub inputs: Map<calc_value.CellKey, calc_value.CalcValue>
+    pub local_names: Map<str, str>
+    pub formula: str
+    pub formula_cell: calc_value.CellKey
+    pub others_empty: bool
+    pub defined_fns: Vec<DefinedFn>
+    pub functions: calc_fml.CallableTable
+    pub compiled: Map<str, (calc_value.CellKey, calc_fml.CompiledPlan)>
+    pub scratch: calc_fml.EvalScratch
+}
+
+priv const FORMULA_SLOT_KEY: std.hot.BoxKey<FormulaSlot> = std.hot.box_key<FormulaSlot>()
+priv const FORMULA_INNER_KEY: std.hot.BoxKey<FormulaInner> = std.hot.box_key<FormulaInner>()
+
+priv fn claim_formula_slot_ticket(raw: u64) -> Option<std.hot.BoxTicket<FormulaSlot>> needs { HdrShim } {
+    if raw == 0u64 {
+        return .None
+    }
+    let spins: u32 = 0u32
+    while true {
+        match std.hot.try_box_ticket<FormulaSlot>(raw, FORMULA_SLOT_KEY) {
+            .Invalid => return .None
+            .Busy => {
+                if spins < 32u32 {
+                    spins = spins + 1u32
+                } else {
+                    HdrShim.yield_thread()
+                }
+            }
+            .Claimed { value: ticket } => return .Some(move ticket)
+        }
+    }
+    .None
+}
+
+priv fn peek_formula_slot(raw: u64) -> Option<FormulaSlot> needs { HdrShim } {
+    let ticket: std.hot.BoxTicket<FormulaSlot> = match claim_formula_slot_ticket(raw) {
+        .Some(t) => move t
+        .None => return .None
+    }
+    let (lease, slot): (std.hot.BoxLease<FormulaSlot>, FormulaSlot) =
+        std.hot.box_open<FormulaSlot>(move ticket)
+    std.hot.box_restore<FormulaSlot>(move lease, slot)
+    .Some(slot)
+}
+
+// --- Pinned Internal Engine Hooks (Called from `engine.blood` — Exact Signatures) ---
+
+/// Cascade-retires a live `FormulaSlot` + `FormulaInner` + `FormulaHeader`
+/// when `dna_engine_free` or `dna_formula_free` tears down the formula.
+pub fn retire_formula_slot(h: u64) needs { HdrShim } {
+    let st: std.hot.BoxTicket<FormulaSlot> = match claim_formula_slot_ticket(h) {
+        .Some(t) => move t
+        .None => return
+    }
+    let (slease, slot): (std.hot.BoxLease<FormulaSlot>, FormulaSlot) =
+        std.hot.box_open<FormulaSlot>(move st)
+    std.hot.box_retire<FormulaSlot>(move slease)
+    match std.hot.try_box_ticket<FormulaInner>(slot.inner_handle, FORMULA_INNER_KEY) {
+        .Claimed { value: it } => {
+            let (ilease, _): (std.hot.BoxLease<FormulaInner>, FormulaInner) =
+                std.hot.box_open<FormulaInner>(move it)
+            std.hot.box_retire<FormulaInner>(move ilease)
+        }
+        .Invalid | .Busy => {}
+    }
+    HdrShim.formula_free(slot.formula_header_ptr)
+}
+
+/// Updates the user-defined functions visible to live formula slot `h`
+/// when `dna_define` registers or replaces a C callback.
+pub fn sync_formula_functions(h: u64, fns: [DefinedFn]) -> Result<(), str> needs { HdrShim } {
+    let slot: FormulaSlot = match peek_formula_slot(h) {
+        .Some(s) => s
+        .None => return .Ok(())
+    }
+    let table: calc_fml.CallableTable = match build_callable_table(fns) {
+        .Ok(t) => move t
+        .Err(why) => return .Err(why)
+    }
+    let copied: Vec<DefinedFn> = Vec.with_capacity(fns.len())
+    let i: u64 = 0u64
+    while i < fns.len() {
+        copied.push(DefinedFn.dup(fns[i]))
+        i = i + 1u64
+    }
+    match std.hot.try_box_ticket<FormulaInner>(slot.inner_handle, FORMULA_INNER_KEY) {
+        .Claimed { value: it } => {
+            let (ilease, inner): (std.hot.BoxLease<FormulaInner>, FormulaInner) =
+                std.hot.box_open<FormulaInner>(move it)
+            inner.defined_fns = move copied
+            inner.functions = move table
+            inner.compiled.clear()
+            std.hot.box_restore<FormulaInner>(move ilease, move inner)
+            .Ok(())
+        }
+        .Invalid => .Ok(())
+        .Busy => .Err("the formula is calculating")
+    }
+}
+
+// --- Sheet Validation, Input Conversion & Cell Binding ---
+
+priv enum SheetError {
+    Duplicate { name: str }
+    InvalidName { name: str }
+}
+
+priv fn display_sheet_error(err: SheetError) -> str {
+    match err {
+        .Duplicate { name } => {
+            let s: str = "there is already a sheet named "
+            s.push(name)
+            s
+        }
+        .InvalidName { name } => {
+            let s: str = debug_quote_str(name)
+            s.push(" is not a sheet name Excel accepts")
+            s
+        }
+    }
+}
+
+priv enum FormulaInputError {
+    NotACell { address: str }
+    Address { address: str, error: calc_fml.BindError }
+    FormulaCell { cell: calc_value.CellKey }
+    NumberNotHeld { value: f64 }
+    TextTooLong { units: u64 }
+}
+
+priv fn sheet_name_of_list(sheets: [(str, calc_value.SheetId)], id: calc_value.SheetId) -> Option<str> {
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if sheets[i].1 == id {
+            return .Some(sheets[i].0.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sheet_named_in_list(sheets: [(str, calc_value.SheetId)], name: str) -> Option<calc_value.SheetId> {
+    let wanted: str = std.text.lower(name)
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if std.text.lower(sheets[i].0) == wanted {
+            return .Some(sheets[i].1)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn display_input_error(sheets: [(str, calc_value.SheetId)], err: FormulaInputError) -> str {
+    match err {
+        .NotACell { address } => {
+            let s: str = debug_quote_str(address)
+            s.push(" is not one cell reference")
+            s
+        }
+        .Address { address, error } => {
+            let s: str = debug_quote_str(address)
+            s.push(" refused: ")
+            s.push(display_bind_error(error))
+            s
+        }
+        .FormulaCell { cell } => {
+            let s: str = display_cell_with(sheet_name_of_list(sheets, cell.sheet()), cell)
+            s.push(" is the formula's cell, which holds no input")
+            s
+        }
+        .NumberNotHeld { value } => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, value)
+            s.push(" is not a number a cell holds")
+            s
+        }
+        .TextTooLong { units } => {
+            let s: str = "text of "
+            s.push_u64(units)
+            s.push(" UTF-16 code units is longer than Excel's 32,767")
+            s
+        }
+    }
+}
+
+priv fn has_forbidden_sheet_char(name: str) -> bool {
+    let bs: [u8] = name
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        // ':' '\' '/' '?' '*' '[' ']'
+        if b == 58u8 || b == 92u8 || b == 47u8 || b == 63u8 || b == 42u8 || b == 91u8 || b == 93u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn check_sheet_name(sheets: [(str, calc_value.SheetId)], name: str) -> Result<(), SheetError> {
+    let units_len: u64 = std.utf16.utf8_to_utf16(name).len()
+    let invalid: bool = std.text.trim(name).is_empty()
+        || units_len > MAX_SHEET_NAME_UNITS
+        || has_forbidden_sheet_char(name)
+        || std.text.starts_with(name, "'")
+        || std.text.ends_with(name, "'")
+        || calc_func.ascii_eq_ignore_case(name, "History")
+    if invalid {
+        return .Err(.InvalidName { name: name.clone() })
+    }
+    if sheet_named_in_list(sheets, name) is .Some(_) {
+        return .Err(.Duplicate { name: name.clone() })
+    }
+    .Ok(())
+}
+
+priv fn session_add_sheet(mut inner: FormulaInner, name: str) -> Result<calc_value.SheetId, SheetError> {
+    inner.compiled.clear()
+    match check_sheet_name(inner.sheets.view_of(), name) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let id: calc_value.SheetId = calc_value.SheetId.from_parts(inner.next_sheet_slot, 1u32)
+    inner.next_sheet_slot = inner.next_sheet_slot + 1u32
+    inner.sheets.push((name.clone(), id))
+    .Ok(id)
+}
+
+/// Converts a decoded `CalcValue` to a worksheet cell `InputValue` (`session.rs:29-61`):
+/// flushes `-0.0` and subnormals of either sign to `+0.0`, rejects non-finite numbers
+/// and texts longer than `32,767` UTF-16 code units.
+priv fn to_formula_input_value(val: calc_value.CalcValue) -> Result<calc_value.CalcValue, FormulaInputError> {
+    match val.core() {
+        .Number { value: n } => {
+            if !std.f64.is_finite(n) {
+                return .Err(.NumberNotHeld { value: n })
+            }
+            let cleaned: f64 = if n == 0.0 || std.f64.abs(n) < std.f64.MIN_POSITIVE {
+                0.0
+            } else {
+                n
+            }
+            .Ok(calc_value.CalcValue.number(cleaned))
+        }
+        .Logical { value: b } => .Ok(calc_value.CalcValue.logical(b))
+        .Error { code } => .Ok(calc_value.CalcValue.error(code))
+        .Text { value: t } => {
+            let units_len: u64 = t.utf16_code_units().len()
+            if units_len > calc_value.EXCEL_TEXT_MAX_UTF16_CODE_UNITS {
+                return .Err(.TextTooLong { units: units_len })
+            }
+            .Ok(calc_value.CalcValue.text(t.clone()))
+        }
+        _ => .Ok(calc_value.CalcValue.empty())
+    }
+}
+
+priv fn rsplit_once_byte(s: str, target: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    let i: u64 = bs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if bs[i] == target {
+            return .Some((s[..i].clone(), s[i + 1u64..].clone()))
+        }
+    }
+    .None
+}
+
+priv fn unquote_sheet_qualifier(raw: str) -> str {
+    if raw.len() >= 2u64 && std.text.starts_with(raw, "'") && std.text.ends_with(raw, "'") {
+        let mid: str = raw[1u64..raw.len() - 1u64].clone()
+        let out: str = ""
+        let i: u64 = 0u64
+        let n: u64 = mid.len()
+        while i < n {
+            let d: std.text.Decoded = std.text.decode_char(mid, i)
+            if d.c == 39u32 && i + 1u64 < n {
+                let d2: std.text.Decoded = std.text.decode_char(mid, i + 1u64)
+                if d2.c == 39u32 {
+                    out.push("'")
+                    i = i + 2u64
+                    continue
+                }
+            }
+            std.text.push_scalar(mut out, d.c)
+            i = i + d.len
+        }
+        return out
+    }
+    raw.clone()
+}
+
+// --- `calc_fml` Service Layers for `FormulaSession` ---
+
+priv layer FormulaCatalog(
+    sheets: view Vec<(str, calc_value.SheetId)>,
+    local_names: view Map<str, str>,
+): calc_fml.ReferenceCatalog {
+    fn is_present() -> bool { true }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        sheet_named_in_list(sheets.view_of(), name)
+    }
+    fn defined_name(name: str, scope: calc_fml.NameScope) -> calc_fml.NameDefinition {
+        match scope {
+            .Formula { .. } => {
+                let folded: str = calc_value.fold_defined_name(name)
+                try {
+                    let src: str = local_names.get(folded)?
+                    .Formula { text: src.clone() }
+                } catch {
+                    std.NotFound => .Unknown
+                }
+            }
+            .Sheet { .. } => .Unknown
+        }
+    }
+    fn name_binding(
+        _name: str,
+        _scope: calc_fml.NameScope,
+        _parent: Option<calc_value.NameId>,
+    ) -> Option<calc_fml.NameBindingProof> {
+        .None
+    }
+    fn table(_name: str) -> calc_fml.TableLookup { .NotModelled }
+    fn table_containing(_cell: calc_value.CellKey) -> calc_fml.TableLookup { .NotModelled }
+    fn sheet_span(
+        _first: calc_value.SheetId,
+        _last: calc_value.SheetId,
+    ) -> Option<Vec<calc_value.SheetId>> {
+        .None
+    }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_book: calc_fml.ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> {
+        .None
+    }
+    fn external_function_target(_book: calc_fml.ExternalBookRef) -> Option<str> { .None }
+    fn external_name(
+        _book: calc_fml.ExternalBookRef,
+        _sheet: Option<str>,
+        _name: str,
+    ) -> Option<str> {
+        .None
+    }
+    fn cell_formula(_cell: calc_value.CellKey) -> Option<calc_fml.CellFormula> { .None }
+}
+
+priv struct FormulaReadsLog {
+    pub paused: bool
+    pub areas: Vec<calc_value.GridArea>
+}
+
+priv fn cell_key_less(a: calc_value.CellKey, b: calc_value.CellKey) -> bool {
+    if a.row() != b.row() {
+        a.row() < b.row()
+    } else {
+        a.column() < b.column()
+    }
+}
+
+priv layer FormulaSheetReader(
+    sheets: view Vec<(str, calc_value.SheetId)>,
+    inputs: view Map<calc_value.CellKey, calc_value.CalcValue>,
+    caller: calc_value.CellKey,
+    others_empty: bool,
+    reads_mtx: view std.sync.Mutex<FormulaReadsLog>,
+): calc_fml.SheetRead, calc_fml.ReadTraceControl {
+    fn read_cell(
+        _request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome fails { calc_fml.EvalWait } {
+        std.sync.Mutex.with(reads_mtx) { mut log =>
+            if !log.paused {
+                log.areas.push(calc_value.GridArea.cell(at))
+            }
+        }
+        try {
+            let v: calc_value.CalcValue = inputs.get(at)?
+            if v.is_empty() {
+                .Blank
+            } else {
+                .Value { value: move v }
+            }
+        } catch {
+            std.NotFound => if others_empty { .Blank } else { .Missing }
+        }
+    }
+
+    fn read_area(
+        _request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.AreaReadOutcome fails { calc_fml.EvalWait } {
+        std.sync.Mutex.with(reads_mtx) { mut log =>
+            if !log.paused {
+                log.areas.push(area)
+            }
+        }
+        if !others_empty {
+            let first: calc_value.CellKey = area.first()
+            let last: calc_value.CellKey = area.last()
+            let r: u32 = first.row()
+            while r <= last.row() {
+                let c: u32 = first.column()
+                while c <= last.column() {
+                    let k: calc_value.CellKey = try {
+                        calc_value.CellKey.new(area.sheet(), r, c)?
+                    } catch {
+                        calc_value.GridError.RowOutOfRange { .. }
+                        | calc_value.GridError.ColumnOutOfRange { .. }
+                        | calc_value.GridError.SheetMismatch { .. } => first
+                    }
+                    if !inputs.contains(k) {
+                        return .Missing { cell: k }
+                    }
+                    c = c + 1u32
+                }
+                r = r + 1u32
+            }
+        }
+        let entries: Vec<calc_func.CellEntry> = []
+        let keys: [calc_value.CellKey] = inputs.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: calc_value.CellKey = keys[i]
+            if area.contains(k) {
+                let v_opt: Option<calc_value.CalcValue> = try {
+                    .Some(inputs.get(k)?)
+                } catch {
+                    std.NotFound => .None
+                }
+                match v_opt {
+                    .Some(v) => {
+                        if !v.is_empty() {
+                            entries.push(calc_func.CellEntry { key: k, value: move v })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            i = i + 1u64
+        }
+        entries.sort_by { a, b =>
+            if cell_key_less(a.key, b.key) {
+                .Less
+            } else if cell_key_less(b.key, a.key) {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        .Entries { entries: move entries }
+    }
+
+    fn read_area_lazily(
+        _request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.LazyAreaReadOutcome {
+        std.sync.Mutex.with(reads_mtx) { mut log =>
+            if !log.paused {
+                log.areas.push(area)
+            }
+        }
+        let total: u64 = area.cell_count()
+        let rows: u32 = area.row_count()
+        let cols: u32 = area.column_count()
+        let first: calc_value.CellKey = area.first()
+        let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+        let r: u32 = 0u32
+        while r < rows {
+            let c: u32 = 0u32
+            while c < cols {
+                let k: calc_value.CellKey = try {
+                    calc_value.CellKey.new(area.sheet(), first.row() + r, first.column() + c)?
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => first
+                }
+                let cell_val: calc_value.CalcValue = try {
+                    inputs.get(k)?
+                } catch {
+                    std.NotFound => {
+                        if others_empty {
+                            calc_value.CalcValue.empty()
+                        } else {
+                            calc_value.CalcValue.unread(k)
+                        }
+                    }
+                }
+                cells.push(move cell_val)
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: rows.to_u64(),
+            cols: cols.to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(array) => .Values { array: move array }
+            .None => .Contract { error: calc_fml.ReadContractError { area, covered: 0u64 } }
+        }
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> calc_fml.SpillExtent fails { calc_fml.EvalWait } {
+        if anchor != caller && inputs.contains(anchor) {
+            .None
+        } else {
+            .NotModelled
+        }
+    }
+    fn is_dynamic_array(_anchor: calc_value.CellKey) -> Option<bool> { .None }
+    fn pending_producer(_at: calc_value.CellKey) -> bool { false }
+    fn read_fact(_fact: calc_fml.FactRead) {}
+    fn can_reuse_reads() -> bool { false }
+    fn search_line(
+        _request: calc_fml.ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<calc_fml.LineSearch> {
+        .None
+    }
+    fn shared_sum(_request: calc_fml.ReadRequest, _area: calc_value.GridArea) -> Option<calc_fml.AreaSum> {
+        .None
+    }
+    fn keep_sum(_area: calc_value.GridArea, _sum: calc_fml.AreaSum) {}
+    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> {
+        .None
+    }
+    fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
+        if (sheet_name_of_list(sheets.view_of(), area.sheet()) is .Some(_)) && !area.contains(caller) {
+            .Some(calc_func.SubtotalExclusions {
+                nested_subtotals: [],
+                hidden_rows: [],
+                filtered_rows: [],
+            })
+        } else {
+            .None
+        }
+    }
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+
+    fn set_paused(paused: bool) {
+        std.sync.Mutex.with(reads_mtx) { mut log => log.paused = paused }
+    }
+    fn take_log() -> calc_fml.ReadTraceLog {
+        calc_fml.ReadTraceLog.empty()
+    }
+}
+
+priv layer FormulaHostFacts(
+    sheets: view Vec<(str, calc_value.SheetId)>,
+    inputs: view Map<calc_value.CellKey, calc_value.CalcValue>,
+    caller: calc_value.CellKey,
+): calc_func.HostFacts {
+    fn is_present() -> bool { true }
+    fn pivot_data_cell(
+        _data_field: str,
+        _pivot_table: [calc_value.GridArea],
+        _fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup {
+        .NotModelled
+    }
+    fn pivot_table_at(_areas: [calc_value.GridArea]) -> Option<bool> { .None }
+    fn pivot_legacy_cell(_name: str, _pivot_table: [calc_value.GridArea]) -> calc_func.PivotLookup {
+        .NotModelled
+    }
+    fn is_external_sheet(_sheet: calc_value.SheetId) -> bool { false }
+    fn caller() -> Option<calc_value.CellKey> { .Some(caller) }
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        if cell != caller && inputs.contains(cell) { .Some(false) } else { .None }
+    }
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        if cell != caller && inputs.contains(cell) { .Some(.None) } else { .None }
+    }
+    fn formula_kinds(_area: calc_value.GridArea) -> Option<Vec<bool>> { .None }
+    fn formula_texts(_area: calc_value.GridArea) -> Option<Vec<Option<str>>> { .None }
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        let i: u64 = 0u64
+        while i < sheets.len() {
+            if sheets[i].1 == sheet {
+                return .Some((i + 1u64).to_u32())
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        sheet_named_in_list(sheets.view_of(), name)
+    }
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        sheet_name_of_list(sheets.view_of(), sheet)
+    }
+    fn workbook_name() -> Option<str> { .None }
+    fn sheet_count() -> Option<u32> { .Some(sheets.len().to_u32()) }
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        let best: u32 = if caller.sheet() == sheet { caller.row() } else { 0u32 }
+        let keys: [calc_value.CellKey] = inputs.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i].sheet() == sheet && keys[i].row() > best {
+                best = keys[i].row()
+            }
+            i = i + 1u64
+        }
+        .Some(best)
+    }
+    fn has_workbook_facts() -> bool { false }
+    fn cell_format(_cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> { .None }
+    fn column_width(_sheet: calc_value.SheetId, _column: u32) -> Option<calc_func.ColumnWidth> { .None }
+    fn workbook_file() -> Option<calc_func.WorkbookFile> { .None }
+    fn active_cell() -> Option<calc_value.CellKey> { .None }
+    fn top_left_cell(_sheet: calc_value.SheetId) -> Option<calc_value.CellKey> { .None }
+    fn last_formatted_row(_sheet: calc_value.SheetId) -> Option<u32> { .None }
+    fn merged_areas(_sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> { [] }
+    fn array_area(_cell: calc_value.CellKey) -> Option<calc_value.GridArea> { .None }
+    fn calculation_mode() -> Option<calc_func.CalculationMode> { .None }
+    fn application_facts() -> Option<calc_func.ApplicationFacts> { .None }
+    fn open_worksheets() -> Option<u32> { .None }
+    fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind { .NoConnection }
+}
+
+priv layer FormulaRandom(header_ptr: u64): calc_func.RandomSource needs { HdrShim } {
+    fn is_present() -> bool { true }
+    fn next_unit() -> Option<f64> {
+        .Some(engine_random_next_unit(header_ptr))
+    }
+}
+
+priv layer FormulaWeekState(
+    mtx: view std.sync.Mutex<Option<Option<u8>>>,
+): calc_func.WeekState {
+    fn is_present() -> bool { true }
+    fn week_start() -> Option<Option<u8>> {
+        std.sync.Mutex.with(mtx) { mut w => w }
+    }
+    fn set_week_start(start: Option<Option<u8>>) {
+        std.sync.Mutex.with(mtx) { mut w => w = start }
+    }
+}
+
+// --- Session Cell Parsing, Compilation & Evaluation ---
+
+priv fn session_parse_cell(
+    inner: view FormulaInner,
+    address: str,
+) -> Result<calc_value.CellKey, FormulaInputError> {
+    let trimmed: str = std.text.trim(address)
+    if std.text.starts_with(trimmed, "=") {
+        return .Err(.NotACell { address: address.clone() })
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(trimmed)
+    if !tree.diagnostics_view().is_empty() {
+        return .Err(.NotACell { address: address.clone() })
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return .Err(.NotACell { address: address.clone() })
+    }
+    let expr_span: calc_syntax.TextSpan = tree.node_view(expr_id).span
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(inner.formula_cell)
+    let sites: Vec<calc_fml.ReferenceSite> = provide {
+        FormulaCatalog(inner.sheets, inner.local_names),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    if sites.len() != 1u64 {
+        return .Err(.NotACell { address: address.clone() })
+    }
+    if sites[0u64].span != expr_span {
+        return .Err(.NotACell { address: address.clone() })
+    }
+    let operand: calc_fml.ReferenceOperand = match sites[0u64].binding {
+        .Ok(op) => op
+        .Err(berr) => return .Err(.Address { address: address.clone(), error: berr.clone() })
+    }
+    if !(operand.shape is .Cell { .. }) {
+        return .Err(.NotACell { address: address.clone() })
+    }
+    if operand.sheet is .Deleted {
+        match rsplit_once_byte(trimmed, 33u8) {
+            .Some((qualifier, _)) => {
+                if !calc_func.ascii_eq_ignore_case(qualifier, "#REF") {
+                    let name: str = unquote_sheet_qualifier(qualifier)
+                    return .Err(.Address {
+                        address: address.clone(),
+                        error: .UnknownSheet { name },
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    match operand.instantiate(anchor) {
+        .Ok(area) => .Ok(area.first())
+        .Err(_) => .Err(.NotACell { address: address.clone() })
+    }
+}
+
+priv struct FormulaCalcResult {
+    pub value: Option<calc_value.CalcValue>
+    pub diagnostics: Vec<FormulaDiagnostic>
+    pub reads: Vec<calc_value.GridArea>
+    pub recorded: Option<calc_fml.RecordedNodes>
+}
+
+priv fn session_compile_text(
+    inner: view FormulaInner,
+    formula: str,
+    origin: calc_value.CellKey,
+    tracing: bool,
+) -> Result<calc_fml.CompiledPlan, Vec<FormulaDiagnostic>> needs { calc_soft87.Fpu } {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+    let syntax_diags: [calc_syntax.SyntaxDiagnostic] = tree.diagnostics_view()
+    if !syntax_diags.is_empty() {
+        let out: Vec<FormulaDiagnostic> = Vec.with_capacity(syntax_diags.len())
+        let i: u64 = 0u64
+        while i < syntax_diags.len() {
+            out.push(.Syntax { diagnostic: syntax_diags[i].clone() })
+            i = i + 1u64
+        }
+        return .Err(move out)
+    }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(origin)
+    let res: Result<calc_fml.CompiledPlan, calc_fml.CompileError> = provide {
+        FormulaCatalog(inner.sheets, inner.local_names),
+    } {
+        if tracing {
+            calc_fml.compile_traced(tree, .A1, anchor, .Dynamic, .Some(inner.functions.clone()))
+        } else {
+            calc_fml.compile_with_functions(tree, .A1, anchor, .Dynamic, false, inner.functions)
+        }
+    }
+    match res {
+        .Ok(plan) => .Ok(move plan)
+        .Err(error) => .Err([.Compile { error }])
+    }
+}
+
+priv fn session_eval_inner(
+    mut inner: FormulaInner,
+    header_ptr: u64,
+    formula: str,
+    tracing: bool,
+) -> FormulaCalcResult needs {
+    std.Unsafe,
+    std.sys.Clock,
+    calc_x87_hw.X87Shim,
+    HdrShim,
+    CAlloc,
+    calc_fml.UserFunctionHost,
+    ActiveUdfTable,
+    calc_soft87.Fpu,
+} {
+    let origin: calc_value.CellKey = inner.formula_cell
+    let plan_opt: Option<calc_fml.CompiledPlan> = if !tracing {
+        try {
+            let (at, p): (calc_value.CellKey, calc_fml.CompiledPlan) = inner.compiled.get(formula)?
+            if at == origin { .Some(move p) } else { .None }
+        } catch {
+            std.NotFound => .None
+        }
+    } else {
+        .None
+    }
+    let plan: calc_fml.CompiledPlan = match plan_opt {
+        .Some(p) => move p
+        .None => match session_compile_text(inner, formula, origin, tracing) {
+            .Ok(p) => {
+                if !tracing {
+                    if inner.compiled.len() >= COMPILED_TEXTS_CAP {
+                        inner.compiled.clear()
+                    }
+                    inner.compiled.insert(formula.clone(), (origin, p.clone()))
+                }
+                move p
+            }
+            .Err(diags) => {
+                return FormulaCalcResult {
+                    value: .None,
+                    diagnostics: move diags,
+                    reads: [],
+                    recorded: .None,
+                }
+            }
+        }
+    }
+
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(origin)
+    let instance: calc_fml.FormulaInstance = calc_fml.instantiate(plan, anchor)
+    let environment: calc_func.CalcEnvironment = engine_environment(header_ptr)
+    let resolved_proc: u32 = HdrShim.engine_processor(header_ptr)
+    let numeric: calc_value.NumericMode = engine_numeric_mode(resolved_proc)
+    let ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        numeric,
+        .Some(environment),
+        calc_fml.READ_REQUEST_DEPENDENCY,
+    ).with_user_view(calc_func.UserView {
+        active_sheet: origin.sheet(),
+        selection: origin,
+        areas: [],
+        settings: .None,
+    })
+
+    let reads_mtx: std.sync.Mutex<FormulaReadsLog> = std.sync.Mutex.new(FormulaReadsLog {
+        paused: false,
+        areas: [],
+    })
+    let diags_mtx: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let week_mtx: std.sync.Mutex<Option<Option<u8>>> = std.sync.Mutex.new(.Some(.None))
+    let rec_mtx: std.sync.Mutex<calc_fml.NodeRecorder> =
+        std.sync.Mutex.new(calc_fml.NodeRecorder.new())
+    let effects_mtx: std.sync.Mutex<calc_fml.UserFunctionEffects> =
+        std.sync.Mutex.new(calc_fml.UserFunctionEffects.new())
+
+    let udf_sheets: Vec<(str, calc_value.SheetId)> = if inner.defined_fns.is_empty() {
+        []
+    } else {
+        let out_s: Vec<(str, calc_value.SheetId)> = Vec.with_capacity(inner.sheets.len())
+        let si: u64 = 0u64
+        while si < inner.sheets.len() {
+            out_s.push((inner.sheets[si].0.clone(), inner.sheets[si].1))
+            si = si + 1u64
+        }
+        out_s
+    }
+    let udf_inputs: Map<calc_value.CellKey, calc_value.CalcValue> = Map.new()
+    if !inner.defined_fns.is_empty() {
+        let in_keys: [calc_value.CellKey] = inner.inputs.keys_view()
+        let ki: u64 = 0u64
+        while ki < in_keys.len() {
+            let k: calc_value.CellKey = in_keys[ki]
+            match inner.inputs.get_view(k) {
+                .Some(v) => udf_inputs.insert(k, v.to_owned())
+                .None => {}
+            }
+            ki = ki + 1u64
+        }
+    }
+
+    ActiveUdfTable.push_frame(
+        inner.defined_fns.view_of(),
+        move udf_sheets,
+        move udf_inputs,
+        inner.others_empty,
+    )
+    let outcome: Result<calc_value.CalcValue, calc_fml.EvalFault> = if tracing {
+        provide {
+            FormulaSheetReader(inner.sheets, inner.inputs, origin, inner.others_empty, reads_mtx),
+            calc_fml.SpillCheck.None,
+            FormulaCatalog(inner.sheets, inner.local_names),
+            calc_fml.EvalObserver.WithRecorder(rec_mtx),
+            calc_fml.RtdCut.Null,
+            calc_fml.RtdConnector.Null,
+            calc_fml.UserFunctions.FromTableWithDiagnostics(inner.functions, diags_mtx),
+            calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+            calc_fml.ReferenceHandlesService.Null,
+            calc_fml.CachedSheetRead.None,
+            FormulaHostFacts(inner.sheets, inner.inputs, origin),
+            FormulaRandom(header_ptr),
+            FormulaWeekState(week_mtx),
+            calc_func.ConditionalObserver.Null,
+            calc_func.Collation.Cached,
+            calc_func.CubeProvider.Null,
+        } {
+            try {
+                calc_fml.evaluate(instance, mut inner.scratch, ctx)?
+            } catch {
+                calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+            }
+        }
+    } else {
+        provide {
+            FormulaSheetReader(inner.sheets, inner.inputs, origin, inner.others_empty, reads_mtx),
+            calc_fml.SpillCheck.None,
+            FormulaCatalog(inner.sheets, inner.local_names),
+            calc_fml.EvalObserver.Null,
+            calc_fml.RtdCut.Null,
+            calc_fml.RtdConnector.Null,
+            calc_fml.UserFunctions.FromTableWithDiagnostics(inner.functions, diags_mtx),
+            calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+            calc_fml.ReferenceHandlesService.Null,
+            calc_fml.CachedSheetRead.None,
+            FormulaHostFacts(inner.sheets, inner.inputs, origin),
+            FormulaRandom(header_ptr),
+            FormulaWeekState(week_mtx),
+            calc_func.ConditionalObserver.Null,
+            calc_func.Collation.Cached,
+            calc_func.CubeProvider.Null,
+        } {
+            try {
+                calc_fml.evaluate(instance, mut inner.scratch, ctx)?
+            } catch {
+                calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+            }
+        }
+    }
+    let udf_reads: Vec<calc_value.GridArea> = ActiveUdfTable.pop_frame()
+
+    let _week_done: Option<Option<u8>> = std.sync.Mutex.into_inner(move week_mtx)
+    let _eff_done: calc_fml.UserFunctionEffects = std.sync.Mutex.into_inner(move effects_mtx)
+    let fn_diags: Vec<str> = std.sync.Mutex.into_inner(move diags_mtx)
+    let reads_done: FormulaReadsLog = std.sync.Mutex.into_inner(move reads_mtx)
+    let uri: u64 = 0u64
+    while uri < udf_reads.len() {
+        reads_done.areas.push(udf_reads[uri])
+        uri = uri + 1u64
+    }
+    let rec_done: calc_fml.NodeRecorder = std.sync.Mutex.into_inner(move rec_mtx)
+    let recorded: Option<calc_fml.RecordedNodes> = if tracing {
+        .Some(rec_done.finish(plan))
+    } else {
+        .None
+    }
+
+    let diagnostics: Vec<FormulaDiagnostic> = Vec.with_capacity(fn_diags.len() + 1u64)
+    let fi: u64 = 0u64
+    while fi < fn_diags.len() {
+        diagnostics.push(.UserFunction { message: fn_diags[fi].clone() })
+        fi = fi + 1u64
+    }
+    match outcome {
+        .Ok(val) => FormulaCalcResult {
+            value: .Some(move val),
+            diagnostics: move diagnostics,
+            reads: move reads_done.areas,
+            recorded: move recorded,
+        }
+        .Err(fault) => {
+            diagnostics.push(.Eval { fault })
+            FormulaCalcResult {
+                value: .None,
+                diagnostics: move diagnostics,
+                reads: move reads_done.areas,
+                recorded: move recorded,
+            }
+        }
+    }
+}
+
+/// Evaluates `formula` under the engine's selected 3-way lexical `Fpu` layer (B2-7).
+priv fn session_calculate_text(
+    mut inner: FormulaInner,
+    header_ptr: u64,
+    formula: str,
+    tracing: bool,
+) -> FormulaCalcResult needs {
+    std.Unsafe,
+    std.sys.Clock,
+    calc_x87_hw.X87Shim,
+    HdrShim,
+    CAlloc,
+    calc_fml.UserFunctionHost,
+    ActiveUdfTable,
+} {
+    let resolved_proc: u32 = HdrShim.engine_processor(header_ptr)
+    if resolved_proc == DNA_PROCESSOR_INTEL {
+        provide { calc_soft87.SoftIntelFpu } {
+            session_eval_inner(mut inner, header_ptr, formula, tracing)
+        }
+    } else if resolved_proc == DNA_PROCESSOR_THIS {
+        provide { calc_x87_hw.HardFpu } {
+            session_eval_inner(mut inner, header_ptr, formula, tracing)
+        }
+    } else {
+        provide { calc_soft87.SoftAmdFpu } {
+            session_eval_inner(mut inner, header_ptr, formula, tracing)
+        }
+    }
+}
+
+/// Extracts the calculated value or classifies the first diagnostic (`session.rs:112-128`).
+priv fn calc_result_answer(
+    sheets: [(str, calc_value.SheetId)],
+    calc: view FormulaCalcResult,
+) -> Result<calc_value.CalcValue, DnaFault> {
+    match calc.value {
+        .Some(v) => return .Ok(v.clone())
+        .None => {}
+    }
+    if calc.diagnostics.is_empty() {
+        return .Err(dna_failed("no value and no reason"))
+    }
+    let first: view FormulaDiagnostic = calc.diagnostics[0u64]
+    let waits: bool = match first {
+        .Compile { error } => compile_owner(error) is .Some(_)
+        .Eval { fault } => eval_owner(fault) is .Some(_)
+        _ => false
+    }
+    let msg: str = display_diagnostic_with(first, |sid: calc_value.SheetId| -> Option<str> {
+        sheet_name_of_list(sheets, sid)
+    })
+    if waits {
+        .Err(dna_not_modelled(msg))
+    } else {
+        .Err(dna_refused(msg))
+    }
+}
+
+// --- Checked-Out Formula Slot Wrapper (`on_formula`) ---
+
+/// Runs `body` on a live `FormulaSlot` under `on_engine_slot` (validates handle,
+/// creator OS thread, FPU guard, and non-reentrancy on this specific formula).
+priv fn on_formula(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    body: |FormulaSlot, mut FormulaInner| -> Result<(), DnaFault> from { body },
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    let fp: std.ffi.MutPtr<DnaFormula> = match formula_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let fslot: FormulaSlot = match peek_formula_slot(fp.raw()) {
+        .Some(s) => s
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let eslot: EngineSlot = match peek_engine_slot_if_owner(fslot.engine_slot_handle) {
+        .Ok(s) => s
+        .Err(status) => return status
+    }
+    on_engine_slot(eslot, |_e: EngineSlot| -> Result<(), DnaFault> {
+        if HdrShim.formula_calculating(fslot.formula_header_ptr) != 0u32 {
+            return .Err(dna_bad("the formula is calculating"))
+        }
+        let ticket: std.hot.BoxTicket<FormulaInner> =
+            match std.hot.try_box_ticket<FormulaInner>(fslot.inner_handle, FORMULA_INNER_KEY) {
+                .Claimed { value: t } => t
+                .Busy => return .Err(dna_bad("the formula is calculating"))
+                .Invalid => return .Err(dna_bad("the formula is not valid"))
+            }
+        HdrShim.formula_set_calculating(fslot.formula_header_ptr, 1u32)
+        let (lease, inner): (std.hot.BoxLease<FormulaInner>, FormulaInner) =
+            std.hot.box_open<FormulaInner>(move ticket)
+        let res: Result<(), DnaFault> = body(fslot, mut inner)
+        std.hot.box_restore<FormulaInner>(move lease, move inner)
+        HdrShim.formula_set_calculating(fslot.formula_header_ptr, 0u32)
+        res
+    })
+}
+
+// --- All 17 Layer 2 Implementations ---
+
+pub fn dna_formula_new_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    text_opt: Option<std.ffi.Ptr<u16>>,
+    made_opt: Option<std.ffi.MutPtr<std.ffi.MutPtr<DnaFormula>>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    let ep: std.ffi.MutPtr<DnaEngine> = match engine_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let engine_slot_handle: u64 = ep.raw()
+    on_engine(engine_opt, |eslot: EngineSlot| -> Result<(), DnaFault> {
+        let out_ptr: std.ffi.MutPtr<std.ffi.MutPtr<DnaFormula>> = match made_opt {
+            .Some(p) => p
+            .None => return .Err(dna_bad("there is no place for the formula"))
+        }
+        let formula_text: str = match read_api_text(text_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let sheet1_id: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 1u32)
+        let xfd_cell: calc_value.CellKey = try {
+            calc_value.CellKey.new(sheet1_id, calc_value.MAX_ROWS, calc_value.MAX_COLUMNS)?
+        } catch {
+            calc_value.GridError.RowOutOfRange { .. }
+            | calc_value.GridError.ColumnOutOfRange { .. }
+            | calc_value.GridError.SheetMismatch { .. } => {
+                calc_value.GridArea.full_sheet(sheet1_id).last()
+            }
+        }
+        let defined_fns: Vec<DefinedFn> = engine_defined_functions_snapshot(eslot)
+        let table: calc_fml.CallableTable = match build_callable_table(defined_fns.view_of()) {
+            .Ok(t) => move t
+            .Err(why) => return .Err(dna_refused(why))
+        }
+        let fhdr: u64 = HdrShim.formula_new()
+        if fhdr == 0u64 {
+            return .Err(dna_failed("out of memory"))
+        }
+        let inner: FormulaInner = FormulaInner {
+            sheets: [("Sheet1", sheet1_id)],
+            next_sheet_slot: 1u32,
+            inputs: Map.new(),
+            local_names: Map.new(),
+            formula: move formula_text,
+            formula_cell: xfd_cell,
+            others_empty: true,
+            defined_fns: move defined_fns,
+            functions: move table,
+            compiled: Map.new(),
+            scratch: calc_fml.EvalScratch.new(),
+        }
+        let inner_handle: u64 = match std.hot.try_box_new_shared_with_key<FormulaInner>(
+            move inner,
+            FORMULA_INNER_KEY,
+        ) {
+            .Ok(h) => h
+            .Err(_) => {
+                HdrShim.formula_free(fhdr)
+                return .Err(dna_failed("out of memory"))
+            }
+        }
+        let fslot: FormulaSlot = FormulaSlot {
+            engine_slot_handle,
+            engine_header_ptr: eslot.header_ptr,
+            formula_header_ptr: fhdr,
+            inner_handle,
+        }
+        let slot_handle: u64 = match std.hot.try_box_new_shared_with_key<FormulaSlot>(
+            fslot,
+            FORMULA_SLOT_KEY,
+        ) {
+            .Ok(h) => h
+            .Err(_) => {
+                match std.hot.try_box_ticket<FormulaInner>(inner_handle, FORMULA_INNER_KEY) {
+                    .Claimed { value: it } => {
+                        let (ilease, _): (std.hot.BoxLease<FormulaInner>, FormulaInner) =
+                            std.hot.box_open<FormulaInner>(move it)
+                        std.hot.box_retire<FormulaInner>(move ilease)
+                    }
+                    .Invalid | .Busy => {}
+                }
+                HdrShim.formula_free(fhdr)
+                return .Err(dna_failed("out of memory"))
+            }
+        }
+        if !engine_register_formula_slot(eslot, slot_handle) {
+            retire_formula_slot(slot_handle)
+            return .Err(dna_failed("engine state unavailable"))
+        }
+        out_ptr.write(std.ffi.MutPtr.from_raw<DnaFormula>(slot_handle))
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_free_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+) needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    let fp: std.ffi.MutPtr<DnaFormula> = match formula_opt {
+        .Some(p) => p
+        .None => return
+    }
+    let raw: u64 = fp.raw()
+    let fslot: FormulaSlot = match peek_formula_slot(raw) {
+        .Some(s) => s
+        .None => return
+    }
+    let eslot: EngineSlot = match peek_engine_slot_if_owner(fslot.engine_slot_handle) {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    let _status: i32 = on_engine_slot(eslot, |owner: EngineSlot| -> Result<(), DnaFault> {
+        if HdrShim.formula_calculating(fslot.formula_header_ptr) != 0u32 {
+            return .Err(dna_bad("the formula is calculating"))
+        }
+        engine_unregister_formula_slot(owner, raw)
+        retire_formula_slot(raw)
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_text_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    text_opt: Option<std.ffi.Ptr<u16>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let new_text: str = match read_api_text(text_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        inner.formula = move new_text
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_place_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    address_opt: Option<std.ffi.Ptr<u16>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let addr: str = match read_api_text(address_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let cell: calc_value.CellKey = match session_parse_cell(inner, addr) {
+            .Ok(c) => c
+            .Err(why) => return .Err(dna_bad(display_input_error(inner.sheets.view_of(), why)))
+        }
+        if inner.inputs.contains(cell) {
+            return .Err(dna_bad(display_input_error(
+                inner.sheets.view_of(),
+                .FormulaCell { cell },
+            )))
+        }
+        inner.formula_cell = cell
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_set_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    address_opt: Option<std.ffi.Ptr<u16>>,
+    cells_opt: Option<std.ffi.Ptr<DnaValue>>,
+    count: u32,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let address: str = match read_api_text(address_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let raw_cells: Vec<DnaValue> = match read_c_values(cells_opt, count) {
+            .Ok(v) => v
+            .Err(f) => return .Err(f)
+        }
+        // Auto-create referenced sheet if absent (`calc-ffi-formulas/src/lib.rs:211-228`).
+        match rsplit_once_byte(address, 33u8) {
+            .Some((sheet_raw, _)) => {
+                let s: str = sheet_raw
+                while std.text.starts_with(s, "=") {
+                    s = s[1u64..].clone()
+                }
+                let name: str = unquote_sheet_qualifier(s)
+                if sheet_named_in_list(inner.sheets.view_of(), name) is .None {
+                    match session_add_sheet(mut inner, name) {
+                        .Ok(_) => {}
+                        .Err(why) => return .Err(dna_bad(display_sheet_error(why)))
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        // Split optional `first:last` range (`lib.rs:229-237`).
+        let (first_addr, last_addr): (str, str) = match rsplit_once_byte(address, 58u8) {
+            .Some((first_part, last_part)) => {
+                let prefix: str = match rsplit_once_byte(first_part, 33u8) {
+                    .Some((sh, _)) => {
+                        let p: str = sh.clone()
+                        p.push("!")
+                        p
+                    }
+                    .None => ""
+                }
+                let last_full: str = prefix
+                last_full.push(last_part)
+                (first_part, last_full)
+            }
+            .None => (address.clone(), address.clone())
+        }
+
+        let first: calc_value.CellKey = match session_parse_cell(inner, first_addr) {
+            .Ok(c) => c
+            .Err(why) => return .Err(dna_bad(display_input_error(inner.sheets.view_of(), why)))
+        }
+        let last: calc_value.CellKey = match session_parse_cell(inner, last_addr) {
+            .Ok(c) => c
+            .Err(why) => return .Err(dna_bad(display_input_error(inner.sheets.view_of(), why)))
+        }
+        if last.row() < first.row() || last.column() < first.column() {
+            let msg: str = debug_quote_str(address)
+            msg.push(" does not begin at its first cell")
+            return .Err(dna_bad(msg))
+        }
+        let rows: u32 = last.row() - first.row() + 1u32
+        let cols: u32 = last.column() - first.column() + 1u32
+        if rows.to_u64() * cols.to_u64() != raw_cells.len() {
+            let msg: str = address.clone()
+            msg.push(" has ")
+            msg.push_u64(rows.to_u64())
+            msg.push(" rows of ")
+            msg.push_u64(cols.to_u64())
+            msg.push(" cells, and ")
+            msg.push_u64(raw_cells.len())
+            msg.push(" values were given")
+            return .Err(dna_bad(msg))
+        }
+
+        let idx: u64 = 0u64
+        while idx < raw_cells.len() {
+            let row_off: u32 = (idx / cols.to_u64()).to_u32()
+            let col_off: u32 = (idx % cols.to_u64()).to_u32()
+            let at: calc_value.CellKey = try {
+                calc_value.CellKey.new(first.sheet(), first.row() + row_off, first.column() + col_off)?
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => {
+                    return .Err(dna_bad("the cells do not fit on a sheet"))
+                }
+            }
+            let decoded: calc_value.CalcValue = match dna_value_to_cell(raw_cells[idx]) {
+                .Ok(v) => v
+                .Err(why) => return .Err(dna_bad(why))
+            }
+            let input_val: calc_value.CalcValue = match to_formula_input_value(decoded) {
+                .Ok(v) => v
+                .Err(why) => return .Err(dna_bad(display_input_error(inner.sheets.view_of(), why)))
+            }
+            if at == inner.formula_cell {
+                return .Err(dna_bad(display_input_error(
+                    inner.sheets.view_of(),
+                    .FormulaCell { cell: at },
+                )))
+            }
+            inner.inputs.insert(at, move input_val)
+            idx = idx + 1u64
+        }
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_name_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    name_opt: Option<std.ffi.Ptr<u16>>,
+    meaning_opt: Option<std.ffi.Ptr<u16>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let name: str = match read_api_text(name_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let meaning_raw: str = match read_api_text(meaning_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let meaning: str = if std.text.starts_with(meaning_raw, "=") {
+            meaning_raw[1u64..].clone()
+        } else {
+            move meaning_raw
+        }
+        inner.compiled.clear()
+        inner.local_names.insert(calc_value.fold_defined_name(name), move meaning)
+        .Ok(())
+    })
+}
+
+pub fn dna_formula_value_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let text: str = inner.formula.clone()
+        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
+        let val: calc_value.CalcValue = match calc_result_answer(inner.sheets.view_of(), calc) {
+            .Ok(v) => v
+            .Err(fault) => return .Err(fault)
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match table_of_calc_value(val) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_not_modelled(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+priv fn format_value_with_engine_fpu(
+    val: view calc_value.CalcValue,
+    profile: calc_func.FormatProfile,
+    fmt: str,
+    dates: calc_func.DateSystem,
+    resolved_proc: u32,
+) -> Result<calc_value.CalcValue, DnaFault> needs { calc_x87_hw.X87Shim } {
+    let text_res: Result<str, str> = provide { calc_func.Collation.Cached } {
+        if resolved_proc == DNA_PROCESSOR_INTEL {
+            provide { calc_soft87.SoftIntelFpu } {
+                formatted_text(val, profile, fmt, dates)
+            }
+        } else if resolved_proc == DNA_PROCESSOR_THIS {
+            provide { calc_x87_hw.HardFpu } {
+                formatted_text(val, profile, fmt, dates)
+            }
+        } else {
+            provide { calc_soft87.SoftAmdFpu } {
+                formatted_text(val, profile, fmt, dates)
+            }
+        }
+    }
+    match text_res {
+        .Ok(s) => .Ok(calc_value.CalcValue.text(
+            calc_value.ExcelText.from_utf16_code_units(std.utf16.utf8_to_utf16(s)),
+        ))
+        .Err(why) => .Err(dna_not_modelled(why))
+    }
+}
+
+pub fn dna_formula_shown_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    format_opt: Option<std.ffi.Ptr<u16>>,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let fmt: str = match read_api_text(format_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let text: str = inner.formula.clone()
+        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
+        let val: calc_value.CalcValue = match calc_result_answer(inner.sheets.view_of(), calc) {
+            .Ok(v) => v
+            .Err(fault) => return .Err(fault)
+        }
+        let locale: str = engine_locale_str(fslot.engine_header_ptr)
+        let profile: calc_func.FormatProfile =
+            calc_func.FormatProfile.for_culture(locale) ?? calc_func.format_profile(.EnUs)
+        let dates: calc_func.DateSystem = if HdrShim.engine_date_1904(fslot.engine_header_ptr) != 0u32 {
+            .System1904
+        } else {
+            .System1900
+        }
+        let resolved_proc: u32 = HdrShim.engine_processor(fslot.engine_header_ptr)
+
+        let shown_val: calc_value.CalcValue = match val.as_array() {
+            .Some(arr) => {
+                let shape: calc_value.ArrayShape = arr.shape()
+                let raw_cells: [calc_value.CalcValue] = arr.cells_view()
+                let out_cells: Vec<calc_value.CalcValue> = Vec.with_capacity(raw_cells.len())
+                let i: u64 = 0u64
+                while i < raw_cells.len() {
+                    let cell_shown: calc_value.CalcValue = match format_value_with_engine_fpu(
+                        raw_cells[i],
+                        profile,
+                        fmt,
+                        dates,
+                        resolved_proc,
+                    ) {
+                        .Ok(v) => v
+                        .Err(f) => return .Err(f)
+                    }
+                    out_cells.push(move cell_shown)
+                    i = i + 1u64
+                }
+                match calc_value.CalcArray.new(shape, move out_cells) {
+                    .Some(a) => calc_value.CalcValue.array(move a)
+                    .None => return .Err(dna_refused("empty array"))
+                }
+            }
+            .None => match format_value_with_engine_fpu(val, profile, fmt, dates, resolved_proc) {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
+            }
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match table_of_calc_value(shown_val) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_refused(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+pub fn dna_formula_problems_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let text: str = inner.formula.clone()
+        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
+        let places: Places = Places.of(text)
+        let rows: TableBuilder = TableBuilder.with_capacity(calc.diagnostics.len() * 3u64)
+        let i: u64 = 0u64
+        while i < calc.diagnostics.len() {
+            let diag: view FormulaDiagnostic = calc.diagnostics[i]
+            let (start, length): (u64, u64) = match diag {
+                .Syntax { diagnostic } => (diagnostic.span.start, diagnostic.span.len)
+                .Compile { error } => (error.span().start, error.span().len)
+                _ => (0u64, std.u64.MAX / 2u64)
+            }
+            places.push(mut rows, start, length)
+            let words: str = match diag {
+                .Syntax { diagnostic } => diagnostic.message.clone()
+                _ => display_diagnostic_with(diag, |sid: calc_value.SheetId| -> Option<str> {
+                    sheet_name_of_list(inner.sheets.view_of(), sid)
+                })
+            }
+            rows.text(words)
+            i = i + 1u64
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(3u32) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_failed(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+pub fn dna_formula_steps_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    table_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let text: str = inner.formula.clone()
+        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, true)
+        match calc_result_answer(inner.sheets.view_of(), calc) {
+            .Ok(_) => {}
+            .Err(fault) => return .Err(fault)
+        }
+        let nodes: calc_fml.RecordedNodes = calc.recorded ?? calc_fml.RecordedNodes {
+            nodes: [],
+            truncated: false,
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match build_steps_table(text, nodes) {
+            .Ok(t) => t
+            .Err(fault) => return .Err(fault)
+        }
+        give_table(table_opt, tbl)
+    })
+}
+
+pub fn dna_formula_part_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    start: u32,
+    length: u32,
+    table_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let text: str = inner.formula.clone()
+        let tbl: std.ffi.Ptr<DnaTable> = match build_part_table(
+            text,
+            start,
+            length,
+            |part_formula: str| -> Result<calc_value.CalcValue, str> {
+                let calc: FormulaCalcResult = session_calculate_text(
+                    mut inner,
+                    fslot.engine_header_ptr,
+                    part_formula,
+                    false,
+                )
+                match calc_result_answer(inner.sheets.view_of(), calc) {
+                    .Ok(v) => .Ok(v)
+                    .Err(fault) => .Err(fault.message)
+                }
+            },
+        ) {
+            .Ok(t) => t
+            .Err(fault) => return .Err(fault)
+        }
+        give_table(table_opt, tbl)
+    })
+}
+
+pub fn dna_formula_reads_impl(
+    formula_opt: Option<std.ffi.MutPtr<DnaFormula>>,
+    table_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        let text: str = inner.formula.clone()
+        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
+        match calc_result_answer(inner.sheets.view_of(), calc) {
+            .Ok(_) => {}
+            .Err(fault) => return .Err(fault)
+        }
+        let rows: TableBuilder = TableBuilder.new()
+        let seen: Vec<calc_value.GridArea> = []
+        let i: u64 = 0u64
+        while i < calc.reads.len() {
+            let area: calc_value.GridArea = calc.reads[i]
+            let already: bool = false
+            let j: u64 = 0u64
+            while j < seen.len() {
+                if seen[j] == area {
+                    already = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !already {
+                seen.push(area)
+                let label: str = display_area_with(
+                    sheet_name_of_list(inner.sheets.view_of(), area.sheet()),
+                    area,
+                )
+                rows.text(label)
+            }
+            i = i + 1u64
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(1u32) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_failed(why))
+        }
+        give_table(table_opt, tbl)
+    })
+}
+
+priv fn engine_assist_scope(slot: EngineSlot) -> calc_fml.Scope {
+    let fns: Vec<DefinedFn> = engine_defined_functions_snapshot(slot)
+    let names: Vec<str> = Vec.with_capacity(fns.len())
+    let i: u64 = 0u64
+    while i < fns.len() {
+        names.push(fns[i].name.clone())
+        i = i + 1u64
+    }
+    calc_fml.Scope {
+        names: [],
+        functions: move names,
+        described: [],
+    }
+}
+
+pub fn dna_complete_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    formula_opt: Option<std.ffi.Ptr<u16>>,
+    caret: u32,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_engine(engine_opt, |eslot: EngineSlot| -> Result<(), DnaFault> {
+        let formula: str = match read_api_text(formula_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let places: Places = Places.of(formula)
+        let scope: calc_fml.Scope = engine_assist_scope(eslot)
+        let rows: TableBuilder = TableBuilder.new()
+        match calc_fml.complete_in(formula, places.unit(caret), scope) {
+            .Some(completion) => {
+                let i: u64 = 0u64
+                while i < completion.proposals.len() {
+                    let prop: view calc_fml.Proposal = completion.proposals[i]
+                    rows.text(prop.label())
+                    rows.text(prop.kind_name())
+                    let desc: str = match prop.target {
+                        .Some(t) => t.description() ?? ""
+                        .None => ""
+                    }
+                    rows.text(desc)
+                    places.push(mut rows, completion.replace.start, completion.replace.len)
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(5u32) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_failed(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+pub fn dna_call_at_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    formula_opt: Option<std.ffi.Ptr<u16>>,
+    caret: u32,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_engine(engine_opt, |eslot: EngineSlot| -> Result<(), DnaFault> {
+        let formula: str = match read_api_text(formula_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let places: Places = Places.of(formula)
+        let scope: calc_fml.Scope = engine_assist_scope(eslot)
+        let rows: TableBuilder = TableBuilder.new()
+        let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula)
+        match calc_fml.call_in(tree, places.unit(caret), scope) {
+            .Some(call) => {
+                rows.text(call.callee)
+                let sig_str: str = match call.target {
+                    .Some(t) => t.signature_help().display
+                    .None => ""
+                }
+                rows.text(sig_str)
+                let desc: str = match call.target {
+                    .Some(t) => t.description() ?? ""
+                    .None => ""
+                }
+                rows.text(desc)
+                rows.add_u32(call.active_argument.to_u32())
+            }
+            .None => {}
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(4u32) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_failed(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+priv fn token_role_lowercase(role: calc_fml.TokenRole) -> str {
+    match role {
+        .Function => "function"
+        .Name => "name"
+        .Number => "number"
+        .Text => "text"
+        .Error => "error"
+        .Operator => "operator"
+        .Delimiter => "delimiter"
+        .Whitespace => "whitespace"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn dna_highlight_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    formula_opt: Option<std.ffi.Ptr<u16>>,
+    answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_engine(engine_opt, |_eslot: EngineSlot| -> Result<(), DnaFault> {
+        let formula: str = match read_api_text(formula_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        let places: Places = Places.of(formula)
+        let runs: Vec<calc_fml.HighlightRun> = calc_fml.highlight(formula)
+        let rows: TableBuilder = TableBuilder.with_capacity(runs.len() * 3u64)
+        let i: u64 = 0u64
+        while i < runs.len() {
+            let run: view calc_fml.HighlightRun = runs[i]
+            places.push(mut rows, run.span.start, run.span.len)
+            rows.text(token_role_lowercase(run.role))
+            i = i + 1u64
+        }
+        let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(3u32) {
+            .Ok(t) => t
+            .Err(why) => return .Err(dna_failed(why))
+        }
+        give_table(answer_opt, tbl)
+    })
+}
+
+pub fn dna_define_impl(
+    engine_opt: Option<std.ffi.MutPtr<DnaEngine>>,
+    name_opt: Option<std.ffi.Ptr<u16>>,
+    function_raw: u64,
+    user_opt: Option<std.ffi.MutPtr<()>>,
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+    on_engine(engine_opt, |eslot: EngineSlot| -> Result<(), DnaFault> {
+        let name: str = match read_api_text(name_opt) {
+            .Ok(s) => s
+            .Err(f) => return .Err(f)
+        }
+        if function_raw == 0u64 {
+            return .Err(dna_bad("the function is null"))
+        }
+        // Guardrail #2: validate UDF name (`DNA_REFUSED`) BEFORE checking
+        // `engine_is_calculating` (`DNA_BAD_ARGUMENT` `"the engine is calculating"`).
+        let probe: calc_fml.CallableTable = calc_fml.CallableTable.new()
+        match probe.register(name, calc_fml.UserFunctionSpec.new(0u64)) {
+            .Ok(()) => {}
+            .Err(why) => return .Err(dna_refused(why))
+        }
+        if engine_is_calculating(eslot.header_ptr) {
+            return .Err(dna_bad("the engine is calculating"))
+        }
+        let user_raw: u64 = match user_opt {
+            .Some(p) => p.raw()
+            .None => 0u64
+        }
+        engine_apply_defined_function(eslot, name, function_raw, user_raw)
+    })
+}
+
+pub fn dna_answer_impl(
+    call_opt: Option<std.ffi.MutPtr<DnaCallContext>>,
+    value_opt: Option<std.ffi.Ptr<DnaValue>>,
+) needs { std.Unsafe } {
+    let cp: std.ffi.MutPtr<DnaCallContext> = match call_opt {
+        .Some(p) => p
+        .None => return
+    }
+    let vp: std.ffi.Ptr<DnaValue> = match value_opt {
+        .Some(p) => p
+        .None => return
+    }
+    if cp.is_null() || vp.is_null() {
+        return
+    }
+    match std.hot.try_box_ticket<CallContextBox>(cp.raw(), CALL_CTX_KEY) {
+        .Claimed { value: ticket } => {
+            let (lease, ctx): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
+                std.hot.box_open<CallContextBox>(move ticket)
+            let decoded: Option<calc_value.CalcValue> = match dna_value_to_calc(vp.read(), true, 0u32) {
+                .Ok(v) => .Some(move v)
+                .Err(_) => .None
+            }
+            ctx.answer = move decoded
+            std.hot.box_restore<CallContextBox>(move lease, move ctx)
+        }
+        .Invalid | .Busy => {}
+    }
+}

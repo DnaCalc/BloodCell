@@ -1,0 +1,529 @@
+namespace calc_ffi
+
+// ---------------------------------------------------------------------------
+// Persistent C-Heap `DnaTable` Builder, Recursive `dna_free` & C Value Decoding
+// Ported from $DNACALC_ROOT/crates/calc-ffi-functions/src/value.rs.
+//
+// Guardrail #1 (calc_ffi-audit.md §2.4):
+//   0-row `dna_table.cells` MUST be non-NULL (`calloc(1, 1)`) so C11 pointer
+//   arithmetic `t->cells + 3 * t->rows` is defined under `-pedantic`/UBSan.
+// ---------------------------------------------------------------------------
+
+/// `isize::MAX / 16` on 64-bit (`sizeof(DnaValue) == 16`).
+pub const MAX_TABLE_CELLS: u64 = 0x07FF_FFFF_FFFF_FFFFu64
+
+/// Maximum nesting depth for `DNA_ARRAY` / `DNA_RANGE` encoding and decoding.
+pub const MAX_VALUE_DEPTH: u32 = 16u32
+
+// --- Reading Caller-Supplied `DnaValue` / `DnaTable` ---
+
+/// Validates and reads a caller-supplied `dna_table` header (never dereferences
+/// past the 16-byte `DnaTable` struct).
+pub fn read_c_table_header(
+    ptr: std.ffi.Ptr<DnaTable>,
+) -> Result<(u32, u32, std.ffi.Ptr<DnaValue>, u64), str> needs { std.Unsafe } {
+    if ptr.is_null() {
+        return .Err("an array is null")
+    }
+    let tbl: DnaTable = ptr.read()
+    if tbl.cells.is_null() || tbl.rows == 0u32 || tbl.columns == 0u32 {
+        return .Err("an array has no cells")
+    }
+    let count: u64 = tbl.rows.to_u64() * tbl.columns.to_u64()
+    if count > MAX_TABLE_CELLS {
+        return .Err("an array is too large")
+    }
+    .Ok((tbl.rows, tbl.columns, tbl.cells, count))
+}
+
+/// Checks whether a caller-supplied `DNA_ARRAY` contains any `DNA_EMPTY` cell.
+pub fn dna_value_has_blanks(val: DnaValue) -> Result<bool, str> needs { std.Unsafe } {
+    let arr_ptr: std.ffi.Ptr<DnaTable> = val.payload.array
+    let (_rows, _cols, cells_ptr, count): (u32, u32, std.ffi.Ptr<DnaValue>, u64) =
+        match read_c_table_header(arr_ptr) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+    let i: u64 = 0u64
+    while i < count {
+        let cell: DnaValue = cells_ptr.read_at(i)
+        if cell.kind == DNA_EMPTY {
+            return .Ok(true)
+        }
+        i = i + 1u64
+    }
+    .Ok(false)
+}
+
+/// Decodes a caller-supplied `DnaValue` into `CalcValue` (exact `Value::calc` / `Value::cell`
+/// semantics: preserves `-0.0` and subnormals bit-exact, rejects non-finite numbers, rejects
+/// nested `DNA_ARRAY` when `allow_array == false`, enforces depth-16 cap).
+pub fn dna_value_to_calc(
+    val: DnaValue,
+    allow_array: bool,
+    depth: u32,
+) -> Result<calc_value.CalcValue, str> needs { std.Unsafe } {
+    if depth > MAX_VALUE_DEPTH {
+        return .Err("an array is too deeply nested")
+    }
+    if val.kind == DNA_EMPTY {
+        return .Ok(calc_value.CalcValue.empty())
+    }
+    if val.kind == DNA_MISSING {
+        return .Ok(calc_value.CalcValue.missing())
+    }
+    if val.kind == DNA_NUMBER || val.kind == DNA_DATE {
+        let num: f64 = val.payload.number
+        if !std.f64.is_finite(num) {
+            return .Err("Excel has no number that is infinite or not a number")
+        }
+        return .Ok(calc_value.CalcValue.number(num))
+    }
+    if val.kind == DNA_BOOL {
+        return .Ok(calc_value.CalcValue.logical(val.payload.integer != 0i64))
+    }
+    if val.kind == DNA_TEXT {
+        let txt_ptr: std.ffi.Ptr<u16> = val.payload.text
+        let units: Vec<u16> = match read_raw_utf16_units(txt_ptr, val.length) {
+            .Ok(u) => u
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(calc_value.CalcValue.text(calc_value.ExcelText.from_utf16_code_units(move units)))
+    }
+    if val.kind == DNA_ERROR {
+        let err_num: i64 = val.payload.integer
+        match excel_error_from_code(err_num) {
+            .Some(code) => return .Ok(calc_value.CalcValue.error(code))
+            .None => {
+                let msg: str = ""
+                std.Show.show(err_num, mut msg)
+                msg.push(" is no Excel error")
+                return .Err(move msg)
+            }
+        }
+    }
+    if val.kind == DNA_ARRAY {
+        if !allow_array {
+            return .Err("an array inside an array")
+        }
+        let arr_ptr: std.ffi.Ptr<DnaTable> = val.payload.array
+        let (rows, cols, cells_ptr, count): (u32, u32, std.ffi.Ptr<DnaValue>, u64) =
+            match read_c_table_header(arr_ptr) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+        let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(count)
+        let i: u64 = 0u64
+        while i < count {
+            let raw_cell: DnaValue = cells_ptr.read_at(i)
+            let decoded: calc_value.CalcValue = match dna_value_to_calc(raw_cell, false, depth + 1u32) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            cells.push(move decoded)
+            i = i + 1u64
+        }
+        let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+            rows: rows.to_u64(),
+            cols: cols.to_u64(),
+        }
+        match calc_value.CalcArray.new(shape, move cells) {
+            .Some(arr) => return .Ok(calc_value.CalcValue.array(move arr))
+            .None => return .Err("an array has no cells")
+        }
+    }
+    let msg: str = "a value of kind "
+    msg.push_u64(val.kind.to_u64())
+    msg.push(" cannot be used here")
+    .Err(move msg)
+}
+
+/// Decodes a single cell value (rejecting nested `DNA_ARRAY` with `"an array inside an array"`).
+pub fn dna_value_to_cell(val: DnaValue) -> Result<calc_value.CalcValue, str> needs { std.Unsafe } {
+    dna_value_to_calc(val, false, 0u32)
+}
+
+/// Reads `count` caller-supplied `DnaValue`s (allows `NULL` when `count == 0`).
+pub fn read_c_values(
+    values_ptr: Option<std.ffi.Ptr<DnaValue>>,
+    count: u32,
+) -> Result<Vec<DnaValue>, DnaFault> needs { std.Unsafe } {
+    if count == 0u32 {
+        return .Ok([])
+    }
+    let ptr: std.ffi.Ptr<DnaValue> = match values_ptr {
+        .Some(p) => p
+        .None => return .Err(dna_bad("the values are null"))
+    }
+    if ptr.is_null() {
+        return .Err(dna_bad("the values are null"))
+    }
+    let n: u64 = count.to_u64()
+    let out: Vec<DnaValue> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ptr.read_at(i))
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+// --- Persistent `DnaTable` Builder & Recursive `dna_free` ---
+
+priv enum BuiltCell {
+    Empty { state: u16 }
+    Missing { state: u16 }
+    Number { value: f64, state: u16 }
+    Bool { value: bool, state: u16 }
+    Error { code: i64, state: u16 }
+    Text { units: Vec<u16>, state: u16 }
+    Array { ptr: std.ffi.Ptr<DnaTable>, state: u16 }
+}
+
+/// Builds a persistent C-heap `DnaTable` tree owned by the caller until `dna_free`.
+pub struct TableBuilder {
+    cells: Vec<BuiltCell>
+}
+
+pub fn TableBuilder.new() -> TableBuilder {
+    TableBuilder { cells: [] }
+}
+
+pub fn TableBuilder.with_capacity(cap: u64) -> TableBuilder {
+    TableBuilder { cells: Vec.with_capacity(cap) }
+}
+
+pub fn TableBuilder.len(b: TableBuilder) -> u64 {
+    b.cells.len()
+}
+
+pub fn TableBuilder.add_empty(mut b: TableBuilder, state: u16) {
+    b.cells.push(.Empty { state })
+}
+
+pub fn TableBuilder.add_missing(mut b: TableBuilder, state: u16) {
+    b.cells.push(.Missing { state })
+}
+
+pub fn TableBuilder.add_number(mut b: TableBuilder, value: f64, state: u16) {
+    b.cells.push(.Number { value, state })
+}
+
+pub fn TableBuilder.number(mut b: TableBuilder, value: f64) {
+    b.cells.push(.Number { value, state: 0u16 })
+}
+
+pub fn TableBuilder.add_u32(mut b: TableBuilder, value: u32) {
+    b.cells.push(.Number { value: value.to_f64(), state: 0u16 })
+}
+
+pub fn TableBuilder.add_bool(mut b: TableBuilder, value: bool, state: u16) {
+    b.cells.push(.Bool { value, state })
+}
+
+pub fn TableBuilder.logical(mut b: TableBuilder, value: bool) {
+    b.cells.push(.Bool { value, state: 0u16 })
+}
+
+pub fn TableBuilder.add_error(mut b: TableBuilder, code: calc_value.WorksheetErrorCode, state: u16) {
+    b.cells.push(.Error { code: excel_error_to_code(code), state })
+}
+
+pub fn TableBuilder.add_units(mut b: TableBuilder, units: [u16], state: u16) {
+    let copied: Vec<u16> = Vec.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        copied.push(units[i])
+        i = i + 1u64
+    }
+    b.cells.push(.Text { units: move copied, state })
+}
+
+pub fn TableBuilder.add_text(mut b: TableBuilder, text: str, state: u16) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    b.cells.push(.Text { units: move units, state })
+}
+
+pub fn TableBuilder.text(mut b: TableBuilder, text: str) {
+    b.add_text(text, 0u16)
+}
+
+pub fn TableBuilder.push_calc_depth(
+    mut b: TableBuilder,
+    value: view calc_value.CalcValue,
+    state: u16,
+    depth: u32,
+) -> Result<(), str> needs { std.Unsafe, CAlloc } {
+    if depth > MAX_VALUE_DEPTH {
+        return .Err("an array is too deeply nested")
+    }
+    match value.core() {
+        .Empty => b.add_empty(state)
+        .Missing => b.add_missing(state)
+        .Number { value: n } => b.add_number(n, state)
+        .Logical { value: v } => b.add_bool(v, state)
+        .Text { value: t } => b.add_units(t.utf16_code_units(), state)
+        .Error { code } => b.add_error(code, state)
+        .Array { value: arr } => {
+            let inner: std.ffi.Ptr<DnaTable> = match build_array_table(arr, state, depth + 1u32) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            b.cells.push(.Array { ptr: inner, state })
+        }
+        _ => return .Err("this answer has no value")
+    }
+    .Ok(())
+}
+
+pub fn TableBuilder.push_calc(
+    mut b: TableBuilder,
+    value: view calc_value.CalcValue,
+    state: u16,
+) -> Result<(), str> needs { std.Unsafe, CAlloc } {
+    b.push_calc_depth(value, state, 0u32)
+}
+
+/// Frees any nested C-allocated arrays held in an unfinished `TableBuilder` on error.
+priv fn abandon_builder(move b: TableBuilder) needs { std.Unsafe, CAlloc } {
+    let i: u64 = 0u64
+    while i < b.cells.len() {
+        match b.cells[i] {
+            .Array { ptr, .. } => free_c_table(.Some(ptr))
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Materializes `b` into a persistent C-heap `DnaTable` (`rows x columns`).
+/// Guarantees `table->cells != NULL` even when `rows * columns == 0` (Guardrail #1).
+pub fn TableBuilder.build_table(
+    move b: TableBuilder,
+    rows: u32,
+    columns: u32,
+) -> Result<std.ffi.Ptr<DnaTable>, str> needs { std.Unsafe, CAlloc } {
+    let total: u64 = rows.to_u64() * columns.to_u64()
+    if total > MAX_TABLE_CELLS || total != b.cells.len() {
+        abandon_builder(move b)
+        return .Err("table size mismatch")
+    }
+    let tbl_raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(1u64),
+        std.ffi.CSize.from_u64(16u64),
+    ) {
+        .Some(p) => p
+        .None => {
+            abandon_builder(move b)
+            return .Err("out of memory")
+        }
+    }
+    let cells_raw: std.ffi.MutPtr<()> = if total == 0u64 {
+        // Guardrail #1: non-NULL `cells` pointer on 0-row tables.
+        match CAlloc.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(1u64)) {
+            .Some(p) => p
+            .None => {
+                CAlloc.free(.Some(tbl_raw))
+                abandon_builder(move b)
+                return .Err("out of memory")
+            }
+        }
+    } else {
+        match CAlloc.calloc(std.ffi.CSize.from_u64(total), std.ffi.CSize.from_u64(16u64)) {
+            .Some(p) => p
+            .None => {
+                CAlloc.free(.Some(tbl_raw))
+                abandon_builder(move b)
+                return .Err("out of memory")
+            }
+        }
+    }
+
+    let cells_mut: std.ffi.MutPtr<DnaValue> = std.ffi.MutPtr.from_raw<DnaValue>(cells_raw.raw())
+    let i: u64 = 0u64
+    while i < total {
+        let cval: DnaValue = match b.cells[i] {
+            .Empty { state } => DnaValue {
+                kind: DNA_EMPTY,
+                state,
+                length: 0u32,
+                payload: dna_as_zero(),
+            }
+            .Missing { state } => DnaValue {
+                kind: DNA_MISSING,
+                state,
+                length: 0u32,
+                payload: dna_as_zero(),
+            }
+            .Number { value, state } => DnaValue {
+                kind: DNA_NUMBER,
+                state,
+                length: 0u32,
+                payload: DnaAs { number: value },
+            }
+            .Bool { value, state } => DnaValue {
+                kind: DNA_BOOL,
+                state,
+                length: 0u32,
+                payload: DnaAs { integer: if value { 1i64 } else { 0i64 } },
+            }
+            .Error { code, state } => DnaValue {
+                kind: DNA_ERROR,
+                state,
+                length: 0u32,
+                payload: DnaAs { integer: code },
+            }
+            .Text { units, state } => {
+                let tptr: std.ffi.MutPtr<u16> = match alloc_utf16_raw_z(units.view_of()) {
+                    .Some(p) => p
+                    .None => {
+                        let k: u64 = 0u64
+                        while k < i {
+                            let prev: DnaValue = cells_mut.read_at(k)
+                            if prev.kind == DNA_TEXT && !prev.payload.text.is_null() {
+                                CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(prev.payload.text.raw())))
+                            } else if prev.kind == DNA_ARRAY && !prev.payload.array.is_null() {
+                                free_c_table(.Some(prev.payload.array))
+                            }
+                            k = k + 1u64
+                        }
+                        let rem: u64 = i + 1u64
+                        while rem < total {
+                            match b.cells[rem] {
+                                .Array { ptr, .. } => free_c_table(.Some(ptr))
+                                _ => {}
+                            }
+                            rem = rem + 1u64
+                        }
+                        CAlloc.free(.Some(cells_raw))
+                        CAlloc.free(.Some(tbl_raw))
+                        return .Err("out of memory")
+                    }
+                }
+                DnaValue {
+                    kind: DNA_TEXT,
+                    state,
+                    length: units.len().to_u32(),
+                    payload: DnaAs { object: tptr.raw() },
+                }
+            }
+            .Array { ptr, state } => DnaValue {
+                kind: DNA_ARRAY,
+                state,
+                length: 0u32,
+                payload: DnaAs { object: ptr.raw() },
+            }
+        }
+        cells_mut.write_at(i, cval)
+        i = i + 1u64
+    }
+
+    let tbl_mut: std.ffi.MutPtr<DnaTable> = std.ffi.MutPtr.from_raw<DnaTable>(tbl_raw.raw())
+    tbl_mut.write(DnaTable {
+        rows,
+        columns,
+        cells: std.ffi.Ptr.as_const<DnaValue>(cells_mut),
+    })
+    .Ok(std.ffi.Ptr.as_const<DnaTable>(tbl_mut))
+}
+
+/// Materializes `b` as a list with `columns` cells in each row.
+pub fn TableBuilder.build_list(
+    move b: TableBuilder,
+    columns: u32,
+) -> Result<std.ffi.Ptr<DnaTable>, str> needs { std.Unsafe, CAlloc } {
+    let rows: u32 = if columns == 0u32 {
+        0u32
+    } else {
+        (b.cells.len() / columns.to_u64()).to_u32()
+    }
+    b.build_table(rows, columns)
+}
+
+/// Builds a `DnaTable` from a `CalcArray`.
+pub fn build_array_table(
+    arr: view calc_value.CalcArray,
+    state: u16,
+    depth: u32,
+) -> Result<std.ffi.Ptr<DnaTable>, str> needs { std.Unsafe, CAlloc } {
+    let shape: calc_value.ArrayShape = arr.shape()
+    let cells: [calc_value.CalcValue] = arr.cells_view()
+    let b: TableBuilder = TableBuilder.with_capacity(cells.len())
+    let i: u64 = 0u64
+    while i < cells.len() {
+        match b.push_calc_depth(cells[i], state, depth) {
+            .Ok(()) => {}
+            .Err(e) => {
+                abandon_builder(move b)
+                return .Err(e)
+            }
+        }
+        i = i + 1u64
+    }
+    b.build_table(shape.rows.to_u32(), shape.cols.to_u32())
+}
+
+/// Builds a `DnaTable` for one answer: an array as a table of its own shape,
+/// anything else as a 1x1 table (`Builder::of` in `value.rs:176-183`).
+pub fn table_of_calc_value(
+    value: view calc_value.CalcValue,
+) -> Result<std.ffi.Ptr<DnaTable>, str> needs { std.Unsafe, CAlloc } {
+    match value.as_array() {
+        .Some(arr) => build_array_table(arr, 0u16, 0u32)
+        .None => {
+            let b: TableBuilder = TableBuilder.with_capacity(1u64)
+            match b.push_calc(value, 0u16) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    abandon_builder(move b)
+                    return .Err(e)
+                }
+            }
+            b.build_table(1u32, 1u32)
+        }
+    }
+}
+
+/// Recursively frees a `DnaTable` allocated by BloodCell (`dna_free`). Safe on `NULL`.
+pub fn free_c_table(ptr_opt: Option<std.ffi.Ptr<DnaTable>>) needs { std.Unsafe, CAlloc } {
+    let p: std.ffi.Ptr<DnaTable> = match ptr_opt {
+        .Some(ptr) => ptr
+        .None => return
+    }
+    if p.is_null() {
+        return
+    }
+    let tbl: DnaTable = p.read()
+    let total: u64 = tbl.rows.to_u64() * tbl.columns.to_u64()
+    if !tbl.cells.is_null() {
+        let i: u64 = 0u64
+        while i < total {
+            let cell: DnaValue = tbl.cells.read_at(i)
+            if cell.kind == DNA_TEXT && !cell.payload.text.is_null() {
+                CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(cell.payload.text.raw())))
+            } else if cell.kind == DNA_ARRAY && !cell.payload.array.is_null() {
+                free_c_table(.Some(cell.payload.array))
+            }
+            i = i + 1u64
+        }
+        CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(tbl.cells.raw())))
+    }
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+/// Writes `tbl` to `*answer`, or frees `tbl` and returns `DNA_BAD_ARGUMENT` if `answer` is `NULL`.
+pub fn give_table(
+    answer: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
+    tbl: std.ffi.Ptr<DnaTable>,
+) -> Result<(), DnaFault> needs { std.Unsafe, CAlloc } {
+    match answer {
+        .Some(ap) => {
+            ap.write(tbl)
+            .Ok(())
+        }
+        .None => {
+            free_c_table(.Some(tbl))
+            .Err(dna_bad("there is no place for the answer"))
+        }
+    }
+}

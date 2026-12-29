@@ -46,7 +46,7 @@ idiomatic Blood architecture inside each package.
 | `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced (Chunk 2 — 100% 0-ULP) |
 | `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced (Chunk 3 — 100% 0-ULP) |
 | `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | DONE (100% parity — Synced Chunk 4, 0-ULP) |
-| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Pending |
+| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | DONE (100% parity — Synced Chunk 5, 51/51 native symbols) |
 | `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
 
 ## Chunk 1 BloodCell Parity Verification
@@ -104,6 +104,52 @@ Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77e
 | Steady-state hot-path allocation budgets (`bench_b1_b3.blood`) | `@budget(max_heap_allocs: 0)` probes | `3 / 3` `@budget(max_heap_allocs: 0)` probes PASS |
 | B1 / B2 / B3 Head-to-Head Benchmark Parity (`docs/benchmarks/chunk4-engine-profile.md`) | Interleaved `blood profile --against` (`ck=verified`) + `blood bench --save chunk4` | Exact byte-for-byte FNV-1a checksum parity on `B1` (`10,000` cells), `B2` (`500` `INDIRECT`s), `B3` (`1,000` running totals) (`0` diffs vs Rust) |
 | Upstream Rust Bugs Logged (`docs/deviations/EXCEL_VS_RUST.md`) | Verified line-for-line against live `$DNACALC_ROOT` @ `77ec2d12` | Entries `#1`–`#6` logged (Entry `#1` from Chunk 3 `calc-fml`, Entries `#2`–`#6` from Chunk 4 `calc-engine`; BloodCell matches Excel on all 6) |
+
+## Chunk 5 BloodCell Parity Verification & Campaign 1 Final Sync Audit
+
+Verified uncached (`BLOOD_NO_VERDICT_CACHE=1`) against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`DNACALC_DIRTY=0`; Rust Resync Pass queued as Post-Chunk-5 Deliverable 2). `pkg/calc_ffi` implements all three C ABI layers (`dnacalc_functions.h`, `dnacalc_formulas.h`, `dnacalc.h`) plus the `DNA Calc — BloodCell Edition` CLI (`--version`/`--about`) with `0` `unsafe` keywords in `.blood`, `0` `std.Unsafe` outside `pkg/calc_ffi`, `6/6` pure core packages declaring `caps: []` and zero `ffi`, `0` external `libs`/`ld_flags`, and Critic-approved `docs/design/calc_ffi-{audit,map}.md`.
+
+### Verbatim `./tools/parity-gate --milestone chunk5` Totals (`23/23 PASS`, `569.17s`)
+
+```text
+=== BloodCell Parity Gate --milestone chunk5 ===
+  [PASS] blood check                    ok: check [0.01s]
+  [PASS] blood lint                     ok (0 warnings/errors; 163 advice) [2.42s]
+  [PASS] blood test --all-reaching --release ok passed=746/746 (failed=0 skipped=0; 5/5 VM-refused verified) [310.97s]
+  [PASS] blood test --engine vm         ok passed=5/5 (1:1 match with 5 native VM-refused) [225.09s]
+  [PASS] x87 (AMD)                      252/252 (EXP=139/139, LN=113/113, vs Rust 0 diffs) [0.05s]
+  [PASS] x87-hw (x86_64)                252/252 HybridAmd + CW/SW 111 + ops 2201 (GenuineIntel) [0.00s]
+  [PASS] arm-batch (AMD)                224/224 (answers-amd=224/224, vs Rust 0 diffs) [0.06s]
+  [PASS] intel-batch (AMD)              558/558 (lb=222/222, ord=336/336, vs Rust 0 diffs) [0.17s]
+  [PASS] intel-batch (Intel)            558/558 vs Rust (557/558 vs silicon, 0 diffs) [0.16s]
+  [PASS] syntax-diff                    2042 captures + 16 edge (2058/2058, rt=2054, 0 diffs) [0.19s]
+  [PASS] sweep-check                    532/532 sweep + 16/16 unheld + 3/3 trim + 549/549 decls [0.02s]
+  [PASS] witnesses (288 files)          41017+13pin/41030 (unexp=0, strict=fail/13, vs Rust 0 diffs) [1.71s]
+  [PASS] func-captures (90 files)       82865+31rej+260nm+4663mf/87819 (mm=0, vs Rust 0 diffs) [22.65s]
+  [PASS] fml-captures (3 files)         323/323 (mm=0, vs Rust 0 diffs) [0.07s]
+  [PASS] fml-diff                       276/276 vs Rust (259v+16cf+1ef, 0 diffs) [0.07s]
+  [PASS] engine-captures (7 files)      1719/1719 (mm=0, vs Rust 0 diffs) [0.20s]
+  [PASS] engine-s1-s8                   8/8 scenarios PASS (RecalcTrace + PoolTasks) [0.02s]
+  [PASS] engine-dag-fuzz (1000 DAGs)    1000/1000 DAGs, 24154/24154 probes (ser==par==Rust, 0 diffs) [1.40s]
+  [PASS] planted faults (neg)           drv=4/4 x87=4/4 wit=2/2 fml=2/2 eng=2/2 ffi=6/6 caught [0.07s]
+  [PASS] ffi-build                      ok (.so/.a/.h/cli fresh, 0 macro collisions) [0.01s]
+  [PASS] ffi-symbols                    51/51 dna_* + 5/5 dnacalc_rt_* (.so & .a, 0 leaks) [0.11s]
+  [PASS] ffi-c11-abi                    9/9 C11 (.so & .a, mortgage+explain+loan byte-exact) [3.65s]
+  [PASS] cli-branding                   piped+5 PTY modes PASS (Amber #FFB301/214, Licence: MIT, 0 red) [0.03s]
+RESULT: PASS (23/23 checks, BLOOD_NO_VERDICT_CACHE=1, 569.17s)
+```
+
+| Check / Corpus | Mode / Scope | Result |
+|---|---|---|
+| Canonical Parity Gate (`./tools/parity-gate --milestone chunk5`) | Full 23-check uncached gate (`BLOOD_NO_VERDICT_CACHE=1`) | `23 / 23 PASS` in `569.17s` (`0` diffs across ALL Chunk 1–4 corpora + all Chunk 5 FFI & branding gates) |
+| Blood workspace tests (`--all-reaching --release` + `--engine vm`) | All 9 workspace packages (`calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `calc_func`, `calc_fml`, `calc_engine`, `calc_ffi`, `parity_driver`) | `746 / 746` native release tests PASS (incl. `30 / 30` `pkg/calc_ffi`) + `5 / 5` VM tests PASS (`0` lint warnings/errors) |
+| Exported C ABI Symbols (`libdnacalc.so` & `libdnacalc.a` + `dnacalc_blood.h`) | `nm -D` (`.so`) & `nm -g` (`.a`) cross-checked vs live `$DNACALC_ROOT` `.rs` & `.h` | `51 / 51` `dna_*` (`14` L1 + `17` L2 + `20` L3) + `5 / 5` `dnacalc_rt_*`, `0` leaked symbols on BOTH `.so` & `.a`, `0` `DNA_*` macro collisions |
+| C11 ABI & Upstream Examples (`cc -std=c11 -Wall -Wextra -Werror -pedantic -pthread`) | Both `libdnacalc.so` & `libdnacalc.a` (`9/9` runs) | `9 / 9` C11 PASS incl. `test_layout_assert`, `test_abi_full` (`356 / 356`, `trap=0`), and byte-exact stdout match on `mortgage.c`, `explain.c`, and `loan_in_memory.c` |
+| Edition CLI Branding (`docs/specs/EDITION_BRANDING.md` §3.4) | `target/blood/dnacalc` `--version`/`-V`/`--about` piped + 5 PTY modes (`truecolor`, `256color`, `NO_COLOR=1`, `NO_COLOR=""`, `TERM=dumb`) | `PASS` (Amber `#FFB301`/`214`, British `Licence: MIT`, em-dash `—`, column-9 alignment, `0` ANSI red, `0` escape leaks in plain modes) |
+| Negative Planted-Fault Probes (`--milestone chunk5` & `--suite ffi`) | Driver, x87, witnesses, fml, engine, and FFI probes | `20 / 20` caught (`drv=4/4 x87=4/4 wit=2/2 fml=2/2 eng=2/2 ffi=6/6`) |
+| Live B1 / B2 / B3 Checksum Parity (`bench-engine` vs Rust) | Serial & parallel-4 vs `parity-driver-rust` | `0` diffs on `b1`, `b2`, `b3` (exact FNV-1a match) |
+| Independent Forensic Audit (`auditor_chunk5_forensic`) | Anti-hardcoding, dynamic C11 probe on `.so` & `.a`, freshness, `ldd`, boundary & repo hygiene | **CLEAN** (`0` integrity violations, `0` `unsafe` in `.blood`, `0` `std.Unsafe` outside `pkg/calc_ffi`, `6/6` pure crates `caps: []`, `DNACALC_DIRTY=0`) |
+| **Campaign 1 Final Sync Audit (`77ec2d12ff138f566a396ca492e795b833f336f1`)** | **All 9 workspace packages (`calc_value`..`calc_ffi` + `parity_driver`)** | **100% synced & bit-exact (`0 ULP`) across all Campaign 1 crates, 5 Excel oracle corpora (`131,925` rows), 51/51 native C ABI symbols, and CLI branding (`DNACALC_DIRTY=0`)** |
 
 ## Ongoing Sync Workflow
 

@@ -1,0 +1,1157 @@
+namespace calc_ffi
+
+// ---------------------------------------------------------------------------
+// Layer 3 C ABI & Edition Branding CLI Unit Tests
+// Covers:
+//   - All 20 Layer 3 `dna_*` symbols (10 full parity + 2 policy-gated + 8 C2 deferred)
+//   - Workbook lifecycle, `dna_enter`, `dna_set` (`-0.0` & subnormal bit-exact preservation),
+//     `dna_get` cell provenance states (`DNA_ENTERED=0`, `DNA_CALCULATED=1`, `DNA_UNSUPPORTED=4`),
+//     `dna_why` refusal strings, `dna_calculate` (`DirtyAndVolatile` vs `ForceAll`),
+//     `> 16_000_000` cell-count rejection
+//   - Dynamic array spills (`=SEQUENCE(3,2)`), `#SPILL!` (`2045`), partial spill protection
+//   - `dna_workbook_formula`, `dna_workbook_steps`, `dna_workbook_part` + Guardrail #4
+//     (Intel vs AMD 1-ULP `LN` propagation across recalc, steps, AND F9 part!)
+//   - `loan.c` in-memory scenario (`RATE_FOR` UDF, `PMT`, `=B4*B2-B1` steps, UDF steps -> `DNA_NOT_MODELLED`)
+//   - `CLOSEIT()` UDF re-entrancy guard (upstream `a_workbook_closes_only_when_it_is_not_calculating`)
+//     + legal re-entrant `dna_get(book2)` & `dna_call(engine, "SUM", ...)` (B2-1 zero deadlock)
+//   - `dna_define` propagation to pre-existing live workbooks (`sync_workbook_functions`)
+//   - `dna_allow_macros` Guardrail #6 (`before_books` BEFORE `level > 2`) & Policy §§3.1-3.2
+//   - All Campaign 2 deferred symbols (`dna_give_file`, `dna_workbook_{open,open_bytes,save,save_bytes}`,
+//     `dna_member`, `dna_class`, `dna_release`) with full null/arg/calculating validation
+//   - Cross-thread `DNA_WRONG_THREAD` (4) via `PoolTasks`
+//   - Edition Branding CLI (`branding.blood`) across ALL 5 color/no-color modes via
+//     `std.sys.Stdio.Capture` + `set_tty` + `SimEnvStore` + `SimSysEnv`
+// ---------------------------------------------------------------------------
+
+// --- Local Test Helpers ---
+
+priv fn l3_alloc_u16(s: str) -> std.ffi.MutPtr<u16> needs { std.Unsafe, CAlloc } {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(s)
+    match alloc_utf16_raw_z(units.view_of()) {
+        .Some(p) => p
+        .None => std.ffi.MutPtr.null<u16>()
+    }
+}
+
+priv fn l3_free_u16(p: std.ffi.MutPtr<u16>) needs { std.Unsafe, CAlloc } {
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+priv fn l3_alloc_out_table() -> std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> needs { std.Unsafe, CAlloc } {
+    let raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(1u64),
+        std.ffi.CSize.from_u64(8u64),
+    ) {
+        .Some(p) => p
+        .None => return std.ffi.MutPtr.null<std.ffi.Ptr<DnaTable>>()
+    }
+    std.ffi.MutPtr.from_raw<std.ffi.Ptr<DnaTable>>(raw.raw())
+}
+
+priv fn l3_free_out_table(p: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>) needs { std.Unsafe, CAlloc } {
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+priv fn l3_alloc_out_engine() -> std.ffi.MutPtr<std.ffi.MutPtr<DnaEngine>> needs { std.Unsafe, CAlloc } {
+    let raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(1u64),
+        std.ffi.CSize.from_u64(8u64),
+    ) {
+        .Some(p) => p
+        .None => return std.ffi.MutPtr.null<std.ffi.MutPtr<DnaEngine>>()
+    }
+    std.ffi.MutPtr.from_raw<std.ffi.MutPtr<DnaEngine>>(raw.raw())
+}
+
+priv fn l3_free_out_engine(p: std.ffi.MutPtr<std.ffi.MutPtr<DnaEngine>>) needs { std.Unsafe, CAlloc } {
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+priv fn l3_alloc_out_book() -> std.ffi.MutPtr<std.ffi.MutPtr<DnaWorkbook>> needs { std.Unsafe, CAlloc } {
+    let raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(1u64),
+        std.ffi.CSize.from_u64(8u64),
+    ) {
+        .Some(p) => p
+        .None => return std.ffi.MutPtr.null<std.ffi.MutPtr<DnaWorkbook>>()
+    }
+    std.ffi.MutPtr.from_raw<std.ffi.MutPtr<DnaWorkbook>>(raw.raw())
+}
+
+priv fn l3_free_out_book(p: std.ffi.MutPtr<std.ffi.MutPtr<DnaWorkbook>>) needs { std.Unsafe, CAlloc } {
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+priv fn l3_alloc_vals(vals: [DnaValue]) -> std.ffi.MutPtr<DnaValue> needs { std.Unsafe, CAlloc } {
+    let n: u64 = vals.len()
+    let raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(if n == 0u64 { 1u64 } else { n }),
+        std.ffi.CSize.from_u64(16u64),
+    ) {
+        .Some(p) => p
+        .None => return std.ffi.MutPtr.null<DnaValue>()
+    }
+    let out: std.ffi.MutPtr<DnaValue> = std.ffi.MutPtr.from_raw<DnaValue>(raw.raw())
+    let i: u64 = 0u64
+    while i < n {
+        out.write_at(i, vals[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn l3_free_vals(p: std.ffi.MutPtr<DnaValue>) needs { std.Unsafe, CAlloc } {
+    CAlloc.free(.Some(std.ffi.MutPtr.from_raw<()>(p.raw())))
+}
+
+priv fn l3_cell_str(v: DnaValue) -> str needs { std.Unsafe } {
+    assert v.kind == DNA_TEXT
+    let units: Vec<u16> = match read_raw_utf16_units(v.payload.text, v.length) {
+        .Ok(u) => u
+        .Err(_) => []
+    }
+    try {
+        std.utf16.utf16_to_utf8_strict(units.view_of())?
+    } catch {
+        std.Malformed => "<malformed>"
+    }
+}
+
+priv fn l3_last_err(eng: std.ffi.MutPtr<DnaEngine>) -> str needs { std.Unsafe, HdrShim } {
+    let p: Option<std.ffi.Ptr<u16>> = engine_last_error_impl(.Some(std.ffi.Ptr.as_const<DnaEngine>(eng)))
+    match read_api_text(p) {
+        .Ok(s) => s
+        .Err(_) => "<err>"
+    }
+}
+
+priv fn l3_new_engine_with(
+    processor: u32,
+    excel_version: u32,
+    seed: u64,
+) -> std.ffi.MutPtr<DnaEngine> needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, CAlloc } {
+    let out: std.ffi.MutPtr<std.ffi.MutPtr<DnaEngine>> = l3_alloc_out_engine()
+    let raw_s: std.ffi.MutPtr<()> = match CAlloc.calloc(
+        std.ffi.CSize.from_u64(1u64),
+        std.ffi.CSize.from_u64(40u64),
+    ) {
+        .Some(p) => p
+        .None => return std.ffi.MutPtr.null<DnaEngine>()
+    }
+    let sp: std.ffi.MutPtr<DnaSettings> = std.ffi.MutPtr.from_raw<DnaSettings>(raw_s.raw())
+    sp.write(DnaSettings {
+        size: 40u32,
+        date_1904: 0u32,
+        locale: std.ffi.Ptr.null<u16>(),
+        now: 0.0,
+        seed,
+        processor,
+        excel_version,
+    })
+    assert engine_new_impl(.Some(std.ffi.Ptr.as_const<DnaSettings>(sp)), .Some(out)) == DNA_OK
+    let eng: std.ffi.MutPtr<DnaEngine> = out.read()
+    CAlloc.free(.Some(raw_s))
+    l3_free_out_engine(out)
+    eng
+}
+
+priv fn l3_new_book(
+    eng: std.ffi.MutPtr<DnaEngine>,
+) -> std.ffi.MutPtr<DnaWorkbook> needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+    let out: std.ffi.MutPtr<std.ffi.MutPtr<DnaWorkbook>> = l3_alloc_out_book()
+    assert dna_workbook_new_impl(.Some(eng), .Some(out)) == DNA_OK
+    let book: std.ffi.MutPtr<DnaWorkbook> = out.read()
+    l3_free_out_book(out)
+    book
+}
+
+priv fn l3_enter_ok(
+    book: std.ffi.MutPtr<DnaWorkbook>,
+    addr: str,
+    text: str,
+) needs { std.Unsafe, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+    let au: std.ffi.MutPtr<u16> = l3_alloc_u16(addr)
+    let tu: std.ffi.MutPtr<u16> = l3_alloc_u16(text)
+    let st: i32 = dna_enter_impl(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(au)), .Some(std.ffi.Ptr.as_const<u16>(tu)))
+    l3_free_u16(au)
+    l3_free_u16(tu)
+    assert st == DNA_OK
+}
+
+// --- Live `@c_fn` Callbacks for `loan.c` (`RATE_FOR`) & `CLOSEIT` Re-Entrancy Tests ---
+
+priv extern service L3TestCbSyms {
+    @c_symbol("bc_hdr_test_l3_rate_for")
+    fn cb_rate_for() -> std.ffi.CFn<fn(
+        Option<std.ffi.MutPtr<()>>,
+        Option<std.ffi.MutPtr<DnaCallContext>>,
+        Option<std.ffi.Ptr<DnaValue>>,
+        u32,
+    )>
+    @c_symbol("bc_hdr_test_l3_close_it")
+    fn cb_close_it() -> std.ffi.CFn<fn(
+        Option<std.ffi.MutPtr<()>>,
+        Option<std.ffi.MutPtr<DnaCallContext>>,
+        Option<std.ffi.Ptr<DnaValue>>,
+        u32,
+    )>
+    @c_symbol("bc_hdr_test_l3_dummy_reader")
+    fn cb_dummy_reader() -> std.ffi.CFn<fn(
+        Option<std.ffi.MutPtr<()>>,
+        Option<std.ffi.Ptr<u16>>,
+        Option<std.ffi.MutPtr<()>>,
+    ) -> i32>
+    @c_symbol("bc_hdr_test_l3_count_args")
+    fn cb_count_args() -> std.ffi.CFn<fn(
+        Option<std.ffi.MutPtr<()>>,
+        Option<std.ffi.MutPtr<DnaCallContext>>,
+        Option<std.ffi.Ptr<DnaValue>>,
+        u32,
+    )>
+}
+
+/// Exact port of `loan.c` `rate_for`: `score >= 700 -> rates[1] (0.0925)` else `rates[0] (0.115)`.
+@c_fn("bc_hdr_test_l3_rate_for")
+pub fn test_l3_cb_rate_for(
+    user: Option<std.ffi.MutPtr<()>>,
+    call: Option<std.ffi.MutPtr<DnaCallContext>>,
+    arguments: Option<std.ffi.Ptr<DnaValue>>,
+    count: u32,
+) {
+    provide { std.Unsafe, CAlloc } {
+        if count != 1u32 {
+            return
+        }
+        let arg0: DnaValue = match arguments {
+            .Some(ap) => ap.read_at(0u64)
+            .None => return
+        }
+        if arg0.kind != DNA_NUMBER {
+            return
+        }
+        let rates_ptr: std.ffi.Ptr<f64> = match user {
+            .Some(up) => std.ffi.Ptr.from_raw<f64>(up.raw())
+            .None => return
+        }
+        let rate: f64 = if arg0.payload.number >= 700.0 {
+            rates_ptr.read_at(1u64)
+        } else {
+            rates_ptr.read_at(0u64)
+        }
+        let raw_v: std.ffi.MutPtr<()> = match CAlloc.calloc(
+            std.ffi.CSize.from_u64(1u64),
+            std.ffi.CSize.from_u64(16u64),
+        ) {
+            .Some(p) => p
+            .None => return
+        }
+        let vp: std.ffi.MutPtr<DnaValue> = std.ffi.MutPtr.from_raw<DnaValue>(raw_v.raw())
+        vp.write(dna_value_number(rate))
+        dna_answer(call, .Some(std.ffi.Ptr.as_const<DnaValue>(vp)))
+        CAlloc.free(.Some(raw_v))
+    }
+}
+
+@repr(C)
+@derive(Copy)
+priv struct CloseItProbeData {
+    pub engine_raw: u64
+    pub book1_raw: u64
+    pub book2_raw: u64
+    pub enter_active_status: i32
+    pub close_active_err_ok: u32
+    pub free_engine_err_ok: u32
+    pub sibling_get_status: i32
+    pub sibling_get_num: f64
+    pub call_sum_status: i32
+    pub call_sum_num: f64
+}
+
+/// Exact port of upstream `close_it` (`calc-hosting-ffi/src/lib.rs:931-938`) plus legal
+/// sibling `dna_get(book2)` & `dna_call(engine, "SUM", ...)` proving zero B2-1 deadlocks.
+@c_fn("bc_hdr_test_l3_close_it")
+pub fn test_l3_cb_close_it(
+    user: Option<std.ffi.MutPtr<()>>,
+    call: Option<std.ffi.MutPtr<DnaCallContext>>,
+    _arguments: Option<std.ffi.Ptr<DnaValue>>,
+    _count: u32,
+) {
+    provide { std.Unsafe, HdrShim, CAlloc } {
+        let probe_ptr: std.ffi.MutPtr<CloseItProbeData> = match user {
+            .Some(up) => std.ffi.MutPtr.from_raw<CloseItProbeData>(up.raw())
+            .None => return
+        }
+        let p: CloseItProbeData = probe_ptr.read()
+        let eng: std.ffi.MutPtr<DnaEngine> = std.ffi.MutPtr.from_raw<DnaEngine>(p.engine_raw)
+        let book1: std.ffi.MutPtr<DnaWorkbook> = std.ffi.MutPtr.from_raw<DnaWorkbook>(p.book1_raw)
+        let book2: std.ffi.MutPtr<DnaWorkbook> = std.ffi.MutPtr.from_raw<DnaWorkbook>(p.book2_raw)
+
+        // 1. Attempting `dna_engine_free` mid-calculation records error and does NOT free.
+        dna_engine_free(.Some(eng))
+        p.free_engine_err_ok = if l3_last_err(eng) == "the engine is calculating" { 1u32 } else { 0u32 }
+
+        // 2. Attempting `dna_enter` on calculating `book1` returns `DNA_BAD_ARGUMENT`.
+        let a1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1")
+        p.enter_active_status = dna_enter(
+            .Some(book1),
+            .Some(std.ffi.Ptr.as_const<u16>(a1_u)),
+            .Some(std.ffi.Ptr.as_const<u16>(a1_u)),
+        )
+
+        // 3. Attempting `dna_workbook_close` on calculating `book1` sets error and does NOT close.
+        dna_workbook_close(.Some(book1))
+        p.close_active_err_ok = if l3_last_err(eng) == "the workbook is calculating" { 1u32 } else { 0u32 }
+
+        // 4. Legal sibling workbook `dna_get(book2, "A1")` SUCCEEDS with zero deadlock!
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+        p.sibling_get_status = dna_get(
+            .Some(book2),
+            .Some(std.ffi.Ptr.as_const<u16>(a1_u)),
+            .Some(out_t),
+        )
+        if p.sibling_get_status == DNA_OK {
+            p.sibling_get_num = out_t.read().read().cells.read_at(0u64).payload.number
+            dna_free(.Some(out_t.read()))
+        }
+
+        // 5. Legal engine `dna_call(engine, "SUM", [10, 32])` SUCCEEDS with zero deadlock!
+        let sum_u: std.ffi.MutPtr<u16> = l3_alloc_u16("SUM")
+        let svals: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([dna_value_number(10.0), dna_value_number(32.0)])
+        p.call_sum_status = dna_call(
+            .Some(eng),
+            .Some(std.ffi.Ptr.as_const<u16>(sum_u)),
+            .Some(std.ffi.Ptr.as_const<DnaValue>(svals)),
+            2u32,
+            .Some(out_t),
+        )
+        if p.call_sum_status == DNA_OK {
+            p.call_sum_num = out_t.read().read().cells.read_at(0u64).payload.number
+            dna_free(.Some(out_t.read()))
+        }
+
+        l3_free_vals(svals)
+        l3_free_u16(sum_u)
+        l3_free_out_table(out_t)
+        l3_free_u16(a1_u)
+        probe_ptr.write(p)
+
+        let raw_v: std.ffi.MutPtr<()> = match CAlloc.calloc(
+            std.ffi.CSize.from_u64(1u64),
+            std.ffi.CSize.from_u64(16u64),
+        ) {
+            .Some(ptr) => ptr
+            .None => return
+        }
+        let vp: std.ffi.MutPtr<DnaValue> = std.ffi.MutPtr.from_raw<DnaValue>(raw_v.raw())
+        vp.write(dna_value_number(77.0))
+        dna_answer(call, .Some(std.ffi.Ptr.as_const<DnaValue>(vp)))
+        CAlloc.free(.Some(raw_v))
+    }
+}
+
+@c_fn("bc_hdr_test_l3_dummy_reader")
+pub fn test_l3_cb_dummy_reader(
+    _user: Option<std.ffi.MutPtr<()>>,
+    _path: Option<std.ffi.Ptr<u16>>,
+    _sink: Option<std.ffi.MutPtr<()>>,
+) -> i32 {
+    0i32
+}
+
+// --- Test 1: Workbook Lifecycle, `dna_enter`, `dna_set` (`-0.0`), `dna_get` States, `dna_why`, `dna_calculate` ---
+
+test "l3: workbook enter, set (-0.0 bit-exact), get provenance states, why, and calculate" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_AMD, 0u32, 12345u64)
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+
+        // Null checks on `dna_workbook_new`
+        assert dna_workbook_new(.None, .None) == DNA_BAD_ARGUMENT
+        assert dna_workbook_new(.Some(eng), .None) == DNA_BAD_ARGUMENT
+
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+
+        // `dna_set` preserving `-0.0` (0x8000_0000_0000_0000) and smallest subnormal (0x1) bit-exact!
+        let neg_zero: f64 = std.f64.from_bits(0x8000_0000_0000_0000u64)
+        let subnorm: f64 = std.f64.from_bits(0x0000_0000_0000_0001u64)
+        let set_vals: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([
+            dna_value_number(neg_zero),
+            dna_value_number(subnorm),
+            dna_value_bool(true),
+            dna_value_error(DNA_ERR_NA),
+        ])
+        let a1b2_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1:B2")
+        // Wrong count & null cells rejected with `DNA_BAD_ARGUMENT`
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b2_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(set_vals)), 3u32) == DNA_BAD_ARGUMENT
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b2_u)), .None, 4u32) == DNA_BAD_ARGUMENT
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b2_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(set_vals)), 4u32) == DNA_OK
+        l3_free_vals(set_vals)
+
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b2_u)), .Some(out_t)) == DNA_OK
+        let t_set: DnaTable = out_t.read().read()
+        assert t_set.rows == 2u32 && t_set.columns == 2u32
+        let c0: DnaValue = t_set.cells.read_at(0u64)
+        let c1: DnaValue = t_set.cells.read_at(1u64)
+        let c2: DnaValue = t_set.cells.read_at(2u64)
+        let c3: DnaValue = t_set.cells.read_at(3u64)
+        assert c0.kind == DNA_NUMBER && c0.state == DNA_ENTERED
+        assert std.f64.to_bits(c0.payload.number) == 0x8000_0000_0000_0000u64
+        assert c1.kind == DNA_NUMBER && c1.state == DNA_ENTERED
+        assert std.f64.to_bits(c1.payload.number) == 0x0000_0000_0000_0001u64
+        assert c2.kind == DNA_BOOL && c2.state == DNA_ENTERED && c2.payload.integer == 1i64
+        assert c3.kind == DNA_ERROR && c3.state == DNA_ENTERED && c3.payload.integer == DNA_ERR_NA
+        dna_free(.Some(out_t.read()))
+        l3_free_u16(a1b2_u)
+
+        // `dna_enter`: numbers, forced text, formula, NotModeled formula (`=CELL("filename", C1)`), empty cell
+        l3_enter_ok(book, "C1", "10")
+        l3_enter_ok(book, "C2", "'=not_a_formula")
+        l3_enter_ok(book, "C3", "=C1*5")
+        l3_enter_ok(book, "C4", "=CELL(\"filename\", C1)")
+
+        let c1c5_u: std.ffi.MutPtr<u16> = l3_alloc_u16("C1:C5")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(c1c5_u)), .Some(out_t)) == DNA_OK
+        let tc: DnaTable = out_t.read().read()
+        assert tc.rows == 5u32 && tc.columns == 1u32
+        // C1: literal number -> DNA_ENTERED
+        assert tc.cells.read_at(0u64).kind == DNA_NUMBER && tc.cells.read_at(0u64).state == DNA_ENTERED
+        assert tc.cells.read_at(0u64).payload.number == 10.0
+        // C2: forced text -> DNA_ENTERED
+        assert tc.cells.read_at(1u64).kind == DNA_TEXT && tc.cells.read_at(1u64).state == DNA_ENTERED
+        assert l3_cell_str(tc.cells.read_at(1u64)) == "=not_a_formula"
+        // C3: calculated formula -> DNA_CALCULATED
+        assert tc.cells.read_at(2u64).kind == DNA_NUMBER && tc.cells.read_at(2u64).state == DNA_CALCULATED
+        assert tc.cells.read_at(2u64).payload.number == 50.0
+        // C4: NotModeled -> (DNA_EMPTY, DNA_UNSUPPORTED)
+        assert tc.cells.read_at(3u64).kind == DNA_EMPTY && tc.cells.read_at(3u64).state == DNA_UNSUPPORTED
+        // C5: empty cell -> (DNA_EMPTY, DNA_ENTERED)
+        assert tc.cells.read_at(4u64).kind == DNA_EMPTY && tc.cells.read_at(4u64).state == DNA_ENTERED
+        dna_free(.Some(out_t.read()))
+
+        // `dna_why` returns refusal string on C4 and (DNA_EMPTY, DNA_ENTERED) on all other cells
+        assert dna_why(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(c1c5_u)), .Some(out_t)) == DNA_OK
+        let tw: DnaTable = out_t.read().read()
+        assert tw.rows == 5u32 && tw.columns == 1u32
+        assert tw.cells.read_at(0u64).kind == DNA_EMPTY && tw.cells.read_at(0u64).state == DNA_ENTERED
+        assert tw.cells.read_at(2u64).kind == DNA_EMPTY && tw.cells.read_at(2u64).state == DNA_ENTERED
+        assert tw.cells.read_at(3u64).kind == DNA_TEXT && tw.cells.read_at(3u64).state == DNA_ENTERED
+        assert !l3_cell_str(tw.cells.read_at(3u64)).is_empty()
+        assert tw.cells.read_at(4u64).kind == DNA_EMPTY && tw.cells.read_at(4u64).state == DNA_ENTERED
+        dna_free(.Some(out_t.read()))
+        l3_free_u16(c1c5_u)
+
+        // `dna_calculate`: volatile `=RAND()` updates on DirtyAndVolatile (0) & ForceAll (1)
+        l3_enter_ok(book, "D1", "=RAND()")
+        let d1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("D1")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(d1_u)), .Some(out_t)) == DNA_OK
+        let r1: f64 = out_t.read().read().cells.read_at(0u64).payload.number
+        dna_free(.Some(out_t.read()))
+        assert dna_calculate(.Some(book), 0i32) == DNA_OK
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(d1_u)), .Some(out_t)) == DNA_OK
+        let r2: f64 = out_t.read().read().cells.read_at(0u64).payload.number
+        dna_free(.Some(out_t.read()))
+        assert r1 != r2
+        assert dna_calculate(.Some(book), 1i32) == DNA_OK
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(d1_u)), .Some(out_t)) == DNA_OK
+        let r3: f64 = out_t.read().read().cells.read_at(0u64).payload.number
+        dna_free(.Some(out_t.read()))
+        assert r2 != r3
+        l3_free_u16(d1_u)
+
+        // `> 16_000_000` cells cap on `dna_get` & `dna_why`
+        let huge_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1:XFD10000")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(huge_u)), .Some(out_t)) == DNA_BAD_ARGUMENT
+        assert dna_why(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(huge_u)), .Some(out_t)) == DNA_BAD_ARGUMENT
+        l3_free_u16(huge_u)
+
+        l3_free_out_table(out_t)
+        dna_engine_free(.Some(eng))
+    }
+}
+
+// --- Test 2: Dynamic Spills, `#SPILL! = 2045`, and Partial Spill Protection ---
+
+test "l3: dynamic spills (=SEQUENCE), #SPILL! (2045), and partial spill protection" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_AMD, 0u32, 7u64)
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+
+        // Enter `=SEQUENCE(3,2)` in A1 -> spills 1..6 across A1:B3
+        l3_enter_ok(book, "A1", "=SEQUENCE(3,2)")
+        let a1b3_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1:B3")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b3_u)), .Some(out_t)) == DNA_OK
+        let ts: DnaTable = out_t.read().read()
+        assert ts.rows == 3u32 && ts.columns == 2u32
+        let k: u64 = 0u64
+        while k < 6u64 {
+            let cell: DnaValue = ts.cells.read_at(k)
+            assert cell.kind == DNA_NUMBER && cell.state == DNA_CALCULATED
+            assert cell.payload.number == (k + 1u64).to_f64()
+            k = k + 1u64
+        }
+        dna_free(.Some(out_t.read()))
+
+        // `dna_workbook_formula` shows `=SEQUENCE(3,2)` (without `_xlfn.`)
+        let a1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1")
+        assert dna_workbook_formula(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t)) == DNA_OK
+        assert l3_cell_str(out_t.read().read().cells.read_at(0u64)) == "=SEQUENCE(3,2)"
+        dna_free(.Some(out_t.read()))
+
+        // `dna_set` over non-anchor spill cell B2 is rejected as partial spill overwrite
+        let b2_u: std.ffi.MutPtr<u16> = l3_alloc_u16("B2")
+        let v99: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([dna_value_number(99.0)])
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b2_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(v99)), 1u32) == DNA_REFUSED
+
+        // Blocking via `dna_enter` on B2 turns A1 into `#SPILL!` (2045)
+        l3_enter_ok(book, "B2", "99")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t)) == DNA_OK
+        let sp_err: DnaValue = out_t.read().read().cells.read_at(0u64)
+        assert sp_err.kind == DNA_ERROR && sp_err.state == DNA_CALCULATED && sp_err.payload.integer == DNA_ERR_SPILL
+        dna_free(.Some(out_t.read()))
+
+        // Clearing B2 unblocks the spill
+        l3_enter_ok(book, "B2", "")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b2_u)), .Some(out_t)) == DNA_OK
+        assert out_t.read().read().cells.read_at(0u64).payload.number == 4.0
+        dna_free(.Some(out_t.read()))
+
+        // Overwriting anchor A1 via `dna_set` is legal and clears the spill
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(v99)), 1u32) == DNA_OK
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b2_u)), .Some(out_t)) == DNA_OK
+        assert out_t.read().read().cells.read_at(0u64).kind == DNA_EMPTY
+        dna_free(.Some(out_t.read()))
+
+        l3_free_vals(v99)
+        l3_free_u16(b2_u)
+        l3_free_u16(a1_u)
+        l3_free_u16(a1b3_u)
+        l3_free_out_table(out_t)
+        dna_engine_free(.Some(eng))
+    }
+}
+
+// --- Test 3: Intel vs AMD 1-ULP in Recalc, Steps & F9 Part (Guardrail #4) + `loan.c` Flow ---
+
+test "l3: processor 1-ULP parity across dna_get, dna_workbook_steps, dna_workbook_part, and loan.c flow" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, L3TestCbSyms } {
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+        let x: f64 = std.f64.from_bits(0x420b_e30a_078f_ed72u64)
+
+        // Exact upstream test: `a_formula_and_a_workbook_calculate_as_the_engines_processor`
+        // Extended to also verify Guardrail #4 (`dna_workbook_steps` & `dna_workbook_part`!)
+        let cases: [(u32, u64); 2] = [
+            (DNA_PROCESSOR_INTEL, 0x4037_6dee_bfb7_f46du64),
+            (DNA_PROCESSOR_AMD, 0x4037_6dee_bfb7_f46eu64),
+        ]
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let proc: u32 = cases[ci].0
+            let expected_bits: u64 = cases[ci].1
+            let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(proc, 0u32, 1u64)
+            assert dna_processor(.Some(std.ffi.Ptr.as_const<DnaEngine>(eng))) == proc
+            let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+
+            let a1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1")
+            let b1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("B1")
+            let vx: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([dna_value_number(x)])
+            assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(vx)), 1u32) == DNA_OK
+            l3_enter_ok(book, "B1", "=LN(A1)")
+
+            // 1. `dna_get`
+            assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b1_u)), .Some(out_t)) == DNA_OK
+            assert std.f64.to_bits(out_t.read().read().cells.read_at(0u64).payload.number) == expected_bits
+            dna_free(.Some(out_t.read()))
+
+            // 2. `dna_workbook_steps` (Guardrail #4)
+            assert dna_workbook_steps(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b1_u)), .Some(out_t)) == DNA_OK
+            let stbl: DnaTable = out_t.read().read()
+            assert stbl.rows == 2u32 && stbl.columns == 4u32
+            let last_step_val: DnaValue = stbl.cells.read_at(7u64)
+            assert std.f64.to_bits(last_step_val.payload.number) == expected_bits
+            dna_free(.Some(out_t.read()))
+
+            // 3. `dna_workbook_part` F9 `LN(A1)` at start=1, length=6 (Guardrail #4)
+            assert dna_workbook_part(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b1_u)), 1u32, 6u32, .Some(out_t)) == DNA_OK
+            assert std.f64.to_bits(out_t.read().read().cells.read_at(0u64).payload.number) == expected_bits
+            dna_free(.Some(out_t.read()))
+
+            // 4. `dna_workbook_formula` on non-formula A1 returns `DNA_BAD_ARGUMENT` `"A1 has no formula"`
+            assert dna_workbook_formula(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t)) == DNA_BAD_ARGUMENT
+            assert l3_last_err(eng) == "A1 has no formula"
+
+            l3_free_vals(vx)
+            l3_free_u16(b1_u)
+            l3_free_u16(a1_u)
+            dna_engine_free(.Some(eng))
+            ci = ci + 1u64
+        }
+
+        // Exact `loan.c` in-memory flow (lines 1–61 matching `expected/loan.c.txt` lines 1–7)
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_DEFAULT, 0u32, 0u64)
+        let rates_raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+            std.ffi.CSize.from_u64(2u64),
+            std.ffi.CSize.from_u64(8u64),
+        ) {
+            .Some(p) => p
+            .None => return
+        }
+        let rp: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw<f64>(rates_raw.raw())
+        rp.write_at(0u64, 0.115)
+        rp.write_at(1u64, 0.0925)
+        let rf_u: std.ffi.MutPtr<u16> = l3_alloc_u16("RATE_FOR")
+        assert dna_define(.Some(eng), .Some(std.ffi.Ptr.as_const<u16>(rf_u)), .Some(L3TestCbSyms.cb_rate_for()), .Some(rates_raw)) == DNA_OK
+        l3_free_u16(rf_u)
+
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        let amt_u: std.ffi.MutPtr<u16> = l3_alloc_u16("Amount")
+        let mon_u: std.ffi.MutPtr<u16> = l3_alloc_u16("Months")
+        let sco_u: std.ffi.MutPtr<u16> = l3_alloc_u16("Score")
+        let given: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([
+            dna_value_text(std.ffi.Ptr.as_const<u16>(amt_u), 6u32),
+            dna_value_number(250000.0),
+            dna_value_text(std.ffi.Ptr.as_const<u16>(mon_u), 6u32),
+            dna_value_number(240.0),
+            dna_value_text(std.ffi.Ptr.as_const<u16>(sco_u), 5u32),
+            dna_value_number(712.0),
+        ])
+        let a1b3_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1:B3")
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1b3_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(given)), 6u32) == DNA_OK
+        l3_free_vals(given)
+        l3_free_u16(a1b3_u)
+        l3_free_u16(amt_u)
+        l3_free_u16(mon_u)
+        l3_free_u16(sco_u)
+
+        l3_enter_ok(book, "A4", "Payment")
+        l3_enter_ok(book, "B4", "=PMT(RATE_FOR(B3)/12, B2, -B1)")
+
+        let b4_u: std.ffi.MutPtr<u16> = l3_alloc_u16("B4")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b4_u)), .Some(out_t)) == DNA_OK
+        let pay712: f64 = out_t.read().read().cells.read_at(0u64).payload.number
+        dna_free(.Some(out_t.read()))
+        assert std.f64.abs(pay712 - 2289.6688) < 0.01
+
+        // UDF formula `B4` has no steps -> `DNA_NOT_MODELLED`
+        assert dna_workbook_steps(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b4_u)), .Some(out_t)) == DNA_NOT_MODELLED
+
+        let b3_u: std.ffi.MutPtr<u16> = l3_alloc_u16("B3")
+        let s640: std.ffi.MutPtr<DnaValue> = l3_alloc_vals([dna_value_number(640.0)])
+        assert dna_set(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b3_u)), .Some(std.ffi.Ptr.as_const<DnaValue>(s640)), 1u32) == DNA_OK
+        l3_free_vals(s640)
+        l3_free_u16(b3_u)
+
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b4_u)), .Some(out_t)) == DNA_OK
+        let pay640: f64 = out_t.read().read().cells.read_at(0u64).payload.number
+        dna_free(.Some(out_t.read()))
+        assert std.f64.abs(pay640 - 2666.0741) < 0.01
+
+        // `=B4*B2-B1` steps match `expected/loan.c.txt` lines 3–7
+        l3_enter_ok(book, "B5", "=B4*B2-B1")
+        let b5_u: std.ffi.MutPtr<u16> = l3_alloc_u16("B5")
+        assert dna_workbook_steps(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(b5_u)), .Some(out_t)) == DNA_OK
+        let lsteps: DnaTable = out_t.read().read()
+        assert lsteps.rows == 5u32 && lsteps.columns == 4u32
+        assert std.f64.abs(lsteps.cells.read_at(3u64).payload.number - 2666.0741) < 0.01
+        assert lsteps.cells.read_at(7u64).payload.number == 240.0
+        assert std.f64.abs(lsteps.cells.read_at(11u64).payload.number - 639857.78) < 0.02
+        assert lsteps.cells.read_at(15u64).payload.number == 250000.0
+        assert std.f64.abs(lsteps.cells.read_at(19u64).payload.number - 389857.78) < 0.02
+        dna_free(.Some(out_t.read()))
+
+        l3_free_u16(b5_u)
+        l3_free_u16(b4_u)
+        l3_free_out_table(out_t)
+        dna_engine_free(.Some(eng))
+        CAlloc.free(.Some(rates_raw))
+    }
+}
+
+// --- Test 4: `CLOSEIT()` Re-Entrancy Guard + Sibling Workbook + `sync_workbook_functions` ---
+
+test "l3: CLOSEIT() re-entrancy guard, legal sibling workbook access, and sync_workbook_functions" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, L3TestCbSyms } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_AMD, 0u32, 99u64)
+        let book1: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        let book2: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+
+        // Put `123` in book2!A1 so callback can legally read sibling book2!
+        l3_enter_ok(book2, "A1", "123")
+
+        // Register `CLOSEIT` AFTER books were created -> verifies `sync_workbook_functions`!
+        let probe_raw: std.ffi.MutPtr<()> = match CAlloc.calloc(
+            std.ffi.CSize.from_u64(1u64),
+            std.ffi.CSize.from_u64(64u64),
+        ) {
+            .Some(p) => p
+            .None => return
+        }
+        let probe_ptr: std.ffi.MutPtr<CloseItProbeData> =
+            std.ffi.MutPtr.from_raw<CloseItProbeData>(probe_raw.raw())
+        probe_ptr.write(CloseItProbeData {
+            engine_raw: eng.raw(),
+            book1_raw: book1.raw(),
+            book2_raw: book2.raw(),
+            enter_active_status: -1i32,
+            close_active_err_ok: 0u32,
+            free_engine_err_ok: 0u32,
+            sibling_get_status: -1i32,
+            sibling_get_num: 0.0,
+            call_sum_status: -1i32,
+            call_sum_num: 0.0,
+        })
+        let close_u: std.ffi.MutPtr<u16> = l3_alloc_u16("CLOSEIT")
+        assert dna_define(
+            .Some(eng),
+            .Some(std.ffi.Ptr.as_const<u16>(close_u)),
+            .Some(L3TestCbSyms.cb_close_it()),
+            .Some(probe_raw),
+        ) == DNA_OK
+        l3_free_u16(close_u)
+
+        l3_enter_ok(book1, "A1", "=CLOSEIT()")
+        let a1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1")
+        assert dna_get(.Some(book1), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t)) == DNA_OK
+        assert out_t.read().read().cells.read_at(0u64).payload.number == 77.0
+        dna_free(.Some(out_t.read()))
+
+        let p: CloseItProbeData = probe_ptr.read()
+        assert p.free_engine_err_ok == 1u32
+        assert p.enter_active_status == DNA_BAD_ARGUMENT
+        assert p.close_active_err_ok == 1u32
+        assert p.sibling_get_status == DNA_OK && p.sibling_get_num == 123.0
+        assert p.call_sum_status == DNA_OK && p.call_sum_num == 42.0
+
+        // Both workbooks are still open; closing book1 leaves book2 alive!
+        assert workbook_count_for_engine(.Some(eng)) == 2u64
+        dna_workbook_close(.Some(book1))
+        assert workbook_count_for_engine(.Some(eng)) == 1u64
+        assert dna_get(.Some(book2), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t)) == DNA_OK
+        assert out_t.read().read().cells.read_at(0u64).payload.number == 123.0
+        dna_free(.Some(out_t.read()))
+
+        // Closing NULL or already-closed workbook is a safe no-op
+        dna_workbook_close(.None)
+        dna_workbook_close(.Some(book1))
+
+        l3_free_u16(a1_u)
+        l3_free_out_table(out_t)
+        CAlloc.free(.Some(probe_raw))
+        dna_engine_free(.Some(eng))
+    }
+}
+
+// --- Test 5: Policy-Gated & Campaign 2 Deferred Symbols + Guardrail #6 ---
+
+test "l3: dna_allow_macros (Guardrail #6), dna_read_files_with, and all C2 deferred symbols" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, L3TestCbSyms } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_AMD, 0u32, 1u64)
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+        let out_b: std.ffi.MutPtr<std.ffi.MutPtr<DnaWorkbook>> = l3_alloc_out_book()
+
+        // 1. `dna_allow_macros` BEFORE first workbook (Policy §3.1)
+        assert dna_allow_macros(.None, DNA_MACROS_OFF) == DNA_BAD_ARGUMENT
+        assert dna_allow_macros(.Some(eng), DNA_MACROS_OFF) == DNA_OK
+        assert dna_allow_macros(.Some(eng), DNA_MACROS_GUARDED) == DNA_NOT_MODELLED
+        assert std.text.contains(l3_last_err(eng), "CalcVBA")
+        assert dna_allow_macros(.Some(eng), DNA_MACROS_UNGUARDED) == DNA_NOT_MODELLED
+        assert dna_allow_macros(.Some(eng), 3u32) == DNA_BAD_ARGUMENT
+        assert l3_last_err(eng) == "3 is no level of macro permission"
+
+        // 2. `dna_read_files_with` BEFORE first workbook (Policy §3.2)
+        assert dna_read_files_with(.None, .None, .None) == DNA_BAD_ARGUMENT
+        assert dna_read_files_with(.Some(eng), .None, .None) == DNA_OK
+        assert dna_read_files_with(.Some(eng), .Some(L3TestCbSyms.cb_dummy_reader()), .None) == DNA_NOT_MODELLED
+        assert std.text.contains(l3_last_err(eng), "CalcVBA")
+
+        // 3. `dna_give_file` is a safe void no-op
+        dna_give_file(.None, .None, std.ffi.CSize.from_u64(0u64))
+
+        // 4. `dna_workbook_open` & `dna_workbook_open_bytes` validation then `DNA_NOT_MODELLED`
+        let path_u: std.ffi.MutPtr<u16> = l3_alloc_u16("loan.xlsx")
+        assert dna_workbook_open(.Some(eng), .Some(std.ffi.Ptr.as_const<u16>(path_u)), .None) == DNA_BAD_ARGUMENT
+        assert dna_workbook_open(.Some(eng), .None, .Some(out_b)) == DNA_BAD_ARGUMENT
+        assert dna_workbook_open(.Some(eng), .Some(std.ffi.Ptr.as_const<u16>(path_u)), .Some(out_b)) == DNA_NOT_MODELLED
+
+        let dummy_buf: std.ffi.MutPtr<()> = match CAlloc.calloc(std.ffi.CSize.from_u64(4u64), std.ffi.CSize.from_u64(1u64)) {
+            .Some(p) => p
+            .None => return
+        }
+        assert dna_workbook_open_bytes(
+            .Some(eng),
+            .Some(std.ffi.Ptr.as_const<u16>(path_u)),
+            .None,
+            std.ffi.CSize.from_u64(4u64),
+            .Some(out_b),
+        ) == DNA_BAD_ARGUMENT
+        assert dna_workbook_open_bytes(
+            .Some(eng),
+            .Some(std.ffi.Ptr.as_const<u16>(path_u)),
+            .Some(std.ffi.Ptr.as_const<()>(dummy_buf)),
+            std.ffi.CSize.from_u64(4u64),
+            .Some(out_b),
+        ) == DNA_NOT_MODELLED
+        CAlloc.free(.Some(dummy_buf))
+
+        // 5. Create first workbook -> Guardrail #6 (`before_books` checked BEFORE `level > 2`!)
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        assert dna_allow_macros(.Some(eng), 99u32) == DNA_BAD_ARGUMENT
+        assert l3_last_err(eng) == "this comes before the engine's first workbook"
+        assert dna_read_files_with(.Some(eng), .None, .None) == DNA_BAD_ARGUMENT
+        assert l3_last_err(eng) == "this comes before the engine's first workbook"
+
+        // 6. `dna_workbook_save` & `dna_workbook_save_bytes`
+        assert dna_workbook_save(.Some(book), .None) == DNA_BAD_ARGUMENT
+        assert dna_workbook_save(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(path_u))) == DNA_NOT_MODELLED
+        let out_bytes_raw: std.ffi.MutPtr<()> = match CAlloc.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(8u64)) {
+            .Some(p) => p
+            .None => return
+        }
+        let out_len_raw: std.ffi.MutPtr<()> = match CAlloc.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(8u64)) {
+            .Some(p) => p
+            .None => return
+        }
+        let out_bp: std.ffi.MutPtr<std.ffi.Ptr<u8>> = std.ffi.MutPtr.from_raw<std.ffi.Ptr<u8>>(out_bytes_raw.raw())
+        let out_lp: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(out_len_raw.raw())
+        assert dna_workbook_save_bytes(.Some(book), .None, .Some(out_lp)) == DNA_BAD_ARGUMENT
+        assert dna_workbook_save_bytes(.Some(book), .Some(out_bp), .None) == DNA_BAD_ARGUMENT
+        assert dna_workbook_save_bytes(.Some(book), .Some(out_bp), .Some(out_lp)) == DNA_NOT_MODELLED
+        CAlloc.free(.Some(out_bytes_raw))
+        CAlloc.free(.Some(out_len_raw))
+
+        // 7. `dna_member`, `dna_class`, `dna_release`
+        let rng_u: std.ffi.MutPtr<u16> = l3_alloc_u16("Range")
+        assert dna_member(.Some(book), 0u64, .Some(std.ffi.Ptr.as_const<u16>(rng_u)), 9i32, .None, 0u32, .Some(out_t)) == DNA_BAD_ARGUMENT
+        assert dna_member(.Some(book), 0u64, .Some(std.ffi.Ptr.as_const<u16>(rng_u)), DNA_GET, .None, 1u32, .Some(out_t)) == DNA_BAD_ARGUMENT
+        assert dna_member(.Some(book), 0u64, .None, DNA_GET, .None, 0u32, .Some(out_t)) == DNA_BAD_ARGUMENT
+        assert dna_member(.Some(book), 0u64, .Some(std.ffi.Ptr.as_const<u16>(rng_u)), DNA_GET, .None, 0u32, .Some(out_t)) == DNA_NOT_MODELLED
+        assert dna_class(.Some(book), 0u64, .None) == DNA_BAD_ARGUMENT
+        assert dna_class(.Some(book), 0u64, .Some(out_t)) == DNA_NOT_MODELLED
+        dna_release(.Some(book), 0u64)
+        dna_release(.None, 0u64)
+
+        l3_free_u16(rng_u)
+        l3_free_u16(path_u)
+        l3_free_out_book(out_b)
+        l3_free_out_table(out_t)
+        dna_engine_free(.Some(eng))
+    }
+}
+
+// --- Test 6: Cross-Thread `DNA_WRONG_THREAD` (4) on Layer 3 Handles ---
+
+test "l3: cross-thread DNA_WRONG_THREAD on workbook operations" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_AMD, 0u32, 1u64)
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+        let eng_raw: u64 = eng.raw()
+        let book_raw: u64 = book.raw()
+        let creator_tid: u64 = std.perf.thread_id()
+
+        let task_res: (u64, i32, i32, i32, i32) = provide { std.tasks.PoolTasks } {
+            scope {
+                let h = fork {
+                    let worker_tid: u64 = std.perf.thread_id()
+                    if worker_tid == creator_tid {
+                        (worker_tid, DNA_OK, DNA_OK, DNA_OK, DNA_OK)
+                    } else {
+                        let e_ptr: std.ffi.MutPtr<DnaEngine> = std.ffi.MutPtr.from_raw<DnaEngine>(eng_raw)
+                        let b_ptr: std.ffi.MutPtr<DnaWorkbook> = std.ffi.MutPtr.from_raw<DnaWorkbook>(book_raw)
+                        let path_u: std.ffi.MutPtr<u16> = l3_alloc_u16("out.xlsx")
+                        let s_macros: i32 = dna_allow_macros_impl(.Some(e_ptr), DNA_MACROS_OFF)
+                        let s_save: i32 = dna_workbook_save_impl(.Some(b_ptr), .Some(std.ffi.Ptr.as_const<u16>(path_u)))
+                        let s_member: i32 = dna_member_impl(.Some(b_ptr), 0u64, .Some(std.ffi.Ptr.as_const<u16>(path_u)), DNA_GET, .None, 0u32, .None)
+                        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+                        let s_class: i32 = dna_class_impl(.Some(b_ptr), 0u64, .Some(out_t))
+                        // Foreign-thread close must be a silent no-op (workbook stays alive)
+                        dna_workbook_close_impl(.Some(b_ptr))
+                        l3_free_out_table(out_t)
+                        l3_free_u16(path_u)
+                        (worker_tid, s_macros, s_save, s_member, s_class)
+                    }
+                }
+                h.join_ok()
+            }
+        }
+        if task_res.0 != creator_tid {
+            assert task_res.1 == DNA_WRONG_THREAD
+            assert task_res.2 == DNA_WRONG_THREAD
+            assert task_res.3 == DNA_WRONG_THREAD
+            assert task_res.4 == DNA_WRONG_THREAD
+        }
+        // Workbook is still alive after foreign-thread close attempt
+        assert workbook_count_for_engine(.Some(eng)) == 1u64
+
+        dna_engine_free(.Some(eng))
+    }
+}
+
+// --- Test 7: Edition Branding CLI — All 5 Color/No-Color Modes (`EDITION_BRANDING.md` §3.4) ---
+
+priv fn has_ansi_esc(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 27u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_ansi_red(s: str) -> bool {
+    // Reject standard/bright red SGR codes (`[31m`, `[91m`, `[41m`, `[101m`, `;31m`, `;91m`)
+    // and 256-color/24-bit red codes (`38;5;1m`, `38;5;9m`, `38;5;196m`, `38;2;255;0;0m`).
+    std.text.contains(s, "\x1b[31m")
+        || std.text.contains(s, "\x1b[91m")
+        || std.text.contains(s, "\x1b[41m")
+        || std.text.contains(s, "\x1b[101m")
+        || std.text.contains(s, ";31m")
+        || std.text.contains(s, ";91m")
+        || std.text.contains(s, "38;5;1m")
+        || std.text.contains(s, "38;5;9m")
+        || std.text.contains(s, "38;5;196m")
+        || std.text.contains(s, "38;2;255;0;0m")
+}
+
+priv fn capture_stdout_str() -> str needs { std.sys.Stdio.CaptureControl } {
+    try {
+        std.sys.Stdio.Capture.stdout_text()?
+    } catch {
+        std.Malformed => "<malformed>"
+    }
+}
+
+priv fn capture_stderr_str() -> str needs { std.sys.Stdio.CaptureControl } {
+    try {
+        std.sys.Stdio.Capture.stderr_text()?
+    } catch {
+        std.Malformed => "<malformed>"
+    }
+}
+
+test "branding: exact --version, --about, --help, and all 5 color/NO_COLOR/TTY modes" {
+    let expected_ver_plain: str = "DNA Calc 0.1.0 (BloodCell Edition, Blood 0.0.25)\n"
+    let expected_about_plain: str = "DNA Calc — BloodCell Edition\nVersion: 0.1.0 (13b1350)\nRuntime: Blood 0.0.25\nTarget:  Excel for Windows compatibility\nLicence: MIT\nWeb:     https://dnacalc.com\n"
+
+    // Mode 1: Non-TTY (piped) -> plain text, 0 ESC bytes
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert run_dnacalc_cli(["--version"]) == 0u8
+        let out_v: str = capture_stdout_str()
+        assert out_v == expected_ver_plain
+        assert !has_ansi_esc(out_v)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_dnacalc_cli(["-V"]) == 0u8
+        let out_vs: str = capture_stdout_str()
+        assert out_vs == expected_ver_plain
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out_a: str = capture_stdout_str()
+        assert out_a == expected_about_plain
+        assert !has_ansi_esc(out_a)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_dnacalc_cli(["--help"]) == 0u8
+        let out_h: str = capture_stdout_str()
+        assert std.text.contains(out_h, "DNA Calc — BloodCell Edition")
+        assert !has_ansi_esc(out_h)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Unknown flag -> exit 2 + stderr message
+        assert run_dnacalc_cli(["--bogus"]) == 2u8
+        let err_b: str = capture_stderr_str()
+        assert std.text.contains(err_b, "unrecognized argument")
+    }
+
+    // Mode 2a: Interactive TTY + `NO_COLOR=1` -> plain text, 0 ESC bytes
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sim.Env.set_var("NO_COLOR", "1")
+        std.sim.Env.set_var("COLORTERM", "truecolor")
+        assert detect_brand_color_mode() == .Plain
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out: str = capture_stdout_str()
+        assert out == expected_about_plain
+        assert !has_ansi_esc(out)
+    }
+
+    // Mode 2b: Interactive TTY + `NO_COLOR=""` (empty string still disables color per no-color.org!)
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sim.Env.set_var("NO_COLOR", "")
+        assert detect_brand_color_mode() == .Plain
+        assert run_dnacalc_cli(["--version"]) == 0u8
+        let out: str = capture_stdout_str()
+        assert out == expected_ver_plain
+        assert !has_ansi_esc(out)
+    }
+
+    // Mode 3: Interactive TTY + `TERM=dumb` -> plain text, 0 ESC bytes
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sim.Env.set_var("TERM", "dumb")
+        assert detect_brand_color_mode() == .Plain
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out: str = capture_stdout_str()
+        assert out == expected_about_plain
+        assert !has_ansi_esc(out)
+    }
+
+    // Mode 4: Interactive TTY + `TERM=xterm-256color` (no COLORTERM) -> 256-color Amber `214`, 0 red
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sim.Env.set_var("TERM", "xterm-256color")
+        assert detect_brand_color_mode() == .Ansi256
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out: str = capture_stdout_str()
+        assert std.text.contains(out, ANSI_AMBER_256)
+        assert std.text.contains(out, "BloodCell Edition")
+        assert std.text.contains(out, "Licence: MIT")
+        assert !has_ansi_red(out)
+    }
+
+    // Mode 5a: Interactive TTY + `COLORTERM=truecolor` -> 24-bit Amber `#FFB301`, 0 red
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sim.Env.set_var("TERM", "xterm-256color")
+        std.sim.Env.set_var("COLORTERM", "truecolor")
+        assert detect_brand_color_mode() == .TrueColor
+        assert run_dnacalc_cli(["--version"]) == 0u8
+        let out_v: str = capture_stdout_str()
+        assert std.text.contains(out_v, ANSI_AMBER_TRUECOLOR)
+        assert std.text.contains(out_v, "BloodCell Edition")
+        assert !has_ansi_red(out_v)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out_a: str = capture_stdout_str()
+        assert std.text.contains(out_a, ANSI_AMBER_TRUECOLOR)
+        assert std.text.contains(out_a, "Version: 0.1.0 (13b1350)")
+        assert std.text.contains(out_a, "Licence: MIT")
+        assert !has_ansi_red(out_a)
+    }
+
+    // Mode 5b: Default interactive TTY (no COLORTERM, no TERM) -> 24-bit Amber `#FFB301`, 0 red
+    provide { std.sys.Stdio.Capture, std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert detect_brand_color_mode() == .TrueColor
+        assert run_dnacalc_cli(["--about"]) == 0u8
+        let out: str = capture_stdout_str()
+        assert std.text.contains(out, ANSI_AMBER_TRUECOLOR)
+        assert !has_ansi_red(out)
+    }
+}
+
+@c_fn("bc_hdr_test_l3_count_args")
+pub fn test_l3_cb_count_args(
+    _user: Option<std.ffi.MutPtr<()>>,
+    call: Option<std.ffi.MutPtr<DnaCallContext>>,
+    arguments: Option<std.ffi.Ptr<DnaValue>>,
+    count: u32,
+) {
+    provide { std.Unsafe, CAlloc } {
+        let out_num: f64 = if count == 1u32 {
+            match arguments {
+                .Some(ap) => {
+                    let arg0: DnaValue = ap.read_at(0u64)
+                    if arg0.kind == DNA_ERROR {
+                        arg0.payload.integer.to_f64() + 0.5
+                    } else {
+                        1.0
+                    }
+                }
+                .None => -1.0
+            }
+        } else {
+            count.to_f64()
+        }
+        let raw_v: std.ffi.MutPtr<()> = match CAlloc.calloc(
+            std.ffi.CSize.from_u64(1u64),
+            std.ffi.CSize.from_u64(16u64),
+        ) {
+            .Some(ptr) => ptr
+            .None => return
+        }
+        let vp: std.ffi.MutPtr<DnaValue> = std.ffi.MutPtr.from_raw<DnaValue>(raw_v.raw())
+        vp.write(dna_value_number(out_num))
+        dna_answer(call, .Some(std.ffi.Ptr.as_const<DnaValue>(vp)))
+        CAlloc.free(.Some(raw_v))
+    }
+}
+
+test "l3: multi-area UDF reference argument receives DNA_ERROR(2015) and non-ASCII errors never trap" {
+    provide { std.Unsafe, std.sys.Clock.Live, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, L3TestCbSyms } {
+        let eng: std.ffi.MutPtr<DnaEngine> = l3_new_engine_with(DNA_PROCESSOR_DEFAULT, 0u32, 1u64)
+        let book: std.ffi.MutPtr<DnaWorkbook> = l3_new_book(eng)
+
+        let fn_name: std.ffi.MutPtr<u16> = l3_alloc_u16("COUNT_ARGS")
+        let st_def: i32 = dna_define(
+            .Some(eng),
+            .Some(std.ffi.Ptr.as_const<u16>(fn_name)),
+            .Some(L3TestCbSyms.cb_count_args()),
+            .None,
+        )
+        l3_free_u16(fn_name)
+        assert st_def == DNA_OK
+
+        l3_enter_ok(book, "B1", "10")
+        l3_enter_ok(book, "B2", "20")
+        l3_enter_ok(book, "A1", "=COUNT_ARGS((B1, B2))")
+
+        let a1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("A1")
+        let out_t: std.ffi.MutPtr<std.ffi.Ptr<DnaTable>> = l3_alloc_out_table()
+        let st_get: i32 = dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(a1_u)), .Some(out_t))
+        assert st_get == DNA_OK
+        let cell: DnaValue = out_t.read().read().cells.read_at(0u64)
+        assert cell.kind == DNA_NUMBER
+        assert cell.state == DNA_CALCULATED
+        assert cell.payload.number == 2015.5
+        dna_free(.Some(out_t.read()))
+
+        // Non-ASCII invalid workbook address and signed-formula refusal must return errors cleanly.
+        let bad_addr: std.ffi.MutPtr<u16> = l3_alloc_u16("é!A1")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(bad_addr)), .Some(out_t)) == DNA_BAD_ARGUMENT
+
+        let euro_txt: std.ffi.MutPtr<u16> = l3_alloc_u16("€123")
+        assert dna_enter(
+            .Some(book),
+            .Some(std.ffi.Ptr.as_const<u16>(bad_addr)),
+            .Some(std.ffi.Ptr.as_const<u16>(euro_txt)),
+        ) == DNA_BAD_ARGUMENT
+        assert dna_enter(
+            .Some(book),
+            .Some(std.ffi.Ptr.as_const<u16>(a1_u)),
+            .Some(std.ffi.Ptr.as_const<u16>(euro_txt)),
+        ) == DNA_OK
+        l3_free_u16(euro_txt)
+        l3_free_u16(bad_addr)
+
+        let half_num: std.ffi.MutPtr<u16> = l3_alloc_u16("½")
+        assert dna_enter(
+            .Some(book),
+            .Some(std.ffi.Ptr.as_const<u16>(a1_u)),
+            .Some(std.ffi.Ptr.as_const<u16>(half_num)),
+        ) == DNA_REFUSED
+        assert std.text.contains(l3_last_err(eng), "\"½\"")
+        l3_free_u16(half_num)
+
+        // Workbook remains fully usable after non-ASCII errors.
+        l3_enter_ok(book, "C1", "99")
+        let c1_u: std.ffi.MutPtr<u16> = l3_alloc_u16("C1")
+        assert dna_get(.Some(book), .Some(std.ffi.Ptr.as_const<u16>(c1_u)), .Some(out_t)) == DNA_OK
+        assert out_t.read().read().cells.read_at(0u64).payload.number == 99.0
+        dna_free(.Some(out_t.read()))
+
+        l3_free_u16(c1_u)
+        l3_free_u16(a1_u)
+        l3_free_out_table(out_t)
+        dna_workbook_close(.Some(book))
+        dna_engine_free(.Some(eng))
+    }
+}
+
