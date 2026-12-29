@@ -1,9 +1,9 @@
 # `calc_func` (Worksheet Function Bank & Catalogue) — Pre-Code Complication Audit
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`; verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}` and `blood guide`)
 - **BloodCell Target Package:** `pkg/calc_func` (`caps: []`, zero `unsafe`, zero FFI, WASM32-clean, `deps: [calc_value, calc_soft87, calc_syntax]`, `test_deps: [verify]`)
-- **Status:** Approved & Implemented (Chunk 2)
+- **Status:** Approved, Implemented (Chunk 2), & Synced to `278a68fb` (Wave R2)
 - **Scope:**
   - `crates/calc-catalogue/` (`28` source files, `36` families, `549` total declarations = `532` named calls + `15` operators + `2` ref operators `@`/`#`, plus `3` trim-ref ops)
   - `crates/calc-func/` (`call.rs`, `catalogue.rs`, `catalogue/entry.rs` (`484` LOC), `kernel.rs`, `coerce.rs`, `decimal.rs`, `excel_version.rs`, `locale.rs`, `number_text.rs`, `number_words.rs`, `value_text.rs`, `format/*`, `catalogue/*`, `ported/*` incl. pure-Blood PCRE2 `ported/regex/*`, and pure-Blood `FILTERXML` XML 1.0 / XPath 1.0 replacing `sxd-document` + `sxd-xpath`; `fill_line.rs` (`372` LOC, UI drag-fill used solely by `calc-host`) is explicitly deferred to Campaign 2+, and thin re-exports `file_prefix.rs`/`help.rs`/`processor.rs` are absorbed into `catalogue_*.blood` and `calc_value`)
@@ -286,3 +286,12 @@ Every Wave B0–B3 Worker MUST enforce all 7 rules below (verified by Critic & `
    - Use `v.get_view(i)` / `m.get_view(k)` / `m.keys_view()` / `m.values_view()` instead of cloning `.get(i)`/`.lookup(k)`; use `provide { std.mem.Arena }` for non-escaping scratch buffers where appropriate.
 7. **Uncached AMD Ground-Truth Verification:**
    - Every test and parity-gate run MUST export `BLOOD_NO_VERDICT_CACHE=1`, prepend `/home/antigravity/.blood/bin` to `$PATH`, and select `calc_value.Processor.Amd` (`provide { calc_soft87.SoftAmdFpu }`) for all Excel ground-truth comparisons.
+
+---
+
+## 4. Wave R2 Sync Audit Addendum (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+- **Bucket 1 — X5 (`f5bf73c9c`):** Eliminated all production system `libm` calls and platform-dependent `std.f64.{min,max,clamp}` across all 9 `pkg/calc_func` files (`fin_depreciation.blood`, `format_datetime.blood`, `fam_rounding.blood`, `fam_random.blood`, `dist_beta_inv.blood`, `eng_complex.blood`, `stats_ets.blood`, `dist_discrete.blood`, `dist_hypothesis.blood`, plus unified `format_engine.blood`), replacing them with `calc_soft87.{exp_portable, crt_exp, crt_sin, crt_cos}` and `calc_value.{f64_larger, f64_smaller, f64_whole_power}` (`0` production `std.f64.{sin,cos,tan,exp,ln,log,pow,min,max,clamp}` hits).
+- **Bucket 1 — X7 (`86dabc17d`):** Added `bounds_lifted_text(spelling: str) -> bool` (`CHOOSE`, `IFERROR`, `IFNA`) in `catalogue_types.blood` and updated `ERROR.TYPE` (`fam_information.blood`) to return `3.0` (`#VALUE!`) on text `> 255` UTF-16 code units.
+- **Bucket 1 — X8 (`5c50db974`, `098fb00b7`) + Guardrail G1:** Added non-waiting `CellReader.read_ready_area(area)` (`services.blood`) and excluded-row `open_cells` / `open_rows` / `areas_between` fallback in `fam_conditional.blood` & `kit_aggregate.blood` (`SUMIF*`/`AVERAGEIF*`/`MAXIFS`/`MINIFS`/`COUNTIFS`), eliminating false circularity when own cell sits on an excluded row.
+- **Bucket 1 — X9 (`f54b7d107`):** Added binary-halving `database_ready` + `read_column` fallback across all `D*` functions (`fam_database.blood`, `kit.blood`, `fam_arrays.blood`) so an unread cell in an unmatched record of the field column is non-circular.

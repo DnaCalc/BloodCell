@@ -79,6 +79,7 @@ pub fn CommitReceipt.removed(r: CommitReceipt) -> [calc_value.NodeId] { r.remove
 /// Linear staged engine edit: MUST be consumed by either `commit_edit(mut state, move prepared)`
 /// or `abort_edit(mut state, move prepared)` (releasing reserved `NodeId`s on abort).
 pub linear struct PreparedEngineChange {
+    tables_touched: Vec<calc_value.NodeId>
     invalidated: Vec<calc_value.NodeId>
     downstream: Vec<calc_value.NodeId>
     reached: Vec<calc_value.NodeId>
@@ -99,6 +100,7 @@ pub linear struct PreparedEngineChange {
     tables_changed: bool
     iteration_changed: bool
     dimensions_pending: Option<std.BTreeSet<calc_value.NodeId>>
+    rows_pending: Vec<calc_value.NodeId>
     rounded_again: Vec<calc_value.NodeId>
     pivot_results: Option<PivotResults>
 }
@@ -407,40 +409,235 @@ priv fn areas_vec_contains(xs: [calc_value.GridArea], target: calc_value.GridAre
     false
 }
 
+/// Whether all that `node` reads in `rows` is the rest of spills whose anchors are not there
+/// (e.g. `B2#` when only a row below B2 is hidden/shown) or cells its own result fills,
+/// except when the plan joins references (`B2:INDEX(B2#,5)` -> `joins_references()`, `91ce2b6d7`).
+priv fn reads_only_spills_from_above(
+    state: EngineState,
+    node: calc_value.NodeId,
+    rows: calc_value.GridArea,
+) -> bool {
+    let .Some(record) = state.node_view(node) else { return false }
+    match state.bindings.get_view(node) {
+        .Some(.Placed { instance, .. }) => {
+            if instance.plan_view().joins_references() {
+                return false
+            }
+        }
+        _ => {}
+    }
+    let placed: [Prerequisite] = match record.prerequisites() {
+        .Some(ps) => ps
+        .None => []
+    }
+    let i: u64 = 0u64
+    while i < placed.len() {
+        if placed[i].meets_area(rows) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let dyn_ps: [Prerequisite] = record.dynamic_prerequisites()
+    let anchors: Vec<calc_value.CellKey> = []
+    let pi: u64 = 0u64
+    while pi < placed.len() {
+        match placed[pi] {
+            .Cell { at } => {
+                if !rows.contains(at) {
+                    anchors.push(at)
+                }
+            }
+            _ => {}
+        }
+        pi = pi + 1u64
+    }
+    let di0: u64 = 0u64
+    while di0 < dyn_ps.len() {
+        match dyn_ps[di0] {
+            .Cell { at } => {
+                if !rows.contains(at) {
+                    anchors.push(at)
+                }
+            }
+            _ => {}
+        }
+        di0 = di0 + 1u64
+    }
+    let own_spill_area: Option<calc_value.GridArea> = match state.spills.get(record.anchor()) {
+        .Some(sp) => .Some(sp.area())
+        .None => .None
+    }
+    let di: u64 = 0u64
+    while di < dyn_ps.len() {
+        let p: Prerequisite = dyn_ps[di]
+        if p.meets_area(rows) {
+            let area: calc_value.GridArea = match p {
+                .Area { area } => area
+                .Cell { at } => calc_value.GridArea.cell(at)
+                _ => return false
+            }
+            let own: bool = match own_spill_area {
+                .Some(oa) => oa.intersection(area) == .Some(area)
+                .None => false
+            }
+            if !own {
+                let matched_anchor: bool = false
+                let ai: u64 = 0u64
+                while ai < anchors.len() {
+                    match state.spills.get(anchors[ai]) {
+                        .Some(sp) => {
+                            if sp.area() == area {
+                                matched_anchor = true
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    ai = ai + 1u64
+                }
+                if !matched_anchor {
+                    return false
+                }
+            }
+        }
+        di = di + 1u64
+    }
+    true
+}
+
+/// The whole rows whose hidden/filtered status changes in `change` (`SetHiddenRows`),
+/// coalesced into row-spanning areas per sheet (`223ec37f8`, `70e3effc9`).
+priv fn rows_shown_otherwise(inputs: ModelRoot, change: OpBatch) -> Vec<calc_value.GridArea> {
+    let per_sheet: std.BTreeMap<calc_value.SheetId, Vec<(u32, u32)>> = std.BTreeMap.new()
+    let oi: u64 = 0u64
+    while oi < change.operations.len() {
+        match change.operations[oi] {
+            .SetHiddenRows { rows: next_rows } => {
+                let before_map: std.BTreeMap<(calc_value.SheetId, u32), RowHidden> = std.BTreeMap.new()
+                let before_all: Vec<(calc_value.SheetId, u32, RowHidden)> = inputs.definitions.hidden_rows_all()
+                let bi: u64 = 0u64
+                while bi < before_all.len() {
+                    before_map.insert((before_all[bi].0, before_all[bi].1), before_all[bi].2)
+                    bi = bi + 1u64
+                }
+                let after_map: std.BTreeMap<(calc_value.SheetId, u32), RowHidden> = std.BTreeMap.new()
+                let ai: u64 = 0u64
+                while ai < next_rows.len() {
+                    after_map.insert((next_rows[ai].0, next_rows[ai].1), next_rows[ai].2)
+                    ai = ai + 1u64
+                }
+                let touched: Vec<(calc_value.SheetId, u32)> = []
+                before_map.for_each { key, why =>
+                    if after_map.get_cloned(key) != .Some(why) {
+                        touched.push(key)
+                    }
+                }
+                after_map.for_each { key, why =>
+                    if before_map.get_cloned(key) != .Some(why) {
+                        touched.push(key)
+                    }
+                }
+                let ti: u64 = 0u64
+                while ti < touched.len() {
+                    let sh: calc_value.SheetId = touched[ti].0
+                    let r: u32 = touched[ti].1
+                    let list: Vec<(u32, u32)> = match per_sheet.remove(sh) {
+                        .Some(v) => v
+                        .None => []
+                    }
+                    list.push((r, r))
+                    per_sheet.insert(sh, move list)
+                    ti = ti + 1u64
+                }
+            }
+            _ => {}
+        }
+        oi = oi + 1u64
+    }
+    let areas: Vec<calc_value.GridArea> = []
+    let sheet_entries: Vec<(calc_value.SheetId, Vec<(u32, u32)>)> = []
+    per_sheet.for_each { sh, pieces => sheet_entries.push((sh, pieces.clone())) }
+    let si: u64 = 0u64
+    while si < sheet_entries.len() {
+        let sheet: calc_value.SheetId = sheet_entries[si].0
+        let pieces: Vec<(u32, u32)> = sheet_entries[si].1.clone()
+        pieces.sort_unstable()
+        let joined: Vec<(u32, u32)> = []
+        let pi: u64 = 0u64
+        while pi < pieces.len() {
+            let first: u32 = pieces[pi].0
+            let last: u32 = pieces[pi].1
+            if !joined.is_empty() {
+                let prev_idx: u64 = joined.len() - 1u64
+                let prev: (u32, u32) = joined[prev_idx]
+                if first <= prev.1 + 1u32 {
+                    let hi: u32 = if last > prev.1 { last } else { prev.1 }
+                    joined[prev_idx] = (prev.0, hi)
+                } else {
+                    joined.push((first, last))
+                }
+            } else {
+                joined.push((first, last))
+            }
+            pi = pi + 1u64
+        }
+        if joined.len() > 64u64 {
+            let lo: u32 = joined[0u64].0
+            let hi: u32 = joined[joined.len() - 1u64].1
+            joined = [(lo, hi)]
+        }
+        let ji: u64 = 0u64
+        while ji < joined.len() {
+            match try_grid_area_coords(sheet, joined[ji].0, 1u32, joined[ji].1, calc_value.MAX_COLUMNS) {
+                .Some(a) => areas.push(a)
+                .None => {}
+            }
+            ji = ji + 1u64
+        }
+        si = si + 1u64
+    }
+    areas
+}
+
 priv fn rounded_again_nodes(
     state: EngineState,
-    inputs: ModelRoot,
     change: OpBatch,
     leaving: std.BTreeSet<calc_value.NodeId>,
+    shows_another: calc_value.CellKey -> bool,
 ) -> Vec<calc_value.NodeId> {
     if !state.displayed_precision {
         return []
     }
-    let formats_after: std.BTreeMap<calc_value.CellKey, Option<u32>> = std.BTreeMap.new()
+    let given: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
     let i: u64 = 0u64
     while i < change.operations.len() {
         match change.operations[i] {
-            .SetFormat { at, format } => formats_after.insert(at, format)
+            .SetFormat { at, .. } => {
+                let _ins: bool = given.insert(at)
+            }
             _ => {}
         }
         i = i + 1u64
     }
-    if formats_after.is_empty() {
+    if given.is_empty() {
         return []
     }
     let out: Vec<calc_value.NodeId> = []
-    formats_after.for_each { at, after_fmt =>
-        match state.node_at(at) {
-            .Some(node) => {
-                if !leaving.contains(node) {
-                    let before_fmt: Option<u32> = inputs.definitions.cell_format(at)
-                    if before_fmt != after_fmt {
+    let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let node: calc_value.NodeId = nodes[ni]
+        if !leaving.contains(node) {
+            match state.node_anchor(node) {
+                .Some(at) => {
+                    if given.contains(at) && shows_another(at) {
                         out.push(node)
                     }
                 }
+                .None => {}
             }
-            .None => {}
         }
+        ni = ni + 1u64
     }
     out
 }
@@ -452,6 +649,17 @@ pub fn prepare_edit(
     mut state: EngineState,
     inputs: ModelRoot,
     change: OpBatch,
+) -> Result<PreparedEngineChange, PrepareError> {
+    prepare_edit_showing(mut state, inputs, change, { _at => true })
+}
+
+/// `prepare_edit` for a workbook that may calculate with precision as displayed: `shows_another`
+/// tells whether `change` gives a cell another number format than it shows now (`6c5ea93f3`).
+pub fn prepare_edit_showing(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    change: OpBatch,
+    shows_another: calc_value.CellKey -> bool,
 ) -> Result<PreparedEngineChange, PrepareError> {
     let engine_rev: AuthoredRevision = state.revision()
     if change.base != engine_rev || inputs.revision() != engine_rev {
@@ -514,6 +722,7 @@ pub fn prepare_edit(
             }
             let pivot_res: Option<PivotResults> = moved_pivot_results_for_batch(state.pivot_results, change)
             return .Ok(PreparedEngineChange {
+                tables_touched: [],
                 invalidated: move invalidated,
                 downstream: [],
                 reached: move reached,
@@ -534,6 +743,7 @@ pub fn prepare_edit(
                 tables_changed: false,
                 iteration_changed: false,
                 dimensions_pending: .None,
+                rows_pending: [],
                 rounded_again: [],
                 pivot_results: move pivot_res,
             })
@@ -899,41 +1109,58 @@ pub fn prepare_edit(
         eai = eai + 1u64
     }
 
-    // Merge changes blocking or unblocking existing/blocked spills
+    // Merge and table area changes blocking or unblocking existing/blocked spills (dc-0hs9q, 0a800b6b3)
     let mi: u64 = 0u64
     while mi < change.operations.len() {
+        let before_areas: Vec<calc_value.GridArea> = []
+        let after_areas: Vec<calc_value.GridArea> = []
+        let check_spill_areas: bool = false
         match change.operations[mi] {
             .SetMerges { sheet, areas } => {
-                let before_merges: Vec<calc_value.GridArea> = match inputs.definitions.merges(sheet) {
+                check_spill_areas = true
+                match inputs.definitions.merges(sheet) {
                     .Some(ms) => {
-                        let v: Vec<calc_value.GridArea> = Vec.with_capacity(ms.len())
                         let x: u64 = 0u64
-                        while x < ms.len() { v.push(ms[x]); x = x + 1u64 }
-                        v
+                        while x < ms.len() { before_areas.push(ms[x]); x = x + 1u64 }
                     }
-                    .None => []
+                    .None => {}
                 }
-                let changed_merges: Vec<calc_value.GridArea> = []
-                let b: u64 = 0u64
-                while b < before_merges.len() {
-                    if !areas_vec_contains(areas.view_of(), before_merges[b]) {
-                        changed_merges.push(before_merges[b])
-                    }
-                    b = b + 1u64
+                let y: u64 = 0u64
+                while y < areas.len() { after_areas.push(areas[y]); y = y + 1u64 }
+            }
+            .SetTables { tables: next_tables } => {
+                check_spill_areas = true
+                let cur_ts: [Table] = inputs.definitions.tables_view()
+                let x: u64 = 0u64
+                while x < cur_ts.len() { before_areas.push(cur_ts[x].area); x = x + 1u64 }
+                let y: u64 = 0u64
+                while y < next_tables.len() { after_areas.push(next_tables[y].area); y = y + 1u64 }
+            }
+            _ => {}
+        }
+        if check_spill_areas {
+            let changed_areas: Vec<calc_value.GridArea> = []
+            let b: u64 = 0u64
+            while b < before_areas.len() {
+                if !areas_vec_contains(after_areas.view_of(), before_areas[b]) {
+                    changed_areas.push(before_areas[b])
                 }
-                let a: u64 = 0u64
-                while a < areas.len() {
-                    if !areas_vec_contains(before_merges.view_of(), areas[a]) {
-                        changed_merges.push(areas[a])
-                    }
-                    a = a + 1u64
+                b = b + 1u64
+            }
+            let a: u64 = 0u64
+            while a < after_areas.len() {
+                if !areas_vec_contains(before_areas.view_of(), after_areas[a]) {
+                    changed_areas.push(after_areas[a])
                 }
+                a = a + 1u64
+            }
+            if !changed_areas.is_empty() {
                 let all_sp: Vec<Spill> = state.spills.all_spills()
                 let si: u64 = 0u64
                 while si < all_sp.len() {
                     let anc: calc_value.CellKey = all_sp[si].anchor()
                     let sp_area: calc_value.GridArea = all_sp[si].area()
-                    if sp_area.sheet() == sheet && merge_blocks(sp_area, changed_merges.view_of()) {
+                    if merge_blocks(sp_area, changed_areas.view_of()) {
                         match state.node_at(anc) {
                             .Some(node) => {
                                 if !leaving.contains(node) {
@@ -946,7 +1173,7 @@ pub fn prepare_edit(
                     si = si + 1u64
                 }
                 state.blocked_spills.for_each { anc, ext =>
-                    if ext.sheet() == sheet && merge_blocks(ext, changed_merges.view_of()) {
+                    if merge_blocks(ext, changed_areas.view_of()) {
                         match state.node_at(anc) {
                             .Some(node) => {
                                 if !leaving.contains(node) {
@@ -958,9 +1185,31 @@ pub fn prepare_edit(
                     }
                 }
             }
-            _ => {}
         }
         mi = mi + 1u64
+    }
+
+    // Rows hidden or shown (`SetHiddenRows`): invalidate only readers of those rows,
+    // excluding readers that only read spills anchored outside those rows unless they
+    // join references (`223ec37f8`, `70e3effc9`, `91ce2b6d7`).
+    let rows_pending: Vec<calc_value.NodeId> = []
+    let row_areas: Vec<calc_value.GridArea> = rows_shown_otherwise(inputs, change)
+    let rwi: u64 = 0u64
+    while rwi < row_areas.len() {
+        let rarea: calc_value.GridArea = row_areas[rwi]
+        let raw_deps: Vec<calc_value.NodeId> = state.dependents_of_area(inputs, rarea, leaving)
+        let deps: Vec<calc_value.NodeId> = Vec.with_capacity(raw_deps.len())
+        let di: u64 = 0u64
+        while di < raw_deps.len() {
+            let dep: calc_value.NodeId = raw_deps[di]
+            if !reads_only_spills_from_above(state, dep, rarea) {
+                deps.push(dep)
+                rows_pending.push(dep)
+            }
+            di = di + 1u64
+        }
+        seeds.push(.Area { area: rarea, dependents: move deps })
+        rwi = rwi + 1u64
     }
 
     // Authored arrays and data tables
@@ -1013,8 +1262,7 @@ pub fn prepare_edit(
     let oi: u64 = 0u64
     while oi < change.operations.len() {
         match change.operations[oi] {
-            .SetHiddenRows { .. }
-            | .SetRowsHiddenByDefault { .. }
+            .SetRowsHiddenByDefault { .. }
             | .SetListedRows { .. }
             | .SetLotusEvaluation { .. } => {
                 dims_hit = true
@@ -1229,7 +1477,7 @@ pub fn prepare_edit(
         }
         nci = nci + 1u64
     }
-    let rounded: Vec<calc_value.NodeId> = rounded_again_nodes(state, inputs, change, leaving)
+    let rounded: Vec<calc_value.NodeId> = rounded_again_nodes(state, change, leaving, shows_another)
     let rdi: u64 = 0u64
     while rdi < rounded.len() {
         let _ins: bool = roots_set.insert(rounded[rdi])
@@ -1256,6 +1504,10 @@ pub fn prepare_edit(
         .Some(move changed)
     } else {
         .None
+    }
+    let tables_touched: Vec<calc_value.NodeId> = match areas_opt {
+        .Some(as_v) => table_waits_touched(state, inputs, as_v.view_of())
+        .None => []
     }
 
     let everything: bool = schema_changed || (dimensions_pending is .Some(_))
@@ -1300,6 +1552,7 @@ pub fn prepare_edit(
     }
     let _unused_cdt: u64 = cleared_data_tables.len()
     .Ok(PreparedEngineChange {
+        tables_touched: move tables_touched,
         invalidated: move invalidated,
         downstream: move downstream,
         reached: move reached,
@@ -1320,6 +1573,7 @@ pub fn prepare_edit(
         tables_changed,
         iteration_changed,
         dimensions_pending: move dimensions_pending,
+        rows_pending: move rows_pending,
         rounded_again: move rounded,
         pivot_results: move pivot_res,
     })
@@ -1331,6 +1585,7 @@ pub fn commit_edit(
     move prepared: PreparedEngineChange,
 ) -> CommitReceipt {
     let PreparedEngineChange {
+        tables_touched,
         invalidated,
         downstream,
         reached,
@@ -1351,6 +1606,7 @@ pub fn commit_edit(
         tables_changed,
         iteration_changed,
         dimensions_pending,
+        rows_pending,
         rounded_again,
         pivot_results,
     } = prepared
@@ -1401,6 +1657,9 @@ pub fn commit_edit(
         }
         .None => {}
     }
+    if !rows_pending.is_empty() {
+        state.contract.invalidate(rows_pending.view_of())
+    }
     let rdi: u64 = 0u64
     while rdi < rounded_again.len() {
         let _ins: bool = state.pending.insert(rounded_again[rdi])
@@ -1423,10 +1682,13 @@ pub fn commit_edit(
         }
     }
     if iteration_changed {
+        // Formulas whose evaluation never met their circle do not depend on iteration settings (4e786f5a9).
         let cycs: Vec<calc_value.NodeId> = state.cycle_members.to_vec_cloned()
         let ci: u64 = 0u64
         while ci < cycs.len() {
-            let _ins: bool = state.pending.insert(cycs[ci])
+            if !state.cycle_unmet.contains(cycs[ci]) {
+                let _ins: bool = state.pending.insert(cycs[ci])
+            }
             ci = ci + 1u64
         }
     }
@@ -1443,6 +1705,7 @@ pub fn commit_edit(
         }
         .None => {}
     }
+    table_waits_touch(mut state, tables_touched.view_of())
 
     let added: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
     let replaced: Vec<calc_value.NodeId> = []

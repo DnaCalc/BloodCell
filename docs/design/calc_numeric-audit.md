@@ -1,11 +1,11 @@
 # `calc_numeric` (`calc_soft87` & `calc_x87_hw`) — Pre-Code Complication Audit
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}`)
 - **BloodCell Target Packages:**
   - `pkg/calc_soft87` (`caps: []`, pure Blood `v0.0.25`, zero FFI, zero `unsafe`, `deps: [calc_value]` + optional `uint` or pure `std.u64.Wide`)
   - `pkg/calc_x87_hw` (`caps: []`, `ffi` C shim `c/x87_hw.c`, zero `unsafe` in `.blood`, `deps: [calc_value, calc_soft87]`, runtime-gated via `std.os.host_arch_raw() is .Some(.X86_64)` + `X87Shim.is_available() == 1`)
-- **Status:** Ready for Critic review (pre-code gate for `pkg/calc_soft87` & `pkg/calc_x87_hw`).
+- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
 - **Scope:**
   - `crates/calc-func/src/ported/excel_numeric/` (`mod.rs`, `soft87.rs`, `x87.rs`, `x87_chains.rs`, `gammaln.rs`, `round15.rs`, `crt_pow.rs`, `crt_libm.rs`, `tables.rs`, `x87_excel_ground_truth.tsv`)
   - `crates/calc-func/src/float_status.rs`
@@ -63,7 +63,7 @@ Every item below has been empirically pinned against live Excel for Windows; alt
   - `amd::ext_fpatan` (`fpatan_amd`, `soft87.rs:2342-2409`): `q - q^3 * P(q^2)/Q(q^2)` with 8-term `FPATAN_AMD_P`/`FPATAN_AMD_Q` in `Fp68`; direct octant uses `add_guarded` without intermediate 68-bit rounding; other octants round `angle = q.sub_rn(residual)` before combining with `round_big68(Big::pi())`.
   - `amd::ext_tan` (`fptan_amd`, `soft87.rs:2625-2692`): `|x| >= 2^63` returns `*x`; `reduce_half_pi_66`; `r.e < -34` collapses both polynomials to `FPTAN_AMD_CONSTANT`; else `FPTAN_AMD_P[4]`/`FPTAN_AMD_Q[4]`; even `num/den`, odd `den/(-num)`.
 - **Intel (`SoftIntel` / `HybridIntel`, INTEL-6-60 / INTEL-6-207):**
-  - `intel::ext_f2xm1` (`f2xm1_cut67`, `f2xm1_table64`, `soft87.rs:1759-1829, 2120-2155`): `exp == -2 || exp == -1` uses 1/64 or 1/32 table with `LN2_F2XM1_INTEL`, `T = RN67(2^(sc)-1)`, `P = RN64(1+T)`, `cut67(P * RN64(t64 + Q))`; `< 2^-68` returns `x * ln2` rounded once; `[-1/4, 1/4]` cuts `t = x * LN2_F2XM1_INTEL` to 67 bits + `t64` (ties-away!) `* cut68(R)` rounded to 64 bits. *(Known upstream baseline property: differs from Intel silicon on 1/558 `intel-batch` row, row `87` `EXP(0xbfcbd6dbaf60d52a)`: silicon `3fe9beba0a17700f` vs `SoftIntel` `3fe9beba0a17700e` — BloodCell `SoftIntel` MUST match Rust `SoftIntel` 558/558, while `Hard` on Intel x86_64 matches Intel silicon.)*
+  - `intel::ext_f2xm1` (`f2xm1_cut67`, `f2xm1_table64`, `soft87.rs:1759-1829, 2120-2155`): `exp == -2 || exp == -1` uses 1/64 or 1/32 table with `LN2_F2XM1_INTEL`, `T = RN67(2^(sc)-1)`, `P = RN64(1+T)`, `cut67(P * RN64(t64 + Q))`; `< 2^-68` returns `x * ln2` rounded once; `[-1/4, 1/4]` cuts `t = x * LN2_F2XM1_INTEL` to 67 bits + `t64` (ties-away!) `* cut68(R)` rounded to 64 bits. *(Historical Chunk 1 baseline note: at `77ec2d12`, `SoftIntel` differed from Intel silicon on 1/558 `intel-batch` row, row `87` `EXP(0xbfcbd6dbaf60d52a)` — closed to `558/558` at `278a68fb` via `fae4a82e7`, so `SoftIntel` now matches both Rust and Intel silicon `558/558` with `0` diffs; see §5.)*
   - `intel::ext_fyl2x` (`fyl2x_intel`, `soft87.rs:1502-1647`): Near-one `[7/8, 9/8)` uses 6-term `FYL2X_INTEL_NEAR_ONE` split even/odd Horner; elsewhere 32-entry `FYL2X_INTEL_LOG2` + 3-term `FYL2X_INTEL_TABLE`; cut to 67 bits then exact `fyl2x_times_cut(..., 67)`.
   - `intel::ext_fpatan` (`fpatan_intel`, `soft87.rs:2162-2337`): `j = round(32*num/den)`; `j < 2` uses cut67 quotient (exact if `q.e < -40`, else `q - cut67(q * cut67(z * RN64(g(z))))`); `j >= 2` uses `RN67(atan(j/32))` + `cut67(fpatan_poly9(r))` with `FPATAN_G[4]`; outside first octant combines with `RN67(pi)` or `RN67(pi/2)`.
   - `intel::ext_tan` (`fptan_intel`, `soft87.rs:2413-2622`): `exp >= 62` falls back to exact `ext_tan`; `exp < -68` returns exact operand; else `reduce_half_pi_66` + `fptan_sincos_intel` (`FPTAN_SMALL_H[6]`, `FPTAN_SMALL_G[6]` below `1/4`, quarter-binade table + `FPTAN_TABLE_P[4]`, `FPTAN_TABLE_Q[4]` from `1/4`) + `S/C` or `-C/S`.
@@ -169,4 +169,12 @@ Every item below has been empirically pinned against live Excel for Windows; alt
    - `tools/arm-batch/questions.tsv` (`calc_value.Processor.Amd`): **224 / 224** (210 `rounding` + 14 `from workbooks`, `0` failed, 0 ULP vs `extended_then_double` and Rust).
    - `tools/intel-batch/questions.tsv`:
      - **AMD mode (`calc_value.Processor.Amd`):** **558 / 558** (`last-bit` 222/222, `ordinary` 336/336, `0` failed, 0 ULP vs AMD Excel & Rust).
-     - **Intel mode (`calc_value.Processor.Intel`):** **558 / 558** 0-ULP match vs Rust `SoftIntel` (`557/558` vs Intel silicon with documented row `87` `EXP` parity).
+     - **Intel mode (`calc_value.Processor.Intel`):** **558 / 558** 0-ULP match vs Rust `SoftIntel` AND **558 / 558** vs Intel silicon (`last-bit` 222/222, `ordinary` 336/336, `0` diffs; row `87` `EXP` = `0x3fe9beba0a17700f` closed by `fae4a82e7`).
+
+---
+
+## 5. Wave R1 Sync Audit Addendum (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+- **Bucket 1 — X1 (`be30e6a92`, `fae4a82e7`):** Upgraded `pkg/calc_soft87/vendor_intel.blood` (`intel_nan`, `round_intel`, `f2xm1_cut67`, `f2xm1_table64`, `fyl2x_intel*`, `fpatan_intel*`, `fptan_intel`, `sincos_reduced_intel`, `tiny_angle_intel`), closing row `87` `EXP` (`0x3fe9beba0a17700e` → `0x3fe9beba0a17700f`) for **`558 / 558`** vs Intel silicon (`0` diffs) and updated `kernels_tests.blood` (`G3`).
+- **Bucket 1 — X2 (`a53090905`):** Adjusted `F2XM1_AMD_P[3].m` in `pkg/calc_soft87/vendor_amd.blood` (`0xca971a0ec1c941429` → `0xca971a0ec1c941403`).
+- **Bucket 1 / B2 gate — X4 (`206251557`, `9d905dc16`):** Added cached Windows-on-ARM 64-bit significand probe (`keeps_64_bits`) in `pkg/calc_x87_hw/c/x87_hw.c` (`calc_x87_is_available()`) so 53-bit x87 emulators cleanly fall back to `calc_soft87`.

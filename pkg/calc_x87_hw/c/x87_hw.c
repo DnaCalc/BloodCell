@@ -49,9 +49,52 @@ static void calc_ext80_zero(CalcExt80 *out) {
 }
 #endif
 
+/* Probes whether hardware x87 retains a 64-bit significand (CW = 0x037F):
+ * 1.0 + 2^-60 requires 61 bits; on 64-bit x87 (1.0 + 2^-60) - 1.0 == 2^-60,
+ * whereas Windows-on-ARM x64 emulation truncates x87 to 53 bits and yields 0.0.
+ */
+calc_i32 calc_x87_keeps_64_bits(void) {
+#if CALC_X87_HW_ENABLED
+    double one = 1.0;
+    calc_u64 eps_bits = 0x3C30000000000000ULL;
+    double eps = 0.0;
+    __builtin_memcpy(&eps, &eps_bits, sizeof(eps));
+    double diff = 0.0;
+    calc_u16 cw_64 = (calc_u16)0x037Fu;
+    calc_u16 cw_save = 0u;
+    __asm__ __volatile__(
+        "fnstcw %[save]\n\t"
+        "fldcw %[cw]\n\t"
+        "fldl %[one]\n\t"
+        "faddl %[eps]\n\t"
+        "fsubl %[one]\n\t"
+        "fstpl %[diff]\n\t"
+        "fnclex\n\t"
+        "fldcw %[save]\n\t"
+        : [diff] "=m"(diff), [save] "=&m"(cw_save)
+        : [one] "m"(one), [eps] "m"(eps), [cw] "m"(cw_64)
+    );
+    calc_u64 diff_bits = 0u;
+    __builtin_memcpy(&diff_bits, &diff, sizeof(diff_bits));
+    return diff_bits == eps_bits ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 calc_i32 calc_x87_is_available(void) {
 #if CALC_X87_HW_ENABLED
+#ifdef _WIN32
+    static volatile calc_i32 cached = 0;
+    calc_i32 state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (state == 0) {
+        state = calc_x87_keeps_64_bits() ? 1 : 2;
+        __atomic_store_n(&cached, state, __ATOMIC_RELAXED);
+    }
+    return state == 1 ? 1 : 0;
+#else
     return 1;
+#endif
 #else
     return 0;
 #endif

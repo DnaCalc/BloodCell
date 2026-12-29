@@ -1,19 +1,19 @@
 # `calc_numeric` (`calc_soft87` & `calc_x87_hw`) — Rust ↔ BloodCell Sync Map
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; read-only, never vendored)
-- **Status:** Implemented (Chunk 1).
+- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 77ec2d12ff138f566a396ca492e795b833f336f1..HEAD -- \
+  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
     crates/calc-func/src/ported/excel_numeric \
     crates/calc-func/src/float_status.rs \
     tools/arm-batch/questions.tsv \
     tools/intel-batch/questions.tsv
   ```
 
-This map keeps a strict 1:1 module, symbol, and test correspondence between Rust `DnaCalc` and BloodCell `pkg/calc_soft87` + `pkg/calc_x87_hw` so future `git -C "$DNACALC_ROOT" log 77ec2d12ff..HEAD` diffs translate directly.
+This map keeps a strict 1:1 module, symbol, and test correspondence between Rust `DnaCalc` and BloodCell `pkg/calc_soft87` + `pkg/calc_x87_hw` so future `git -C "$DNACALC_ROOT" log 278a68fb..HEAD` diffs translate directly.
 
 ---
 
@@ -100,7 +100,15 @@ This map keeps a strict 1:1 module, symbol, and test correspondence between Rust
 |---|---|---|---:|
 | `exp_and_ln_against_live_excel` | `crates/calc-func/src/ported/excel_numeric/x87_excel_ground_truth.tsv` | `tools/parity_driver x87` + `calc_soft87` test | **252 / 252** (AMD: 139 `EXP` + 113 `LN`) |
 | `arm-batch` | `tools/arm-batch/questions.tsv` (`answers-amd.tsv`) | `tools/parity_driver arm-batch` | **224 / 224** (AMD, 0 ULP) |
-| `intel-batch` | `tools/intel-batch/questions.tsv` (`answers-amd.tsv`) | `tools/parity_driver intel-batch --processor amd\|intel\|both` | **558 / 558** AMD; **558 / 558** vs Rust Intel (`557/558` vs Intel silicon, row `87` `EXP` tracked) |
-| `soft87::tests::*` | `ported/excel_numeric/soft87.rs:2762-4717` | `pkg/calc_soft87/soft87_tests.blood` | Vendor PC-ignore, AMD/Intel canary pins for all 4 microcoded ops, `Ext80` exact-op edge cases |
-| `x87::tests::*` + `software_x87_arithmetic_matches_the_x87_hardware` + `hybrid_backends_give_the_soft_backends_bits` | `x87.rs:680-718`, `mod.rs:1437-1495`, `x87_chains.rs:1095-1137` | `pkg/calc_x87_hw/hw_tests.blood` (runtime-gated to `x86_64`) | 400k random exact ops + 300 hybrid-vs-soft chains + CW save/restore (`0x133F` & `0x1F3F`) |
-| `round15::tests::*`, `power_fn::tests::*` (`ten_to` `-308..=308`), `gammaln::tests::*`, `crt_pow::tests::special_values`, `mod.rs::golden_matches_cr`, `trig_matches_live_excel_pinned_witnesses`, `float_status::tests::*` | Respective Rust modules | `pkg/calc_soft87/*_tests.blood` | 100% ported unit & boundary tests + `std.f64.fma` single-rounding assertion |
+| `intel-batch` | `tools/intel-batch/questions.tsv` (`answers-amd.tsv`) | `tools/parity_driver intel-batch --processor amd\|intel\|both` | **558 / 558** AMD; **558 / 558** vs Rust Intel AND **558 / 558** vs Intel silicon (`0` diffs; row `87` `EXP` closed by `fae4a82e7`) |
+| `soft87::tests::*` | `ported/excel_numeric/soft87.rs:2762-4717` | `pkg/calc_soft87/soft87_tests.blood` | Vendor PC-ignore, AMD/Intel canary pins for all 4 microcoded ops (incl. Wave R1 **X1**/**X2** pins), `Ext80` exact-op edge cases |
+| `x87::tests::*` + `software_x87_arithmetic_matches_the_x87_hardware` + `hybrid_backends_give_the_soft_backends_bits` | `x87.rs:680-718`, `mod.rs:1437-1495`, `x87_chains.rs:1095-1137` | `pkg/calc_x87_hw/hw_tests.blood` (runtime-gated to `x86_64`) | 400k random exact ops + 300 hybrid-vs-soft chains + CW save/restore (`0x133F` & `0x1F3F`) + Windows-on-ARM 64-bit probe (**X4**) |
+| `round15::tests::*`, `power_fn::tests::*` (`ten_to` `-308..=308`), `gammaln::tests::*`, `crt_pow::tests::special_values`, `mod.rs::golden_matches_cr`, `trig_matches_live_excel_pinned_witnesses`, `float_status::tests::*` | Respective Rust modules | `pkg/calc_soft87/*_tests.blood` | 100% ported unit & boundary tests + `std.f64.fma` single-rounding assertion + `kernels_tests.blood` (`558/558` Intel silicon) |
+
+---
+
+## 4. Wave R1 Sync Additions (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+- **`pkg/calc_soft87/vendor_intel.blood` (X1, `be30e6a92`/`fae4a82e7`):** Full Intel x87 `F2XM1`/`FYL2X`/`FPATAN`/`FPTAN` + NaN payload + exponent-limit rounding upgrade (`558 / 558` vs Intel silicon, `0` diffs).
+- **`pkg/calc_soft87/vendor_amd.blood` (X2, `a53090905`):** Updated `F2XM1_AMD_P[3].m` (`0xca971a0ec1c941403`).
+- **`pkg/calc_x87_hw/c/x87_hw.c` (X4, `206251557`/`9d905dc16`):** Cached 64-bit significand check in `calc_x87_is_available()` for Windows-on-ARM x64 emulation fallback.

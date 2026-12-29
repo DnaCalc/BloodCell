@@ -1,9 +1,9 @@
 # Pre-Code Complication Audit: `pkg/calc_syntax`
 
-- **Synced Rust `DnaCalc` Commit:** `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust `DnaCalc` Commit:** `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; `0` upstream commits across `crates/calc-syntax` & `crates/calc-fml/src/syntax/` since `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}`)
 - **Target BloodCell Package:** `pkg/calc_syntax` (`caps: []`, pure WASM32-clean, zero `unsafe`, `deps: [calc_value]`, `test_deps: [verify]`)
-- **Status:** Ready for Critic review (pre-code gate for `pkg/calc_syntax`).
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `278a68fb` (`0` upstream diffs).
 - **Audited Rust Sources:**
   - `$DNACALC_ROOT/crates/calc-syntax/src/{lib.rs,view_id.rs}`
   - `$DNACALC_ROOT/crates/calc-fml/CONTRACT.md`

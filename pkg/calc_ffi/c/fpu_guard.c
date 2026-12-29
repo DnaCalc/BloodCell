@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 /* Portable FPU host-state guard, atomic C-allocated engine/formula/workbook
  * headers, and static UTF-16 error sentinels for DNA Calc — BloodCell Edition.
  *
@@ -11,6 +14,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34)))
+#include <dlfcn.h>
+static void __attribute__((constructor)) bc_pin_dso_nodelete(void) {
+    Dl_info info;
+    if (dladdr((const void *)(uintptr_t)bc_pin_dso_nodelete, &info) &&
+        info.dli_fname != NULL) {
+        (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+}
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN

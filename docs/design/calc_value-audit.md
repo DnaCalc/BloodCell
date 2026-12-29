@@ -4,9 +4,9 @@
 - **Synced Rust oracle sources:**
   - `$DNACALC_ROOT/crates/calc-value/` (`CONTRACT.md`, `Cargo.toml`, `src/{lib,grid,id,numeric,value,name_case,case_folding,combining_marks}.rs`)
   - `$DNACALC_ROOT/crates/calc-func/src/processor.rs` (`Processor`, `ProcessorUnavailable`)
-- **Synced Rust commit:** `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust commit:** `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood toolchain:** `v0.0.25` (verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/std.sig`)
-- **Status:** Ready for Critic review (pre-code gate for `pkg/calc_value`).
+- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
 
 ---
 
@@ -240,3 +240,13 @@ Every item below exists solely because of Rust's trait/lifetime/target-cfg machi
    - Default `+`, `-`, `*` trap on overflow in Blood! Always use `std.u64.checked_mul`/`checked_add` in `ArrayShape.cell_count`, `CalcArray.get`/`row_slice`, and `matrix_shape`; widen `u32` to `u64` in `GridArea.cell_count`; use `std.u32.checked_add` in `SlotTable.release`; and compute `cp + delta` in `case_folding.simple_fold` via `i64` (`(cp.to_i64() + delta.to_i64()).to_u32()`).
 8. **UTF-8 construction safety in Blood `0.0.25`:**
    - NEVER call `str.push_byte` with bytes `>= 0x80` (traps!). Use `std.bytes.Bytes` (`push_scalar` / `push_str` / `into_str`) or `std.text.Builder` (`push_scalar` / `push_str` / `finish`).
+
+---
+
+## Wave R1 Sync Audit Addendum (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+Synced `5` direct commits in `crates/calc-value` + `crates/calc-func/src/processor.rs`:
+- **Bucket 1 — X3 (`7a73098d0`):** `Processor.Default` resolves to `NumericMode.Model { model: .Intel }` on Apple Silicon (`macOS` + `aarch64`, tested via pure `default_mode(apple: bool)` helper) and `NumericMode.Fast` elsewhere; exact 4 `Processor` variants preserved.
+- **Bucket 1 — X5 (`f5bf73c9c`):** Added `pkg/calc_value/same_bits.blood` (`f64_larger`, `f64_smaller`, `f64_whole_power`) ensuring cross-arch (`x86_64` vs `aarch64`) bit determinism on `-0.0`/`+0.0`, `NaN`, and integer powers including `i32::MIN`.
+- **Bucket 1 — X6 (`57ef514a1`):** Raised Excel max row height from `409.0` to `409.5` points in `lib.blood` (`stored_axis_size_with_digit_width`).
+- **Bucket 2 — X10 (`3ea7122ac`, `950f33958`):** Added `GridArea.joined` / `GridArea.join_all` (`grid.blood`) and `CalcValue.is_plain` (`value.blood`).

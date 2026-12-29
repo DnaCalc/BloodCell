@@ -1,7 +1,7 @@
 # `calc_fml` (Formula Reference Binding, Compiler & Evaluator) — Pre-Code Complication Audit
 
-- **Status:** Approved & Implemented (Chunk 3)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Status:** Approved, Implemented (Chunk 3), & Synced to `278a68fb` (Wave R3)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`; verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}` and `blood guide`)
 - **BloodCell Target Package:** `pkg/calc_fml` (`namespace calc_fml`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
 - **Scope:**
@@ -489,3 +489,20 @@ All verification runs MUST export `PATH="/home/antigravity/.blood/bin:$PATH"` an
      - Live `fml-diff` batch (`0` diffs vs. Rust `calc-fml`).
      - Planted-fault negative checks extended with 2 real `fml-captures` faults (1-ULP LSB flip + error-code swap -> MUST exit non-zero).
    - `./tools/parity-gate --quick-status --milestone chunk3`: projected `~8.5–9.0s` (`<< 25s` Stop hook budget) with concise summary in the last `<= 1,500` characters.
+
+---
+
+## 7. Wave R3 Sync Audit Addendum (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+Synced `45` upstream commits across `crates/calc-fml` (**F1–F15**) + Critic Guardrail **G1**, preserving `docs/deviations/EXCEL_VS_RUST.md` **#1** (`ref_transform.blood` `split_range` R1C1→A1 trim-range fix):
+- **Bucket 1 — Essential Excel Invariants (`F1–F5`, `F7–F15`):**
+  - **F1 (`028c92313`, `287f5a54d`):** C API add-in `register_id` bare identifier callable through numeric values (`compile.blood`, `plan.blood`, `run.blood`).
+  - **F2 (`86dabc17d`):** `HYPERLINK(array, array)` uses `first_element(names)` for every link; `bounds_lifted_text` (`CHOOSE`/`IFERROR`/`IFNA`) caps text `> 255` UTF-16 code units to `#VALUE!` in `lifted_lazy`/`lazy_element` (`run.blood`).
+  - **F3 (`5c50db974`):** Non-waiting `read_ready_area` bridge without recording fatal wait/refusal (`sheet_read.blood`, `run_bridges.blood`); `LAMBDA` body `tail: true` near-zero adjustment (`compile.blood`); Analysis ToolPak value-class range `@` suppression (`legacy.blood`).
+  - **F4 / F9 / F11 (`098fb00b7`, `91ce2b6d7`, `c8ef5624b`):** `CompiledPlan.{own_calls, joins_references, draws}` (`plan.blood`).
+  - **F5 (`31a3d7e4d`):** `Lowering.named_span()` binds 3-D sheet span defined names as 3-D references (`compile.blood`).
+  - **F7 / F12 / F14 / F15 (`0115a0eca`, `ab3b2b0f5`, `903885a72`, `b0009545f`, `f3db96fe4`):** `StructuralEdit.overwrites`, `ref_written.whole_lines`, `(1, max)` full-axis transform preservation, `relocated_sorted` (`Placing.Sorted`) + `shortened()`, and `ReferenceTracker.after_cut()` (`ref_transform.blood`, `ref_written.blood`, `ref_tracked.blood`, `assist.blood`).
+  - **F8 / F10 / F13 (`35f8927c6`, `f54b7d107`, `3c1d320cd`, `63b72687e`):** `worksheet_formula_display` legacy `@` callback + `name_shows_intersection`; 1-row `[@Column]` `across = true`; `bind_name` `BinaryExpr` value check; `bind_text` vs `bind_text_with_spill` (`INDIRECT` rejects chained names & worked-out expressions as `#REF!`); defined-name `tail = true`, `1×1` array near-zero adjustment, `without_signed_zeros`, and `gives_reference(OFFSET|INDIRECT)` `@` suppression.
+- **Bucket 2 — Blood-Native Upgrades (`F6`, `G1`):**
+  - **G1 (`sheet_read.blood`):** Added defaulted companion service `pub service SheetReadyRead default SheetReadyRead.None` returning sparse `AreaReadOutcome` (preventing dense whole-column OOM and avoiding churn across all 19 `SheetRead` layers).
+  - **F6 (`cfdd7eda1`):** BloodCell's capability-typed `needs { ... }` keeps nested `evaluate_slice` calls isolated without Rust's debug TLS guard.

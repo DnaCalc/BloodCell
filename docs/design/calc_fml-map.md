@@ -1,7 +1,7 @@
 # `calc_fml` (Formula Reference Binding, Compiler & Evaluator) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved & Implemented (Chunk 3)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Status:** Approved, Implemented (Chunk 3), & Synced to `278a68fb` (Wave R3)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Target Package:** `pkg/calc_fml` (`namespace calc_fml`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
@@ -9,7 +9,7 @@
 - **Syntax Cross-Reference (Chunk 1):** `$DNACALC_ROOT/crates/calc-fml/src/syntax/*` (`5` files, `2,762` LOC) already lives in `pkg/calc_syntax` — see [`docs/design/calc_syntax-map.md`](calc_syntax-map.md).
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 77ec2d12ff138f566a396ca492e795b833f336f1..HEAD -- \
+  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
     crates/calc-fml \
     crates/calc-macro-security
   ```
@@ -74,7 +74,7 @@ Note: Blood packages share a flat `namespace calc_fml` across sibling `.blood` f
 
 ## 2. Intentional Blood-Native Structural Differences (For Future Rust Diffs)
 
-When porting future upstream commits from `git log 77ec2d12ff..HEAD -- crates/calc-fml crates/calc-macro-security`, apply these exact translation rules:
+When porting future upstream commits from `git log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- crates/calc-fml crates/calc-macro-security`, apply these exact translation rules:
 
 | Rust Pattern in `DnaCalc` | BloodCell `pkg/calc_fml` Equivalent | Translation Rule for Future Commits |
 |---|---|---|
@@ -133,3 +133,17 @@ Once Phase B1 compiles and all 163 unit tests pass, Phase B2 lands with strictly
 | **Worker 2 (B2)** | `pkg/calc_fml/edges_tests.blood` | Ports all 16 `numbers_at_the_edges.rs` bit-exact subnormal/`-0.0` evaluation suites. |
 | **Worker 3 (B2)** | `pkg/calc_fml/verify_diff_tests.blood` | `pkg/verify` `verify.compare` + `(seed: u64, mut t: std.Tape)` differential & `EvalWait`-delay-invariance fuzzers (provide pure layers inside `fast`/`full` closures to satisfy `verify.compare`'s `from {}` empty effect row per `pkg.sig:18333`). |
 | **Worker 4 (B2 / Harness)** | `tools/parity-driver-rust/src/{main.rs, eval_fml.rs}`, `tools/parity_driver/{package.blood, main.blood, fml_captures.blood}`, `tools/parity-gate` | Real `pkg/calc_fml` `eval-fml-captures` (**323/323**), live Rust-vs-BloodCell `eval-fml` diff batch, 2 planted `fml` negative checks, `--milestone chunk3` & `--quick-status --milestone chunk3` (`< 25s`, `<= 1,500` chars). |
+
+---
+
+## 5. Wave R3 Sync Additions (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+| Upstream Rust File / Feature | BloodCell File (`pkg/calc_fml/`) | Wave R3 Symbols & Notes |
+|---|---|---|
+| `eval/{compile,mod,run}.rs` (`028c92313`, `287f5a54d`) | `compile.blood`, `plan.blood`, `run.blood` | `register_id` call-through-numeric-value (`registered` block, `UserCall { argc: FRAME_ARGUMENTS }`, **F1**). |
+| `eval/run.rs` (`86dabc17d`, `cfdd7eda1`, `f54b7d107`) | `run.blood` | `HYPERLINK` array+array first-name collapse, `bounds_lifted_text` 255-unit cap in `lifted_lazy`/`lazy_element` (**F2**), `1×1` array near-zero (**F10**), isolated `evaluate_slice` (**F6**). |
+| `eval/{cells,compile,legacy}.rs` (`5c50db974`, `f54b7d107`, `3c1d320cd`) | `sheet_read.blood`, `run_bridges.blood`, `compile.blood`, `legacy.blood` | `service SheetReadyRead default SheetReadyRead.None` (**G1**), non-waiting `FmlCellReader.read_ready_area`, `LAMBDA` & name `tail = true`, ToolPak / `OFFSET`/`INDIRECT` `@` suppression, `name_shows_intersection` (**F3, F10, F13**). |
+| `eval/mod.rs` (`098fb00b7`, `91ce2b6d7`, `c8ef5624b`) | `plan.blood` | `CompiledPlan.{own_calls, joins_references, draws}` (**F4, F9, F11**). |
+| `eval/compile.rs` (`31a3d7e4d`, `35f8927c6`) | `compile.blood` | `Lowering.named_span()` 3-D named spans (**F5**); 1-row `[@Column]` `across = true` (**F8**). |
+| `eval/entry.rs` (`f54b7d107`) | `entry.blood` | `without_signed_zeros(text)` (**F10**). |
+| `assist.rs`, `reference/{text,transform,written,tracked}.rs` | `assist.blood`, `ref_text.blood`, `ref_transform.blood`, `ref_written.blood`, `ref_tracked.blood` | `StructuralEdit.overwrites` (**F7**), `worksheet_formula_display` name callback & `bind_name` `BinaryExpr` (**F8**), `whole_lines` & `(1, max)` (**F12**), `bind_text` vs `bind_text_with_spill` (**F13**), `relocated_sorted`/`shortened` preserving `EXCEL_VS_RUST.md` #1 (**F14**), `after_cut()` (**F15**). |

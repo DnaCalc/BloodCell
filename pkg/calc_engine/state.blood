@@ -670,6 +670,10 @@ pub fn Bindings.anchors_moved(mut b: Bindings) {
     b.spill_columns.clear()
 }
 
+pub fn Bindings.spill_count(b: Bindings) -> u64 {
+    b.spill_slots.len()
+}
+
 pub fn Bindings.spill_nodes(b: Bindings) -> Vec<calc_value.NodeId> {
     let out: Vec<calc_value.NodeId> = Vec.with_capacity(b.spill_slots.len())
     b.spill_slots.for_each { slot =>
@@ -790,6 +794,7 @@ pub struct ReadersKey {
     pub spill_epoch: u64
     pub anchor_epoch: u64
     pub tables_deferred: bool
+    pub table_waits: u64
     pub sheets: Vec<calc_value.SheetId>
 }
 
@@ -806,6 +811,7 @@ pub fn ReadersKey.of(state: EngineState, inputs: ModelRoot) -> ReadersKey {
         spill_epoch: state.spill_epoch,
         anchor_epoch: state.anchor_epoch,
         tables_deferred: state.tables_deferred,
+        table_waits: state.table_waits.epoch(),
         sheets: move sheets,
     }
 }
@@ -1817,6 +1823,7 @@ pub struct EngineState {
     pub circular_reported: Option<calc_value.CellKey>
     pub entered: std.BTreeSet<calc_value.NodeId>
     pub tables_deferred: bool
+    pub table_waits: TableWaits
     pub spill_epoch: u64
     pub readers_cache: ReadersCache
     pub anchor_epoch: u64
@@ -2058,6 +2065,7 @@ pub fn EngineState.new(inputs: ModelRoot) -> EngineState {
         circular_reported: .None,
         entered: std.BTreeSet.new(),
         tables_deferred: false,
+        table_waits: TableWaits.new(),
         spill_epoch: 0u64,
         readers_cache: ReadersCache.new(),
         anchor_epoch: 0u64,
@@ -2427,7 +2435,13 @@ pub fn EngineState.set_environment_from_now_on(
     mut state: EngineState,
     env: calc_func.CalcEnvironment,
 ) {
-    state.environment = .Some(calc_fml.SemanticEnvironment.from_calc_environment(env))
+    let next: Option<calc_fml.SemanticEnvironment> =
+        .Some(calc_fml.SemanticEnvironment.from_calc_environment(env))
+    if !sem_env_eq(state.environment, next) {
+        state.environment = move next
+        // A formula that is due again is calculated, also when what it reads is as it was (1a0cd4c3a).
+        state.contract.day = state.contract.advance()
+    }
 }
 
 pub fn EngineState.set_clock(mut state: EngineState, clock: Option<f64>) {
@@ -2443,6 +2457,26 @@ pub fn EngineState.set_clock(mut state: EngineState, clock: Option<f64>) {
             i = i + 1u64
         }
         state.contract.invalidate(vols.view_of())
+    }
+}
+
+/// Marks every formula node that currently holds no result or awaits another cell pending (`70bfac18c`).
+pub fn EngineState.mark_valueless_pending(mut state: EngineState) {
+    let nodes: Vec<calc_value.NodeId> = []
+    state.by_anchor.for_each { _at, node =>
+        let valueless: bool = match state.results.of(node) {
+            .None => true
+            .Some(res) => res.awaits_another_cell()
+        }
+        if valueless {
+            nodes.push(node)
+        }
+    }
+    state.contract.invalidate(nodes.view_of())
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let _ins: bool = state.pending.insert(nodes[i])
+        i = i + 1u64
     }
 }
 
@@ -2691,6 +2725,7 @@ pub fn EngineState.remove_node(mut state: EngineState, node: calc_value.NodeId) 
     let _en: bool = state.entered.remove(node)
     let _rf: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
     let _ci: bool = state.changed_inputs.remove(node)
+    state.table_waits.remove(node)
     let _st: bool = state.subtotal_cells.remove(rec.anchor)
     let _pn: bool = state.pending.remove(node)
     let _rr: bool = state.range_redemand.remove(node)
@@ -2879,11 +2914,7 @@ pub fn EngineState.apply_moves(
     state.retired.clear()
     state.released_spills.clear()
     state.spills = SpillIndex.new()
-    for sp in move held_spills {
-        if state.spills.meeting_anchors(sp.area()).is_empty() {
-            state.spills.insert(move sp)
-        }
-    }
+    state.spills.insert_apart(move held_spills)
     state.cached_arrays = move new_cached
     state.blocked_spills.clear()
     state.spill_epoch = state.spill_epoch + 1u64
@@ -2909,12 +2940,34 @@ pub fn EngineState.take_spill(mut state: EngineState, anchor: calc_value.CellKey
 // Publication, Linked Workbooks, Callables & RTD Invalidation
 // ---------------------------------------------------------------------------
 
+priv fn result_origin(result: FormulaResult) -> Option<(bool, bool, bool)> {
+    match result.stamp() {
+        .Some(st) => .Some((
+            st.reads.uses_boundary_cache,
+            st.reads.uses_imported_cache,
+            st.reads.legacy_boundary,
+        ))
+        .None => .None
+    }
+}
+
 pub fn EngineState.publish_result(
     mut state: EngineState,
     node: calc_value.NodeId,
     at: calc_value.CellKey,
     move result: FormulaResult,
 ) {
+    // A reader kept because the value is the same still read how it came about,
+    // which may be otherwise now (82241334c).
+    let next_origin: Option<(bool, bool, bool)> = result_origin(result)
+    match state.results.of(node) {
+        .Some(before) => {
+            if before is .Calculated { .. } && result_origin(before) != next_origin {
+                state.certificate_context = .None
+            }
+        }
+        .None => {}
+    }
     let array: Option<Spill> = state.cached_arrays.remove(at)
     let watch: bool = match result.stamp() {
         .Some(st) => {
@@ -3709,6 +3762,24 @@ pub fn EngineState.name_dependents(state: EngineState, id: calc_value.NameId) ->
     out
 }
 
+/// The formula cells that look `key` up, whether defined or not (`3c1d320cd`).
+pub fn EngineState.name_lookups(state: EngineState, key: calc_value.NameKey) -> Vec<calc_value.CellKey> {
+    let raw: Vec<calc_value.NodeId> = []
+    state.index.namespace_dependents(key, mut raw)
+    raw.sort_unstable()
+    raw.dedup()
+    let out: Vec<calc_value.CellKey> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        match state.node_anchor(raw[i]) {
+            .Some(anc) => out.push(anc)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 pub fn EngineState.name_prerequisites(state: EngineState, id: calc_value.NameId) -> Vec<calc_value.NameId> {
     state.index.name_children(id)
 }
@@ -3835,6 +3906,7 @@ pub fn dirty_closure_nodes(
     let found: Vec<calc_value.NodeId> = []
     let area_found: Vec<calc_value.NodeId> = []
     let keys: Vec<ReadGroup> = []
+    let check_tables: bool = state.tables_deferred || state.table_waits.any()
     while true {
         let .Some(sid) = work.pop() else { break }
         let .Some(node) = slot_to_node.get_cloned(sid) else { continue }
@@ -3887,9 +3959,9 @@ pub fn dirty_closure_nodes(
             let reader: calc_value.NodeId = found[fi]
             let r_sid: u64 = reader.slot().to_u64()
             if !work.has_seen(r_sid) {
-                let skip_table: bool = if state.tables_deferred {
+                let skip_table: bool = if check_tables {
                     match state.node_anchor(reader) {
-                        .Some(r_anc) => is_table_cell(inputs, r_anc)
+                        .Some(r_anc) => state.table_cell_waits(inputs, reader, r_anc)
                         .None => false
                     }
                 } else {
@@ -3912,7 +3984,7 @@ pub fn EngineState.stale(state: EngineState, inputs: ModelRoot) -> Option<Vec<ca
     if inputs.revision() != state.revision {
         return .None
     }
-    if state.pending.len() == state.by_anchor.len() {
+    if state.pending.len() == state.by_anchor.len() && !state.table_waits.any() {
         let cells: Vec<calc_value.CellKey> = state.by_anchor.keys_cloned()
         state.retired.for_each { at => cells.push(at) }
         if !state.retired.is_empty() {
@@ -3939,6 +4011,7 @@ pub fn EngineState.stale(state: EngineState, inputs: ModelRoot) -> Option<Vec<ca
         }
         i = i + 1u64
     }
+    pending_roots.retain { n => !state.table_waits.keeps(n) }
     let closure: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, pending_roots.view_of())
     let cells: Vec<calc_value.CellKey> = Vec.with_capacity(closure.len() + state.retired.len())
     let j: u64 = 0u64
@@ -3990,6 +4063,17 @@ pub fn EngineState.circular_reported(state: EngineState) -> Option<calc_value.Ce
     }
 }
 
+/// Whether `node` at `at` is a what-if data table cell left as-is by the next calculation
+/// (tables are deferred, or `table_waits` keeps it; `c8ef5624b`).
+pub fn EngineState.table_cell_waits(
+    state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+) -> bool {
+    state.table_waits.keeps(node) || (state.tables_deferred && is_table_cell(inputs, at))
+}
+
 pub fn EngineState.needs_recalc(state: EngineState, inputs: ModelRoot) -> bool {
     let candidates: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
     state.contract.demanded.for_each { n => candidates.push(n) }
@@ -3997,15 +4081,27 @@ pub fn EngineState.needs_recalc(state: EngineState, inputs: ModelRoot) -> bool {
     let i: u64 = 0u64
     while i < candidates.len() {
         let node: calc_value.NodeId = candidates[i]
-        let skip: bool = if state.tables_deferred {
-            match state.node_anchor(node) {
-                .Some(anc) => is_table_cell(inputs, anc)
-                .None => false
-            }
-        } else {
-            false
+        let skip: bool = match state.node_anchor(node) {
+            .Some(anc) => state.table_cell_waits(inputs, node, anc)
+            .None => false
         }
         if !skip {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// `needs_recalc` excluding volatile-only and kept data-table cells (`c8ef5624b`).
+pub fn EngineState.needs_recalc_beyond_volatile(state: EngineState) -> bool {
+    let candidates: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    state.contract.demanded.for_each { n => candidates.push(n) }
+    state.range_redemand.for_each { n => candidates.push(n) }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let node: calc_value.NodeId = candidates[i]
+        if !state.volatile.contains(node) && !state.table_waits.keeps(node) {
             return true
         }
         i = i + 1u64
@@ -4020,7 +4116,10 @@ pub fn EngineState.formulas_wait(state: EngineState) -> bool {
     let i: u64 = 0u64
     while i < candidates.len() {
         let node: calc_value.NodeId = candidates[i]
-        if !state.cycle_members.contains(node) && state.node_view(node) is .Some(_) {
+        if !state.cycle_members.contains(node)
+            && !state.table_waits.keeps(node)
+            && state.node_view(node) is .Some(_)
+        {
             return true
         }
         i = i + 1u64
@@ -4041,13 +4140,9 @@ pub fn EngineState.needs_recalc_for_state(state: EngineState, inputs: ModelRoot)
     while i < candidates.len() {
         let node: calc_value.NodeId = candidates[i]
         let ignore_cyc: bool = ignored && state.cycle_members.contains(node)
-        let ignore_tbl: bool = if state.tables_deferred {
-            match state.node_anchor(node) {
-                .Some(anc) => is_table_cell(inputs, anc)
-                .None => false
-            }
-        } else {
-            false
+        let ignore_tbl: bool = match state.node_anchor(node) {
+            .Some(anc) => state.table_cell_waits(inputs, node, anc)
+            .None => false
         }
         if !ignore_cyc && !ignore_tbl {
             return true
@@ -4073,6 +4168,7 @@ pub fn EngineState.requirement_at(
     .Some(state.contract.requirement(node))
 }
 
+/// Cells of `area` whose formula calls SUBTOTAL or AGGREGATE and those spilled into by such a formula (`93ec3bcc6`).
 pub fn EngineState.subtotal_cells_in(
     state: EngineState,
     area: calc_value.GridArea,
@@ -4085,6 +4181,25 @@ pub fn EngineState.subtotal_cells_in(
         if area.contains(at) {
             out.push(at)
         }
+    }
+    let sps: Vec<Spill> = state.spills.meeting(area)
+    let si: u64 = 0u64
+    while si < sps.len() {
+        let sp: view Spill = sps[si]
+        if state.subtotal_cells.contains(sp.anchor()) {
+            match area.intersection(sp.area()) {
+                .Some(part) => {
+                    let cs: Vec<calc_value.CellKey> = area_cells_row_major(part)
+                    let ci: u64 = 0u64
+                    while ci < cs.len() {
+                        out.push(cs[ci])
+                        ci = ci + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        si = si + 1u64
     }
     out
 }
@@ -4309,6 +4424,7 @@ pub fn EngineState.snapshot_for_save(state: EngineState, save: CommandId) -> Eng
         circular_reported: state.circular_reported,
         entered: std.BTreeSet.new(),
         tables_deferred: false,
+        table_waits: state.table_waits.clone_waits(),
         spill_epoch: state.spill_epoch,
         readers_cache: ReadersCache.new(),
         anchor_epoch: state.anchor_epoch,
@@ -4422,6 +4538,7 @@ pub fn EngineState.rebuilt_holding_results(
     moved: calc_value.CellKey -> Option<calc_value.CellKey>,
 ) -> EngineState {
     let out: EngineState = state.rebuilt(inputs)
+    let spills: Vec<Spill> = []
     let old_nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
     let i: u64 = 0u64
     while i < old_nodes.len() {
@@ -4436,11 +4553,7 @@ pub fn EngineState.rebuilt_holding_results(
                         }
                         match state.spills.get(at) {
                             .Some(sp) => match sp.moved_to(to) {
-                                .Some(msp) => {
-                                    if out.spills.meeting_anchors(msp.area()).is_empty() {
-                                        out.spills.insert(move msp)
-                                    }
-                                }
+                                .Some(msp) => spills.push(move msp)
                                 .None => {}
                             }
                             .None => {}
@@ -4465,7 +4578,31 @@ pub fn EngineState.rebuilt_holding_results(
         }
         i = i + 1u64
     }
+    out.spills.insert_apart(move spills)
     out
+}
+
+priv fn EngineState.show_held(
+    mut state: EngineState,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+    move result: FormulaResult,
+) {
+    state.results.publish(node, at, move result)
+    // A clean formula shows a value it did not calculate from here on, so it and its readers are due again.
+    if state.pending.insert(node) {
+        let one: Vec<calc_value.NodeId> = [node]
+        state.contract.invalidate(one.view_of())
+        state.certificate_context = .None
+    }
+    let _en: bool = state.entered.remove(node)
+    state.sync_node_meta(node)
+}
+
+/// Spills were placed or taken away beside a calculation (`82241334c`).
+priv fn EngineState.spills_changed(mut state: EngineState) {
+    state.spill_epoch = state.spill_epoch + 1u64
+    state.certificate_context = .None
 }
 
 pub fn EngineState.hold_result(
@@ -4474,22 +4611,15 @@ pub fn EngineState.hold_result(
     move result: FormulaResult,
 ) -> bool {
     let .Some(node) = state.node_at(at) else { return false }
-    state.results.publish(node, at, result.without_stamp())
-    if state.pending.insert(node) {
-        let one: Vec<calc_value.NodeId> = [node]
-        state.contract.invalidate(one.view_of())
-        state.certificate_context = .None
-    }
-    let _en: bool = state.entered.remove(node)
+    state.show_held(node, at, result.without_stamp())
     match state.spills.remove(at) {
         .Some(sp) => {
             state.released_spills.insert(at, move sp)
-            state.spill_epoch = state.spill_epoch + 1u64
+            state.spills_changed()
         }
         .None => {}
     }
     let _ca: Option<Spill> = state.cached_arrays.remove(at)
-    state.sync_node_meta(node)
     true
 }
 
@@ -4504,6 +4634,107 @@ pub fn EngineState.hold_value(
         calc_value.NumericMode.default(),
     )
     state.hold_result(at, .Calculated { value: move value, calculation: move calc })
+}
+
+/// Formulas whose own number or spilled number changes under `round`, returning
+/// `(anchor, rounded_anchor_value, optional_rounded_spill)` for `hold_value`/`hold_spill` (`6c5ea93f3`).
+pub fn EngineState.shown_rounded(
+    state: EngineState,
+    round: (calc_value.CellKey, f64) -> Option<f64>,
+) -> Vec<(calc_value.CellKey, calc_value.CalcValue, Option<Spill>)> {
+    let changed: Vec<(calc_value.CellKey, calc_value.CalcValue, Option<Spill>)> = []
+    let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let node: calc_value.NodeId = nodes[ni]
+        match state.node_anchor(node) {
+            .Some(at) => {
+                let val_opt: Option<calc_value.CalcValue> = match state.results.of(node) {
+                    .Some(.Calculated { value, .. }) => .Some(value.clone())
+                    .Some(.FileCached { cache }) => .Some(cache.to_value())
+                    _ => .None
+                }
+                match val_opt {
+                    .Some(raw_val) => {
+                        let differs: bool = false
+                        let val: calc_value.CalcValue = match raw_val.core() {
+                            .Number { value: num } => match round(at, num) {
+                                .Some(r) => {
+                                    if std.f64.to_bits(r) != std.f64.to_bits(num) {
+                                        differs = true
+                                        calc_value.CalcValue.number(r)
+                                    } else {
+                                        raw_val
+                                    }
+                                }
+                                .None => raw_val
+                            }
+                            _ => raw_val
+                        }
+                        let sp_src: Option<Spill> = match state.spills.get(at) {
+                            .Some(sp) => .Some(sp.to_owned())
+                            .None => match state.cached_arrays.get(at) {
+                                .Some(sp) => .Some(sp.to_owned())
+                                .None => .None
+                            }
+                        }
+                        let sp_out: Option<Spill> = match move sp_src {
+                            .Some(sp) => {
+                                let shape: calc_value.ArrayShape = sp.values().shape()
+                                let first: calc_value.CellKey = sp.area().first()
+                                let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(shape.rows * shape.cols)
+                                let r_idx: u64 = 0u64
+                                while r_idx < shape.rows {
+                                    let c_idx: u64 = 0u64
+                                    while c_idx < shape.cols {
+                                        let cell_at: calc_value.CellKey = match try_cell_key(
+                                            first.sheet(),
+                                            first.row() + r_idx.to_u32(),
+                                            first.column() + c_idx.to_u32(),
+                                        ) {
+                                            .Some(k) => k
+                                            .None => first
+                                        }
+                                        let cell_v: calc_value.CalcValue = sp.value_at(cell_at)
+                                        let rounded_v: calc_value.CalcValue = match cell_v.core() {
+                                            .Number { value: num } => match round(cell_at, num) {
+                                                .Some(rv) => {
+                                                    if std.f64.to_bits(rv) != std.f64.to_bits(num) {
+                                                        differs = true
+                                                        calc_value.CalcValue.number(rv)
+                                                    } else {
+                                                        cell_v
+                                                    }
+                                                }
+                                                .None => cell_v
+                                            }
+                                            _ => cell_v
+                                        }
+                                        cells.push(move rounded_v)
+                                        c_idx = c_idx + 1u64
+                                    }
+                                    r_idx = r_idx + 1u64
+                                }
+                                let new_sp: Spill = match calc_value.CalcArray.new(shape, move cells) {
+                                    .Some(arr) => cached_spill(sp.area(), move arr, sp.is_fixed())
+                                    .None => sp
+                                }
+                                .Some(move new_sp)
+                            }
+                            .None => .None
+                        }
+                        if differs {
+                            changed.push((at, move val, move sp_out))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        ni = ni + 1u64
+    }
+    changed
 }
 
 pub fn EngineState.hold_spill(mut state: EngineState, move spill: Spill) {
@@ -4529,7 +4760,7 @@ pub fn EngineState.hold_spill(mut state: EngineState, move spill: Spill) {
             if state.cached_arrays.meeting_anchors(spill.area()).is_empty() {
                 state.cached_arrays.insert(move spill)
             }
-            state.spill_epoch = state.spill_epoch + 1u64
+            state.spills_changed()
         }
         .Some(false) => {
             if spill.is_fixed() {
@@ -4543,7 +4774,7 @@ pub fn EngineState.hold_spill(mut state: EngineState, move spill: Spill) {
             if state.spills.meeting_anchors(spill.area()).is_empty() {
                 state.spills.insert(move spill)
             }
-            state.spill_epoch = state.spill_epoch + 1u64
+            state.spills_changed()
         }
         .None => {}
     }

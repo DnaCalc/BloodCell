@@ -7,8 +7,19 @@ namespace calc_engine
 // Synced from $DNACALC_ROOT/crates/calc-engine/src/{recalc.rs, pinned.rs}
 // ---------------------------------------------------------------------------
 
-/// Maximum spill/dependency-repair waves per recalculation before refusing unsettled nodes.
-pub const MAX_WAVES: u32 = 32u32
+/// Minimum spill/dependency-repair waves per recalculation (`19cbecd1f`).
+pub const FEWEST_WAVES: u32 = 32u32
+
+/// Maximum spill/dependency-repair waves per recalculation (`19cbecd1f`).
+pub const MOST_WAVES: u64 = 1024u64
+
+/// Dynamic spill/repair wave limit: `(spill_count + 2).min(1024).max(32)` (`19cbecd1f`).
+pub fn wave_limit(state: EngineState) -> u32 {
+    let n: u64 = state.bindings.spill_count() + 2u64
+    let capped: u64 = if n > MOST_WAVES { MOST_WAVES } else { n }
+    let floored: u64 = if capped < FEWEST_WAVES.to_u64() { FEWEST_WAVES.to_u64() } else { capped }
+    floored.to_u32()
+}
 
 /// Maximum volatile dynamic-array size-change evaluations per anchor before `#SPILL!`.
 pub const MAX_SIZING_EVALUATIONS: u32 = 8u32
@@ -117,6 +128,7 @@ pub struct Done {
 pub enum CellAttempt {
     Done { done: Done }
     EvaluatedHold { done: Done }
+    Kept
     Waits { on: calc_value.NodeId, cell: calc_value.CellKey }
     AsyncWait
     Yielded
@@ -253,6 +265,7 @@ pub struct RecalcWork {
     pub static_cyclic: std.BTreeSet<calc_value.NodeId>
     pub below: std.BTreeSet<calc_value.NodeId>
     pub kept: std.BTreeSet<calc_value.NodeId>
+    pub kept_spread: bool
     pub iteration: IterationSettings
     pub passes: u32
     pub iteration_complete: bool
@@ -434,7 +447,7 @@ pub fn RecalcWork.iterating(w: RecalcWork) -> bool {
 pub fn RecalcWork.iterative_range(w: RecalcWork) -> bool {
     w.iteration.enabled
         && (w.admission.scope is .Range { .. })
-        && w.admission.selection != .FormulaEntry
+        && !w.admission.selection.enters_cycles()
 }
 
 pub fn RecalcWork.uses_displayed_precision(w: RecalcWork) -> bool {
@@ -495,7 +508,8 @@ priv fn RecalcWork.open_pass(mut w: RecalcWork, reason: PassReason) {
 }
 
 /// Starting seed for an iterative calculation cell:
-/// newly entered -> `0.0`, prior `Calculated` -> value, `FileCached` -> value, else `0.0`.
+/// newly entered -> `0.0`, prior `Calculated` -> value, `FileCached` -> value,
+/// otherwise empty text `""` (Excel opens a file's valueless circular formula with `""`; `e4e01c5a4`).
 pub fn starting_value(state: EngineState, node: calc_value.NodeId) -> calc_value.CalcValue {
     if state.entered.contains(node) {
         return calc_value.CalcValue.number(0.0)
@@ -503,7 +517,8 @@ pub fn starting_value(state: EngineState, node: calc_value.NodeId) -> calc_value
     match state.results.of(node) {
         .Some(.Calculated { value, .. }) => value.clone()
         .Some(.FileCached { cache }) => cache.to_value()
-        _ => calc_value.CalcValue.number(0.0)
+        .None => calc_value.CalcValue.text(calc_value.ExcelText.from_utf16_code_units([]))
+        .Some(.NotModeled { .. }) => calc_value.CalcValue.number(0.0)
     }
 }
 
@@ -749,6 +764,113 @@ priv layer SwallowWaitSheetRead: calc_fml.SheetRead needs { calc_fml.SheetRead }
 // begin_recalc / begin_recalc_scoped / supersede_recalc
 // ---------------------------------------------------------------------------
 
+/// Whether `scope` meets circles and holds none of them whole (`244e9f0ee`, Excel 16.0.20729
+/// `other-ic-range-*` and `other-ic-interest-partial`). Beside a whole circle Excel leaves
+/// the formula of a divided one too (`row-major-circle-fresh`).
+priv fn divides_cycles_reach(
+    from: calc_value.NodeId,
+    edges: Map<calc_value.NodeId, Vec<calc_value.NodeId>>,
+) -> std.BTreeSet<calc_value.NodeId> {
+    let seen: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let _ins0: bool = seen.insert(from)
+    let stack: Vec<calc_value.NodeId> = [from]
+    let si: u64 = 0u64
+    while si < stack.len() {
+        let cur: calc_value.NodeId = stack[si]
+        si = si + 1u64
+        match edges.get_view(cur) {
+            .Some(ns) => {
+                let i: u64 = 0u64
+                while i < ns.len() {
+                    if seen.insert(ns[i]) {
+                        stack.push(ns[i])
+                    }
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    seen
+}
+
+priv fn divides_cycles(
+    state: EngineState,
+    inputs: ModelRoot,
+    scope: CalcScope,
+    cyclic: std.BTreeSet<calc_value.NodeId>,
+) -> bool {
+    let any_inside: bool = false
+    let all_inside: bool = true
+    cyclic.for_each { node =>
+        if scope.contains(live_anchor(state, node)) {
+            any_inside = true
+        } else {
+            all_inside = false
+        }
+    }
+    if all_inside || !any_inside {
+        return false
+    }
+    let readers: Map<calc_value.NodeId, Vec<calc_value.NodeId>> = Map.new()
+    let read_from: Map<calc_value.NodeId, Vec<calc_value.NodeId>> = Map.new()
+    let cyc_vec: Vec<calc_value.NodeId> = cyclic.to_vec_cloned()
+    let ci: u64 = 0u64
+    while ci < cyc_vec.len() {
+        let node: calc_value.NodeId = cyc_vec[ci]
+        let found: Vec<calc_value.NodeId> = []
+        let anchor: calc_value.CellKey = live_anchor(state, node)
+        state.index.dependents_of_cell(inputs, anchor, mut found)
+        let areas: Vec<calc_value.GridArea> = published_areas(state, inputs, node)
+        let ai: u64 = 0u64
+        while ai < areas.len() {
+            state.index.dependents_of_area(inputs, areas[ai], mut found)
+            ai = ai + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < found.len() {
+            let rdr: calc_value.NodeId = found[fi]
+            if cyclic.contains(rdr) {
+                let existed_r: bool = readers.modify(node) { mut v => v.push(rdr) }
+                if !existed_r {
+                    readers.insert(node, [rdr])
+                }
+                let existed_f: bool = read_from.modify(rdr) { mut v => v.push(node) }
+                if !existed_f {
+                    read_from.insert(rdr, [node])
+                }
+            }
+            fi = fi + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let done: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let all_divided: bool = true
+    let j: u64 = 0u64
+    while j < cyc_vec.len() {
+        let node: calc_value.NodeId = cyc_vec[j]
+        if scope.contains(live_anchor(state, node)) && !done.contains(node) {
+            let fwd: std.BTreeSet<calc_value.NodeId> = divides_cycles_reach(node, readers)
+            let bwd: std.BTreeSet<calc_value.NodeId> = divides_cycles_reach(node, read_from)
+            let circle_all_inside: bool = true
+            fwd.for_each { m =>
+                if bwd.contains(m) {
+                    let _ins: bool = done.insert(m)
+                    if !scope.contains(live_anchor(state, m)) {
+                        circle_all_inside = false
+                    }
+                }
+            }
+            if circle_all_inside {
+                all_divided = false
+                break
+            }
+        }
+        j = j + 1u64
+    }
+    all_divided
+}
+
 priv fn begin_with_scope_fpu(
     mut state: EngineState,
     inputs: ModelRoot,
@@ -767,6 +889,9 @@ priv fn begin_with_scope_fpu(
         if !valid_entry {
             return .Err(.InvalidScope { sheet: .None })
         }
+    }
+    if requested_selection == .SinglePass && !(scope is .Range { .. }) {
+        return .Err(.InvalidScope { sheet: .None })
     }
     match scope {
         .Workbook => {}
@@ -920,6 +1045,13 @@ priv fn begin_with_scope_fpu(
     }
 
     let demanded: Vec<calc_value.NodeId> = state.contract.demanded.to_vec_cloned()
+    let changed_for_tables: Option<std.BTreeSet<calc_value.NodeId>> = if state.table_waits.in_question() {
+        let ch: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        state.pending.for_each { n => let _ins: bool = ch.insert(n) }
+        .Some(move ch)
+    } else {
+        .None
+    }
 
     // Bind every unbound pending node
     match bind_unbound(mut state, inputs) {
@@ -997,8 +1129,8 @@ priv fn begin_with_scope_fpu(
         }
     }
 
-    let selection: EvalSelection = if requested_selection == .FormulaEntry {
-        .FormulaEntry
+    let selection: EvalSelection = if requested_selection.enters_cycles() {
+        requested_selection
     } else if state.contract.force_all {
         state.contract.force_all = false
         .ForceAll
@@ -1034,7 +1166,11 @@ priv fn begin_with_scope_fpu(
         }
     }
 
-    let iteration: IterationSettings = inputs.definitions.iteration
+    let iteration: IterationSettings = if selection == .SinglePass {
+        IterationSettings.new(true, 1u32, inputs.definitions.iteration.max_change())
+    } else {
+        inputs.definitions.iteration
+    }
     if iteration.enabled && !selection.forces_all() && !(scope is .Workbook) {
         let scoped_cycles: Vec<calc_value.NodeId> = []
         state.cycle_members.for_each { node =>
@@ -1053,6 +1189,12 @@ priv fn begin_with_scope_fpu(
                 ai = ai + 1u64
             }
         }
+    }
+
+    let renewed: bool = (selection.forces_all() && (scope is .Workbook)) || mode_changed
+    match move changed_for_tables {
+        .Some(ch) => table_waits_settle(mut state, inputs, ch, renewed)
+        .None => {}
     }
 
     // Build root set
@@ -1137,6 +1279,19 @@ priv fn begin_with_scope_fpu(
         let _ins: bool = root_set.insert(force_roots[fri])
         fri = fri + 1u64
     }
+    if state.table_waits.any() {
+        let drop_kept: Vec<calc_value.NodeId> = []
+        root_set.for_each { n =>
+            if state.table_waits.keeps(n) {
+                drop_kept.push(n)
+            }
+        }
+        let dki: u64 = 0u64
+        while dki < drop_kept.len() {
+            let _rm: bool = root_set.remove(drop_kept[dki])
+            dki = dki + 1u64
+        }
+    }
 
     let roots_vec: Vec<calc_value.NodeId> = []
     root_set.for_each { n =>
@@ -1175,7 +1330,7 @@ priv fn begin_with_scope_fpu(
     let cache: ReadersCache = std.mem.take<ReadersCache>(mut state.readers_cache)
     cache.validate(state, inputs)
     let sweeps: bool = iteration.enabled
-        && (!(scope is .Range { .. }) || selection == .FormulaEntry)
+        && (!(scope is .Range { .. }) || selection.enters_cycles())
 
     let scheduled: Scheduled = if skip_expand {
         state.readers_cache = move cache
@@ -1214,6 +1369,26 @@ priv fn begin_with_scope_fpu(
                 })
             }
         }
+    }
+
+    // Manual Range.Calculate on some cells of a circle works each out once, from what the
+    // others hold. A whole circle in the range stays as it is (Excel 16.0.20729, 244e9f0ee).
+    if iteration.enabled
+        && selection == .ForceAll
+        && poststate == .StillRequired
+        && (scope is .Range { .. })
+        && divides_cycles(state, inputs, scope, scheduled.cyclic)
+    {
+        return begin_with_scope_fpu(
+            mut state,
+            inputs,
+            mode,
+            scope,
+            .SinglePass,
+            empty_successor,
+            poststate,
+            mutant,
+        )
     }
 
     // Filter to scope
@@ -1323,6 +1498,7 @@ priv fn begin_with_scope_fpu(
         static_cyclic: std.BTreeSet.new(),
         below: std.BTreeSet.new(),
         kept: std.BTreeSet.new(),
+        kept_spread: false,
         iteration,
         passes: 0u32,
         iteration_complete: false,
@@ -1847,7 +2023,8 @@ priv fn placed_holds(
     false
 }
 
-/// Computes `dynamic = footprint \ placed` (Invariant #1).
+/// Computes `dynamic = footprint \ placed` (Invariant #1), omitting sub-areas already
+/// covered by an immediately preceding wider area (`12b906dca`).
 pub fn dynamic_prerequisites(
     state: EngineState,
     node: calc_value.NodeId,
@@ -1871,12 +2048,22 @@ pub fn dynamic_prerequisites(
     }
     let out: Vec<Prerequisite> = []
     let seen: Set<Prerequisite> = Set.new()
+    let whole: Option<calc_value.GridArea> = .None
     let i: u64 = 0u64
     while i < footprint.len() {
         let area: calc_value.GridArea = footprint[i]
-        let edge: Prerequisite = area_prerequisite(area)
-        if !placed_holds(instance, placed_vec.view_of(), area) && seen.insert(edge) {
-            out.push(edge)
+        let covered_by_whole: bool = match whole {
+            .Some(w) => w.intersection(area) == .Some(area)
+            .None => false
+        }
+        if !covered_by_whole {
+            if area.cell_count() > 1u64 {
+                whole = .Some(area)
+            }
+            let edge: Prerequisite = area_prerequisite(area)
+            if !placed_holds(instance, placed_vec.view_of(), area) && seen.insert(edge) {
+                out.push(edge)
+            }
         }
         i = i + 1u64
     }
@@ -1959,6 +2146,8 @@ pub fn build_live_read_context(work: RecalcWork) -> LiveReadContext {
         boundary_caches: move boundary_opt,
         iterates: move iterates_opt,
         kept_nodes: move kept_opt,
+        own_cells: .None,
+        tried: .None,
         cached_observation: false,
         displayed_values: false,
         observer_reuses_reads: work.observer_reuses_reads,
@@ -2010,9 +2199,6 @@ priv fn compute_array_outcome(
             }
         }
         .LegacyFill { area } => {
-            if value.is_callable() {
-                return .Ok(.Scalar { value: move value })
-            }
             try {
                 let sp: Spill = fill_of(area, value)?
                 .Ok(.Fills { spill: move sp })
@@ -2447,6 +2633,14 @@ priv fn work_manual_workbook(state: EngineState, work: RecalcWork) -> bool {
         }
 }
 
+priv fn work_automatic_workbook(state: EngineState, work: RecalcWork) -> bool {
+    (work.admission.scope is .Workbook)
+        && match state.workbook_facts {
+            .Some(wf) => wf.calculation_mode == .Some(.Automatic)
+            .None => false
+        }
+}
+
 priv fn work_manual_entry(state: EngineState, work: RecalcWork, node: calc_value.NodeId) -> bool {
     state.entered.contains(node)
         && (work.admission.selection == .FormulaEntry || work_manual_workbook(state, work))
@@ -2461,6 +2655,73 @@ priv fn footprint_meets_area(areas: [calc_value.GridArea], extent: calc_value.Gr
         i = i + 1u64
     }
     false
+}
+
+/// Whether what keeps the formula at `anchor` from filling `extent` are formulas that do not
+/// read `anchor` (Excel 20729 `spill-own-source` vs Excel 20625 `dc-mlhgn`, `3ecd2c263`).
+priv fn only_other_formulas_block(
+    state: EngineState,
+    inputs: ModelRoot,
+    anchor: calc_value.CellKey,
+    extent: calc_value.GridArea,
+) -> bool {
+    let blocks: bool = false
+    match inputs.cells(extent) {
+        .Some(cs) => {
+            let i: u64 = 0u64
+            while i < cs.len() {
+                let at: calc_value.CellKey = cs[i].0
+                if at != anchor {
+                    if !(cs[i].1 is .Formula { .. }) {
+                        return false
+                    }
+                    let reads_anchor: bool = match state.node_at(at) {
+                        .Some(nid) => match state.node_view(nid) {
+                            .Some(rec) => {
+                                let hit: bool = false
+                                match rec.prerequisites() {
+                                    .Some(ps) => {
+                                        let pi: u64 = 0u64
+                                        while pi < ps.len() {
+                                            match ps[pi] {
+                                                .Cell { at: r } => { if r == anchor { hit = true; break } }
+                                                .Area { area: a } => { if a.contains(anchor) { hit = true; break } }
+                                                _ => {}
+                                            }
+                                            pi = pi + 1u64
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                if !hit {
+                                    let dps: [Prerequisite] = rec.dynamic_prerequisites()
+                                    let di: u64 = 0u64
+                                    while di < dps.len() {
+                                        match dps[di] {
+                                            .Cell { at: r } => { if r == anchor { hit = true; break } }
+                                            .Area { area: a } => { if a.contains(anchor) { hit = true; break } }
+                                            _ => {}
+                                        }
+                                        di = di + 1u64
+                                    }
+                                }
+                                hit
+                            }
+                            .None => true
+                        }
+                        .None => true
+                    }
+                    if reads_anchor {
+                        return false
+                    }
+                    blocks = true
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    blocks
 }
 
 priv fn finalize_placement(
@@ -2517,6 +2778,20 @@ priv fn finalize_placement(
             }
             .None => {}
         }
+    }
+    // Without Manual calculation a reference that holds its own cell is on a circle before
+    // anything looks at the formulas in its way (Excel 20729, spill-own-source sheet Row),
+    // unless one of them reads this formula (Excel 20625, dc-mlhgn; 3ecd2c263).
+    let blocked_hits_self: bool = match blocked_ref {
+        .Some((ext, src)) => src.contains(anchor) && only_other_formulas_block(state, inputs, anchor, ext)
+        .None => false
+    }
+    if role == .Spill
+        && !work.iteration.enabled
+        && work_automatic_workbook(state, work)
+        && blocked_hits_self
+    {
+        return .Waits { on: node, cell: anchor }
     }
 
     let outcome_res: Result<SpillOutcome, Result<(calc_value.NodeId, calc_value.CellKey), NotModeled>> =
@@ -2600,8 +2875,9 @@ priv fn finalize_placement(
         }
     }
 
-    // Excel 20625 (dc-mlhgn, recalc.rs:9819-9859): manual entry uses provisional zero even for
-    // a scalar; later commands that meet the cycle keep the entry result.
+    // Excel 20625/20729 (dc-mlhgn, f54b7d107): manual entry uses provisional zero even for
+    // a scalar; freed blocked spills and freshly entered spills beside their source finish once
+    // and hold from there on.
     let evaluated_hold: bool = prior_blank_read
     if !work.iteration.enabled
         && !(outcome is .Blocked { .. })
@@ -2619,16 +2895,17 @@ priv fn finalize_placement(
             }
             _ => false
         }
+        let freed: bool = !entered && !was_held && state.blocked_spills.contains(anchor)
         let expanding: bool = !entered
             && !spill_anchor_read
             && !was_held
             && manual_wb
             && !state.volatile.contains(node)
             && (state.result_of(node, anchor) is .Some(.Calculated { .. }))
-        if spill_anchor_read || ((manual_ent || was_held || expanding) && reads_child) {
-            if manual_ent || expanding {
+        if spill_anchor_read || ((entered || was_held || expanding || freed) && reads_child) {
+            if manual_ent || expanding || ((entered || freed) && !spill_anchor_read) {
                 evaluated_hold = true
-            } else if was_held || (outcome is .Scalar { .. }) {
+            } else {
                 return .Waits { on: node, cell: anchor }
             }
         }
@@ -2966,7 +3243,7 @@ pub fn evaluate_cell_attempt(
         let mode_copy: calc_value.NumericMode = work.calculation.mode().to_owned()
         let env_copy: Option<calc_func.CalcEnvironment> = work.environment.clone()
         let dt_out: TableOutcome = provide { EngineDataTableRounder(state, uses_prec) } {
-            evaluate_data_table_cell(
+            evaluate_data_table_cell_seeded(
                 state,
                 inputs,
                 work.progress,
@@ -2977,10 +3254,12 @@ pub fn evaluate_cell_attempt(
                 tbl_copy,
                 anchor,
                 mut work.table_sets,
+                state.random_seed,
+                work.calculation.tick().get(),
             )
         }
         match dt_out {
-            .Value { value, external_cached } => {
+            .Value { value, external_cached, earlier } => {
                 let calc: Calculation = work.calculation.clone_calc()
                 calc.external_cache = external_cached
                 if external_cached {
@@ -2991,13 +3270,13 @@ pub fn evaluate_cell_attempt(
                         result: .Calculated { value: move value, calculation: move calc },
                         spill: .None,
                         blocked: .None,
-                        dynamic: [],
+                        dynamic: move earlier,
                         udf_volatile: .None,
                     },
                 }
             }
             .Waits { on, cell } => return .Waits { on, cell }
-            .Kept => return .Waits { on: node, cell: anchor }
+            .Kept => return .Kept
             .Refused { reason } => {
                 return .Done {
                     done: Done {
@@ -3027,7 +3306,72 @@ pub fn evaluate_cell_attempt(
         }
     }
 
-    // 4. Placed formula evaluation (borrowing cached FormulaInstance — Risk R3!)
+    // 4. Placed formula evaluation (with CSE old-array self-reference cell-by-cell fallback, f54b7d107)
+    let old_array_area: Option<calc_value.GridArea> = match state.bindings.get_view(node) {
+        .Some(.Placed { instance, role: .LegacyFill { area }, .. }) => {
+            if !instance.plan_view().has_user_calls() { .Some(area) } else { .None }
+        }
+        _ => .None
+    }
+    let iterated_old: Option<calc_value.GridArea> = match old_array_area {
+        .Some(area) => {
+            if work.iterating() && work.iterates.contains(node) { .Some(area) } else { .None }
+        }
+        .None => .None
+    }
+    let initial_own: Option<Spill> = match iterated_old {
+        .Some(area) => .Some(last_cells(state, work, node, area))
+        .None => .None
+    }
+    let read_hit_area: bool = false
+    let attempt: CellAttempt = evaluate_placed_cell_attempt(
+        state,
+        inputs,
+        mut work,
+        node,
+        anchor,
+        finite_budget,
+        lines,
+        move initial_own,
+        old_array_area,
+        mut read_hit_area,
+    )
+    match old_array_area {
+        .Some(area) => {
+            let needs_cbc: bool = match attempt {
+                .Waits { on, .. } => on == node
+                .Done { .. } => (iterated_old is .Some(_)) && read_hit_area
+                _ => false
+            }
+            if needs_cbc {
+                return cell_by_cell(state, inputs, mut work, node, anchor, area, lines)
+            }
+        }
+        .None => {}
+    }
+    attempt
+}
+
+priv fn evaluate_placed_cell_attempt(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    node: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+    finite_budget: bool,
+    lines: Lines,
+    move own_cells: Option<Spill>,
+    check_area: Option<calc_value.GridArea>,
+    mut hit_check_area: bool,
+) -> CellAttempt needs {
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    let live_ctx: LiveReadContext = build_live_read_context(work)
+    live_ctx.own_cells = move own_cells
     let .Some(.Placed { instance, role, .. }) = state.bindings.get_view(node) else {
         return .Done {
             done: Done {
@@ -3107,11 +3451,10 @@ pub fn evaluate_cell_attempt(
     }
 
     let has_user_calls: bool = instance.plan_view().has_user_calls()
-    let manual_wb: bool = work_manual_workbook(state, work)
     let manual_ent: bool = work_manual_entry(state, work, node)
     let kept_active: bool = !work.iteration.enabled
     let eff_init: ReadEffects = ReadEffects.for_cell(inputs, node, anchor)
-    if kept_active && !work.kept.is_empty() && manual_wb && !has_user_calls
+    if kept_active && work.kept_spread && !has_user_calls
         && (inst_role == .Cell || inst_role == .Spill)
     {
         eff_init.enable_prior_blank_read = true
@@ -3125,7 +3468,6 @@ pub fn evaluate_cell_attempt(
         eff_init.lazy_anchor = inst_role == .Spill
             && !manual_ent
             && !state.entered.contains(node)
-            && manual_wb
             && (state.spills.get(anchor) is .Some(_))
     }
     eff_init.own_lines = inst_role != .Cell
@@ -3153,7 +3495,7 @@ pub fn evaluate_cell_attempt(
     work.last_entered_evaluator = true
 
     // Run evaluation: use EvalContinuation when already suspended or when formula has user calls,
-    // and `evaluate_streaming_or_suspend` on the fast path so any EvalWait preserves partial VM progress.
+    // and `evaluate_streaming_ready_or_suspend` on the fast path so any EvalWait preserves partial VM progress.
     let eval_result: Option<Result<calc_value.CalcValue, calc_fml.EvalFault>> = .None
     let caught_wait: Option<calc_value.CellKey> = .None
     let yielded_cont: Option<calc_fml.EvalContinuation> = .None
@@ -3199,6 +3541,7 @@ pub fn evaluate_cell_attempt(
                 SheetRead.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, lines),
                 calc_fml.SheetRead.TraceWith(trace_mtx),
                 SheetAreaStream.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, trace_mtx),
+                SheetReadyRead.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, trace_mtx),
                 calc_fml.ReadTraceControl.Null,
                 SpillCheck.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, spill_chk_mtx),
                 calc_fml.EvalObserver.Null,
@@ -3213,7 +3556,7 @@ pub fn evaluate_cell_attempt(
                 calc_func.ConditionalObserver.Null,
                 calc_func.CubeProvider.Null,
             } {
-                cont.advance_streaming(eval_ctx, quantum)
+                cont.advance_streaming_ready(eval_ctx, quantum)
             }
         }
         match step_out {
@@ -3261,6 +3604,7 @@ pub fn evaluate_cell_attempt(
                 SheetRead.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, lines),
                 calc_fml.SheetRead.TraceWith(trace_mtx),
                 SheetAreaStream.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, trace_mtx),
+                SheetReadyRead.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, trace_mtx),
                 calc_fml.ReadTraceControl.Null,
                 SpillCheck.Live(state, inputs, work.progress, work.spills, live_ctx, eff_mtx, spill_chk_mtx),
                 calc_fml.EvalObserver.Null,
@@ -3275,7 +3619,7 @@ pub fn evaluate_cell_attempt(
                 calc_func.ConditionalObserver.Null,
                 calc_func.CubeProvider.Null,
             } {
-                match calc_fml.evaluate_streaming_or_suspend(instance, mut work.scratch, eval_ctx) {
+                match calc_fml.evaluate_streaming_ready_or_suspend(instance, mut work.scratch, eval_ctx) {
                     .Ok(outcome) => eval_result = .Some(move outcome)
                     .Err(cont) => {
                         pending_ext = cont.pending_external()
@@ -3375,6 +3719,14 @@ pub fn evaluate_cell_attempt(
         tsi = tsi + 1u64
     }
     fp.extend_areas(eff_final.footprint_areas.view_of())
+    match check_area {
+        .Some(chk) => {
+            if footprint_meets_area(fp.areas.view_of(), chk) {
+                hit_check_area = true
+            }
+        }
+        .None => {}
+    }
 
     // Stamp consumed reads at slice completion (before .Waits / .AsyncWait / .Yielded / .Done)
     // matching Rust recalc.rs:8618-8654.
@@ -3455,9 +3807,10 @@ pub fn evaluate_cell_attempt(
             }
         }
 
-    // Rust recalc.rs:9527-9532: check kept_read BEFORE uncomputed/wait_pair!
+    // Rust recalc.rs:9527-9532 / 10236-10237: check kept_read BEFORE uncomputed/wait_pair
+    // and return distinct CellAttempt.Kept (never overloaded as self-wait for cell_by_cell!).
     if eff_final.kept && !work.iteration.enabled {
-        return .Waits { on: node, cell: anchor }
+        return .Kept
     }
 
     match wait_pair {
@@ -3846,6 +4199,344 @@ pub fn evaluate_cell_attempt(
     }
 }
 
+/// The cells of the old array formula `node` over `area` before this evaluation:
+/// zeros for one just entered (`f54b7d107`).
+priv fn last_cells(
+    state: EngineState,
+    work: RecalcWork,
+    node: calc_value.NodeId,
+    area: calc_value.GridArea,
+) -> Spill {
+    let at: calc_value.CellKey = area.first()
+    match work.spills.get(at) {
+        .Some(sp) => {
+            if sp.area() == area {
+                return sp.to_owned()
+            }
+        }
+        .None => {}
+    }
+    if !state.entered.contains(node) {
+        let prev_opt: Option<Spill> = match state.result(at) {
+            .Some(.Calculated { .. }) => match state.spills.get(at) {
+                .Some(sp) => .Some(sp.to_owned())
+                .None => .None
+            }
+            .Some(.FileCached { .. }) => match state.cached_arrays.get(at) {
+                .Some(sp) => .Some(sp.to_owned())
+                .None => .None
+            }
+            _ => .None
+        }
+        match move prev_opt {
+            .Some(sp) => {
+                if sp.area() == area {
+                    return sp
+                }
+            }
+            .None => {}
+        }
+    }
+    spill_cells_of(area, { _idx => calc_value.CalcValue.number(0.0) })
+}
+
+/// Works out an old CSE array formula over `area` that reads its own cells cell by cell
+/// (`Excel 20729`, `array-own-cells`, `creator-cse-*`; `f54b7d107`).
+priv fn cell_by_cell(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+    area: calc_value.GridArea,
+    lines: Lines,
+) -> CellAttempt needs {
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    let work_limit: u64 = 1u64 << 24u64
+    let count: u64 = area.cell_count()
+    if count > work_limit / 8u64 {
+        let _rm: Option<SuspendedEval> = work.suspended.remove(node)
+        return .Done { done: refused_done(work, circular_refusal()) }
+    }
+    let unlike: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.error(.GettingData),
+        calc_value.CalcValue.number(1073741827.625),
+        calc_value.CalcValue.number(-1073741831.375),
+    ]
+    let known: Vec<Option<calc_value.CalcValue>> = Vec.with_capacity(count)
+    let ki0: u64 = 0u64
+    while ki0 < count {
+        known.push(.None)
+        ki0 = ki0 + 1u64
+    }
+    let work_cells: u64 = 0u64
+    let dummy_hit: bool = false
+    while true {
+        let found: Option<Vec<Option<calc_value.CalcValue>>> = .None
+        let ui: u64 = 0u64
+        while ui < unlike.len() {
+            let sentinel: calc_value.CalcValue = unlike[ui].clone()
+            let own: Spill = spill_cells_of(area) { idx =>
+                match known[idx] {
+                    .Some(v) => v.clone()
+                    .None => sentinel.clone()
+                }
+            }
+            let _rm_s: Option<SuspendedEval> = work.suspended.remove(node)
+            let _rm_p: Option<PendingPlacement> = work.placements.remove(node)
+            let att: CellAttempt = evaluate_placed_cell_attempt(
+                state,
+                inputs,
+                mut work,
+                node,
+                at,
+                false,
+                lines,
+                .Some(move own),
+                .None,
+                mut dummy_hit,
+            )
+            let done: Done = match move att {
+                .Done { done: d } => d
+                .Waits { on, cell } => {
+                    let _rm_s2: Option<SuspendedEval> = work.suspended.remove(node)
+                    if on == node {
+                        return .Done { done: refused_done(work, circular_refusal()) }
+                    }
+                    return .Waits { on, cell }
+                }
+                other => {
+                    let _rm_s3: Option<SuspendedEval> = work.suspended.remove(node)
+                    return other
+                }
+            }
+            let .Some(filled) = done.spill else {
+                return .Done { done: move done }
+            }
+            let shape: calc_value.ArrayShape = filled.values().shape()
+            let total: u64 = shape.rows * shape.cols
+            let row_vals: Vec<calc_value.CalcValue> = Vec.with_capacity(total)
+            let r: u64 = 0u64
+            while r < shape.rows {
+                let c: u64 = 0u64
+                while c < shape.cols {
+                    match filled.values().get(r, c) {
+                        .Some(v) => row_vals.push(v.to_owned())
+                        .None => row_vals.push(calc_value.CalcValue.empty())
+                    }
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            found = match move found {
+                .None => {
+                    let init_f: Vec<Option<calc_value.CalcValue>> = Vec.with_capacity(total)
+                    let fi: u64 = 0u64
+                    while fi < total {
+                        init_f.push(.Some(row_vals[fi].clone()))
+                        fi = fi + 1u64
+                    }
+                    .Some(move init_f)
+                }
+                .Some(prev_f) => {
+                    let next_f: Vec<Option<calc_value.CalcValue>> = Vec.with_capacity(total)
+                    let fi: u64 = 0u64
+                    while fi < total && fi < prev_f.len() {
+                        match prev_f[fi] {
+                            .Some(one) => {
+                                if one == row_vals[fi] {
+                                    next_f.push(.Some(one.clone()))
+                                } else {
+                                    next_f.push(.None)
+                                }
+                            }
+                            .None => next_f.push(.None)
+                        }
+                        fi = fi + 1u64
+                    }
+                    .Some(move next_f)
+                }
+            }
+            ui = ui + 1u64
+        }
+        let more: bool = false
+        let all_known: bool = true
+        match move found {
+            .Some(fvec) => {
+                let fi: u64 = 0u64
+                while fi < count && fi < fvec.len() {
+                    if known[fi] is .None {
+                        match fvec[fi] {
+                            .Some(v) => {
+                                known[fi] = .Some(v.clone())
+                                more = true
+                            }
+                            .None => {
+                                all_known = false
+                            }
+                        }
+                    }
+                    fi = fi + 1u64
+                }
+            }
+            .None => {
+                all_known = false
+            }
+        }
+        work_cells = work_cells + count
+        if !more || all_known {
+            break
+        }
+        if work_cells > work_limit / 8u64 {
+            let _rm: Option<SuspendedEval> = work.suspended.remove(node)
+            return .Done { done: refused_done(work, circular_refusal()) }
+        }
+    }
+
+    let circle: bool = false
+    let ci: u64 = 0u64
+    while ci < count {
+        if known[ci] is .None {
+            circle = true
+            break
+        }
+        ci = ci + 1u64
+    }
+    if circle && work.iteration.enabled {
+        let _rm_s: Option<SuspendedEval> = work.suspended.remove(node)
+        let _rm_p: Option<PendingPlacement> = work.placements.remove(node)
+        if work.iterating() && work.iterates.contains(node) {
+            let own: Spill = last_cells(state, work, node, area)
+            return evaluate_placed_cell_attempt(
+                state,
+                inputs,
+                mut work,
+                node,
+                at,
+                false,
+                lines,
+                .Some(move own),
+                .None,
+                mut dummy_hit,
+            )
+        }
+        return .Waits { on: node, cell: at }
+    }
+    if circle && !state.entered.contains(node) {
+        let held_opt: Option<(calc_value.CalcValue, Spill)> = match state.result(at) {
+            .Some(.Calculated { value, .. }) => match state.spills.get(at) {
+                .Some(sp) => if sp.area() == area { .Some((value.clone(), sp.to_owned())) } else { .None }
+                .None => .None
+            }
+            .Some(.FileCached { cache }) => match state.cached_arrays.get(at) {
+                .Some(sp) => if sp.area() == area { .Some((cache.to_value(), sp.to_owned())) } else { .None }
+                .None => .None
+            }
+            _ => .None
+        }
+        match move held_opt {
+            .Some((value, spill)) => {
+                let _rm_s: Option<SuspendedEval> = work.suspended.remove(node)
+                let dyn_edges: Vec<Prerequisite> = []
+                let bs: Vec<calc_value.GridArea> = beside_anchor(area)
+                let bi: u64 = 0u64
+                while bi < bs.len() {
+                    dyn_edges.push(.Area { area: bs[bi] })
+                    bi = bi + 1u64
+                }
+                return .EvaluatedHold {
+                    done: Done {
+                        result: .Calculated {
+                            value: move value,
+                            calculation: work.calculation.clone_calc().with_evaluated_hold(),
+                        },
+                        spill: .Some(move spill),
+                        blocked: .None,
+                        dynamic: move dyn_edges,
+                        udf_volatile: .None,
+                    },
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let final_own: Spill = spill_cells_of(area) { idx =>
+        match known[idx] {
+            .Some(v) => v.clone()
+            .None => calc_value.CalcValue.number(0.0)
+        }
+    }
+    let _rm_sf: Option<SuspendedEval> = work.suspended.remove(node)
+    let _rm_pf: Option<PendingPlacement> = work.placements.remove(node)
+    let final_att: CellAttempt = evaluate_placed_cell_attempt(
+        state,
+        inputs,
+        mut work,
+        node,
+        at,
+        false,
+        lines,
+        .Some(move final_own),
+        .None,
+        mut dummy_hit,
+    )
+    let done: Done = match move final_att {
+        .Done { done: d } => d
+        other => {
+            let _rm_sx: Option<SuspendedEval> = work.suspended.remove(node)
+            return other
+        }
+    }
+    if circle {
+        let held_res: FormulaResult = match done.result {
+            .Calculated { value, calculation } => {
+                .Calculated { value: move value, calculation: calculation.with_evaluated_hold() }
+            }
+            other => other
+        }
+        return .EvaluatedHold {
+            done: Done {
+                result: move held_res,
+                spill: move done.spill,
+                blocked: done.blocked,
+                dynamic: move done.dynamic,
+                udf_volatile: done.udf_volatile,
+            },
+        }
+    }
+    match done.spill {
+        .Some(sp) => {
+            let shape: calc_value.ArrayShape = sp.values().shape()
+            let idx: u64 = 0u64
+            let r: u64 = 0u64
+            while r < shape.rows {
+                let c: u64 = 0u64
+                while c < shape.cols {
+                    let mismatch: bool = match (sp.values().get(r, c), known[idx]) {
+                        (.Some(v), .Some(kv)) => v.to_owned() != kv
+                        _ => true
+                    }
+                    if mismatch {
+                        let _rm_sm: Option<SuspendedEval> = work.suspended.remove(node)
+                        return .Done { done: refused_done(work, circular_refusal()) }
+                    }
+                    idx = idx + 1u64
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+        }
+        .None => {}
+    }
+    .Done { done: move done }
+}
+
 // ---------------------------------------------------------------------------
 // Wait Parking, Dynamic Cycle Detection, Circular Hold (`keep`), Gauss-Seidel
 // Convergence (`next_pass` / `change_between`), Spill Sizing & Rewave (`stage`)
@@ -3873,7 +4564,7 @@ priv fn refused_done(work: RecalcWork, refusal: NotModeled) -> Done {
     }
 }
 
-/// Non-iterative circular-reference hold (`recalc.rs:7348-7420`), preserving all 7 exact rules.
+/// Non-iterative circular-reference hold (`recalc.rs:7348-7420`, `f54b7d107`).
 pub fn keep_circular(
     state: EngineState,
     inputs: ModelRoot,
@@ -3888,32 +4579,52 @@ pub fn keep_circular(
     let at: calc_value.CellKey = live_anchor(state, node)
     let rule: Calculation = work.calculation.clone_calc().with_circular_rule()
     let entered: bool = state.entered.contains(node)
+    // What a file stores for a spill stays as well, with all its cells (Excel 20729, spill-own-source-stored; f54b7d107).
+    let stored: Option<Spill> = match state.result(at) {
+        .Some(.FileCached { .. }) => match state.cached_arrays.get(at) {
+            .Some(sp) => if !sp.is_fixed() { .Some(sp.to_owned()) } else { .None }
+            .None => .None
+        }
+        _ => .None
+    }
     let prev_spill: Option<Spill> = if entered {
         .None
     } else {
         match state.spills.get(at) {
             .Some(sp) => .Some(sp.to_owned())
-            .None => .None
+            .None => move stored
         }
     }
 
-    let spill_blocked: bool = match prev_spill {
+    let place: Option<SpillPlacementCollision> = match prev_spill {
         .Some(sp) => {
             if sp.is_fixed() {
-                true
+                .None
             } else {
                 let live_ctx: LiveReadContext = build_live_read_context(work)
                 let (_ext, col): (calc_value.GridArea, SpillPlacementCollision) =
                     check_spill_placement(state, inputs, work.progress, work.spills, live_ctx, node, at, sp.values().shape())
-                col != .Free
+                .Some(col)
             }
         }
+        .None => .None
+    }
+    let blocked: Option<calc_value.GridArea> = .None
+    let is_fixed_prev: bool = match prev_spill {
+        .Some(sp) => sp.is_fixed()
         .None => false
     }
 
     let held: Option<(calc_value.CalcValue, Calculation)> = if entered {
         .Some((calc_value.CalcValue.number(0.0), move rule))
-    } else if spill_blocked {
+    } else if (prev_spill is .Some(_)) && place == .Some(.Blocked) {
+        // An entry over a cell of the spill (Excel 20729, fuzz-67415b0695f10d3e; f54b7d107).
+        blocked = match prev_spill {
+            .Some(sp) => .Some(sp.area())
+            .None => .None
+        }
+        .Some((calc_value.CalcValue.error(.Spill), move rule))
+    } else if is_fixed_prev || !(place is .None || place == .Some(.Free)) {
         .None
     } else {
         match state.result(at) {
@@ -3934,7 +4645,7 @@ pub fn keep_circular(
             }
             .Some(.NotModeled { .. }) => .None
             other => {
-                let multi_arr: bool = match inputs.definitions.array(at) {
+                let multi_arr: bool = (prev_spill is .None) && match inputs.definitions.array(at) {
                     .Some(a) => a.area().cell_count() > 1u64
                     .None => false
                 }
@@ -3967,10 +4678,11 @@ pub fn keep_circular(
                 }
                 .None => {}
             }
+            let keep_sp: Option<Spill> = if blocked is .None { move prev_spill } else { .None }
             Done {
                 result: .Calculated { value: move val, calculation: move calc },
-                spill: move prev_spill,
-                blocked: .None,
+                spill: move keep_sp,
+                blocked,
                 dynamic: move dyn_edges,
                 udf_volatile: .None,
             }
@@ -4228,7 +4940,8 @@ priv fn is_power_of_two_u32(n: u32) -> bool {
 }
 
 priv fn skip_repeats(state: EngineState, inputs: ModelRoot, mut work: RecalcWork) needs { RecalcTrace } {
-    if work.iteration.enabled || work.waves >= MAX_WAVES {
+    let limit: u32 = wave_limit(state)
+    if work.iteration.enabled || work.waves >= limit {
         return
     }
     let taken: Option<WaveStart> = std.mem.take<Option<WaveStart>>(mut work.wave_start)
@@ -4251,12 +4964,12 @@ priv fn skip_repeats(state: EngineState, inputs: ModelRoot, mut work: RecalcWork
             if all_match {
                 let round: u32 = work.waves - ws.wave
                 if round > 0u32 {
-                    let skipped: u32 = ((MAX_WAVES - work.waves) / round) * round
+                    let skipped: u32 = ((limit - work.waves) / round) * round
                     let from_w: u32 = work.waves
                     work.waves = work.waves + skipped
                     RecalcTrace.emit(.SkipRepeat { from_wave: from_w, to_wave: work.waves })
                 }
-                if work.waves == MAX_WAVES && work.repairing_certificates {
+                if work.waves == limit && work.repairing_certificates {
                     work.repairing_certificates = false
                     let unsettled_set: std.BTreeSet<calc_value.NodeId> =
                         std.mem.take<std.BTreeSet<calc_value.NodeId>>(mut work.rewave)
@@ -4447,7 +5160,18 @@ pub fn stage_result(
     }
     let _rm_sp: Option<Spill> = work.spills.remove(at)
     match done.spill {
-        .Some(sp) => work.spills.insert(move sp)
+        .Some(sp) => {
+            if work.kept.contains(node) {
+                let prev_sp_area: Option<calc_value.GridArea> = match state.spills.get(at) {
+                    .Some(old_sp) => .Some(old_sp.area())
+                    .None => .None
+                }
+                if prev_sp_area != .Some(sp.area()) {
+                    work.kept_spread = true
+                }
+            }
+            work.spills.insert(move sp)
+        }
         .None => {}
     }
     work.filled.insert(node, after)
@@ -4664,7 +5388,7 @@ pub fn next_pass(state: EngineState, mut work: RecalcWork) -> bool {
         match sample {
             .Some(d) => {
                 max_delta = match max_delta {
-                    .Some(prev) => .Some(if d > prev { d } else { prev })
+                    .Some(prev) => .Some(calc_value.f64_larger(prev, d))
                     .None => .Some(d)
                 }
             }
@@ -4742,7 +5466,7 @@ pub fn next_pass(state: EngineState, mut work: RecalcWork) -> bool {
     true
 }
 
-/// Begins the next spill/repair wave (capped at `MAX_WAVES = 32`, with Brent `skip_repeats`).
+/// Begins the next spill/repair wave (capped at `wave_limit(state)`, with Brent `skip_repeats`).
 pub fn next_wave(
     state: EngineState,
     inputs: ModelRoot,
@@ -4768,7 +5492,7 @@ pub fn next_wave(
     work.open_pass(reason)
     RecalcTrace.emit(.Wave { wave: work.waves, rewave_len: roots_vec.len() })
 
-    if work.waves > MAX_WAVES {
+    if work.waves > wave_limit(state) {
         let refusal: NotModeled = .Evaluation {
             fault: .NotModelled {
                 construct: "spill ranges that kept changing size within one recalculation",
@@ -5044,7 +5768,7 @@ priv fn queue_certificate_repairs(
     if invalid.is_empty() {
         return false
     }
-    if work.waves >= MAX_WAVES {
+    if work.waves >= wave_limit(state) {
         refuse_unsettled(state, inputs, mut work, invalid.view_of())
         return !work.rewave.is_empty()
     }
@@ -5151,6 +5875,7 @@ pub fn process_node(
             work.add_cyclic(state, [node])
             stage_result(state, inputs, mut work, node, move done)
         }
+        .Kept => keep_circular(state, inputs, mut work, node)
         .Waits { on, cell } => {
             defer_wait(state, inputs, mut work, node, on, cell)
         }
@@ -5170,6 +5895,7 @@ pub fn process_node(
                     work.add_cyclic(state, [node])
                     stage_result(state, inputs, mut work, node, move done)
                 }
+                .Kept => keep_circular(state, inputs, mut work, node)
                 .Waits { on, cell } => defer_wait(state, inputs, mut work, node, on, cell)
                 .AsyncWait => {}
                 .Yielded | .NeedsOwner => work.ready.push_front(node)
@@ -5864,9 +6590,13 @@ pub fn finish(
         state.cycle_unmet = move unmet
         state.cycle_members = move work.cyclic
     } else {
+        // Outside the scope, or in it and not calculated: with iteration off a sheet's circular
+        // cells keep their values, and are circular still (`cfdd7eda1`).
         let out_unmet: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
         state.cycle_unmet.for_each { n =>
-            if (state.node_view(n) is .Some(_)) && !work.admission.scope.contains(live_anchor(state, n)) {
+            if (state.node_view(n) is .Some(_))
+                && (!published_bits.get(n.slot().to_u64()) || !work.admission.scope.contains(live_anchor(state, n)))
+            {
                 let _ins: bool = out_unmet.insert(n)
             }
         }
@@ -5875,7 +6605,9 @@ pub fn finish(
 
         let out_cyc: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
         state.cycle_members.for_each { n =>
-            if (state.node_view(n) is .Some(_)) && !work.admission.scope.contains(live_anchor(state, n)) {
+            if (state.node_view(n) is .Some(_))
+                && (!published_bits.get(n.slot().to_u64()) || !work.admission.scope.contains(live_anchor(state, n)))
+            {
                 let _ins: bool = out_cyc.insert(n)
             }
         }
@@ -5883,7 +6615,15 @@ pub fn finish(
         state.cycle_members = move out_cyc
     }
     update_circular_reported(mut state, was_circular.view_of(), work.kept)
-    state.last_calculation_iterated = work.iteration.enabled
+    state.table_waits.calculated { n => published_bits.get(n.slot().to_u64()) }
+    // A narrower command, as the entry of one formula, leaves tables that are still to be calculated (`c8ef5624b`).
+    if work.admission.scope is .Workbook {
+        table_waits_watch(mut state, inputs)
+    }
+    // One pass over a range says nothing about how the workbook's cycles were calculated (`86dabc17d`).
+    if work.admission.selection != .SinglePass {
+        state.last_calculation_iterated = work.iteration.enabled
+    }
     state.published_mode = .Some(work.calculation.mode().to_owned())
 
     // Sort spill_changes & changes by CellKey

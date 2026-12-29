@@ -51,6 +51,8 @@ pub enum TableOutcome {
         value: calc_value.CalcValue
         /// Whether the substitution read a value from another workbook's cache (`kept_results.rs:444`).
         external_cached: bool
+        /// Row and column value cells of earlier table cells that this cell's trial values depend on (`ec21ff213`).
+        earlier: Vec<Prerequisite>
     }
     Waits {
         on: calc_value.NodeId
@@ -62,20 +64,62 @@ pub enum TableOutcome {
     }
 }
 
+priv fn shown_call_cell(table: DataTable, index: u64, cell: calc_value.CellKey) -> str {
+    if table.is_input_deleted(index) {
+        "#REF!"
+    } else {
+        let col: str = calc_fml.column_letters(cell.column())
+        let row: u32 = cell.row()
+        "${col}${row}"
+    }
+}
+
+/// The formula Excel shows in every cell a what-if table fills: `=TABLE(A2,A1)`, `=TABLE(,A1)`,
+/// or `=TABLE(,#REF!)` when an input cell was deleted (`ec21ff213`, `f54b7d107`).
+pub fn shown_call(table: DataTable) -> str {
+    match table.inputs() {
+        .Row { input } => {
+            let r: str = shown_call_cell(table, 0u64, input)
+            "=TABLE($r,)"
+        }
+        .Column { input } => {
+            let c: str = shown_call_cell(table, 0u64, input)
+            "=TABLE(,$c)"
+        }
+        .Both { row, column } => {
+            let r: str = shown_call_cell(table, 0u64, row)
+            let c: str = shown_call_cell(table, 1u64, column)
+            "=TABLE($r,$c)"
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Affected & AffectedSets (Transitive Closure + Dynamic Edge Fixpoint dc-2p221)
 // ---------------------------------------------------------------------------
 
-/// Formulas transitively reading one of a set of overridden input cells, sorted
-/// row-major by `CellKey` for `O(log N)` lookup, plus affected array formulas.
+/// Formulas transitively reading one of a set of overridden input cells or a random draw,
+/// sorted row-major by `CellKey` for `O(log N)` lookup, plus affected array formulas and
+/// separated data-table cells (`f586d6f4f`, `c8ef5624b`, `a2fb0aaa6`).
 @derive(Eq, Show)
 pub struct Affected {
     pub cells: Vec<(calc_value.CellKey, calc_value.NodeId)>
     pub arrays: Vec<(calc_value.NodeId, calc_value.GridArea)>
+    pub tables: Vec<(calc_value.CellKey, calc_value.NodeId)>
+    order: Option<std.BTreeMap<calc_value.NodeId, u64>>
 }
 
-/// Transitive closure over `ReverseIndex` starting from `roots` (without skipping
-/// data-table cells, so `WhatIf.evaluate` detects and refuses nested data tables).
+pub fn Affected.empty() -> Affected {
+    Affected {
+        cells: [],
+        arrays: [],
+        tables: [],
+        order: .None,
+    }
+}
+
+/// Transitive closure over `ReverseIndex` starting from `roots` (respecting `table_waits`
+/// via `dirty_closure_nodes` / `invalidation_areas_for_state` while partitioning table cells).
 priv fn affected_closure_nodes(
     state: EngineState,
     inputs: ModelRoot,
@@ -144,24 +188,46 @@ priv fn affected_closure_nodes(
     members
 }
 
-/// Computes the transitive affected formula set for `overridden` input cells, iterating
-/// to fixpoint against runtime-discovered dynamic edges `found` (`dc-2p221`).
+/// Computes the transitive affected formula set for `overridden` input cells + `draws`,
+/// iterating to fixpoint against runtime-discovered dynamic edges `found` (`dc-2p221`,
+/// `f586d6f4f`, `c8ef5624b`, `a2fb0aaa6`).
 pub fn Affected.of(
     state: EngineState,
     inputs: ModelRoot,
     overridden: [calc_value.CellKey],
     found: std.BTreeMap<calc_value.NodeId, Vec<Prerequisite>>,
+    draws: std.BTreeSet<calc_value.NodeId>,
 ) -> Affected {
     let root_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    draws.for_each { n => let _ins: bool = root_set.insert(n) }
     let dep_buf: Vec<calc_value.NodeId> = []
     let oi: u64 = 0u64
     while oi < overridden.len() {
+        let inp: calc_value.CellKey = overridden[oi]
         dep_buf.clear()
-        state.index.dependents_of_cell(inputs, overridden[oi], mut dep_buf)
+        state.index.dependents_of_cell(inputs, inp, mut dep_buf)
         let di: u64 = 0u64
         while di < dep_buf.len() {
             let _ins: bool = root_set.insert(dep_buf[di])
             di = di + 1u64
+        }
+        // The array that fills the overridden cell may lose it (`a2fb0aaa6`).
+        match state.spills.covering(inp) {
+            .Some(sp) => match state.node_at(sp.anchor()) {
+                .Some(n) => { let _ins: bool = root_set.insert(n) }
+                .None => {}
+            }
+            .None => {}
+        }
+        // An array whose formula makes way for a value leaves the cells it fills (`a2fb0aaa6`).
+        match state.node_at(inp) {
+            .Some(n) => match state.bindings.get_view(n) {
+                .Some(.Placed { role: .Spill | .LegacyFill { .. }, .. }) => {
+                    let _ins: bool = root_set.insert(n)
+                }
+                _ => {}
+            }
+            .None => {}
         }
         oi = oi + 1u64
     }
@@ -173,17 +239,26 @@ pub fn Affected.of(
         let roots_vec: Vec<calc_value.NodeId> = root_set.to_vec_cloned()
         let members: Vec<calc_value.NodeId> =
             affected_closure_nodes(state, inputs, roots_vec.view_of())
-        let cells: Vec<(calc_value.CellKey, calc_value.NodeId)> = Vec.with_capacity(members.len())
+        let cells: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
+        let tables: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
         let mi: u64 = 0u64
         while mi < members.len() {
             let node: calc_value.NodeId = members[mi]
             match state.node_anchor(node) {
-                .Some(anc) => cells.push((anc, node))
+                .Some(anc) => {
+                    // Cells of a what-if table keep their values while another table substitutes (`f586d6f4f`).
+                    if is_table_cell(inputs, anc) {
+                        tables.push((anc, node))
+                    } else {
+                        cells.push((anc, node))
+                    }
+                }
                 .None => {}
             }
             mi = mi + 1u64
         }
         cells.sort_unstable()
+        tables.sort_unstable()
         let arrays: Vec<(calc_value.NodeId, calc_value.GridArea)> = []
         let ci: u64 = 0u64
         while ci < cells.len() {
@@ -200,7 +275,12 @@ pub fn Affected.of(
             }
             ci = ci + 1u64
         }
-        let affected: Affected = Affected { cells: move cells, arrays: move arrays }
+        let affected: Affected = Affected {
+            cells: move cells,
+            arrays: move arrays,
+            tables: move tables,
+            order: .None,
+        }
         let known: u64 = root_set.len()
         let fi: u64 = 0u64
         while fi < found_entries.len() {
@@ -214,7 +294,7 @@ pub fn Affected.of(
             return affected
         }
     }
-    Affected { cells: [], arrays: [] }
+    Affected.empty()
 }
 
 /// Binary search for an affected formula at `at` (`O(log N)`).
@@ -267,15 +347,48 @@ pub fn Affected.within(
     out
 }
 
-/// Affected array formulas whose result may fill a blank cell of `area`, paired with the intersection.
-pub fn Affected.may_fill(
-    a: Affected,
+/// Whether an ordinary calculation evaluates `one` before `other` (`a2fb0aaa6`).
+pub fn Affected.before(
+    mut a: Affected,
+    state: EngineState,
     inputs: ModelRoot,
+    one: calc_value.NodeId,
+    other: calc_value.NodeId,
+) -> bool {
+    if a.order is .None {
+        let nodes: Vec<calc_value.NodeId> = Vec.with_capacity(a.cells.len())
+        let i: u64 = 0u64
+        while i < a.cells.len() {
+            nodes.push(a.cells[i].1)
+            i = i + 1u64
+        }
+        let ord: Vec<calc_value.NodeId> = calculation_order(state, inputs, nodes.view_of()) { n =>
+            invalidation_areas_for_state(state, inputs, n)
+        }
+        let map: std.BTreeMap<calc_value.NodeId, u64> = std.BTreeMap.new()
+        let j: u64 = 0u64
+        while j < ord.len() {
+            map.insert(ord[j], j)
+            j = j + 1u64
+        }
+        a.order = .Some(move map)
+    }
+    match a.order {
+        .Some(map) => match (map.get_cloned(one), map.get_cloned(other)) {
+            (.Some(p1), .Some(p2)) => p1 < p2
+            (.Some(_), .None) => false
+            (.None, .Some(_)) => true
+            (.None, .None) => false
+        }
+        .None => false
+    }
+}
+
+/// Affected array formulas whose result may fill a cell of `area`, paired with the intersection.
+pub fn Affected.reach(
+    a: Affected,
     area: calc_value.GridArea,
 ) -> Vec<(calc_value.NodeId, calc_value.GridArea)> {
-    if a.arrays.is_empty() || !may_hold_blank(inputs, area) {
-        return []
-    }
     let out: Vec<(calc_value.NodeId, calc_value.GridArea)> = []
     let i: u64 = 0u64
     while i < a.arrays.len() {
@@ -286,6 +399,18 @@ pub fn Affected.may_fill(
         i = i + 1u64
     }
     out
+}
+
+/// Affected array formulas whose result may fill a blank cell of `area`, paired with the intersection.
+pub fn Affected.may_fill(
+    a: Affected,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+) -> Vec<(calc_value.NodeId, calc_value.GridArea)> {
+    if a.arrays.is_empty() || !may_hold_blank(inputs, area) {
+        return []
+    }
+    a.reach(area)
 }
 
 /// Whether `node` (reading `reads`) belongs to this affected set and is not yet in it.
@@ -348,6 +473,7 @@ pub struct AffectedSets {
     found: std.BTreeMap<calc_value.NodeId, Vec<Prerequisite>>
     order: Vec<calc_value.NodeId>
     seen: u64
+    draws: Option<std.BTreeSet<calc_value.NodeId>>
     pub built_count: u64
 }
 
@@ -358,6 +484,7 @@ pub fn AffectedSets.new() -> AffectedSets {
         found: std.BTreeMap.new(),
         order: [],
         seen: 0u64,
+        draws: .None,
         built_count: 0u64,
     }
 }
@@ -465,6 +592,20 @@ pub fn AffectedSets.get(
     inputs: ModelRoot,
     overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
 ) -> Affected {
+    if s.draws is .None {
+        let dr: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        state.volatile.for_each { node =>
+            match state.bindings.get_view(node) {
+                .Some(.Placed { instance, .. }) => {
+                    if instance.plan_view().draws() {
+                        let _ins: bool = dr.insert(node)
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.draws = .Some(move dr)
+    }
     let cur_key: ReadersKey = ReadersKey.of(state, inputs)
     let key_same: bool = match s.key {
         .Some(prev) => prev == cur_key
@@ -515,7 +656,12 @@ pub fn AffectedSets.get(
         }
         fi = fi + 1u64
     }
-    let computed: Affected = Affected.of(state, inputs, keys.view_of(), s.found)
+    let draws_copy: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    match s.draws {
+        .Some(dr) => dr.for_each { n => let _ins: bool = draws_copy.insert(n) }
+        .None => {}
+    }
+    let computed: Affected = Affected.of(state, inputs, keys.view_of(), s.found, draws_copy)
     s.sets.push((move keys, computed.clone()))
     s.trim(DATA_TABLE_MEMBERS)
     s.built_count = s.built_count + 1u64
@@ -529,8 +675,9 @@ pub fn AffectedSets.get(
 priv enum Changed {
     Input { cell: calc_value.CellKey }
     Formula { node: calc_value.NodeId }
-    Value { value: calc_value.CalcValue }
+    Value { value: calc_value.CalcValue, anchor: calc_value.CellKey }
     Blank
+    Unknown
 }
 
 /// Mutable state for one table cell's isolated what-if substitution.
@@ -541,6 +688,9 @@ priv struct WhatIfState {
     environment: Option<calc_func.CalcEnvironment>
     overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>
     affected: Affected
+    draws: Option<(u64, u64)>
+    placing: std.BTreeMap<calc_value.CellKey, (calc_value.GridArea, bool)>
+    undecided: std.BTreeMap<calc_value.CellKey, calc_value.GridArea>
     memo: std.BTreeMap<calc_value.NodeId, Option<Result<SpillOutcome, NotModeled>>>
     depth: u64
     deeper: Option<calc_value.NodeId>
@@ -556,6 +706,7 @@ priv fn WhatIfState.new(
     environment: Option<calc_func.CalcEnvironment>,
     move overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
     move affected: Affected,
+    draws: Option<(u64, u64)>,
     external: bool,
 ) -> WhatIfState {
     WhatIfState {
@@ -563,6 +714,9 @@ priv fn WhatIfState.new(
         environment: environment.clone(),
         overrides,
         affected,
+        draws,
+        placing: std.BTreeMap.new(),
+        undecided: std.BTreeMap.new(),
         memo: std.BTreeMap.new(),
         depth: 0u64,
         deeper: .None,
@@ -672,61 +826,160 @@ priv fn round_spill_with_rounder(
     .Ok(cached_spill(area, move arr, fixed))
 }
 
-priv fn what_if_blocks(
+priv fn what_if_cleared(
+    wi: view std.sync.Mutex<WhatIfState>,
+    at: calc_value.CellKey,
+) -> bool {
+    std.sync.Mutex.with(wi) { mut w =>
+        match w.overrides.get_view(at) {
+            .Some(v) => v.is_empty()
+            .None => false
+        }
+    }
+}
+
+priv fn what_if_unknown(wi: view std.sync.Mutex<WhatIfState>) -> NotModeled {
+    std.sync.Mutex.with(wi) { mut w =>
+        match w.refused {
+            .Some(r) => r.clone()
+            .None => data_table_circular()
+        }
+    }
+}
+
+/// Whether the substitution may give the cell `at` another value (`ec21ff213`).
+priv fn what_if_changes(
+    inputs: ModelRoot,
+    wi: view std.sync.Mutex<WhatIfState>,
+    at: calc_value.CellKey,
+) -> bool {
+    std.sync.Mutex.with(wi) { mut w =>
+        w.overrides.contains(at)
+            || (w.affected.at(at) is .Some(_))
+            || !w.affected.may_fill(inputs, calc_value.GridArea.cell(at)).is_empty()
+    }
+}
+
+/// The value of cell `at` under the current substitution; `.None` when it has none yet (`ec21ff213`, `a2fb0aaa6`).
+priv fn what_if_cell(
     state: EngineState,
     inputs: ModelRoot,
+    progress: Progress,
     spills: SpillIndex,
+    ctx: LiveReadContext,
     wi: view std.sync.Mutex<WhatIfState>,
-    anchor: calc_value.CellKey,
-    extent: calc_value.GridArea,
-) -> bool {
-    let dtables: [DataTable] = inputs.definitions.data_tables_view()
-    let beside: Vec<calc_value.GridArea> = beside_anchor(extent)
-    let override_keys: Vec<calc_value.CellKey> =
-        std.sync.Mutex.with(wi) { mut w => w.overrides.keys_cloned() }
-    let bi: u64 = 0u64
-    while bi < beside.len() {
-        let part: calc_value.GridArea = beside[bi]
-        match inputs.cells(part) {
-            .Some(cs) => {
-                if !cs.is_empty() {
-                    return true
+    at: calc_value.CellKey,
+) -> Result<Option<calc_value.CalcValue>, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let over_opt: Option<calc_value.CalcValue> =
+        std.sync.Mutex.with(wi) { mut w => w.overrides.get_cloned(at) }
+    match over_opt {
+        .Some(v) => {
+            if v.is_empty() {
+                let filled_map: std.BTreeMap<calc_value.CellKey, Changed> =
+                    what_if_filled_in(state, inputs, progress, spills, ctx, wi, calc_value.GridArea.cell(at))
+                match filled_map.remove(at) {
+                    .Some(.Value { value: fv, .. }) => return .Ok(.Some(move fv))
+                    .Some(.Unknown) => return .Err(what_if_unknown(wi))
+                    _ => {}
                 }
             }
-            .None => return true
+            return .Ok(.Some(move v))
         }
-        let oi: u64 = 0u64
-        while oi < override_keys.len() {
-            if part.contains(override_keys[oi]) {
-                return true
-            }
-            oi = oi + 1u64
-        }
-        let arrs: Vec<ArrayFormula> = inputs.definitions.arrays_meeting(part)
-        let ai: u64 = 0u64
-        while ai < arrs.len() {
-            if arrs[ai].anchor() != anchor {
-                return true
-            }
-            ai = ai + 1u64
-        }
-        let dti: u64 = 0u64
-        while dti < dtables.len() {
-            if areas_meet(dtables[dti].area(), part) {
-                return true
-            }
-            dti = dti + 1u64
-        }
-        bi = bi + 1u64
+        .None => {}
     }
-    match inputs.definitions.merges(anchor.sheet()) {
-        .Some(merges) => {
-            if merge_blocks(extent, merges) {
-                return true
+    let aff_node: Option<calc_value.NodeId> =
+        std.sync.Mutex.with(wi) { mut w => w.affected.at(at) }
+    match aff_node {
+        .Some(node) => {
+            return match what_if_outcome(state, inputs, progress, spills, ctx, wi, node) {
+                .Ok(out) => .Ok(.Some(out.anchor_value()))
+                .Err(e) => .Err(move e)
             }
         }
         .None => {}
     }
+    let chs: Vec<(u64, Changed)> =
+        what_if_changed_in(state, inputs, progress, spills, ctx, wi, calc_value.GridArea.cell(at))
+    let last_ch: Option<(u64, Changed)> = try {
+        .Some(chs.pop()?)
+    } catch {
+        std.NotFound => .None
+    }
+    match last_ch {
+        .Some((_, .Value { value, .. })) => .Ok(.Some(move value))
+        .Some((_, .Blank)) => .Ok(.Some(calc_value.CalcValue.empty()))
+        .Some((_, .Unknown)) => .Err(what_if_unknown(wi))
+        _ => .Ok(what_if_base_value(state, inputs, progress, spills, ctx, wi, at))
+    }
+}
+
+/// Whether something other than a dynamic array stands in `extent` (`a2fb0aaa6`, `0a800b6b3`).
+priv fn what_if_blocks(
+    inputs: ModelRoot,
+    wi: view std.sync.Mutex<WhatIfState>,
+    anchor: calc_value.CellKey,
+    extent: calc_value.GridArea,
+) -> bool {
+    let cleared_set: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let non_cleared_hit: bool = false
+    std.sync.Mutex.with(wi) { mut w =>
+        w.overrides.for_each { at, val =>
+            if val.is_empty() {
+                let _ins: bool = cleared_set.insert(at)
+            } else if at != anchor && extent.contains(at) {
+                non_cleared_hit = true
+            }
+        }
+    }
+    if non_cleared_hit {
+        return true
+    }
+    if stands_in(inputs, anchor, extent, { at => cleared_set.contains(at) }) {
+        return true
+    }
+    let arrs: Vec<ArrayFormula> = inputs.definitions.arrays_meeting(extent)
+    let ai: u64 = 0u64
+    while ai < arrs.len() {
+        if arrs[ai].anchor() != anchor && arrs[ai].kind() == .Legacy {
+            return true
+        }
+        ai = ai + 1u64
+    }
+    let dtables: [DataTable] = inputs.definitions.data_tables_view()
+    let dti: u64 = 0u64
+    while dti < dtables.len() {
+        if dtables[dti].area().first() != anchor && areas_meet(dtables[dti].area(), extent) {
+            return true
+        }
+        dti = dti + 1u64
+    }
+    false
+}
+
+/// Whether another dynamic array fills a cell of `extent` under the substitution.
+/// Existing spills win first; otherwise ordinary calculation order decides. Returns `.None`
+/// when that array's value depends on this one's placement (`a2fb0aaa6`).
+priv fn what_if_array_in(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    anchor: calc_value.CellKey,
+    extent: calc_value.GridArea,
+) -> Option<bool> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let own: Option<calc_value.NodeId> =
+        std.sync.Mutex.with(wi) { mut w => w.affected.at(anchor) }
+    let held: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
     let check_spills: Vec<Spill> = spills.meeting(extent)
     let pub_spills: Vec<Spill> = state.spills.meeting(extent)
     let pi: u64 = 0u64
@@ -741,65 +994,211 @@ priv fn what_if_blocks(
             let other_affected: bool =
                 std.sync.Mutex.with(wi) { mut w => w.affected.at(other) is .Some(_) }
             if !other_affected {
-                return true
+                return .Some(true)
             }
+            let _ins: bool = held.insert(other)
         }
         si = si + 1u64
     }
-    false
+    let reaching: Vec<(calc_value.NodeId, calc_value.GridArea)> =
+        std.sync.Mutex.with(wi) { mut w => w.affected.reach(extent) }
+    let ri: u64 = 0u64
+    while ri < reaching.len() {
+        let node: calc_value.NodeId = reaching[ri].0
+        let other: calc_value.CellKey = live_anchor(state, node)
+        let skip: bool = (own == .Some(node))
+            || std.sync.Mutex.with(wi) { mut w => w.overrides.contains(other) }
+        if skip {
+            ri = ri + 1u64
+            continue
+        }
+        let first: bool = held.contains(other)
+        let placing_hit: Option<bool> = std.sync.Mutex.with(wi) { mut w =>
+            match w.placing.remove(other) {
+                .Some((wanted, relied)) => {
+                    if first && areas_meet(wanted, extent) {
+                        w.placing.insert(other, (wanted, true))
+                        .Some(true)
+                    } else {
+                        w.placing.insert(other, (wanted, relied))
+                        .Some(false)
+                    }
+                }
+                .None => .None
+            }
+        }
+        match placing_hit {
+            .Some(true) => return .Some(true)
+            .Some(false) => {
+                ri = ri + 1u64
+                continue
+            }
+            .None => {}
+        }
+        let goes_first: bool = first || match own {
+            .Some(own_node) => std.sync.Mutex.with(wi) { mut w =>
+                w.affected.before(state, inputs, node, own_node)
+            }
+            .None => false
+        }
+        if !goes_first {
+            ri = ri + 1u64
+            continue
+        }
+        let in_progress: bool = std.sync.Mutex.with(wi) { mut w =>
+            match w.memo.get_view(node) {
+                .Some(.None) => true
+                _ => false
+            }
+        }
+        if in_progress {
+            return .None
+        }
+        match what_if_outcome(state, inputs, progress, spills, ctx, wi, node) {
+            .Ok(.Fills { spill }) => {
+                if areas_meet(spill.area(), extent) {
+                    return .Some(true)
+                }
+            }
+            _ => {}
+        }
+        ri = ri + 1u64
+    }
+    .Some(false)
+}
+
+priv fn what_if_first_of(v: calc_value.CalcValue) -> calc_value.CalcValue {
+    if v.is_callable() {
+        shown(v)
+    } else {
+        match v.as_array() {
+            .Some(arr) => match arr.get(0u64, 0u64) {
+                .Some(elem) => shown(elem.to_owned())
+                .None => v.clone()
+            }
+            .None => v.clone()
+        }
+    }
+}
+
+priv fn what_if_cell_is_free(
+    inputs: ModelRoot,
+    wi: view std.sync.Mutex<WhatIfState>,
+    anchor: calc_value.CellKey,
+    at: calc_value.CellKey,
+) -> bool {
+    if at == anchor {
+        return false
+    }
+    let over_state: Option<bool> = std.sync.Mutex.with(wi) { mut w =>
+        match w.overrides.get_view(at) {
+            .Some(v) => .Some(v.is_empty())
+            .None => .None
+        }
+    }
+    match over_state {
+        .Some(is_cl) => is_cl
+        .None => inputs.cell(at) is .None
+    }
 }
 
 priv fn what_if_placed(
     state: EngineState,
     inputs: ModelRoot,
+    progress: Progress,
     spills: SpillIndex,
+    ctx: LiveReadContext,
     wi: view std.sync.Mutex<WhatIfState>,
     anchor: calc_value.CellKey,
     role: ArrayRole,
     value: calc_value.CalcValue,
-) -> Result<SpillOutcome, NotModeled> needs { DataTableRounder } {
-    if value.is_callable() || (role == .Cell && value.as_array() is .Some(_)) {
-        return .Err(data_table_refusal(
-            "a data table whose formula's value is an array or a LAMBDA value",
-        ))
+) -> Result<SpillOutcome, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    // Boxed array (GROUPBY) shows its first value without spilling, and a LAMBDA value shows as error (`a2fb0aaa6`).
+    let boxed: bool = match value.as_array() {
+        .Some(arr) => arr.is_boxed()
+        .None => false
     }
-    let outcome: SpillOutcome = match role {
-        .LegacyFill { area } => {
-            try {
-                .Fills { spill: fill_of(area, value)? }
-            } catch {
-                fault => return .Err(.Evaluation { fault })
+    if role == .Cell && !value.is_callable() && (value.as_array() is .Some(_)) && !boxed {
+        return .Err(data_table_refusal("a data table whose formula's value is an array"))
+    }
+    let outcome: SpillOutcome = if boxed && !value.is_callable() {
+        .Scalar { value: what_if_first_of(value) }
+    } else {
+        match role {
+            .LegacyFill { area } => {
+                try {
+                    .Fills { spill: fill_of(area, value)? }
+                } catch {
+                    fault => return .Err(.Evaluation { fault })
+                }
             }
-        }
-        .Spill => match value.as_array() {
-            .Some(arr) => {
-                if arr.cell_count() > 1u64 {
-                    let (extent, fits): (calc_value.GridArea, bool) =
-                        extent_of_shape(anchor, arr.shape())
-                    if fits && !what_if_blocks(state, inputs, spills, wi, anchor, extent) {
-                        .Fills { spill: spill_of(extent, arr.to_owned()) }
-                    } else {
-                        .Blocked { extent }
+            .Spill => {
+                let arr_opt: Option<calc_value.CalcArray> = if !value.is_callable() {
+                    match value.as_array() {
+                        .Some(a) => .Some(a.to_owned())
+                        .None => .None
                     }
                 } else {
-                    let first: calc_value.CalcValue = match arr.get(0u64, 0u64) {
-                        .Some(v) => shown(v.to_owned())
-                        .None => value.clone()
+                    .None
+                }
+                match arr_opt {
+                    .Some(arr) => {
+                        if arr.cell_count() > 1u64 {
+                            let (extent, fits): (calc_value.GridArea, bool) =
+                                extent_of_shape(anchor, arr.shape())
+                            std.sync.Mutex.with(wi) { mut w =>
+                                w.placing.insert(anchor, (extent, false))
+                            }
+                            let blocked: bool = if !fits || what_if_blocks(inputs, wi, anchor, extent) {
+                                true
+                            } else {
+                                let arr_res: Option<bool> = what_if_array_in(
+                                    state,
+                                    inputs,
+                                    progress,
+                                    spills,
+                                    ctx,
+                                    wi,
+                                    anchor,
+                                    extent,
+                                )
+                                let relied: bool = std.sync.Mutex.with(wi) { mut w =>
+                                    match w.placing.get_cloned(anchor) {
+                                        .Some((_, r)) => r
+                                        .None => false
+                                    }
+                                }
+                                if (arr_res is .None) || (relied && arr_res == .Some(true)) {
+                                    std.sync.Mutex.with(wi) { mut w =>
+                                        let _rm: Option<(calc_value.GridArea, bool)> = w.placing.remove(anchor)
+                                        w.undecided.insert(anchor, extent)
+                                    }
+                                    return .Err(data_table_refusal(
+                                        "arrays that want each other's cells under a substitution",
+                                    ))
+                                }
+                                arr_res == .Some(true)
+                            }
+                            std.sync.Mutex.with(wi) { mut w =>
+                                let _rm: Option<(calc_value.GridArea, bool)> = w.placing.remove(anchor)
+                            }
+                            if !blocked {
+                                .Fills { spill: spill_of(extent, arr) }
+                            } else {
+                                .Blocked { extent }
+                            }
+                        } else {
+                            .Scalar { value: what_if_first_of(value) }
+                        }
                     }
-                    .Scalar { value: move first }
+                    .None => .Scalar { value: what_if_first_of(value) }
                 }
             }
-            .None => .Scalar { value: value.clone() }
-        }
-        .Cell | .LegacyCell => {
-            let first: calc_value.CalcValue = match value.as_array() {
-                .Some(arr) => match arr.get(0u64, 0u64) {
-                    .Some(v) => shown(v.to_owned())
-                    .None => value.clone()
-                }
-                .None => value.clone()
-            }
-            .Scalar { value: move first }
+            .Cell | .LegacyCell => .Scalar { value: what_if_first_of(value) }
         }
     }
     match outcome {
@@ -816,22 +1215,7 @@ priv fn what_if_placed(
 }
 
 priv fn cells_of_area(area: calc_value.GridArea) -> Vec<calc_value.CellKey> {
-    let first: calc_value.CellKey = area.first()
-    let last: calc_value.CellKey = area.last()
-    let out: Vec<calc_value.CellKey> = Vec.with_capacity(area.cell_count())
-    let r: u32 = first.row()
-    while r <= last.row() {
-        let c: u32 = first.column()
-        while c <= last.column() {
-            match try_cell_key(first.sheet(), r, c) {
-                .Some(at) => out.push(at)
-                .None => {}
-            }
-            c = c + 1u32
-        }
-        r = r + 1u32
-    }
-    out
+    area_cells_row_major(area)
 }
 
 priv fn what_if_filled_in(
@@ -847,9 +1231,24 @@ priv fn what_if_filled_in(
     calc_func.Collation,
     DataTableRounder,
 } {
-    let may_fills: Vec<(calc_value.NodeId, calc_value.GridArea)> =
-        std.sync.Mutex.with(wi) { mut w => w.affected.may_fill(inputs, area) }
     let out: std.BTreeMap<calc_value.CellKey, Changed> = std.BTreeMap.new()
+    let (has_arrays, has_cleared): (bool, bool) = std.sync.Mutex.with(wi) { mut w =>
+        let cl: bool = false
+        w.overrides.for_each { at, val =>
+            if area.contains(at) && val.is_empty() {
+                cl = true
+            }
+        }
+        (!w.affected.arrays.is_empty(), cl)
+    }
+    if !has_arrays {
+        return out
+    }
+    if !has_cleared && !may_hold_blank(inputs, area) {
+        return out
+    }
+    let may_fills: Vec<(calc_value.NodeId, calc_value.GridArea)> =
+        std.sync.Mutex.with(wi) { mut w => w.affected.reach(area) }
     let mi: u64 = 0u64
     while mi < may_fills.len() {
         let node: calc_value.NodeId = may_fills[mi].0
@@ -880,23 +1279,22 @@ priv fn what_if_filled_in(
             let ci: u64 = 0u64
             while ci < cs.len() {
                 let at: calc_value.CellKey = cs[ci]
-                let is_override: bool =
-                    std.sync.Mutex.with(wi) { mut w => w.overrides.contains(at) }
-                if at != anchor && inputs.cell(at) is .None && !is_override && !out.contains(at) {
+                if what_if_cell_is_free(inputs, wi, anchor, at) && !out.contains(at) {
                     out.insert(at, .Blank)
                 }
                 ci = ci + 1u64
             }
             pa = pa + 1u64
         }
-        // An array currently being evaluated sees its own spill cells as blank.
-        let in_progress: bool = std.sync.Mutex.with(wi) { mut w =>
-            match w.memo.get_view(node) {
+        // An array currently being evaluated sees its own spill cells as blank, and one whose
+        // anchor was overridden fills nothing (`a2fb0aaa6`).
+        let skip_eval: bool = std.sync.Mutex.with(wi) { mut w =>
+            w.overrides.contains(anchor) || match w.memo.get_view(node) {
                 .Some(.None) => true
                 _ => false
             }
         }
-        if in_progress {
+        if skip_eval {
             mi = mi + 1u64
             continue
         }
@@ -908,15 +1306,46 @@ priv fn what_if_filled_in(
                         let ci: u64 = 0u64
                         while ci < cs.len() {
                             let at: calc_value.CellKey = cs[ci]
-                            let is_override: bool =
-                                std.sync.Mutex.with(wi) { mut w => w.overrides.contains(at) }
-                            if at != anchor && inputs.cell(at) is .None && !is_override {
-                                out.insert(at, .Value { value: spill.value_at(at) })
+                            if what_if_cell_is_free(inputs, wi, anchor, at) {
+                                out.insert(at, .Value { value: spill.value_at(at), anchor })
                             }
                             ci = ci + 1u64
                         }
                     }
                     .None => {}
+                }
+            }
+            .Err(_) => {
+                let undec: Option<calc_value.GridArea> = std.sync.Mutex.with(wi) { mut w =>
+                    match w.undecided.get_cloned(anchor) {
+                        .Some(ext) => ext.intersection(part)
+                        .None => .None
+                    }
+                }
+                match undec {
+                    .Some(uarea) => {
+                        let cs: Vec<calc_value.CellKey> = cells_of_area(uarea)
+                        let ci: u64 = 0u64
+                        while ci < cs.len() {
+                            if what_if_cell_is_free(inputs, wi, anchor, cs[ci]) {
+                                out.insert(cs[ci], .Unknown)
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                let pa2: u64 = 0u64
+                while pa2 < prev_areas.len() {
+                    let cs: Vec<calc_value.CellKey> = cells_of_area(prev_areas[pa2])
+                    let ci: u64 = 0u64
+                    while ci < cs.len() {
+                        if what_if_cell_is_free(inputs, wi, anchor, cs[ci]) {
+                            out.insert(cs[ci], .Unknown)
+                        }
+                        ci = ci + 1u64
+                    }
+                    pa2 = pa2 + 1u64
                 }
             }
             _ => {}
@@ -927,7 +1356,6 @@ priv fn what_if_filled_in(
 }
 
 priv fn sort_changed_by_index(mut xs: Vec<(u64, Changed)>) {
-    // Insertion/shell sort by row-major index (typically very few overridden/affected cells per area).
     let n: u64 = xs.len()
     let gap: u64 = n / 2u64
     while gap > 0u64 {
@@ -968,30 +1396,45 @@ priv fn what_if_changed_in(
 } {
     let first: calc_value.CellKey = area.first()
     let width: u64 = area.column_count().to_u64()
-    let out: Vec<(u64, Changed)> = std.sync.Mutex.with(wi) { mut w =>
-        let list: Vec<(u64, Changed)> = []
-        let within: Vec<(calc_value.CellKey, calc_value.NodeId)> = w.affected.within(area)
-        let i: u64 = 0u64
-        while i < within.len() {
-            let at: calc_value.CellKey = within[i].0
-            if !w.overrides.contains(at) {
-                let idx: u64 = (at.row() - first.row()).to_u64() * width
-                    + (at.column() - first.column()).to_u64()
-                list.push((idx, .Formula { node: within[i].1 }))
+    let (out, over_in_area): (Vec<(u64, Changed)>, Vec<calc_value.CellKey>) =
+        std.sync.Mutex.with(wi) { mut w =>
+            let list: Vec<(u64, Changed)> = []
+            let within: Vec<(calc_value.CellKey, calc_value.NodeId)> = w.affected.within(area)
+            let i: u64 = 0u64
+            while i < within.len() {
+                let at: calc_value.CellKey = within[i].0
+                if !w.overrides.contains(at) {
+                    let idx: u64 = (at.row() - first.row()).to_u64() * width
+                        + (at.column() - first.column()).to_u64()
+                    list.push((idx, .Formula { node: within[i].1 }))
+                }
+                i = i + 1u64
             }
-            i = i + 1u64
-        }
-        w.overrides.for_each { at, _val =>
-            if area.contains(at) {
-                let idx: u64 = (at.row() - first.row()).to_u64() * width
-                    + (at.column() - first.column()).to_u64()
-                list.push((idx, .Input { cell: at }))
+            let ovs: Vec<calc_value.CellKey> = []
+            w.overrides.for_each { at, _val =>
+                if area.contains(at) {
+                    ovs.push(at)
+                }
             }
+            (move list, move ovs)
         }
-        list
-    }
     let filled: std.BTreeMap<calc_value.CellKey, Changed> =
         what_if_filled_in(state, inputs, progress, spills, ctx, wi, area)
+    let oi: u64 = 0u64
+    while oi < over_in_area.len() {
+        let at: calc_value.CellKey = over_in_area[oi]
+        let array_took: bool = match filled.get_view(at) {
+            .Some(.Value { .. } | .Unknown) => true
+            _ => false
+        }
+        if !array_took {
+            let _rm: Option<Changed> = filled.remove(at)
+            let idx: u64 = (at.row() - first.row()).to_u64() * width
+                + (at.column() - first.column()).to_u64()
+            out.push((idx, .Input { cell: at }))
+        }
+        oi = oi + 1u64
+    }
     let filled_entries: Vec<(u64, Changed)> = []
     filled.for_each { at, ch =>
         let idx: u64 = (at.row() - first.row()).to_u64() * width
@@ -999,8 +1442,9 @@ priv fn what_if_changed_in(
         let copied: Changed = match ch {
             .Input { cell } => .Input { cell }
             .Formula { node } => .Formula { node }
-            .Value { value } => .Value { value: value.clone() }
+            .Value { value, anchor } => .Value { value: value.clone(), anchor }
             .Blank => .Blank
+            .Unknown => .Unknown
         }
         filled_entries.push((idx, move copied))
     }
@@ -1077,8 +1521,11 @@ priv fn what_if_read_area_runs(
                     .Err(_) => runs.push(.Missing { count: 1u64 })
                 }
             }
-            .Value { value } => {
+            .Value { value, .. } => {
                 runs.push(.Values { values: [value.clone()] })
+            }
+            .Unknown => {
+                runs.push(.Missing { count: 1u64 })
             }
             .Blank => {
                 runs.push(.Blank { count: 1u64 })
@@ -1259,6 +1706,10 @@ pub layer SheetRead.WhatIf(
     }
 
     fn spill_extent(anchor: calc_value.CellKey) -> calc_fml.SpillExtent fails { calc_fml.EvalWait } {
+        let is_over: bool = std.sync.Mutex.with(wi) { mut w => w.overrides.contains(anchor) }
+        if is_over {
+            return .None
+        }
         let aff_node: Option<calc_value.NodeId> =
             std.sync.Mutex.with(wi) { mut w => w.affected.at(anchor) }
         match aff_node {
@@ -1356,9 +1807,48 @@ pub layer SheetRead.WhatIf(
     fn subtotal_exclusions(
         area: calc_value.GridArea,
     ) -> Option<calc_func.SubtotalExclusions> {
+        let tried_map: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> =
+            std.sync.Mutex.with(wi) { mut w =>
+                let m: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+                w.overrides.for_each { k, v => m.insert(k, v.clone()) }
+                m
+            }
+        let ctx_tried: LiveReadContext = LiveReadContext {
+            scope: ctx.scope.clone(),
+            range_refused: ctx.range_refused.clone(),
+            boundary_caches: match ctx.boundary_caches {
+                .Some(b) => .Some(b.clone_snapshot())
+                .None => .None
+            },
+            iterates: ctx.iterates.clone(),
+            kept_nodes: ctx.kept_nodes.clone(),
+            own_cells: ctx.own_cells.clone(),
+            tried: .Some(move tried_map),
+            cached_observation: ctx.cached_observation,
+            displayed_values: ctx.displayed_values,
+            observer_reuses_reads: ctx.observer_reuses_reads,
+            record_iterative_reads: ctx.record_iterative_reads,
+        }
         let eff: ReadEffects = ReadEffects.new(.None)
         eff.use_lines = false
-        live_subtotal_exclusions(state, inputs, progress, spills, ctx, mut eff, area)
+        let .Some(excl) = live_subtotal_exclusions(state, inputs, progress, spills, ctx_tried, mut eff, area) else {
+            return .None
+        }
+        // Of an array of subtotals, the cells it fills under the substitution are excluded (`a2fb0aaa6`).
+        let filled: std.BTreeMap<calc_value.CellKey, Changed> =
+            what_if_filled_in(state, inputs, progress, spills, ctx, wi, area)
+        filled.for_each { at, ch =>
+            excl.nested_subtotals.retain { c => c != at }
+            match ch {
+                .Value { anchor, .. } => {
+                    if state.subtotal_cells.contains(anchor) {
+                        excl.nested_subtotals.push(at)
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Some(move excl)
     }
 
     fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
@@ -1389,8 +1879,16 @@ priv fn what_if_evaluate_node(
             }
             .None => return .Err(data_table_refusal("a data table whose formula is not bound"))
         }
-    let (mode, env): (calc_value.NumericMode, Option<calc_func.CalcEnvironment>) =
-        std.sync.Mutex.with(wi) { mut w => (w.mode.clone(), w.environment.clone()) }
+    let (mode, env, draws, tried_snap): (
+        calc_value.NumericMode,
+        Option<calc_func.CalcEnvironment>,
+        Option<(u64, u64)>,
+        std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
+    ) = std.sync.Mutex.with(wi) { mut w =>
+        let m: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+        w.overrides.for_each { k, v => m.insert(k, v.clone()) }
+        (w.mode.clone(), w.environment.clone(), w.draws, move m)
+    }
     let eval_ctx: calc_fml.FormulaEvaluationContext =
         calc_fml.FormulaEvaluationContext.new(mode, env, calc_fml.READ_REQUEST_DEPENDENCY)
     let sheet: calc_value.SheetId = instance.anchor_of().sheet
@@ -1408,29 +1906,66 @@ priv fn what_if_evaluate_node(
     }
 
     let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
-    let eval_res: Result<calc_value.CalcValue, calc_fml.EvalFault> = provide {
-        SnapshotCatalog(inputs),
-        SheetRead.WhatIf(state, inputs, progress, spills, ctx, wi),
-        calc_fml.ReadTraceControl.Null,
-        calc_fml.SpillCheck.None,
-        calc_fml.EvalObserver.Null,
-        calc_fml.RtdCut.Null,
-        calc_fml.RtdConnector.Null,
-        calc_fml.UserFunctionHost.Null,
-        calc_fml.UserFunctions.Null,
-        calc_fml.UserEffectsSink.Null,
-        calc_fml.ReferenceHandlesService.Null,
-        calc_fml.CachedSheetRead.None,
-        EngineHostFacts(state, inputs),
-        calc_func.RandomSource.Null,
-        calc_func.WeekState.Null,
-        calc_func.ConditionalObserver.Null,
-        calc_func.CubeProvider.Null,
-    } {
-        try {
-            calc_fml.evaluate(instance, mut scratch, eval_ctx)?
-        } catch {
-            calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+    let eval_res: Result<calc_value.CalcValue, calc_fml.EvalFault> = match draws {
+        .Some((seed, tick)) => {
+            let rng_mtx: std.sync.Mutex<RandomStream> =
+                std.sync.Mutex.new(RandomStream.new(seed, tick, live_anchor(state, node)))
+            let out_r: Result<calc_value.CalcValue, calc_fml.EvalFault> = provide {
+                SnapshotCatalog(inputs),
+                SheetRead.WhatIf(state, inputs, progress, spills, ctx, wi),
+                calc_fml.ReadTraceControl.Null,
+                calc_fml.SpillCheck.None,
+                calc_fml.EvalObserver.Null,
+                calc_fml.RtdCut.Null,
+                calc_fml.RtdConnector.Null,
+                calc_fml.UserFunctionHost.Null,
+                calc_fml.UserFunctions.Null,
+                calc_fml.UserEffectsSink.Null,
+                calc_fml.ReferenceHandlesService.Null,
+                calc_fml.CachedSheetRead.None,
+                EngineHostFacts(state, inputs),
+                HostFactsTried(tried_snap),
+                EngineRandom(rng_mtx),
+                calc_func.WeekState.Null,
+                calc_func.ConditionalObserver.Null,
+                calc_func.CubeProvider.Null,
+            } {
+                try {
+                    calc_fml.evaluate(instance, mut scratch, eval_ctx)?
+                } catch {
+                    calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+                }
+            }
+            let _rng_done: RandomStream = std.sync.Mutex.into_inner(move rng_mtx)
+            out_r
+        }
+        .None => {
+            provide {
+                SnapshotCatalog(inputs),
+                SheetRead.WhatIf(state, inputs, progress, spills, ctx, wi),
+                calc_fml.ReadTraceControl.Null,
+                calc_fml.SpillCheck.None,
+                calc_fml.EvalObserver.Null,
+                calc_fml.RtdCut.Null,
+                calc_fml.RtdConnector.Null,
+                calc_fml.UserFunctionHost.Null,
+                calc_fml.UserFunctions.Null,
+                calc_fml.UserEffectsSink.Null,
+                calc_fml.ReferenceHandlesService.Null,
+                calc_fml.CachedSheetRead.None,
+                EngineHostFacts(state, inputs),
+                HostFactsTried(tried_snap),
+                calc_func.RandomSource.Null,
+                calc_func.WeekState.Null,
+                calc_func.ConditionalObserver.Null,
+                calc_func.CubeProvider.Null,
+            } {
+                try {
+                    calc_fml.evaluate(instance, mut scratch, eval_ctx)?
+                } catch {
+                    calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+                }
+            }
         }
     }
 
@@ -1440,7 +1975,7 @@ priv fn what_if_evaluate_node(
                 .Some(a) => a
                 .None => return .Err(data_table_refusal("a data table whose formula is not live"))
             }
-            what_if_placed(state, inputs, spills, wi, anchor, role, val)
+            what_if_placed(state, inputs, progress, spills, ctx, wi, anchor, role, val)
         }
         .Err(fault) => {
             let first_refusal: Option<NotModeled> =
@@ -1579,8 +2114,55 @@ priv fn what_if_outcome_step(
     result
 }
 
-/// Evaluates one cell `at` of what-if `DataTable` `table` under the current recalculation view.
-/// Clean entrypoint called directly by `recalc.blood` (and unit tests).
+/// Cells of `table` from `at` backwards in Excel's trial evaluation order: down the column
+/// for a column input, along the row for a row input, and row by row for both (`ec21ff213`).
+priv fn before_cells(table: DataTable, at: calc_value.CellKey) -> Vec<calc_value.CellKey> {
+    let area: calc_value.GridArea = table.area()
+    let (r_lo, r_hi, c_lo, c_hi): (u32, u32, u32, u32) = match table.inputs() {
+        .Row { .. } => (at.row(), at.row(), area.first().column(), area.last().column())
+        .Column { .. } => (area.first().row(), at.row(), at.column(), at.column())
+        .Both { .. } => (area.first().row(), at.row(), area.first().column(), area.last().column())
+    }
+    let out: Vec<calc_value.CellKey> = []
+    let r: u32 = r_hi
+    while true {
+        let c: u32 = if r == at.row() && c_hi > at.column() { at.column() } else { c_hi }
+        while true {
+            if r < at.row() || c <= at.column() {
+                match try_cell_key(at.sheet(), r, c) {
+                    .Some(k) => out.push(k)
+                    .None => {}
+                }
+            }
+            if c == c_lo {
+                break
+            }
+            c = c - 1u32
+        }
+        if r == r_lo {
+            break
+        }
+        r = r - 1u32
+    }
+    out
+}
+
+priv fn pairs_contains(
+    xs: [(calc_value.CellKey, calc_value.CellKey)],
+    pair: (calc_value.CellKey, calc_value.CellKey),
+) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].0 == pair.0 && xs[i].1 == pair.1 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Evaluates one cell `at` of what-if `DataTable` `table` under the current recalculation view
+/// (convenience wrapper with default `(seed, tick) = (0, 0)`).
 pub fn evaluate_data_table_cell(
     state: EngineState,
     inputs: ModelRoot,
@@ -1597,105 +2179,273 @@ pub fn evaluate_data_table_cell(
     calc_func.Collation,
     DataTableRounder,
 } {
+    evaluate_data_table_cell_seeded(
+        state,
+        inputs,
+        progress,
+        spills,
+        ctx,
+        mode,
+        environment,
+        table,
+        at,
+        mut sets,
+        0u64,
+        0u64,
+    )
+}
+
+/// Evaluates one cell `at` of what-if `DataTable` `table` with random draw identity `(random_seed, tick)`
+/// (`ec21ff213`, `f54b7d107`, `4c3f82c16`, `c8ef5624b`, `936644549`, `a2fb0aaa6`).
+pub fn evaluate_data_table_cell_seeded(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    mode: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    table: DataTable,
+    at: calc_value.CellKey,
+    mut sets: AffectedSets,
+    random_seed: u64,
+    tick: u64,
+) -> TableOutcome needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
     let .Some((formula, pairs)) = table.what_if(at) else {
         return .Refused { reason: data_table_refusal("a data table cell outside its table") }
     }
-    let overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
-    let external: bool = false
-    let pi: u64 = 0u64
-    while pi < pairs.len() {
-        let input_cell: calc_value.CellKey = pairs[pi].0
-        let from_cell: calc_value.CellKey = pairs[pi].1
-        let eff: ReadEffects = ReadEffects.new(.None)
-        eff.use_lines = false
-        let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
-            state,
-            inputs,
-            progress,
-            spills,
-            ctx,
-            mut eff,
-            calc_fml.READ_REQUEST_DEPENDENCY,
-            calc_value.GridArea.cell(from_cell),
-            false,
-        )
-        if eff.external {
-            external = true
+    // A what-if table whose input cell was deleted evaluates to `#REF!` (`f54b7d107`).
+    if table.has_deleted_input() {
+        return .Value {
+            value: calc_value.CalcValue.error(.Ref),
+            external_cached: false,
+            earlier: [],
         }
-        if eff.kept {
-            return .Kept
+    }
+    // Excel puts no value in a cell of an array: `#REF!` while an input cell holds an array
+    // formula (dynamic or legacy, even 1-cell or blocked) or lies in what one fills (`4c3f82c16`).
+    let api: u64 = 0u64
+    while api < pairs.len() {
+        let inp: calc_value.CellKey = pairs[api].0
+        let formula_arr: bool = match state.node_at(inp) {
+            .Some(n) => match state.bindings.get_view(n) {
+                .Some(.Placed { role, .. }) => role != .Cell
+                _ => false
+            }
+            .None => false
         }
-        match eff.uncomputed {
-            .Some((cell, on)) => return .Waits { on, cell }
-            .None => {}
-        }
-        match calc_fml.read_cell_by_area(runs.view_of(), from_cell) {
-            .Ok(.Value { value }) => overrides.insert(input_cell, move value)
-            .Ok(.Blank) => overrides.insert(input_cell, calc_value.CalcValue.empty())
-            _ => {
-                return .Refused {
-                    reason: data_table_refusal(
-                        "a data table whose row or column value is not available",
-                    ),
-                }
+        let eff_chk: ReadEffects = ReadEffects.new(.None)
+        eff_chk.use_lines = false
+        let in_spill: bool = if formula_arr {
+            true
+        } else {
+            match live_spill_at(state, progress, spills, ctx, mut eff_chk, inp) {
+                .Ok(.Some(_)) => true
+                .Ok(.None) => false
+                .Err((on, _)) => return .Waits { on, cell: inp }
             }
         }
-        pi = pi + 1u64
+        if in_spill {
+            return .Value {
+                value: calc_value.CalcValue.error(.Ref),
+                external_cached: false,
+                earlier: [],
+            }
+        }
+        api = api + 1u64
     }
 
-    let affected: Affected = sets.get(state, inputs, overrides)
+    // Per-cell random draw seed (`c8ef5624b`).
+    let cell_rng: RandomStream = RandomStream.new(random_seed, tick, at)
+    let cell_seed: u64 = std.f64.to_bits(cell_rng.next_unit())
+
+    // Sequential trial walk (`ec21ff213`): walk backwards from `at` to the first earlier cell
+    // whose row/column values do not depend on `overrides`, then replay forward to `at`.
+    let probe_ov: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    let ppi: u64 = 0u64
+    while ppi < pairs.len() {
+        probe_ov.insert(pairs[ppi].0, calc_value.CalcValue.empty())
+        ppi = ppi + 1u64
+    }
+    let probe_aff: Affected = if probe_ov.is_empty() {
+        Affected.empty()
+    } else {
+        sets.get(state, inputs, probe_ov)
+    }
+    let probe_mtx: std.sync.Mutex<WhatIfState> = std.sync.Mutex.new(WhatIfState.new(
+        mode,
+        environment,
+        move probe_ov,
+        move probe_aff,
+        .Some((cell_seed, tick)),
+        false,
+    ))
+    let back: Vec<calc_value.CellKey> = before_cells(table, at)
+    let path: Vec<calc_value.CellKey> = []
+    let bki: u64 = 0u64
+    while bki < back.len() {
+        let cell: calc_value.CellKey = back[bki]
+        path.push(cell)
+        let follows: bool = match table.what_if(cell) {
+            .Some((_, cpairs)) => {
+                let dep: bool = false
+                let k: u64 = 0u64
+                while k < cpairs.len() {
+                    if what_if_changes(inputs, probe_mtx, cpairs[k].1) {
+                        dep = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                dep
+            }
+            .None => false
+        }
+        if !follows {
+            break
+        }
+        bki = bki + 1u64
+    }
+    let _probe_done: WhatIfState = std.sync.Mutex.into_inner(move probe_mtx)
+    // Reverse `path` to replay forward toward `at`
+    let plen: u64 = path.len()
+    let rev_i: u64 = 0u64
+    while rev_i < plen / 2u64 {
+        path.swap(rev_i, plen - 1u64 - rev_i)
+        rev_i = rev_i + 1u64
+    }
+
+    let earlier: Vec<Prerequisite> = []
+    let overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    let held: Vec<(calc_value.CellKey, calc_value.CellKey)> = []
+    let external: bool = false
+
+    let step_i: u64 = 0u64
+    while step_i < path.len() {
+        let cell: calc_value.CellKey = path[step_i]
+        let .Some((_, cpairs)) = table.what_if(cell) else {
+            return .Refused { reason: data_table_refusal("a data table cell outside its table") }
+        }
+        let step_ov: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+        overrides.for_each { k, v => step_ov.insert(k, v.clone()) }
+        let step_aff: Affected = if step_ov.is_empty() {
+            Affected.empty()
+        } else {
+            sets.get(state, inputs, step_ov)
+        }
+        let last_mtx: std.sync.Mutex<WhatIfState> = std.sync.Mutex.new(WhatIfState.new(
+            mode,
+            environment,
+            move step_ov,
+            move step_aff,
+            .Some((cell_seed, tick)),
+            external,
+        ))
+        let step_abort: Option<TableOutcome> = .None
+        let pi: u64 = 0u64
+        while pi < cpairs.len() {
+            let pair: (calc_value.CellKey, calc_value.CellKey) = cpairs[pi]
+            if !pairs_contains(held.view_of(), pair) {
+                let res: Result<Option<calc_value.CalcValue>, NotModeled> =
+                    what_if_cell(state, inputs, progress, spills, ctx, last_mtx, pair.1)
+                let (w_wait, w_kept, w_ext): (Option<(calc_value.CellKey, calc_value.NodeId)>, bool, bool) =
+                    std.sync.Mutex.with(last_mtx) { mut w => (w.uncomputed, w.kept, w.external) }
+                if w_ext {
+                    external = true
+                }
+                if w_kept {
+                    step_abort = .Some(.Kept)
+                    break
+                }
+                match w_wait {
+                    .Some((wcell, on)) => {
+                        step_abort = .Some(.Waits { on, cell: wcell })
+                        break
+                    }
+                    .None => {}
+                }
+                match res {
+                    .Ok(.Some(v)) => {
+                        overrides.insert(pair.0, move v)
+                        if cell != at {
+                            push_unique_prereq(mut earlier, .Cell { at: pair.1 })
+                        }
+                    }
+                    .Ok(.None) => {
+                        step_abort = .Some(.Refused {
+                            reason: data_table_refusal(
+                                "a data table whose row or column value is not available",
+                            ),
+                        })
+                        break
+                    }
+                    .Err(reason) => {
+                        step_abort = .Some(.Refused { reason })
+                        break
+                    }
+                }
+            }
+            pi = pi + 1u64
+        }
+        let _last_done: WhatIfState = std.sync.Mutex.into_inner(move last_mtx)
+        match move step_abort {
+            .Some(early) => return early
+            .None => {}
+        }
+        held = move cpairs
+        step_i = step_i + 1u64
+    }
+
+    let affected: Affected = if overrides.is_empty() {
+        Affected.empty()
+    } else {
+        sets.get(state, inputs, overrides)
+    }
     let wi_mtx: std.sync.Mutex<WhatIfState> = std.sync.Mutex.new(WhatIfState.new(
         mode,
         environment,
         move overrides,
         move affected,
+        .Some((cell_seed, tick)),
         external,
     ))
 
-    let over_formula: Option<calc_value.CalcValue> =
-        std.sync.Mutex.with(wi_mtx) { mut w => w.overrides.get_cloned(formula) }
-    let outcome: Result<calc_value.CalcValue, NotModeled> = match over_formula {
-        .Some(v) => .Ok(move v)
-        .None => {
-            let aff_formula: Option<calc_value.NodeId> =
-                std.sync.Mutex.with(wi_mtx) { mut w => w.affected.at(formula) }
-            match aff_formula {
-                .Some(node) => {
-                    match what_if_outcome(state, inputs, progress, spills, ctx, wi_mtx, node) {
-                        .Ok(.Scalar { value }) => .Ok(move value)
-                        .Ok(_) => .Err(data_table_refusal(
-                            "a data table whose formula's value is an array or a LAMBDA value",
-                        ))
-                        .Err(e) => .Err(move e)
-                    }
+    let (is_over_formula, aff_formula): (bool, Option<calc_value.NodeId>) =
+        std.sync.Mutex.with(wi_mtx) { mut w =>
+            (w.overrides.contains(formula), w.affected.at(formula))
+        }
+    let outcome: Result<calc_value.CalcValue, NotModeled> = match aff_formula {
+        .Some(node) => {
+            if !is_over_formula {
+                match what_if_outcome(state, inputs, progress, spills, ctx, wi_mtx, node) {
+                    .Ok(.Scalar { value }) => .Ok(move value)
+                    // A blocked spill in the table's formula cell shows `#SPILL!` (`936644549`).
+                    .Ok(.Blocked { .. }) => .Ok(calc_value.CalcValue.error(.Spill))
+                    .Ok(_) => .Err(data_table_refusal(
+                        "a data table whose formula's value is an array or a LAMBDA value",
+                    ))
+                    .Err(e) => .Err(move e)
                 }
-                .None => {
-                    let chs: Vec<(u64, Changed)> = what_if_changed_in(
-                        state,
-                        inputs,
-                        progress,
-                        spills,
-                        ctx,
-                        wi_mtx,
-                        calc_value.GridArea.cell(formula),
-                    )
-                    let last_ch: Option<(u64, Changed)> = try {
-                        .Some(chs.pop()?)
-                    } catch {
-                        std.NotFound => .None
-                    }
-                    match last_ch {
-                        .Some((_, .Value { value })) => .Ok(move value)
-                        .Some((_, .Blank)) => .Ok(calc_value.CalcValue.empty())
-                        _ => match what_if_base_value(state, inputs, progress, spills, ctx, wi_mtx, formula) {
-                            .Some(v) => .Ok(move v)
-                            .None => .Err(data_table_refusal(
-                                "a data table whose formula cell holds no value",
-                            ))
-                        }
-                    }
+            } else {
+                match what_if_cell(state, inputs, progress, spills, ctx, wi_mtx, formula) {
+                    .Ok(.Some(v)) => .Ok(move v)
+                    .Ok(.None) => .Err(data_table_refusal(
+                        "a data table whose formula cell holds no value",
+                    ))
+                    .Err(e) => .Err(move e)
                 }
             }
+        }
+        .None => match what_if_cell(state, inputs, progress, spills, ctx, wi_mtx, formula) {
+            .Ok(.Some(v)) => .Ok(move v)
+            .Ok(.None) => .Err(data_table_refusal(
+                "a data table whose formula cell holds no value",
+            ))
+            .Err(e) => .Err(move e)
         }
     }
 
@@ -1719,6 +2469,7 @@ pub fn evaluate_data_table_cell(
             .Value {
                 value: move final_val,
                 external_cached: ext_final,
+                earlier: move earlier,
             }
         }
         .Err(reason) => .Refused { reason }

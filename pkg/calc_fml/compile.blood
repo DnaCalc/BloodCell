@@ -543,6 +543,7 @@ priv struct Lowering {
     name_keys_order: Vec<NameCacheKey>
     name_bindings: Vec<NameBindingProof>
     callable_bindings: Vec<CallableBindingProof>
+    registered: Vec<(u64, u64)>
     name_context: NameEvaluationContext
     collect_name_uses: bool
     name_uses: Vec<NameUse>
@@ -683,6 +684,7 @@ priv fn compile_analyzed_as(
         name_keys_order: [],
         name_bindings: [],
         callable_bindings: [],
+        registered: [],
         name_context: NameEvaluationContext.for_formula(anchor),
         collect_name_uses,
         name_uses: [],
@@ -717,6 +719,7 @@ priv fn compile_analyzed_as(
         indirect_spill_anchor: form == .Dynamic,
         name_bindings: move lowering.name_bindings,
         callable_bindings: move lowering.callable_bindings,
+        registered: move lowering.registered,
         name_ranges: move lowering.name_ranges,
         trace: move sorted_trace,
     }
@@ -1293,6 +1296,25 @@ priv fn lowering_expression(
                             match id_opt {
                                 .Some(id) => {
                                     lowering_watch_callable(mut l, .None, text)
+                                    let already: bool = false
+                                    let rgi: u64 = 0u64
+                                    while rgi < l.registered.len() {
+                                        if l.registered[rgi].0 == id {
+                                            already = true
+                                            break
+                                        }
+                                        rgi += 1u64
+                                    }
+                                    if !already {
+                                        let reg_blk: u64 = l.blocks.len()
+                                        l.registered.push((id, reg_blk))
+                                        l.blocks.push([Instruction.UserCall {
+                                            name: calc_value.fold_workbook_name(text),
+                                            binding: .Some(handle),
+                                            source: .None,
+                                            argc: FRAME_ARGUMENTS,
+                                        }])
+                                    }
                                     l.blocks[block].push(.Literal {
                                         value: .Number { bits: std.f64.to_bits(id.to_f64()) },
                                     })
@@ -2446,7 +2468,8 @@ priv fn lowering_lambda(
         captured,
     })
     tasks.push(.Unbind { count: names.len() })
-    tasks.push(.Lower { node_id: body_id, tail: false, block: body_block, place: .Lambda })
+    // The final `+` or `-` of a LAMBDA body gets Excel's near-zero adjustment (gist-scan-plus/minus).
+    tasks.push(.Lower { node_id: body_id, tail: true, block: body_block, place: .Lambda })
     let bi: u64 = names.len()
     while bi > 0u64 {
         bi -= 1u64
@@ -2697,8 +2720,9 @@ priv fn lowering_name_block(
     let saved_form: calc_syntax.FormulaForm = l.form
     l.form = .Dynamic
 
+    // Its final `+` or `-` is adjusted near zero as a formula's is, also below another op (near-zero-lambda).
     let lowered: Result<(), CompileError> =
-        lowering_lower_root(mut l, tree, expr_id, move name_sites, block, false, .Unknown)
+        lowering_lower_root(mut l, tree, expr_id, move name_sites, block, true, .Unknown)
 
     l.form = saved_form
     l.nesting -= 1u64
@@ -2797,8 +2821,11 @@ priv fn lowering_push_reference(
             .None => {}
         }
     }
+    // On a 1-row table (`first.row == last.row` or `.Cell`), `[@Col]`/`#This Row` uses
+    // `ThisRow` (`across = true`) so formulas outside that row yield `#VALUE!` (ms-columncalc-shrink).
     let across: bool = match op.shape {
-        .Area { first, last } => first.column != last.column
+        .Area { first, last } => first.column != last.column || first.row == last.row
+        .Cell { .. } => true
         _ => false
     }
     let idx: u64 = l.references.len()
@@ -2807,6 +2834,68 @@ priv fn lowering_push_reference(
     l.wrapped.push(l.in_name)
     if this_row {
         l.blocks[block].push(if across { .ThisRow } else { .Implicit })
+    }
+}
+
+/// The 3-D reference that the defined name `node_id` stands for (`RegionData = =North:South!$B$2`),
+/// bound as a 3-D reference argument in `SUM(RegionData)`, `SHEETS(RegionData)`, `COUNT(RegionData)`.
+priv fn lowering_named_span(
+    mut l: Lowering,
+    tree: calc_syntax.SyntaxTree,
+    node_id: calc_syntax.SyntaxNodeId,
+) -> Option<ReferenceOperand> needs { ReferenceCatalog } {
+    let kind: calc_syntax.SyntaxKind = tree.node_view(node_id).kind
+    let name: str = match kind {
+        .IdentifierExpr => match only_token(tree, node_id) {
+            .Some(tid) => tree.token_view(tid).text.clone()
+            .None => return .None
+        }
+        .QualifiedReferenceExpr => match own_workbook_name(tree, node_id) {
+            .Some(tid) => tree.token_view(tid).text.clone()
+            .None => return .None
+        }
+        _ => return .None
+    }
+    if kind == .IdentifierExpr && (lowering_local(l, parameter_key(name)) is .Some(_)) {
+        return .None
+    }
+    let scope: NameScope = .Formula { sheet: l.name_context.lookup_sheet() }
+    let definition: str = match ReferenceCatalog.defined_name(name, scope) {
+        .Formula { text } => text
+        _ => return .None
+    }
+    if !std.text.contains(definition, "!") || !std.text.contains(definition, ":") {
+        return .None
+    }
+    let body_text: str = try {
+        std.text.strip_prefix(definition, "=")?
+    } catch {
+        NotFound { .. } => definition.clone()
+    }
+    let def_tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${body_text}")
+    if !def_tree.diagnostics.is_empty() {
+        return .None
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match def_tree.expression_id() {
+        .Some(id) => id
+        .None => return .None
+    }
+    if def_tree.node_view(expr_id).kind != .SheetSpan3DReferenceExpr {
+        return .None
+    }
+    let _def: NameDefinition = lowering_lookup_name(mut l, name, scope, tree.node_view(node_id).span)
+    let sheet: calc_value.SheetId = match l.last_name_sheet {
+        .Some(s) => s
+        .None => l.anchor.sheet
+    }
+    let a1_anchor: FormulaAnchor = FormulaAnchor.new(sheet, 1u32, 1u32)
+    let def_sites: Map<calc_syntax.TextSpan, Site> = collect_sites(def_tree, .A1, a1_anchor)
+    match def_sites.remove(def_tree.node_view(expr_id).span) {
+        .Some(site) => match site.binding {
+            .Ok(op) => if op.sheet is .Span { .. } { .Some(op) } else { .None }
+            .Err(_) => .None
+        }
+        .None => .None
     }
 }
 
@@ -2820,23 +2909,33 @@ priv fn lowering_three_d_argument(
     may_spread: bool,
 ) -> Option<Result<ThreeD, CompileError>> needs { ReferenceCatalog } {
     let span: calc_syntax.TextSpan = tree.node_view(node_id).span
-    let span_info: Option<(calc_value.SheetId, calc_value.SheetId, ReferenceShape)> =
-        match l.sites.get_view(span) {
+    let site_present: bool = l.sites.get_view(span) is .Some(_)
+    let (operand, wrapped): (ReferenceOperand, bool) = if site_present {
+        let op_opt: Option<ReferenceOperand> = match l.sites.get_view(span) {
             .Some(site) => match site.binding {
-                .Ok(op) => match op.sheet {
-                    .Span { first, last } => .Some((first, last, op.shape))
-                    _ => .None
-                }
+                .Ok(op) => if op.sheet is .Span { .. } { .Some(op) } else { .None }
                 .Err(_) => .None
             }
             .None => .None
         }
-    let (first, last, shape): (calc_value.SheetId, calc_value.SheetId, ReferenceShape) =
-        match span_info {
-            .Some(info) => info
+        match op_opt {
+            .Some(op) => {
+                let _rm: Option<Site> = l.sites.remove(span)
+                (op, l.in_name)
+            }
             .None => return .None
         }
-    let _rm: Option<Site> = l.sites.remove(span)
+    } else {
+        match lowering_named_span(mut l, tree, node_id) {
+            .Some(op) => (op, true)
+            .None => return .None
+        }
+    }
+    let (first, last): (calc_value.SheetId, calc_value.SheetId) = match operand.sheet {
+        .Span { first, last } => (first, last)
+        _ => return .None
+    }
+    let shape: ReferenceShape = operand.shape
     let td_place: calc_func.ThreeDPlace = target.three_d_place(index, argc)
     match td_place {
         .ValueError => return .Some(.Ok(.CallIs { code: .Value }))
@@ -2870,7 +2969,7 @@ priv fn lowering_three_d_argument(
             sheet: .Sheet { id: sheets[si] },
             shape,
         })
-        l.wrapped.push(l.in_name)
+        l.wrapped.push(wrapped)
         si += 1u64
     }
     let spreads: bool = may_spread && td_place == .Spread

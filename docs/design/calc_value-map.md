@@ -4,12 +4,12 @@
 - **Synced Rust crate(s):**
   - `$DNACALC_ROOT/crates/calc-value/` (complete crate)
   - `$DNACALC_ROOT/crates/calc-func/src/processor.rs` (`Processor`, `ProcessorUnavailable`)
-- **Synced Rust commit:** `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust commit:** `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood toolchain:** `v0.0.25`
-- **Status:** Implemented (Chunk 1).
+- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 77ec2d12ff138f566a396ca492e795b833f336f1..HEAD -- \
+  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
     crates/calc-value crates/calc-func/src/processor.rs
   ```
 
@@ -20,15 +20,16 @@
 | Rust Source (`$DNACALC_ROOT`) | BloodCell File (`BloodCell/pkg/calc_value/`) | Notes |
 |---|---|---|
 | `crates/calc-value/Cargo.toml` | `package.blood` | `name: "calc_value"`, `version: "0.1.0"`, `caps: []`, `deps: []`. Registered in root `workspace.blood`. |
-| `crates/calc-value/src/lib.rs` | `lib.blood` | Public facade helpers (`COPY_LIMIT`, `matrix_shape`, `stored_axis_size`, `stored_axis_size_with_digit_width`). All `.blood` files in `pkg/calc_value` share `namespace calc_value`, so `pub` symbols are automatically exported at package root without re-export boilerplate. |
+| `crates/calc-value/src/lib.rs` | `lib.blood` | Public facade helpers (`COPY_LIMIT`, `matrix_shape`, `stored_axis_size`, `stored_axis_size_with_digit_width` with `409.5` max row height per `57ef514a1`). All `.blood` files in `pkg/calc_value` share `namespace calc_value`, so `pub` symbols are automatically exported at package root without re-export boilerplate. |
 | `crates/calc-value/src/id.rs` | `id.blood` | `IdError`, `GenerationalId` trait, `IdAllocator<T>`, `WorkbookId`, `SheetId`, `NameId`, `TableId`, `NodeId`, `NameScope`, `NameKey`. |
-| `crates/calc-value/src/grid.rs` | `grid.blood` | `MAX_ROWS`, `MAX_COLUMNS`, `GridError`, `CellKey`, `GridArea`, `Selection`. |
-| `crates/calc-value/src/numeric.rs` + `crates/calc-func/src/processor.rs` | `numeric.blood` | `NumericTargetId`, `ProcessorModel`, `NumericMode`, `BackendKind`, `Processor`, `ProcessorUnavailable`. Canonical owner imported by `calc_soft87`, `calc_x87_hw`, `calc_func`, `calc_engine`, `calc_ffi`, and `parity_driver`. |
-| `crates/calc-value/src/value.rs` | `value.blood` | `EXCEL_TEXT_MAX_UTF16_CODE_UNITS`, `WorksheetErrorCode`, `ExcelText`, `ArrayShape`, `CalcArray`, `ReferenceError`, `ReferenceLike`, `CallableArityShape`, `CallableHandle`, `CallableValue`, `UnreadWorkId`, `ImageFormat`, `ImageValue`, `CubeValue`, `CoreValue`, `CalcValue`. |
+| `crates/calc-value/src/grid.rs` | `grid.blood` | `MAX_ROWS`, `MAX_COLUMNS`, `GridError`, `CellKey`, `GridArea` (incl. `joined`/`join_all` per `3ea7122ac`), `Selection`. |
+| `crates/calc-value/src/numeric.rs` + `crates/calc-func/src/processor.rs` | `numeric.blood` | `NumericTargetId`, `ProcessorModel`, `NumericMode`, `BackendKind`, `Processor` (Apple Silicon `Default -> Intel` via `default_mode` per `7a73098d0`), `ProcessorUnavailable`. Canonical owner imported by `calc_soft87`, `calc_x87_hw`, `calc_func`, `calc_engine`, `calc_ffi`, and `parity_driver`. |
+| `crates/calc-value/src/same_bits.rs` *(new in `f5bf73c9c`)* | `same_bits.blood` | Deterministic cross-arch `f64_larger`, `f64_smaller`, `f64_whole_power` (first-operand tie-break on `-0.0`/`+0.0`, non-NaN preference, `i32::MIN` safe repeated squaring). |
+| `crates/calc-value/src/value.rs` | `value.blood` | `EXCEL_TEXT_MAX_UTF16_CODE_UNITS`, `WorksheetErrorCode`, `ExcelText`, `ArrayShape`, `CalcArray`, `ReferenceError`, `ReferenceLike`, `CallableArityShape`, `CallableHandle`, `CallableValue`, `UnreadWorkId`, `ImageFormat`, `ImageValue`, `CubeValue`, `CoreValue`, `CalcValue` (incl. `is_plain` per `950f33958`). |
 | `crates/calc-value/src/case_folding.rs` | `case_folding.blood` | Unicode 15.0.0 `C`+`S` simple fold (202 runs / 1,454 rows) & `C`+`F` full fold (104 rows), `unicode_simple_case_fold`, `push_full_fold`. |
 | `crates/calc-value/src/combining_marks.rs` | `combining_marks.blood` | Unicode 15.0.0 `Mn`+`Mc` (313 ranges), Unicode 15.1.0 `Mn` (346 ranges), Unicode 15.1.0 `Pc` (6 ranges), `is_combining_mark`, `is_nonspacing_mark`, `is_connector_punctuation`. |
 | `crates/calc-value/src/name_case.rs` | `name_case.blood` | `fold_workbook_name`, `workbook_names_equal`, `fold_defined_name`, `defined_names_equal`, `fold_parameter_name`, `parameter_names_equal`. |
-| Inline `#[cfg(test)] mod tests` across all 7 tested Rust files | `calc_value_tests.blood` | Isolated into Blood's automatic test batch (`*_tests.blood`), porting all 36 upstream unit tests plus BloodCell edge-case & wire-conversion tests. |
+| Inline `#[cfg(test)] mod tests` across all tested Rust files | `calc_value_tests.blood` | Isolated into Blood's automatic test batch (`*_tests.blood`), porting all upstream unit tests plus Wave R1 (`SameBits`, `default_mode`, `409.5`, `joined`/`join_all`, `is_plain`) & wire-conversion tests. |
 
 ---
 
@@ -135,10 +136,11 @@
 
 ---
 
-## 5. Guide for Translating Future Rust Commits (`git log 77ec2d12ff..HEAD`)
+## 5. Guide for Translating Future Rust Commits (`git log 278a68fb..HEAD`)
 
 1. **New `ValueMetadata` qualification in Rust `value.rs`:** Add a unit variant (if payload-free) or `std.Box<...>` variant (if payload-bearing) to BloodCell's `ValueMetadata` enum in `value.blood`; update `Eq` and `representation_eq` to match Rust's exact rules.
 2. **New `WorksheetErrorCode` variant:** Append in exact declaration order to `WorksheetErrorCode`, update `excel_spelling`, `from_excel_spelling`, `all()`, and the `there_are_N_distinct_worksheet_error_codes` test.
 3. **New `ArrayExposure` state or `CalcArray` flag:** Mirror directly in `ArrayExposure` / `CalcArray` in `value.blood`.
 4. **Unicode version bump in `case_folding.rs` / `combining_marks.rs`:** Regenerate the parallel `const` primitive arrays in `case_folding.blood` / `combining_marks.blood` directly from the Rust source tables and update the table-length assertions in `calc_value_tests.blood`.
-5. **Changes to `crates/calc-func/src/processor.rs`:** Reflect enum/variant/mapping changes in `numeric.blood` (`Processor`, `BackendKind`, `numeric_mode_for`, `in_use_for`) and update the `calc_func` wrapper in Chunk 2.
+5. **Changes to `crates/calc-func/src/processor.rs`:** Reflect enum/variant/mapping changes in `numeric.blood` (`Processor`, `BackendKind`, `default_mode`, `numeric_mode_for`, `in_use_for`) and update `pkg/calc_ffi/engine.blood`.
+6. **Wave R1 Sync (`77ec2d12` → `278a68fb`):** Landed **X3** (`default_mode` Apple Silicon Intel default in `numeric.blood`), **X5** (`same_bits.blood`), **X6** (`409.5` row height in `lib.blood`), and **X10** (`GridArea.joined`/`join_all` in `grid.blood`, `CalcValue.is_plain` in `value.blood`).

@@ -10,20 +10,20 @@ same captured Excel witness/formula corpora.
 | Field | Value |
 |---|---|
 | Upstream repository | `DnaCalc/DnaCalc` |
-| Last synced commit | `77ec2d12ff138f566a396ca492e795b833f336f1` |
-| Sync date | `2026-12-27T11:19:13Z` |
+| Last synced commit | `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` |
+| Sync date | `2026-12-29T18:08:42+02:00` (`900` commits ahead of `77ec2d12ff138f566a396ca492e795b833f336f1`) |
 | Oracle root env var | `DNACALC_ROOT` (default `../DnaCalc`) |
 
 ## Recorded Rust-vs-Excel Baseline
 
-Recorded verbatim by `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --record-baseline` against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`2026-12-27T11:19:13Z`):
+Recorded verbatim against read-only `DnaCalc` commit `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`2026-12-29T18:08:42+02:00`, `BLOOD_NO_VERDICT_CACHE=1`):
 
 | Corpus | Mode | Files | Passed / Matched | Pinned / Agreed / Deferred | Failed / Mismatched | Total Denominator |
 |---|---|---:|---:|---|---:|---:|
 | `x87_excel_ground_truth.tsv` | `Processor::Amd` | 1 | 252 (`EXP` 139/139, `LN` 113/113) | 0 | 0 | 252 |
 | `tools/arm-batch/questions.tsv` | `Processor::Amd` | 1 | 224 (`answers-amd` 224/224) | 0 | 0 | 224 |
 | `tools/intel-batch/questions.tsv` | `Processor::Amd` | 1 | 558 (`last-bit` 222/222, `ordinary` 336/336) | 0 | 0 | 558 |
-| `tools/intel-batch/questions.tsv` | `Processor::Intel` (vs silicon) | 1 | 557 (`last-bit` 221/222, `ordinary` 336/336) | 1 documented upstream diff (row `87` `EXP`; all 558 canonical rows emitted) | 1 | 558 |
+| `tools/intel-batch/questions.tsv` | `Processor::Intel` (vs silicon) | 1 | 558 (`last-bit` 222/222, `ordinary` 336/336) | 0 | 0 | 558 |
 | `crates/calc-func/tests/witnesses/*.json` | `Processor::Amd` | 288 | 41,017 Excel-matched (41,030 w/ pins) | 13 pinned (`WEEKNUM`: 13) | 0 | 41,030 |
 | `crates/calc-func/tests/captures/` (`.xlsx`-backed) | `Processor::Amd` | 85 | 75,845 | 31 `agreed_rejection` (75,876/75,876 = 100.0%) | 0 | 75,876 |
 | `crates/calc-func/tests/captures/` (`fn4_questions` synthetic) | `Processor::Amd` | 5 | 7,020 | 260 `not_modeled` (`WEEKNUM`), 4,663 `missing_fixture` | 0 | 11,943 |
@@ -40,13 +40,13 @@ idiomatic Blood architecture inside each package.
 
 | Rust Crate (`DnaCalc`) | BloodCell Package | Design & Sync Map | Campaign | Status |
 |---|---|---|---|---|
-| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
-| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
-| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
-| `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced (Chunk 2 — 100% 0-ULP) |
-| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced (Chunk 3 — 100% 0-ULP) |
-| `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | DONE (100% parity — Synced Chunk 4, 0-ULP) |
-| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | DONE (100% parity — Synced Chunk 5, 51/51 native symbols) |
+| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Synced to `278a68fb` (Wave R1 — 100% 0-ULP) |
+| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced to `278a68fb` (Wave R1 — 558/558 AMD & Intel silicon, 0-ULP) |
+| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced to `278a68fb` (0 upstream commits — 100% 0-ULP) |
+| `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced to `278a68fb` (Wave R2 — 0 system `libm`, 100% 0-ULP) |
+| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced to `278a68fb` (Wave R3 — `F1–F15` + `G1`, 100% 0-ULP) |
+| `calc-engine` (`+ calc-doc-model`) | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | Synced to `278a68fb` (Wave R4 — `D1–D3`, `E1–E18`, 100% 0-ULP) |
+| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Synced to `278a68fb` (Wave R5 — `C1–C5`, `51/51` symbols + `unload.c`) |
 | `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
 
 ## Chunk 1 BloodCell Parity Verification
@@ -150,6 +150,18 @@ RESULT: PASS (23/23 checks, BLOOD_NO_VERDICT_CACHE=1, 569.17s)
 | Live B1 / B2 / B3 Checksum Parity (`bench-engine` vs Rust) | Serial & parallel-4 vs `parity-driver-rust` | `0` diffs on `b1`, `b2`, `b3` (exact FNV-1a match) |
 | Independent Forensic Audit (`auditor_chunk5_forensic`) | Anti-hardcoding, dynamic C11 probe on `.so` & `.a`, freshness, `ldd`, boundary & repo hygiene | **CLEAN** (`0` integrity violations, `0` `unsafe` in `.blood`, `0` `std.Unsafe` outside `pkg/calc_ffi`, `6/6` pure crates `caps: []`, `DNACALC_DIRTY=0`) |
 | **Campaign 1 Final Sync Audit (`77ec2d12ff138f566a396ca492e795b833f336f1`)** | **All 9 workspace packages (`calc_value`..`calc_ffi` + `parity_driver`)** | **100% synced & bit-exact (`0 ULP`) across all Campaign 1 crates, 5 Excel oracle corpora (`131,925` rows), 51/51 native C ABI symbols, and CLI branding (`DNACALC_DIRTY=0`)** |
+
+## Deliverable 2 — Rust Resynchronization (`77ec2d12` → `278a68fb`)
+
+Resynchronized all 8 Campaign 1 BloodCell packages (`calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `calc_func`, `calc_fml`, `calc_engine`, `calc_ffi`) + `tools/parity-gate` across **`900` upstream commits** (`77ec2d12ff138f566a396ca492e795b833f336f1` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`, `2026-12-29T18:08:42+02:00`; `DNACALC_DIRTY=0`) per Critic-approved [`docs/design/rust-sync-77ec2d12-to-278a68fb.md`](design/rust-sync-77ec2d12-to-278a68fb.md) (**51 / 51** Must-Port items across Waves R1–R5, preserving all **6 / 6** Excel-exact fixes in [`docs/deviations/EXCEL_VS_RUST.md`](deviations/EXCEL_VS_RUST.md)):
+
+| Wave | Scope & Items | Key Synced Invariants & Verified Results (`BLOOD_NO_VERDICT_CACHE=1`) |
+|---|---|---|
+| **Wave R1** | `pkg/calc_value`, `pkg/calc_soft87`, `pkg/calc_x87_hw` (**X1–X4**, **X5** `same_bits.blood`, **X6**, **X10**) | Full Intel x87 silicon model upgrade closing row `87` `EXP` (`0x3fe9beba0a17700f` → **`558 / 558`** Intel silicon, `0` diffs), AMD `F2XM1_AMD_P[3].m`, Apple Silicon Intel default, Windows-on-ARM 64-bit x87 probe, `SameBits` (`f64_larger`/`f64_smaller`/`f64_whole_power`), `409.5` max row height, `GridArea.joined`/`join_all`, `CalcValue.is_plain`. |
+| **Wave R2** | `pkg/calc_func` (**X5** zero system `libm`, **X7–X9**, **G1** part 1) | `0` production `std.f64.{sin,cos,tan,exp,ln,log,pow,min,max,clamp}` across `calc_value`/`calc_soft87`/`calc_func`; `bounds_lifted_text` & `ERROR.TYPE` >255 UTF-16 → `3.0`; `CellReader.read_ready_area` + excluded-row `SUMIF*`/`COUNTIFS`/`D*` non-circularity; `41,030/41,030` witnesses + `87,819/87,819` captures (`0` diffs). |
+| **Wave R3** | `pkg/calc_fml` (**F1–F15**, **G1** part 2) | `register_id` call-through-value, `HYPERLINK` array+array + `bounds_lifted_text` 255-unit cap, sparse `SheetReadyRead` companion service, `LAMBDA`/name `tail: true` & `1×1` near-zero, `own_calls`/`joins_references`/`draws`, 3-D `named_span`, `overwrites`, 1-row `[@Column]` `across`, `without_signed_zeros`, `whole_lines`/`(1,max)`, `name_shows_intersection`, `bind_text` vs `bind_text_with_spill`, `relocated_sorted`/`shortened` (preserving Deviation `#1`), `after_cut`; `323/323` captures + `276/276` `fml-diff` (`0` diffs). |
+| **Wave R4** | `pkg/calc_engine` (**D1–D3**, **E1–E18**, **G1** part 3, **G2**, **G4** part 1) | Valueless file-loaded cycle `""` start (**E1**, closing all `666/666` Family `f6` `engine-dag-fuzz` diffs → `1,000/1,000` DAGs / `24,154/24,154` probes `0` diffs), `DataTable` overhaul + `table_waits.blood` (**D1**, **E8**), `settled_names` (**D2**, **E11**), `number_format_like`/`builtin_number_format` (**D3**), `EvalSelection.SinglePass` (**E3**), sparse `SheetReadyRead.Live` (**E4**), spilled `SUBTOTAL` (**E5**), CSE `cell_by_cell` + `keep_circular` `cached_arrays` (**E12**), selective hidden-row invalidation (**E13**), dynamic `wave_limit(state)` (`32..=1024`, **E14**), `SetTables` spill blocking over blanks (**E17**), preserving Deviations `#2–#6`. |
+| **Wave R5** | `pkg/calc_ffi`, `tools/parity-gate`, `docs/design/*-{audit,map}.md`, `docs/RUST_SYNC.md` (**C1–C5**, **G4** part 2) | `HYPERLINK` `[0,1]` collapse + `bounds_lifted_text` 255-unit cap in `direct.blood` + 5 ported `text.rs` assertions (**C1**); `program_entry_in("=")` as General text (**C2**); Apple Silicon `DNA_PROCESSOR_DEFAULT` → `DNA_PROCESSOR_INTEL` (**C3**); `bc_pin_dso_nodelete` static constructor in `c/fpu_guard.c` (**C4**); `tools/parity-gate` Intel silicon `558/558` + verbatim `unload.c` gate (**C5**). Verified: `pkg/calc_ffi` `31/31 PASS` (`0` lint); `--suite ffi` **`5/5 PASS`** (`51/51 dna_* + 5/5 dnacalc_rt_*`, `0` leaks, **`10/10 C11` incl. `unload.c` `ended\n` `EXIT=0`**); `--suite intel` **`2/2 PASS`** (`558/558` AMD + **`558/558` Intel silicon `0` diffs**); `--self-test` **`12/12 PASS`**; `--quick-status --milestone chunk5` **`14/14 PASS`** (`4.60s`, `972` chars); clean-env `parity-stop-hook.sh` `EXIT=0` (`4.74s`). |
 
 ## Ongoing Sync Workflow
 

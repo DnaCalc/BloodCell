@@ -68,6 +68,12 @@ pub fn scope_denial() -> calc_fml.ReadDenial {
     }
 }
 
+/// The refusal of a formula that reads a cell `scope_denial` keeps from it (`cfdd7eda1`).
+pub fn not_calculated_yet() -> calc_fml.EvalFault {
+    let d: calc_fml.ReadDenial = scope_denial()
+    .NotModelled { construct: d.construct, owner: d.owner }
+}
+
 // ---------------------------------------------------------------------------
 // CatalogTables, SnapshotCatalogState & SnapshotCatalog (ReferenceCatalog)
 // ---------------------------------------------------------------------------
@@ -1464,6 +1470,8 @@ pub struct LiveReadContext {
     pub boundary_caches: Option<BoundarySnapshot>
     pub iterates: Option<IterativeSweepView>
     pub kept_nodes: Option<std.BTreeSet<calc_value.NodeId>>
+    pub own_cells: Option<Spill>
+    pub tried: Option<std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>>
     pub cached_observation: bool
     pub displayed_values: bool
     pub observer_reuses_reads: bool
@@ -1477,6 +1485,8 @@ pub fn LiveReadContext.standard() -> LiveReadContext {
         boundary_caches: .None,
         iterates: .None,
         kept_nodes: .None,
+        own_cells: .None,
+        tried: .None,
         cached_observation: false,
         displayed_values: false,
         observer_reuses_reads: true,
@@ -1845,6 +1855,14 @@ priv fn live_node_lookup(
     node: calc_value.NodeId,
     at: calc_value.CellKey,
 ) -> Result<Option<calc_value.CalcValue>, Unread> {
+    match ctx.own_cells {
+        .Some(own) => {
+            if own.anchor() == at {
+                return .Ok(.Some(own.value_at(at)))
+            }
+        }
+        .None => {}
+    }
     if ctx.cached_observation {
         let .Some(pin) = ctx.boundary_caches else { return .Ok(.None) }
         if eff.caller == .Some(node) {
@@ -2118,6 +2136,30 @@ priv fn live_spill_at_any(
         }
         .None => {}
     }
+    // An iterating circle starts from what the file stores, of the cells of a spill too (f54b7d107).
+    match state.cached_arrays.covering(at) {
+        .Some(sp) => {
+            let anchor: calc_value.CellKey = sp.anchor()
+            match state.node_at(anchor) {
+                .Some(node) => {
+                    let in_sweep: bool = match ctx.iterates {
+                        .Some(sw) => sw.contains(node)
+                        .None => false
+                    }
+                    if in_sweep {
+                        match live_shape_standing(state, progress, ctx, eff.caller, node, anchor) {
+                            .Published { result: .Some(.FileCached { .. }) } => {
+                                return .Ok(.Some(sp.to_owned()))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
     .Ok(.None)
 }
 
@@ -2176,6 +2218,15 @@ priv fn live_overlay_at(
     at: calc_value.CellKey,
     defer_wait: bool,
 ) -> OverlayCell {
+    // CSE old array self-reference cell-by-cell overlay (f54b7d107).
+    match ctx.own_cells {
+        .Some(own) => {
+            if own.area().contains(at) {
+                return .Value { value: own.value_at(at) }
+            }
+        }
+        .None => {}
+    }
     match state.pivot_results.cells.get_view(at) {
         .Some(pair) => return .Value { value: pair.0.clone() }
         .None => {}
@@ -2228,6 +2279,7 @@ priv fn live_overlay_at(
                             if kept.contains(node)
                                 && !state.entered.contains(node)
                                 && state.spills.covering(at) is .None
+                                && state.cached_arrays.covering(at) is .None
                             {
                                 eff.prior_blank = true
                                 eff.spill_work.prior_blank_reads = eff.spill_work.prior_blank_reads + 1u64
@@ -2328,6 +2380,11 @@ priv fn live_overlay_candidates_in(
         .Some(pin) => !pin.spills.is_empty()
         .None => false
     }
+    let has_own_cells: bool = match ctx.own_cells {
+        .Some(own) => areas_meet(own.area(), area)
+        .None => false
+    }
+    let has_iter_cached: bool = (ctx.iterates is .Some(_)) && !state.cached_arrays.is_empty()
     let dtables: [DataTable] = inputs.definitions.data_tables_view()
     let has_dt: bool = false
     let dti: u64 = 0u64
@@ -2345,6 +2402,8 @@ priv fn live_overlay_candidates_in(
         && spills.is_empty()
         && state.spills.is_empty()
         && !boundary_has_spills
+        && !has_own_cells
+        && !has_iter_cached
         && arrs.is_empty()
         && unls.is_empty()
         && !has_dt
@@ -2358,6 +2417,23 @@ priv fn live_overlay_candidates_in(
     let candidates: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
 
     let add_spill_cells: Vec<calc_value.GridArea> = []
+    // Register own_cells lazily as candidates (Deviation #4 guardrail: NEVER eagerly evaluate overlays!).
+    match ctx.own_cells {
+        .Some(own) => {
+            if areas_meet(own.area(), area) {
+                add_spill_cells.push(own.area())
+            }
+        }
+        .None => {}
+    }
+    if has_iter_cached {
+        let csp: Vec<Spill> = state.cached_arrays.meeting(area)
+        let ic: u64 = 0u64
+        while ic < csp.len() {
+            add_spill_cells.push(csp[ic].area())
+            ic = ic + 1u64
+        }
+    }
     let sp1: Vec<Spill> = spills.meeting(area)
     let i1: u64 = 0u64
     while i1 < sp1.len() {
@@ -3672,7 +3748,64 @@ pub fn live_subtotal_exclusions(
     mut eff: ReadEffects,
     area: calc_value.GridArea,
 ) -> Option<calc_func.SubtotalExclusions> {
-    let nested: Vec<calc_value.CellKey> = state.subtotal_cells_in(area)
+    let nested_set: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    state.subtotal_cells.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at =>
+        if area.contains(at) {
+            let _ins: bool = nested_set.insert(at)
+        }
+    }
+    // Cells spilled into by a SUBTOTAL/AGGREGATE formula are excluded like its anchor
+    // (Excel 16.0.20729, creator-nest-spill; 93ec3bcc6).
+    let filled: Vec<Spill> = spills.meeting(area)
+    let pub_filled: Vec<Spill> = state.spills.meeting(area)
+    let pfi: u64 = 0u64
+    while pfi < pub_filled.len() {
+        filled.push(pub_filled[pfi].clone())
+        pfi = pfi + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < filled.len() {
+        let sp: view Spill = filled[fi]
+        let anc: calc_value.CellKey = sp.anchor()
+        if state.subtotal_cells.contains(anc) {
+            match area.intersection(sp.area()) {
+                .Some(part) => {
+                    let cs: Vec<calc_value.CellKey> = area_cells_row_major(part)
+                    let ci: u64 = 0u64
+                    while ci < cs.len() {
+                        let at: calc_value.CellKey = cs[ci]
+                        match live_spill_at_any(state, progress, spills, ctx, mut eff, at) {
+                            .Ok(.Some(filling)) => {
+                                if filling.anchor() == anc {
+                                    let _ins: bool = nested_set.insert(at)
+                                }
+                            }
+                            _ => {}
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        fi = fi + 1u64
+    }
+    let nested: Vec<calc_value.CellKey> = []
+    match ctx.tried {
+        .Some(tried) => {
+            nested_set.for_each { at =>
+                if !tried.contains(at) {
+                    nested.push(at)
+                }
+            }
+        }
+        .None => {
+            nested_set.for_each { at => nested.push(at) }
+        }
+    }
     let hidden: Vec<u32> = []
     let filtered: Vec<u32> = []
     let hrows: Vec<(u32, RowHidden)> =
@@ -4076,6 +4209,7 @@ priv fn live_can_share_sum(
         && ctx.observer_reuses_reads
         && !eff.own_lines
         && !eff.caller_lotus
+        && (ctx.own_cells is .None)
         && (ctx.iterates is .None)
         && (inputs.definitions.external_sheet(area.sheet()) is .None)
         && area.cell_count() > SHORT
@@ -4244,7 +4378,7 @@ pub layer SheetRead.Live(
         key: calc_func.ExactLookupKey,
         from_end: bool,
     ) -> Option<calc_fml.LineSearch> {
-        if !ctx.observer_reuses_reads || ctx.iterates is .Some(_) {
+        if !ctx.observer_reuses_reads || (ctx.iterates is .Some(_)) || (ctx.own_cells is .Some(_)) {
             return .None
         }
         if area.row_count() != 1u32 && area.column_count() != 1u32 {
@@ -5181,6 +5315,98 @@ pub layer SheetAreaStream.Live(
 }
 
 // ---------------------------------------------------------------------------
+// SheetReadyRead.Live (Sparse Non-Waiting Area Reads, Guardrail G1 / 5c50db974)
+// ---------------------------------------------------------------------------
+
+/// Live `calc_fml.SheetReadyRead` layer returning SPARSE `AreaReadOutcome` via
+/// `area_outcome_from_runs` without recording waits or refusals on unreadable cells.
+/// Used by `SUMIF`/`COUNTIF`/`SUMIFS`/`COUNTIFS`/`DSUM`/etc. over ranges that may
+/// include their own cell (`5c50db974`, `098fb00b7`, `12b906dca`).
+pub layer SheetReadyRead.Live(
+    state: view EngineState,
+    inputs: view ModelRoot,
+    progress: view Progress,
+    spills: view SpillIndex,
+    ctx: view LiveReadContext,
+    effects: view std.sync.Mutex<ReadEffects>,
+    trace_log: view std.sync.Mutex<calc_fml.ReadTraceLog>,
+): calc_fml.SheetReadyRead {
+    fn read_ready_area(
+        request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> Option<calc_fml.AreaReadOutcome> {
+        let outcome: calc_fml.AreaReadOutcome = std.sync.Mutex.with(effects) { mut eff =>
+            let saved_uncomputed: Option<(calc_value.CellKey, calc_value.NodeId)> = eff.uncomputed
+            let saved_kept: bool = eff.kept
+            let saved_anchor: bool = eff.enable_spill_anchor_read
+            let saved_denial: Option<calc_fml.ReadDenial> = eff.denial.clone()
+            let saved_boundary: Option<calc_fml.ReadDenial> = eff.boundary.clone()
+            let saved_external: bool = eff.external
+            let saved_bnd_used: bool = eff.boundary_used
+            let saved_imp_used: bool = eff.imported_used
+            let saved_prior_blank: bool = eff.prior_blank
+            let saved_blanks_len: u64 = eff.blank_reads.len()
+            let saved_iter_len: u64 = eff.iterative_reads.len()
+            let saved_iter_lim: bool = eff.iterative_reads_limited
+
+            eff.uncomputed = .None
+            eff.kept = false
+            eff.enable_spill_anchor_read = false
+            eff.denial = .None
+            eff.boundary = .None
+
+            let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+                state,
+                inputs,
+                progress,
+                spills,
+                ctx,
+                mut eff,
+                request,
+                area,
+                false,
+            )
+            let denial: Option<calc_fml.ReadDenial> = eff.effective_denial()
+            let out: calc_fml.AreaReadOutcome =
+                calc_fml.area_outcome_from_runs(runs.view_of(), area, denial)
+
+            if out is .Entries { .. } {
+                push_prefix_areas(area, area.cell_count(), mut eff.stamp_areas)
+                eff.uncomputed = saved_uncomputed
+                eff.kept = saved_kept
+                eff.enable_spill_anchor_read = saved_anchor
+                eff.denial = move saved_denial
+                eff.boundary = move saved_boundary
+            } else {
+                eff.uncomputed = saved_uncomputed
+                eff.kept = saved_kept
+                eff.enable_spill_anchor_read = saved_anchor
+                eff.denial = move saved_denial
+                eff.boundary = move saved_boundary
+                eff.external = saved_external
+                eff.boundary_used = saved_bnd_used
+                eff.imported_used = saved_imp_used
+                eff.prior_blank = saved_prior_blank
+                if eff.blank_reads.len() > saved_blanks_len {
+                    eff.blank_reads.truncate(saved_blanks_len)
+                }
+                if eff.iterative_reads.len() > saved_iter_len {
+                    eff.iterative_reads.truncate(saved_iter_len)
+                }
+                eff.iterative_reads_limited = saved_iter_lim
+            }
+            out
+        }
+        std.sync.Mutex.with(trace_log) { mut l =>
+            if !l.paused {
+                l.areas.push(area)
+            }
+        }
+        .Some(move outcome)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SpillCheck.Live (Destination Spill Blockage Check for Reference Results)
 // ---------------------------------------------------------------------------
 
@@ -5236,8 +5462,9 @@ pub enum SpillPlacementCollision {
 }
 
 /// Checks whether a dynamic spill from `anchor` (`node`) over `extent` collides with
-/// grid edge, authored cells, tables, merges, unloaded cells, pivots, or other spills
-/// (including multi-cell file `ArrayFormula` precedence per Rust `recalc.rs:10162-10184`).
+/// grid edge, authored cells, tables (including over blank cells per `0a800b6b3`),
+/// merges, unloaded cells, pivots, data tables, or other spills (`5c50db974`, `cfdd7eda1`,
+/// `936644549`, `0a800b6b3`).
 pub fn check_spill_placement(
     state: EngineState,
     inputs: ModelRoot,
@@ -5252,46 +5479,14 @@ pub fn check_spill_placement(
     if !fits {
         return (extent, .Blocked)
     }
+    if stands_in(inputs, anchor, extent, { _at => false }) {
+        return (extent, .Blocked)
+    }
     let dtables: [DataTable] = inputs.definitions.data_tables_view()
-    let tables: [Table] = inputs.definitions.tables_view()
-    let ti: u64 = 0u64
-    while ti < tables.len() {
-        if tables[ti].area.contains(anchor) {
-            return (extent, .Blocked)
-        }
-        ti = ti + 1u64
-    }
-    match inputs.definitions.merges(anchor.sheet()) {
-        .Some(merges) => {
-            if merge_blocks(extent, merges) {
-                return (extent, .Blocked)
-            }
-        }
-        .None => {}
-    }
-    let pivots: [CollapsedPivot] = inputs.definitions.collapsed_pivots(anchor.sheet())
-    let pi: u64 = 0u64
-    while pi < pivots.len() {
-        if areas_meet(pivots[pi].area, extent) {
-            return (extent, .Blocked)
-        }
-        pi = pi + 1u64
-    }
     let beside: Vec<calc_value.GridArea> = beside_anchor(extent)
     let bi: u64 = 0u64
     while bi < beside.len() {
         let part: calc_value.GridArea = beside[bi]
-        match inputs.cells(part) {
-            .Some(cs) => {
-                if !cs.is_empty() {
-                    return (extent, .Blocked)
-                }
-            }
-            .None => return (extent, .Blocked)
-        }
-        if !inputs.definitions.unloaded_in(part).is_empty() {
-            return (extent, .Blocked)
-        }
         let dti: u64 = 0u64
         while dti < dtables.len() {
             if areas_meet(dtables[dti].area(), part) {
@@ -5320,14 +5515,15 @@ pub fn check_spill_placement(
                 .Some(other_node) => {
                     match live_shape_standing(state, progress, ctx, .Some(node), other_node, other) {
                         .Pending => {
-                            if pub_hit[pub_i].is_fixed() {
-                                return (extent, .Blocked)
+                            // An old array formula blocks below by its definition; without one its
+                            // former cells are free (936644549).
+                            if !pub_hit[pub_i].is_fixed() {
+                                let hit_cell: calc_value.CellKey = match extent.intersection(pub_hit[pub_i].area()) {
+                                    .Some(part) => part.first()
+                                    .None => other
+                                }
+                                return (extent, .Waits { on: other_node, cell: hit_cell })
                             }
-                            let hit_cell: calc_value.CellKey = match extent.intersection(pub_hit[pub_i].area()) {
-                                .Some(part) => part.first()
-                                .None => other
-                            }
-                            return (extent, .Waits { on: other_node, cell: hit_cell })
                         }
                         .Staged { .. } => {}
                         .Published { .. } => return (extent, .Blocked)
@@ -5338,45 +5534,43 @@ pub fn check_spill_placement(
         }
         pub_i = pub_i + 1u64
     }
-    // Check file-defined ArrayFormula extents (dc-0k9 spill precedence: multi-cell file
-    // dynamic/legacy array areas take precedence over newcomer 1-cell spill anchors).
+    // Check file-defined ArrayFormula extents (dc-0k9, 5c50db974, cfdd7eda1)
     let file_arrs: Vec<ArrayFormula> = inputs.definitions.arrays_meeting(extent)
     let fai: u64 = 0u64
     while fai < file_arrs.len() {
         let arr: ArrayFormula = file_arrs[fai]
         let other: calc_value.CellKey = arr.anchor()
         if other != anchor {
-            let legacy: bool = arr.kind() == .Legacy
             match state.node_at(other) {
                 .Some(owner) => {
-                    match live_shape_standing(state, progress, ctx, .Some(node), owner, other) {
-                        .Pending => {
-                            if legacy {
-                                return (extent, .Blocked)
+                    // An old array formula has its cells for good, calculated or not (cfdd7eda1).
+                    if arr.kind() == .Legacy {
+                        return (extent, .Blocked)
+                    }
+                    // The area a file gives a dynamic array counts only until it is first
+                    // calculated; after that the engine's own spills say where it is (5c50db974).
+                    let already_calc: bool = match state.result(other) {
+                        .Some(.Calculated { .. }) => true
+                        _ => false
+                    }
+                    if !already_calc {
+                        match live_shape_standing(state, progress, ctx, .Some(node), owner, other) {
+                            .Pending => {
+                                return (extent, .Waits { on: owner, cell: other })
                             }
-                            return (extent, .Waits { on: owner, cell: other })
-                        }
-                        .Staged { result } => {
-                            if !(result is .Calculated { .. }) {
-                                if legacy {
-                                    return (extent, .Blocked)
+                            .Staged { result } => {
+                                if !(result is .Calculated { .. }) {
+                                    return (extent, .Unknown)
                                 }
+                            }
+                            .Published { result: .Some(res) } => {
+                                if !(res is .Calculated { .. }) {
+                                    return (extent, .Unknown)
+                                }
+                            }
+                            .Published { result: .None } => {
                                 return (extent, .Unknown)
                             }
-                        }
-                        .Published { result: .Some(res) } => {
-                            if !(res is .Calculated { .. }) {
-                                if legacy {
-                                    return (extent, .Blocked)
-                                }
-                                return (extent, .Unknown)
-                            }
-                        }
-                        .Published { result: .None } => {
-                            if legacy {
-                                return (extent, .Blocked)
-                            }
-                            return (extent, .Unknown)
                         }
                     }
                 }
@@ -5499,6 +5693,12 @@ priv fn u16_vecs_eq(a: [u16], b: [u16]) -> bool {
     true
 }
 
+/// First cell of the legacy CSE array formula that fills `cell` (`ec21ff213`).
+priv fn legacy_array_anchor(defs: Definitions, cell: calc_value.CellKey) -> Option<calc_value.CellKey> {
+    let .Some(arr) = defs.array_containing(cell) else { return .None }
+    if arr.kind() == .Legacy { .Some(arr.anchor()) } else { .None }
+}
+
 /// Complete `calc_func.HostFacts` layer backed by `EngineState` and `ModelRoot`.
 pub layer EngineHostFacts(
     state: view EngineState,
@@ -5543,50 +5743,93 @@ pub layer EngineHostFacts(
 
     fn caller() -> Option<calc_value.CellKey> { .None }
 
+    /// Every cell of a legacy CSE array formula holds it, and every cell of a what-if data
+    /// table holds `{=TABLE(..)}`, whereas only the anchor of a dynamic spill holds a formula
+    /// (Excel 16.0.20729, creator-detect-*; `ec21ff213`).
     fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
-        .Some(match inputs.cell(cell) {
-            .Some(.Formula { .. }) => true
-            _ => false
-        })
+        let is_fml: bool = (inputs.cell(cell) is .Some(.Formula { .. }))
+            || (legacy_array_anchor(inputs.definitions, cell) is .Some(_))
+            || (inputs.definitions.data_table_containing(cell) is .Some(_))
+        .Some(is_fml)
     }
 
     fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
-        match inputs.cell(cell) {
-            .Some(.Formula { value: fml }) => {
-                let legacy: bool = fml.form() == .Legacy
-                let raw: str = try {
-                    std.utf16.utf16_to_utf8_strict(fml.text().utf16_code_units())?
-                } catch {
-                    std.Malformed => return .None
-                }
-                if std.text.contains(
-                    std.text.ascii_lower_str(raw),
-                    calc_func.USER_DEFINED_FUNCTION_PREFIX,
-                ) {
-                    return .None
-                }
-                let tables: [Table] = inputs.definitions.tables_view()
-                let own: Option<str> = .None
-                let ti: u64 = 0u64
-                while ti < tables.len() {
-                    if tables[ti].area.contains(cell) {
-                        own = .Some(tables[ti].display_name.clone())
-                        break
+        let arr_anchor: Option<calc_value.CellKey> = legacy_array_anchor(inputs.definitions, cell)
+        let target: calc_value.CellKey = match arr_anchor {
+            .Some(anc) => anc
+            .None => cell
+        }
+        let fml: FormulaText = match inputs.cell(target) {
+            .Some(.Formula { value: f }) => f.clone()
+            _ => {
+                return match inputs.definitions.data_table_containing(cell) {
+                    .Some(tbl) => {
+                        let call_s: str = shown_call(tbl)
+                        .Some(.Some("{$call_s}"))
                     }
-                    ti = ti + 1u64
+                    .None => .Some(.None)
                 }
-                let eq_text: str = "=$raw"
-                let addin_opt: Option<str> = calc_fml.shown_add_in_calls(eq_text) { name =>
-                    let prefixed: str = "_xll.$name"
-                    state.callables.bind(.None, prefixed) is .Some(_)
-                }
-                let shown_text: str = match addin_opt {
-                    .Some(s) => s
-                    .None => eq_text
-                }
-                .Some(calc_fml.worksheet_formula_display(shown_text, legacy, own))
             }
-            _ => .Some(.None)
+        }
+        let legacy: bool = (arr_anchor is .None) && fml.form() == .Legacy
+        let raw: str = try {
+            std.utf16.utf16_to_utf8_strict(fml.text().utf16_code_units())?
+        } catch {
+            std.Malformed => return .None
+        }
+        if std.text.contains(
+            std.text.ascii_lower_str(raw),
+            calc_func.USER_DEFINED_FUNCTION_PREFIX,
+        ) {
+            return .None
+        }
+        let tables: [Table] = inputs.definitions.tables_view()
+        let own: Option<str> = .None
+        let ti: u64 = 0u64
+        while ti < tables.len() {
+            if tables[ti].area.contains(cell) {
+                own = .Some(tables[ti].display_name.clone())
+                break
+            }
+            ti = ti + 1u64
+        }
+        let eq_text: str = "=$raw"
+        let addin_opt: Option<str> = calc_fml.shown_add_in_calls(eq_text) { name =>
+            let prefixed: str = "_xll.$name"
+            state.callables.bind(.None, prefixed) is .Some(_)
+        }
+        let shown_text: str = match addin_opt {
+            .Some(s) => s
+            .None => eq_text
+        }
+        let names: view NameTable = inputs.definitions.name_table()
+        let shown: Option<str> = calc_fml.worksheet_formula_display_with(
+            shown_text,
+            legacy,
+            { name: str =>
+                match fml.settled_name(name) {
+                    .Some(s) => .Some(s)
+                    .None => {
+                        let node_opt: Option<view NameNode> = match names.lookup(.Sheet { sheet: cell.sheet() }, name) {
+                            .Some(n) => .Some(n)
+                            .None => names.lookup(.Workbook, name)
+                        }
+                        match node_opt {
+                            .Some(n) => calc_fml.name_shows_intersection(n.definition.formula)
+                            .None => .None
+                        }
+                    }
+                }
+            },
+            own,
+        )
+        if arr_anchor is .Some(_) {
+            match shown {
+                .Some(s) => .Some(.Some("{$s}"))
+                .None => .Some(.None)
+            }
+        } else {
+            .Some(move shown)
         }
     }
 
@@ -5790,6 +6033,99 @@ pub layer EngineHostFacts(
 
     fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind {
         .NoConnection
+    }
+}
+
+/// Wrapping `HostFacts` layer for what-if data table trials: overridden input cells
+/// report `ISFORMULA = FALSE` and `FORMULATEXT = #N/A` (`434b2ac61`).
+pub layer HostFactsTried(
+    tried: view std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
+): calc_func.HostFacts needs { calc_func.HostFacts } {
+    fn is_present() -> bool { calc_func.HostFacts.is_present() }
+    fn pivot_data_cell(
+        data_field: str,
+        pivot_table: [calc_value.GridArea],
+        fields: [(str, calc_value.CalcValue)],
+    ) -> calc_func.PivotLookup {
+        calc_func.HostFacts.pivot_data_cell(data_field, pivot_table, fields)
+    }
+    fn pivot_table_at(areas: [calc_value.GridArea]) -> Option<bool> {
+        calc_func.HostFacts.pivot_table_at(areas)
+    }
+    fn pivot_legacy_cell(
+        name: str,
+        pivot_table: [calc_value.GridArea],
+    ) -> calc_func.PivotLookup {
+        calc_func.HostFacts.pivot_legacy_cell(name, pivot_table)
+    }
+    fn is_external_sheet(sheet: calc_value.SheetId) -> bool {
+        calc_func.HostFacts.is_external_sheet(sheet)
+    }
+    fn caller() -> Option<calc_value.CellKey> { calc_func.HostFacts.caller() }
+    fn is_formula(cell: calc_value.CellKey) -> Option<bool> {
+        if tried.contains(cell) {
+            return .Some(false)
+        }
+        calc_func.HostFacts.is_formula(cell)
+    }
+    fn formula_text(cell: calc_value.CellKey) -> Option<Option<str>> {
+        if tried.contains(cell) {
+            return .Some(.None)
+        }
+        calc_func.HostFacts.formula_text(cell)
+    }
+    fn formula_kinds(area: calc_value.GridArea) -> Option<Vec<bool>> {
+        calc_func.HostFacts.formula_kinds(area)
+    }
+    fn formula_texts(area: calc_value.GridArea) -> Option<Vec<Option<str>>> {
+        calc_func.HostFacts.formula_texts(area)
+    }
+    fn sheet_index(sheet: calc_value.SheetId) -> Option<u32> {
+        calc_func.HostFacts.sheet_index(sheet)
+    }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        calc_func.HostFacts.sheet_named(name)
+    }
+    fn sheet_name(sheet: calc_value.SheetId) -> Option<str> {
+        calc_func.HostFacts.sheet_name(sheet)
+    }
+    fn workbook_name() -> Option<str> { calc_func.HostFacts.workbook_name() }
+    fn sheet_count() -> Option<u32> { calc_func.HostFacts.sheet_count() }
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        calc_func.HostFacts.last_used_row(sheet)
+    }
+    fn has_workbook_facts() -> bool { calc_func.HostFacts.has_workbook_facts() }
+    fn cell_format(cell: calc_value.CellKey) -> Option<calc_func.CellFormatFacts> {
+        calc_func.HostFacts.cell_format(cell)
+    }
+    fn column_width(sheet: calc_value.SheetId, column: u32) -> Option<calc_func.ColumnWidth> {
+        calc_func.HostFacts.column_width(sheet, column)
+    }
+    fn workbook_file() -> Option<calc_func.WorkbookFile> {
+        calc_func.HostFacts.workbook_file()
+    }
+    fn active_cell() -> Option<calc_value.CellKey> { calc_func.HostFacts.active_cell() }
+    fn top_left_cell(sheet: calc_value.SheetId) -> Option<calc_value.CellKey> {
+        calc_func.HostFacts.top_left_cell(sheet)
+    }
+    fn last_formatted_row(sheet: calc_value.SheetId) -> Option<u32> {
+        calc_func.HostFacts.last_formatted_row(sheet)
+    }
+    fn merged_areas(sheet: calc_value.SheetId) -> Vec<calc_value.GridArea> {
+        calc_func.HostFacts.merged_areas(sheet)
+    }
+    fn array_area(cell: calc_value.CellKey) -> Option<calc_value.GridArea> {
+        calc_func.HostFacts.array_area(cell)
+    }
+    fn calculation_mode() -> Option<calc_func.CalculationMode> {
+        calc_func.HostFacts.calculation_mode()
+    }
+    fn application_facts() -> Option<calc_func.ApplicationFacts> {
+        calc_func.HostFacts.application_facts()
+    }
+    fn open_worksheets() -> Option<u32> { calc_func.HostFacts.open_worksheets() }
+    fn cube_connection_kind(connection: str) -> calc_func.CubeConnectionKind {
+        calc_func.HostFacts.cube_connection_kind(connection)
     }
 }
 

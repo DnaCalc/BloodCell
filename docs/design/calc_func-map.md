@@ -1,19 +1,19 @@
 # `calc_func` (Worksheet Function Bank & Catalogue) — Rust ↔ BloodCell Sync Map
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `77ec2d12ff138f566a396ca492e795b833f336f1` (`master`, `2026-12-27T11:19:13Z`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Package:** `pkg/calc_func` (`caps: []`, zero `unsafe`, zero FFI, WASM32-clean, `deps: [calc_value, calc_soft87, calc_syntax]`, `test_deps: [verify]`)
-- **Status:** Approved & Implemented (Chunk 2)
+- **Status:** Approved, Implemented (Chunk 2), & Synced to `278a68fb` (Wave R2)
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 77ec2d12ff138f566a396ca492e795b833f336f1..HEAD -- \
+  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
     crates/calc-catalogue \
     crates/calc-func \
     crates/calc-func/function-sweep.tsv
   ```
 
-This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log 77ec2d12ff..HEAD` updates translate cleanly.
+This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log 278a68fb..HEAD` updates translate cleanly.
 
 ---
 
@@ -264,7 +264,7 @@ Every file in `$DNACALC_ROOT/crates/calc-func/src/` not listed in §2.1–§2.2 
   - `crates/calc-func/src/float_status.rs` & `lib.rs` (`adjust_final_sum`) → already ported and bit-verified in Chunk 1 `pkg/calc_soft87`.
 - **Omitted Rust-only ceremony & dead files (Bucket 3 proof):**
   - `crates/calc-func/src/declared.rs` (debug-only `thread_local! { RUNNING }` audit → enforced at compile time via Blood `needs { ... }`) and `crates/calc-func/src/trace.rs` (no-op-when-inactive fuzzer branch tracer).
-  - `crates/calc-func/src/ported/combinatorics_common.rs` (`27` LOC), `excel_numeric_compare.rs` (`64` LOC), `double_double.rs` (`97` LOC): verified `0` production callers anywhere in `$DNACALC_ROOT/crates/` (self-tests only). If a future upstream commit adds callers, `git log 77ec2d12ff..HEAD` surfaces them immediately.
+  - `crates/calc-func/src/ported/combinatorics_common.rs` (`27` LOC), `excel_numeric_compare.rs` (`64` LOC), `double_double.rs` (`97` LOC): verified `0` production callers anywhere in `$DNACALC_ROOT/crates/` (self-tests only). If a future upstream commit adds callers, `git log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD` surfaces them immediately.
 
 ---
 
@@ -305,7 +305,7 @@ Every file in `$DNACALC_ROOT/crates/calc-func/src/` not listed in §2.1–§2.2 
 
 ## 4. Upstream Sync Watchlist (`4` `repair` + `6` `deferred` + `16` `unheld`)
 
-Track these explicitly on every future `git -C "$DNACALC_ROOT" log 77ec2d12ff..HEAD` sync:
+Track these explicitly on every future `git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD` sync:
 
 ### 4.1 The `4` `repair` Functions (`function-sweep.tsv`)
 | Function | `function-sweep.tsv` Line | Family | Rust Bead | Current Status @ `77ec2d12ff` & BloodCell Directive |
@@ -352,3 +352,15 @@ Out of all `41,030` rows across `288` witness JSON files, **only these `13` rows
 | 34 | `date-conversion-WEEKNUM-01477` | `43831.0` | `84.0` | `#NUM!` | `fault:NotImplemented` |
 
 If a future `$DNACALC_ROOT` commit re-records `r1`/`r2` with an attested `invocation.week_start`, BloodCell's `AttestedWeek` service will automatically evaluate them without any code change.
+
+---
+
+## 6. Wave R2 Sync Additions (`77ec2d12` → `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e`)
+
+| Upstream Rust File / Feature | BloodCell File (`pkg/calc_func/`) | Wave R2 Symbols & Notes |
+|---|---|---|
+| `calc-catalogue/src/arguments.rs` (`86dabc17d`) | `catalogue_types.blood` | `bounds_lifted_text(spelling)` (`CHOOSE`, `IFERROR`, `IFNA`, **X7**). |
+| `calc-func/src/catalogue/information.rs` (`86dabc17d`) | `fam_information.blood` | `inf_error_type` returns `3.0` (`#VALUE!`) for `CoreValue.Text` `> 255` UTF-16 units (**X7**). |
+| `calc-func/src/call.rs`, `catalogue/{aggregate,conditional}.rs` (`5c50db974`, `098fb00b7`) | `services.blood`, `kit_aggregate.blood`, `fam_conditional.blood` | `CellReader.read_ready_area(area)` + `open_cells` / `open_rows` / `areas_between` excluded-row fallback (**X8**, **G1**). |
+| `calc-func/src/catalogue/{database,kit,arrays}.rs` (`f54b7d107`) | `fam_database.blood`, `kit.blood`, `fam_arrays.blood` | `database_ready` binary-halving + `read_column` fallback across all `D*` functions (**X9**). |
+| `calc-func/src/{format/calendars, ported/depreciation_family, catalogue/*, ported/*}.rs` (`f5bf73c9c`) | `fin_depreciation.blood`, `format_datetime.blood`, `format_engine.blood`, `fam_{rounding,random}.blood`, `dist_{beta_inv,discrete,hypothesis}.blood`, `eng_complex.blood`, `stats_ets.blood` | Zero system `libm` (`calc_soft87.{exp_portable, crt_exp, crt_sin, crt_cos}`) + `calc_value.{f64_larger, f64_smaller, f64_whole_power}` (**X5**). |

@@ -200,12 +200,17 @@ static void test_layer1_settings_processor_version(void) {
               "L1 THIS LN valid x87 bits");
         dna_engine_free(e);
     }
-    uint32_t expected_default = (this_st == DNA_OK) ? DNA_PROCESSOR_THIS : DNA_PROCESSOR_AMD;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    uint32_t fallback_default = DNA_PROCESSOR_INTEL;
+#else
+    uint32_t fallback_default = DNA_PROCESSOR_AMD;
+#endif
+    uint32_t expected_default = (this_st == DNA_OK) ? DNA_PROCESSOR_THIS : fallback_default;
     CHECK(new_engine_later(first, DNA_PROCESSOR_DEFAULT, 0, 0, 0, &e) == DNA_OK, "engine DEFAULT 32B");
-    CHECK(dna_processor(e) == expected_default, "DEFAULT 32B resolves to THIS/AMD (never 0)");
+    CHECK(dna_processor(e) == expected_default, "DEFAULT 32B resolves to THIS/INTEL(mac)/AMD (never 0)");
     dna_engine_free(e);
     CHECK(new_engine_later(today, DNA_PROCESSOR_DEFAULT, 0, 0, 0, &e) == DNA_OK, "engine DEFAULT 40B");
-    CHECK(dna_processor(e) == expected_default, "DEFAULT 40B resolves to THIS/AMD (never 0)");
+    CHECK(dna_processor(e) == expected_default, "DEFAULT 40B resolves to THIS/INTEL(mac)/AMD (never 0)");
     dna_engine_free(e);
     CHECK(new_engine_later(today, 4u, 0, 0, 0, &e) == DNA_REFUSED && e == NULL, "unknown processor 4 REFUSED");
 
@@ -326,6 +331,86 @@ static void test_layer1_utf16_utf8_copy_values_errors(void) {
     CHECK(dna_call(eng, bad_fn, NULL, 0, &t) == DNA_BAD_ARGUMENT, "API lone surrogate rejected");
     CHECK(utf16_cstr_eq_ascii(dna_last_error(eng), "a text has half of a surrogate pair"),
           "API lone surrogate exact error message");
+
+    /* Upstream calc-ffi-functions/tests/text.rs: an_element_of_an_array_takes_text_of_255_units (86dabc17d) */
+    {
+        dna_char long_u[256];
+        dna_char most_u[255];
+        const dna_char key_u[1] = { 0x006B };
+        for (size_t i = 0; i < 256; i++) long_u[i] = 0x0078;
+        for (size_t i = 0; i < 255; i++) most_u[i] = 0x0078;
+
+        dna_value v_long = dna_empty();
+        v_long.kind = DNA_TEXT;
+        v_long.length = 256u;
+        v_long.as.text = long_u;
+
+        dna_value v_most = dna_empty();
+        v_most.kind = DNA_TEXT;
+        v_most.length = 255u;
+        v_most.as.text = most_u;
+
+        dna_value v_key = dna_empty();
+        v_key.kind = DNA_TEXT;
+        v_key.length = 1u;
+        v_key.as.text = key_u;
+
+        dna_value texts_cells[3] = { v_long, v_most, v_key };
+        dna_table texts_tbl = { 3u, 1u, texts_cells };
+        dna_value v_texts = dna_empty();
+        v_texts.kind = DNA_ARRAY;
+        v_texts.as.array = &texts_tbl;
+
+        dna_value names_cells[2] = { v_key, v_most };
+        dna_table names_tbl = { 2u, 1u, names_cells };
+        dna_value v_names = dna_empty();
+        v_names.kind = DNA_ARRAY;
+        v_names.as.array = &names_tbl;
+
+        struct {
+            const dna_char *fn_name;
+            dna_value args[2];
+            size_t exp_n;
+            int64_t exp[3];
+            const char *label;
+        } cases[5] = {
+            { u"IFERROR",   { v_texts, v_key  }, 3u, {     1, 255, 1 }, "IFERROR(array(texts), key) -> [1,255,1]" },
+            { u"IFNA",      { v_texts, v_key  }, 3u, { -2015, 255, 1 }, "IFNA(array(texts), key) -> [-2015,255,1]" },
+            { u"IFERROR",   { v_texts, v_long }, 3u, { -2015, 255, 1 }, "IFERROR(array(texts), long) -> [-2015,255,1]" },
+            { u"IFERROR",   { v_long,  v_texts}, 1u, {   256,   0, 0 }, "IFERROR(long, array(texts)) -> [256]" },
+            { u"HYPERLINK", { v_names, v_names}, 2u, {     1,   1, 0 }, "HYPERLINK(array(names), array(names)) -> [1,1]" },
+        };
+
+        for (size_t ci = 0; ci < 5; ci++) {
+            const dna_table *ans = NULL;
+            int32_t st = dna_call(eng, cases[ci].fn_name, cases[ci].args, 2u, &ans);
+            CHECK(st == DNA_OK && ans != NULL, cases[ci].label);
+            if (st == DNA_OK && ans != NULL) {
+                size_t n = (size_t)ans->rows * (size_t)ans->columns;
+                const dna_value *cells = ans->cells;
+                if (n == 1u && cells[0].kind == DNA_ARRAY && cells[0].as.array != NULL) {
+                    const dna_table *held = cells[0].as.array;
+                    n = (size_t)held->rows * (size_t)held->columns;
+                    cells = held->cells;
+                }
+                int match = (n == cases[ci].exp_n);
+                for (size_t k = 0; match && k < n; k++) {
+                    int64_t got = 0;
+                    if (cells[k].kind == DNA_TEXT) {
+                        got = (int64_t)cells[k].length;
+                    } else if (cells[k].kind == DNA_ERROR) {
+                        got = -cells[k].as.integer;
+                    } else {
+                        match = 0;
+                        break;
+                    }
+                    if (got != cases[ci].exp[k]) match = 0;
+                }
+                CHECK(match, cases[ci].label);
+                dna_free(ans);
+            }
+        }
+    }
 
     /* Bit-exact -0.0 preservation & NaN/Inf rejection */
     dna_value neg0_args[3] = {

@@ -1,0 +1,620 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// What-If Data Table Wait Tracking (table_waits.rs, E8 / c8ef5624b)
+// ---------------------------------------------------------------------------
+// Excel calculates a volatile formula and all that follows from it every time,
+// and a change does not travel through those cells: they are calculated anyway.
+// The cells of a what-if table are no such cells when it is the table's input
+// cell alone that is volatile, for the table puts its own values there. So a
+// change that reaches the table's formula only through cells that calculate
+// every time never reaches the table, which keeps its values (`#REF!` included)
+// until its formulas or row/column values are entered, a non-always cell brings
+// a change to them, or everything is calculated (Excel 16.0.20729, engine cases
+// other-trialform-*, trialstale-* and trialdue-*).
+
+/// Per-workbook state of what-if tables kept across calculations.
+pub struct TableWaits {
+    /// Table cells that keep their values.
+    kept: std.BTreeSet<calc_value.NodeId>
+    /// Counts changes to `kept`.
+    epoch: u64
+    /// Table cells that a change reached and that have not been calculated since.
+    due: std.BTreeSet<calc_value.NodeId>
+    /// As of the last calculation: table cells that their volatile input cells alone reach.
+    watched: std.BTreeSet<calc_value.NodeId>
+    /// As of the last calculation: tables' source formulas calculated every time.
+    always: std.BTreeSet<calc_value.NodeId>
+}
+
+pub fn TableWaits.new() -> TableWaits {
+    TableWaits {
+        kept: std.BTreeSet.new(),
+        epoch: 0u64,
+        due: std.BTreeSet.new(),
+        watched: std.BTreeSet.new(),
+        always: std.BTreeSet.new(),
+    }
+}
+
+impl std.Default for TableWaits {
+    fn default() -> TableWaits { TableWaits.new() }
+}
+
+pub fn TableWaits.clone_waits(w: TableWaits) -> TableWaits {
+    let kept: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    w.kept.for_each { n => let _ins: bool = kept.insert(n) }
+    let due: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    w.due.for_each { n => let _ins: bool = due.insert(n) }
+    let watched: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    w.watched.for_each { n => let _ins: bool = watched.insert(n) }
+    let always: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    w.always.for_each { n => let _ins: bool = always.insert(n) }
+    TableWaits {
+        kept: move kept,
+        epoch: w.epoch,
+        due: move due,
+        watched: move watched,
+        always: move always,
+    }
+}
+
+/// Whether any table keeps its values.
+pub fn TableWaits.any(w: TableWaits) -> bool {
+    !w.kept.is_empty()
+}
+
+/// Whether the next calculation has to inspect which tables keep their values.
+pub fn TableWaits.in_question(w: TableWaits) -> bool {
+    !w.kept.is_empty() || !w.watched.is_empty()
+}
+
+pub fn TableWaits.keeps(w: TableWaits, node: calc_value.NodeId) -> bool {
+    w.any() && w.kept.contains(node)
+}
+
+pub fn TableWaits.epoch(w: TableWaits) -> u64 {
+    w.epoch
+}
+
+priv fn node_set_eq(a: std.BTreeSet<calc_value.NodeId>, b: std.BTreeSet<calc_value.NodeId>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let same: bool = true
+    a.for_each { n =>
+        if !b.contains(n) {
+            same = false
+        }
+    }
+    same
+}
+
+priv fn TableWaits.keep(mut w: TableWaits, move kept: std.BTreeSet<calc_value.NodeId>) {
+    if !node_set_eq(w.kept, kept) {
+        w.epoch = w.epoch + 1u64
+    }
+    w.kept = move kept
+}
+
+/// Removes nodes for which `published(node)` is true from `due`.
+pub fn TableWaits.calculated(mut w: TableWaits, published: calc_value.NodeId -> bool) {
+    let stay: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    w.due.for_each { n =>
+        if !published(n) {
+            let _ins: bool = stay.insert(n)
+        }
+    }
+    w.due = move stay
+}
+
+/// Drops `node` from all wait sets when retired.
+pub fn TableWaits.remove(mut w: TableWaits, node: calc_value.NodeId) {
+    if w.kept.remove(node) {
+        w.epoch = w.epoch + 1u64
+    }
+    let _d: bool = w.due.remove(node)
+    let _wt: bool = w.watched.remove(node)
+    let _al: bool = w.always.remove(node)
+}
+
+/// Releases table cells `nodes` so the next calculation calculates them.
+pub fn table_waits_touch(mut state: EngineState, nodes: [calc_value.NodeId]) {
+    let released: Vec<calc_value.NodeId> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n: calc_value.NodeId = nodes[i]
+        if state.table_waits.kept.remove(n) {
+            released.push(n)
+        }
+        let _d: bool = state.table_waits.due.insert(n)
+        i = i + 1u64
+    }
+    if !released.is_empty() {
+        state.table_waits.epoch = state.table_waits.epoch + 1u64
+        state.contract.invalidate(released.view_of())
+        let j: u64 = 0u64
+        while j < released.len() {
+            let _p: bool = state.pending.insert(released[j])
+            j = j + 1u64
+        }
+    }
+}
+
+/// The cells `table` reads as they are: its formulas and its row/column values (above, beside).
+pub fn table_waits_sources(table: DataTable) -> (Option<calc_value.GridArea>, Option<calc_value.GridArea>) {
+    let area: calc_value.GridArea = table.area()
+    let sheet: calc_value.SheetId = area.sheet()
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let corner: u32 = if table.inputs() is .Both { .. } { 1u32 } else { 0u32 }
+    let above: u32 = first.row() - 1u32
+    let beside: u32 = first.column() - 1u32
+    let top_area: Option<calc_value.GridArea> =
+        try_grid_area_coords(sheet, above, first.column() - corner, above, last.column())
+    let left_area: Option<calc_value.GridArea> =
+        try_grid_area_coords(sheet, first.row(), beside, last.row(), beside)
+    (top_area, left_area)
+}
+
+/// The formula area of `table`: a change to any formula there recalculates the whole table.
+pub fn table_waits_formulas(table: DataTable) -> Option<calc_value.GridArea> {
+    let (above, beside): (Option<calc_value.GridArea>, Option<calc_value.GridArea>) =
+        table_waits_sources(table)
+    match table.inputs() {
+        .Column { .. } => above
+        .Row { .. } => beside
+        .Both { .. } => match above {
+            .Some(a) => .Some(calc_value.GridArea.cell(a.first()))
+            .None => .None
+        }
+    }
+}
+
+priv fn table_input_cells(table: DataTable) -> Vec<calc_value.CellKey> {
+    match table.inputs() {
+        .Row { input } | .Column { input } => [input]
+        .Both { row, column } => [row, column]
+    }
+}
+
+/// Formulas whose values stand in `area`, including arrays spilling into `area`.
+priv fn table_formulas_in(state: EngineState, area: calc_value.GridArea) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = state.nodes_anchored_in(area)
+    let sps: Vec<Spill> = state.spills.meeting(area)
+    let i: u64 = 0u64
+    while i < sps.len() {
+        match state.node_at(sps[i].anchor()) {
+            .Some(n) => out.push(n)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn table_source_formulas(state: EngineState, table: DataTable) -> Vec<calc_value.NodeId> {
+    let (above, beside): (Option<calc_value.GridArea>, Option<calc_value.GridArea>) =
+        table_waits_sources(table)
+    let out: Vec<calc_value.NodeId> = []
+    match above {
+        .Some(a) => {
+            let fs: Vec<calc_value.NodeId> = table_formulas_in(state, a)
+            let i: u64 = 0u64
+            while i < fs.len() { out.push(fs[i]); i = i + 1u64 }
+        }
+        .None => {}
+    }
+    match beside {
+        .Some(b) => {
+            let fs: Vec<calc_value.NodeId> = table_formulas_in(state, b)
+            let i: u64 = 0u64
+            while i < fs.len() { out.push(fs[i]); i = i + 1u64 }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// The table-cell nodes anchored in `table.area()`.
+priv fn table_cell_nodes(state: EngineState, inputs: ModelRoot, table: DataTable) -> Vec<calc_value.NodeId> {
+    let nodes: Vec<calc_value.NodeId> = state.nodes_anchored_in(table.area())
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(nodes.len())
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match state.node_anchor(nodes[i]) {
+            .Some(anc) => {
+                if is_table_cell(inputs, anc) {
+                    out.push(nodes[i])
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Cells of data tables whose formulas or row/column values are entered by `areas`.
+pub fn table_waits_touched(
+    state: EngineState,
+    inputs: ModelRoot,
+    areas: [calc_value.GridArea],
+) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    let tables: [DataTable] = inputs.definitions.data_tables_view()
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        let tbl: DataTable = tables[ti]
+        let (above, beside): (Option<calc_value.GridArea>, Option<calc_value.GridArea>) =
+            table_waits_sources(tbl)
+        let hit: bool = false
+        let ai: u64 = 0u64
+        while ai < areas.len() && !hit {
+            match above {
+                .Some(a) => if areas_meet(areas[ai], a) { hit = true }
+                .None => {}
+            }
+            if !hit {
+                match beside {
+                    .Some(b) => if areas_meet(areas[ai], b) { hit = true }
+                    .None => {}
+                }
+            }
+            ai = ai + 1u64
+        }
+        if hit {
+            let cs: Vec<calc_value.NodeId> = table_cell_nodes(state, inputs, tbl)
+            let ci: u64 = 0u64
+            while ci < cs.len() {
+                out.push(cs[ci])
+                ci = ci + 1u64
+            }
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Before a calculation (`renewed` = full recalc or mode change): determines which
+/// watched/kept tables stay kept vs. become due (`table_waits.rs:settle`).
+pub fn table_waits_settle(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    changed: std.BTreeSet<calc_value.NodeId>,
+    renewed: bool,
+) {
+    let kept: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let tables: std.BTreeMap<calc_value.CellKey, (DataTable, Vec<calc_value.NodeId>)> = std.BTreeMap.new()
+
+    let candidates: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    if !renewed {
+        state.table_waits.kept.for_each { n =>
+            if !state.table_waits.due.contains(n) {
+                let _ins: bool = candidates.insert(n)
+            }
+        }
+        state.table_waits.watched.for_each { n =>
+            if !state.table_waits.due.contains(n) {
+                let _ins: bool = candidates.insert(n)
+            }
+        }
+    }
+    candidates.for_each { node =>
+        let calculated: bool = state.bindings.contains_key(node) && match state.results.of(node) {
+            .Some(.Calculated { .. }) => true
+            _ => false
+        }
+        if calculated {
+            match state.node_anchor(node) {
+                .Some(anc) => match inputs.definitions.data_table_containing(anc) {
+                    .Some(tbl) => {
+                        let _ins: bool = kept.insert(node)
+                        let key: calc_value.CellKey = tbl.area().first()
+                        let cur: (DataTable, Vec<calc_value.NodeId>) = match tables.remove(key) {
+                            .Some(pair) => pair
+                            .None => (tbl, [])
+                        }
+                        cur.1.push(node)
+                        tables.insert(key, move cur)
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let kept_copy: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    kept.for_each { n => let _ins: bool = kept_copy.insert(n) }
+    state.table_waits.keep(move kept_copy)
+
+    while !tables.is_empty() {
+        let roots: Vec<calc_value.NodeId> = []
+        changed.for_each { n =>
+            if !kept.contains(n) && state.node_view(n) is .Some(_) {
+                roots.push(n)
+            }
+        }
+        state.table_waits.due.for_each { n =>
+            if !kept.contains(n) && state.node_view(n) is .Some(_) {
+                roots.push(n)
+            }
+        }
+        roots.sort_unstable()
+        roots.dedup()
+        let cls: Closure = dirty_closure(state, inputs, roots.view_of()) { node =>
+            if state.volatile.contains(node) {
+                published_areas(state, inputs, node)
+            } else {
+                invalidation_areas_for_state(state, inputs, node)
+            }
+        }
+        let reached_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        let ms: [calc_value.NodeId] = cls.members_view()
+        let mi: u64 = 0u64
+        while mi < ms.len() {
+            let _ins: bool = reached_set.insert(ms[mi])
+            mi = mi + 1u64
+        }
+
+        let due: Vec<calc_value.NodeId> = []
+        let stay_tables: std.BTreeMap<calc_value.CellKey, (DataTable, Vec<calc_value.NodeId>)> = std.BTreeMap.new()
+        let entries: Vec<(calc_value.CellKey, (DataTable, Vec<calc_value.NodeId>))> = []
+        tables.for_each { k, pair =>
+            entries.push((k, (pair.0, pair.1.clone())))
+        }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let key: calc_value.CellKey = entries[ei].0
+            let tbl: DataTable = entries[ei].1.0
+            let nodes: Vec<calc_value.NodeId> = entries[ei].1.1.clone()
+            let srcs: Vec<calc_value.NodeId> = table_source_formulas(state, tbl)
+            let hit_non_always: bool = false
+            let si: u64 = 0u64
+            while si < srcs.len() {
+                if reached_set.contains(srcs[si]) && !state.table_waits.always.contains(srcs[si]) {
+                    hit_non_always = true
+                    break
+                }
+                si = si + 1u64
+            }
+            if hit_non_always {
+                let ni: u64 = 0u64
+                while ni < nodes.len() {
+                    due.push(nodes[ni])
+                    ni = ni + 1u64
+                }
+            } else {
+                stay_tables.insert(key, (tbl, move nodes))
+            }
+            ei = ei + 1u64
+        }
+        tables = move stay_tables
+        if due.is_empty() {
+            break
+        }
+        let di: u64 = 0u64
+        while di < due.len() {
+            let _rm: bool = kept.remove(due[di])
+            di = di + 1u64
+        }
+        table_waits_touch(mut state, due.view_of())
+    }
+}
+
+priv struct WatchedTableInfo {
+    sources: Vec<calc_value.NodeId>
+    cells: Vec<calc_value.NodeId>
+    inputs: Vec<calc_value.CellKey>
+}
+
+/// After a workbook calculation: finds tables reached only via their volatile input cells
+/// (`table_waits.rs:watch`).
+pub fn table_waits_watch(mut state: EngineState, inputs: ModelRoot) {
+    let tables: [DataTable] = inputs.definitions.data_tables_view()
+    let volatile: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    state.volatile.for_each { n =>
+        if state.node_view(n) is .Some(_) {
+            let _ins: bool = volatile.insert(n)
+        }
+    }
+    state.table_waits.always.clear()
+    state.table_waits.watched.clear()
+    if tables.is_empty() || volatile.is_empty() {
+        return
+    }
+    let left: Vec<WatchedTableInfo> = Vec.with_capacity(tables.len())
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        left.push(WatchedTableInfo {
+            sources: table_source_formulas(state, tables[ti]),
+            cells: table_cell_nodes(state, inputs, tables[ti]),
+            inputs: table_input_cells(tables[ti]),
+        })
+        ti = ti + 1u64
+    }
+    let before: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    state.table_waits.kept.for_each { n => let _ins: bool = before.insert(n) }
+    let saved_epoch: u64 = state.table_waits.epoch
+
+    let roots: std.BTreeSet<calc_value.NodeId> = move volatile
+    let always: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+
+    while true {
+        let left_cells: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        let li: u64 = 0u64
+        while li < left.len() {
+            let ci: u64 = 0u64
+            while ci < left[li].cells.len() {
+                let _ins: bool = left_cells.insert(left[li].cells[ci])
+                ci = ci + 1u64
+            }
+            li = li + 1u64
+        }
+        state.table_waits.keep(move left_cells)
+
+        let root_vec: Vec<calc_value.NodeId> = roots.to_vec_cloned()
+        let found: Closure = dirty_closure(state, inputs, root_vec.view_of()) { node =>
+            published_areas(state, inputs, node)
+        }
+        always.clear()
+        let fms: [calc_value.NodeId] = found.members_view()
+        let fmi: u64 = 0u64
+        while fmi < fms.len() {
+            let _ins: bool = always.insert(fms[fmi])
+            fmi = fmi + 1u64
+        }
+
+        let past: std.BTreeMap<Vec<calc_value.CellKey>, std.BTreeSet<calc_value.NodeId>> = std.BTreeMap.new()
+        let every_time: Vec<WatchedTableInfo> = []
+        let others: Vec<WatchedTableInfo> = []
+        let idx: u64 = 0u64
+        while idx < left.len() {
+            let info: WatchedTableInfo = WatchedTableInfo {
+                sources: left[idx].sources.clone(),
+                cells: left[idx].cells.clone(),
+                inputs: left[idx].inputs.clone(),
+            }
+            let hits_always: bool = false
+            let si: u64 = 0u64
+            while si < info.sources.len() {
+                if always.contains(info.sources[si]) {
+                    hits_always = true
+                    break
+                }
+                si = si + 1u64
+            }
+            if !hits_always {
+                others.push(move info)
+            } else {
+                let reached_past: std.BTreeSet<calc_value.NodeId> = match past.get_view(info.inputs.clone()) {
+                    .Some(hit) => {
+                        let cp: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+                        hit.for_each { n => let _ins: bool = cp.insert(n) }
+                        cp
+                    }
+                    .None => {
+                        let at_input: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+                        let ii: u64 = 0u64
+                        while ii < info.inputs.len() {
+                            let fs: Vec<calc_value.NodeId> = table_formulas_in(
+                                state,
+                                calc_value.GridArea.cell(info.inputs[ii]),
+                            )
+                            let fi: u64 = 0u64
+                            while fi < fs.len() {
+                                let _ins: bool = at_input.insert(fs[fi])
+                                fi = fi + 1u64
+                            }
+                            ii = ii + 1u64
+                        }
+                        let sub_roots: Vec<calc_value.NodeId> = []
+                        roots.for_each { n =>
+                            if !at_input.contains(n) {
+                                sub_roots.push(n)
+                            }
+                        }
+                        let sub_cls: Closure = reached_closure(
+                            state,
+                            inputs,
+                            sub_roots.view_of(),
+                            { node => published_areas(state, inputs, node) },
+                            true,
+                            { node, _reader => !at_input.contains(node) },
+                        )
+                        let res_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+                        let sms: [calc_value.NodeId] = sub_cls.members_view()
+                        let smi: u64 = 0u64
+                        while smi < sms.len() {
+                            let _ins: bool = res_set.insert(sms[smi])
+                            smi = smi + 1u64
+                        }
+                        let store: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+                        res_set.for_each { n => let _ins: bool = store.insert(n) }
+                        past.insert(info.inputs.clone(), move store)
+                        res_set
+                    }
+                }
+                let hits_past: bool = false
+                let sj: u64 = 0u64
+                while sj < info.sources.len() {
+                    if reached_past.contains(info.sources[sj]) {
+                        hits_past = true
+                        break
+                    }
+                    sj = sj + 1u64
+                }
+                if hits_past {
+                    every_time.push(move info)
+                } else {
+                    others.push(move info)
+                }
+            }
+            idx = idx + 1u64
+        }
+        left = move others
+        if every_time.is_empty() {
+            break
+        }
+        let ei: u64 = 0u64
+        while ei < every_time.len() {
+            let ci: u64 = 0u64
+            while ci < every_time[ei].cells.len() {
+                let _ins: bool = roots.insert(every_time[ei].cells[ci])
+                ci = ci + 1u64
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    let kept_final: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    before.for_each { n =>
+        if !roots.contains(n) {
+            let _ins: bool = kept_final.insert(n)
+        }
+    }
+    let unchanged: bool = node_set_eq(kept_final, before)
+    state.table_waits.keep(move kept_final)
+    if unchanged {
+        state.table_waits.epoch = saved_epoch
+    }
+
+    let watched: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let lj: u64 = 0u64
+    while lj < left.len() {
+        let hits: bool = false
+        let si: u64 = 0u64
+        while si < left[lj].sources.len() {
+            if always.contains(left[lj].sources[si]) {
+                hits = true
+                break
+            }
+            si = si + 1u64
+        }
+        if hits {
+            let ci: u64 = 0u64
+            while ci < left[lj].cells.len() {
+                let _ins: bool = watched.insert(left[lj].cells[ci])
+                ci = ci + 1u64
+            }
+        }
+        lj = lj + 1u64
+    }
+    state.table_waits.watched = move watched
+
+    let always_srcs: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let tk: u64 = 0u64
+    while tk < tables.len() {
+        let srcs: Vec<calc_value.NodeId> = table_source_formulas(state, tables[tk])
+        let sk: u64 = 0u64
+        while sk < srcs.len() {
+            if always.contains(srcs[sk]) {
+                let _ins: bool = always_srcs.insert(srcs[sk])
+            }
+            sk = sk + 1u64
+        }
+        tk = tk + 1u64
+    }
+    state.table_waits.always = move always_srcs
+}
