@@ -1,0 +1,1187 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Parallel Wave Execution with Array-Formula Serial Barriers (Invariant #7, S8)
+// Pure `caps: []` via `needs { std.tasks.Tasks }`: verified under
+// `Tasks.Deterministic` (VM fibers) AND `PoolTasks` (OS threads at roots).
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/recalc.rs (mod parallel)
+// ---------------------------------------------------------------------------
+
+/// Work-stealing chunk size per worker in parallel level execution.
+pub const PARALLEL_CHUNK: u64 = 32u64
+
+/// Certificate inputs returned by a parallel worker so the owner thread stamps
+/// `ResultStamp` against the live `work.progress` (sharing `SpanMemo` and staged versions).
+pub struct ParallelStampData {
+    pub anchor: calc_value.CellKey
+    pub stamp_areas: Vec<calc_value.GridArea>
+    pub blank_reads: Vec<(calc_value.GridArea, BlankRun)>
+    pub facts: Vec<calc_fml.FactRead>
+    pub names: Vec<calc_fml.NameBindingProof>
+    pub callables: Vec<calc_fml.CallableBindingProof>
+    pub udf_vol: Option<calc_fml.UdfVolatility>
+    pub is_volatile: bool
+    pub external_cache: bool
+    pub boundary_used: bool
+    pub imported_used: bool
+    pub eval_ord: u64
+    pub completion: TargetCompletion
+}
+
+/// Worker output for one position in a parallel level.
+/// Any wait, collision, user call, or special outcome falls back to `ReplaySerial`
+/// so the owner thread replays it in exact serial `work.order` sequence.
+pub enum LevelOutcome {
+    Done { done: Done, entered: bool, stamp_data: Option<ParallelStampData> }
+    ReplaySerial { entered: bool }
+}
+
+/// Whether `work` is eligible for parallel level execution (`recalc.rs:2988-3011`).
+pub fn parallel_eligible(
+    state: EngineState,
+    inputs: ModelRoot,
+    work: RecalcWork,
+) -> bool {
+    state.threads > 1u64
+        && (work.failure is .None)
+        && work.next == 0u64
+        && work.waves == 0u32
+        && work.ready.is_empty()
+        && work.waits_on.is_empty()
+        && work.suspended.is_empty()
+        && work.placements.is_empty()
+        && work.order.len() >= state.parallel_minimum.wave
+        && !work.iteration.enabled
+        && work.cyclic.is_empty()
+        && work.spills.is_empty()
+        && inputs.definitions.data_tables_view().is_empty()
+        && work.mutant == .None
+}
+
+priv fn is_array_barrier(state: EngineState, node: calc_value.NodeId) -> bool {
+    match state.bindings.get_view(node) {
+        .Some(.Placed { role: .LegacyFill { .. }, .. })
+        | .Some(.Placed { role: .Spill, .. }) => true
+        _ => false
+    }
+}
+
+/// Groups positions of `order` into topological parallel levels using `ReadersCache`
+/// and `provide { std.mem.Arena }` for wave-scoped `position`/`level`/`through` buffers.
+pub fn compute_levels(
+    state: EngineState,
+    order: [calc_value.NodeId],
+) -> Option<Levels> {
+    let none_pos: u32 = std.u32.MAX
+    let n_ord: u64 = order.len()
+    let n_slots: u64 = state.slot_to_key.len()
+    provide { std.mem.Arena } {
+        let position: [u32] = std.slice.new<u32>(n_slots, none_pos)
+        let i: u64 = 0u64
+        while i < n_ord {
+            let sl: u64 = order[i].slot().to_u64()
+            if sl < n_slots {
+                position[sl] = i.to_u32()
+            }
+            i = i + 1u64
+        }
+
+        let level: [u32] = std.slice.new<u32>(n_ord, 0u32)
+        let ids: Map<ReadGroup, u32> = Map.new()
+        let larger: Vec<u32> = []
+        let produced: Vec<(u32, u32)> = []
+        let reads: Vec<(u32, u32)> = []
+
+        let at: u64 = 0u64
+        while at < n_ord {
+            let node: calc_value.NodeId = order[at]
+            let .Some(hit) = state.readers_cache.get(node, live_anchor(state, node)) else {
+                return .None
+            }
+            let gi: u64 = 0u64
+            while gi < hit.groups.len() {
+                let next_grp: Option<ReadGroup> = .Some(hit.groups[gi])
+                let smaller: Option<u32> = .None
+                while true {
+                    let .Some(grp) = next_grp else { break }
+                    let known: Option<u32> = ids.get_cloned(grp)
+                    let gid: u32 = match known {
+                        .Some(id) => id
+                        .None => {
+                            let id: u32 = ids.len().to_u32()
+                            let .Some(g_readers) = state.readers_cache.group(grp) else {
+                                return .None
+                            }
+                            let gri: u64 = 0u64
+                            while gri < g_readers.len() {
+                                let r_sl: u64 = g_readers[gri].slot().to_u64()
+                                if r_sl < n_slots {
+                                    let to: u32 = position[r_sl]
+                                    if to != none_pos {
+                                        reads.push((to, id))
+                                    }
+                                }
+                                gri = gri + 1u64
+                            }
+                            ids.insert(grp, id)
+                            larger.push(NO_GROUP)
+                            id
+                        }
+                    }
+                    match smaller {
+                        .Some(sm) => vec_set<u32>(mut larger, sm.to_u64(), gid)
+                        .None => produced.push((at.to_u32(), gid))
+                    }
+                    smaller = .Some(gid)
+                    next_grp = if known is .None { state.index.larger_group(grp) } else { .None }
+                }
+                gi = gi + 1u64
+            }
+            at = at + 1u64
+        }
+
+        reads.sort_unstable()
+        let through: [u32] = std.slice.new<u32>(ids.len(), 0u32)
+        let read_i: u64 = 0u64
+        let made_i: u64 = 0u64
+        let at2: u64 = 0u64
+        while at2 < n_ord {
+            while read_i < reads.len() && reads[read_i].0.to_u64() == at2 {
+                let thr: u32 = through[reads[read_i].1.to_u64()]
+                if thr > level[at2] {
+                    level[at2] = thr
+                }
+                read_i = read_i + 1u64
+            }
+            let node: calc_value.NodeId = order[at2]
+            let .Some(hit) = state.readers_cache.get(node, live_anchor(state, node)) else {
+                return .None
+            }
+            let next_lv: u32 = level[at2] + 1u32
+            let ri: u64 = 0u64
+            while ri < hit.direct.len() {
+                let r_sl: u64 = hit.direct[ri].slot().to_u64()
+                if r_sl < n_slots {
+                    let to: u32 = position[r_sl]
+                    if to != none_pos && to.to_u64() > at2 {
+                        let to_idx: u64 = to.to_u64()
+                        if next_lv > level[to_idx] {
+                            level[to_idx] = next_lv
+                        }
+                    }
+                }
+                ri = ri + 1u64
+            }
+            while made_i < produced.len() && produced[made_i].0.to_u64() == at2 {
+                let grp_id: u32 = produced[made_i].1
+                while grp_id != NO_GROUP && through[grp_id.to_u64()] < next_lv {
+                    through[grp_id.to_u64()] = next_lv
+                    grp_id = larger[grp_id.to_u64()]
+                }
+                made_i = made_i + 1u64
+            }
+            at2 = at2 + 1u64
+        }
+
+        let max_lv: u32 = 0u32
+        let has_any: bool = n_ord > 0u64
+        let li: u64 = 0u64
+        while li < n_ord {
+            if level[li] > max_lv {
+                max_lv = level[li]
+            }
+            li = li + 1u64
+        }
+        let count: u64 = if has_any { max_lv.to_u64() + 1u64 } else { 0u64 }
+        let starts: Vec<u64> = Vec.with_capacity(count + 1u64)
+        let si: u64 = 0u64
+        while si <= count {
+            starts.push(0u64)
+            si = si + 1u64
+        }
+        let li2: u64 = 0u64
+        while li2 < n_ord {
+            let bucket: u64 = level[li2].to_u64() + 1u64
+            vec_set<u64>(mut starts, bucket, starts[bucket] + 1u64)
+            li2 = li2 + 1u64
+        }
+        let si2: u64 = 1u64
+        while si2 <= count {
+            vec_set<u64>(mut starts, si2, starts[si2] + starts[si2 - 1u64])
+            si2 = si2 + 1u64
+        }
+
+        let grouped: Vec<u64> = Vec.with_capacity(n_ord)
+        let gi2: u64 = 0u64
+        while gi2 < n_ord {
+            grouped.push(0u64)
+            gi2 = gi2 + 1u64
+        }
+        let cursors: Vec<u64> = starts.clone()
+        let li3: u64 = 0u64
+        while li3 < n_ord {
+            let b: u64 = level[li3].to_u64()
+            let dst: u64 = cursors[b]
+            vec_set<u64>(mut grouped, dst, li3)
+            vec_set<u64>(mut cursors, b, dst + 1u64)
+            li3 = li3 + 1u64
+        }
+
+        let level_vec: Vec<u32> = Vec.with_capacity(n_ord)
+        let li4: u64 = 0u64
+        while li4 < n_ord {
+            level_vec.push(level[li4])
+            li4 = li4 + 1u64
+        }
+
+        .Some(Levels {
+            level: move level_vec,
+            starts: move starts,
+            grouped: move grouped,
+        })
+    }
+}
+
+/// Pure read-only worker evaluation for one cell inside a parallel level.
+/// Runs with zero outer `needs` (`from {}` closure requirement in `par_map_dynamic`),
+/// locally providing `Fpu`, `Collation`, `RecalcTrace.Null`, `Arena`, and `calc_fml` layers.
+/// Shareable `calc_func.Collation` layer backed by `RecalcWork.collation` for `par_map_dynamic`.
+priv layer SharedCollation(
+    cache: std.sync.Shared<std.sync.Mutex<Option<calc_func.CollationTable>>>,
+): calc_func.Collation {
+    fn compare_weighed(a: [u16], b: [u16]) -> Result<std.Ordering, calc_func.CollationBeyond> {
+        std.sync.Shared.with_mutex(cache) { mut slot =>
+            match slot {
+                .Some(_) => {}
+                .None => slot = .Some(calc_func.CollationTable.build())
+            }
+            match slot {
+                .Some(table) => calc_func.collation_weighed_with_table(table, a, b)
+                .None => .Err(calc_func.CollationBeyond { operand: 0u64 })
+            }
+        }
+    }
+    fn text_bucket(text: [u16]) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(cache) { mut slot =>
+            match slot {
+                .Some(_) => {}
+                .None => slot = .Some(calc_func.CollationTable.build())
+            }
+            match slot {
+                .Some(table) => calc_func.collation_text_bucket_with_table(table, text)
+                .None => .None
+            }
+        }
+    }
+    fn is_refused(code: u16) -> bool {
+        if code >= 0x0001u16 && code <= 0x007Fu16 {
+            return false
+        }
+        std.sync.Shared.with_mutex(cache) { mut slot =>
+            match slot {
+                .Some(_) => {}
+                .None => slot = .Some(calc_func.CollationTable.build())
+            }
+            match slot {
+                .Some(table) => calc_func.collation_refused_with_table(table, code)
+                .None => true
+            }
+        }
+    }
+}
+
+priv fn evaluate_worker_cell(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    live_ctx: LiveReadContext,
+    lines: Lines,
+    coll_cache: std.sync.Shared<std.sync.Mutex<Option<calc_func.CollationTable>>>,
+    node: calc_value.NodeId,
+    eval_ord: u64,
+    mode: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    user_view: Option<calc_func.UserView>,
+    work_pass: CalcPassId,
+    work_tick: CalcTick,
+    work_req: RequirementCut,
+    uses_prec: bool,
+    base_calc: Calculation,
+    same_values_active: bool,
+    can_keep_results: bool,
+    is_manual_entry_ctx: bool,
+) -> LevelOutcome {
+    match mode {
+        .Model { model: .Intel } => {
+            provide { calc_soft87.SoftIntelFpu, SharedCollation(coll_cache), std.mem.Arena } {
+                evaluate_worker_cell_inner(
+                    state, inputs, progress, spills, live_ctx, lines, node, eval_ord,
+                    mode, environment, user_view, work_pass, work_tick,
+                    work_req, uses_prec, base_calc, same_values_active, can_keep_results,
+                    is_manual_entry_ctx,
+                )
+            }
+        }
+        _ => {
+            provide { calc_soft87.SoftAmdFpu, SharedCollation(coll_cache), std.mem.Arena } {
+                evaluate_worker_cell_inner(
+                    state, inputs, progress, spills, live_ctx, lines, node, eval_ord,
+                    mode, environment, user_view, work_pass, work_tick,
+                    work_req, uses_prec, base_calc, same_values_active, can_keep_results,
+                    is_manual_entry_ctx,
+                )
+            }
+        }
+    }
+}
+
+priv fn evaluate_worker_cell_inner(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    live_ctx: LiveReadContext,
+    lines: Lines,
+    node: calc_value.NodeId,
+    eval_ord: u64,
+    mode: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    user_view: Option<calc_func.UserView>,
+    work_pass: CalcPassId,
+    work_tick: CalcTick,
+    work_req: RequirementCut,
+    uses_prec: bool,
+    base_calc: Calculation,
+    same_values_active: bool,
+    can_keep_results: bool,
+    is_manual_entry_ctx: bool,
+) -> LevelOutcome needs { calc_soft87.Fpu, calc_func.Collation, std.mem.Arena } {
+    // Only pure placed Cell/LegacyCell formulas execute speculatively on workers;
+    // user calls, data tables, spills, manual-entry self-read candidates, and
+    // kept-result reuse candidates replay serially.
+    let .Some(.Placed { instance, role, .. }) = state.bindings.get_view(node) else {
+        return .ReplaySerial { entered: false }
+    }
+    if role != .Cell && role != .LegacyCell {
+        return .ReplaySerial { entered: false }
+    }
+    let plan: view calc_fml.CompiledPlan = instance.plan_view()
+    if plan.has_user_calls() {
+        return .ReplaySerial { entered: false }
+    }
+    if role == .Cell && is_manual_entry_ctx && state.entered.contains(node) {
+        return .ReplaySerial { entered: false }
+    }
+    // If kept-result reuse might apply, let the owner handle it cleanly with SpanMemo!
+    if same_values_active && can_keep_results && role == .Cell && plan.follows_from_reads()
+        && !state.volatile.contains(node) && !state.entered.contains(node)
+    {
+        match work_req.get(node) {
+            .Some(req) => {
+                if req.required != req.satisfied && req.forced <= req.satisfied {
+                    return .ReplaySerial { entered: false }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let anchor: calc_value.CellKey = live_anchor(state, node)
+    let is_lotus: bool = match inputs.sheet_by_id(anchor.sheet()) {
+        .Some(sh) => sh.lotus_evaluation
+        .None => false
+    }
+    let eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        mode,
+        environment,
+        calc_fml.READ_REQUEST_DEPENDENCY,
+    )
+    eval_ctx = eval_ctx.placed_in_cell()
+    if is_lotus {
+        eval_ctx = eval_ctx.with_lotus_evaluation()
+    }
+    if role == .LegacyCell {
+        eval_ctx = eval_ctx.filling(1u32, 1u32)
+    }
+    match user_view {
+        .Some(uv) => eval_ctx = eval_ctx.with_user_view(uv.clone())
+        .None => {}
+    }
+
+    let seed: u64 = evaluation_seed(state.random_seed, work_pass.ordinal, eval_ord)
+    let rng_mtx: std.sync.Mutex<RandomStream> =
+        std.sync.Mutex.new(RandomStream.new(seed, work_tick.get(), anchor))
+    let week_mtx: std.sync.Mutex<Option<Option<u8>>> = std.sync.Mutex.new(.None)
+    let eff_init: ReadEffects = ReadEffects.for_cell(inputs, node, anchor)
+    eff_init.own_lines = role != .Cell
+    eff_init.use_lines = state.linked_workbooks.entries.is_empty()
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(move eff_init)
+    let trace_mtx: std.sync.Mutex<calc_fml.ReadTraceLog> =
+        std.sync.Mutex.new(calc_fml.ReadTraceLog.empty())
+    let cat_state: SnapshotCatalogState = match inputs.cell(anchor) {
+        .Some(.Formula { value: ft }) => SnapshotCatalogState.traced_for_formula(ft)
+        _ => SnapshotCatalogState.traced()
+    }
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> = std.sync.Mutex.new(move cat_state)
+    let user_eff_mtx: std.sync.Mutex<calc_fml.UserFunctionEffects> =
+        std.sync.Mutex.new(calc_fml.UserFunctionEffects.new())
+
+    let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let eval_res: Option<Result<calc_value.CalcValue, calc_fml.EvalFault>> = .None
+    let saw_wait: bool = false
+
+    provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+        SheetRead.Live(state, inputs, progress, spills, live_ctx, eff_mtx, lines),
+        calc_fml.SheetRead.TraceWith(trace_mtx),
+        SheetAreaStream.Live(state, inputs, progress, spills, live_ctx, eff_mtx, trace_mtx),
+        calc_fml.ReadTraceControl.Null,
+        calc_fml.SpillCheck.None,
+        calc_fml.EvalObserver.Null,
+        calc_fml.RtdCut.Null,
+        calc_fml.RtdConnector.Null,
+        calc_fml.UserFunctionHost.Null,
+        calc_fml.UserFunctions.Null,
+        calc_fml.UserEffectsSink.WithEffects(user_eff_mtx),
+        calc_fml.ReferenceHandlesService.Null,
+        calc_fml.CachedSheetRead.None,
+        EngineHostFacts(state, inputs),
+        EngineRandom(rng_mtx),
+        EngineWeekState(week_mtx),
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+    } {
+        try {
+            eval_res = .Some(calc_fml.evaluate_streaming(instance, mut scratch, eval_ctx)?)
+        } catch {
+            calc_fml.EvalWait { .. } => saw_wait = true
+        }
+    }
+
+    let eff_final: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    let trace_final: calc_fml.ReadTraceLog = std.sync.Mutex.into_inner(move trace_mtx)
+    let cat_final: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let user_eff_final: calc_fml.UserFunctionEffects = std.sync.Mutex.into_inner(move user_eff_mtx)
+    let _rng_done: RandomStream = std.sync.Mutex.into_inner(move rng_mtx)
+    let _wk_done: Option<Option<u8>> = std.sync.Mutex.into_inner(move week_mtx)
+
+    // S8 Guarantee: ANY wait, kept read, or denial replays serially on owner (NEVER returns Empty!)
+    if saw_wait
+        || (eff_final.uncomputed is .Some(_))
+        || eff_final.kept
+        || (eff_final.effective_denial() is .Some(_))
+    {
+        return .ReplaySerial { entered: true }
+    }
+
+    // Collect deduplicated footprint (TraceWith + Risk R2 fast-path areas)
+    let fp: Footprint = Footprint.new()
+    let ci: u64 = 0u64
+    while ci < trace_final.cells.len() {
+        fp.push(calc_value.GridArea.cell(trace_final.cells[ci]))
+        ci = ci + 1u64
+    }
+    fp.extend_areas(trace_final.areas.view_of())
+    fp.extend_areas(trace_final.lazy_areas.view_of())
+    let si: u64 = 0u64
+    while si < trace_final.spills.len() {
+        let s_anc: calc_value.CellKey = trace_final.spills[si]
+        fp.push(calc_value.GridArea.cell(s_anc))
+        match spills.get(s_anc) {
+            .Some(sp) => fp.push(sp.area())
+            .None => match state.spills.get(s_anc) {
+                .Some(sp) => fp.push(sp.area())
+                .None => {}
+            }
+        }
+        si = si + 1u64
+    }
+    fp.extend_areas(eff_final.footprint_areas.view_of())
+
+    let dyn_edges: Vec<Prerequisite> =
+        dynamic_prerequisites(state, node, instance, fp.areas.view_of())
+    add_dynamic_name_edges(state, node, cat_final.name_proofs.view_of(), mut dyn_edges)
+
+    let all_nbs: Vec<calc_fml.NameBindingProof> = plan.name_bindings().to_vec()
+    let cni: u64 = 0u64
+    while cni < cat_final.name_proofs.len() {
+        all_nbs.push(cat_final.name_proofs[cni].clone())
+        cni = cni + 1u64
+    }
+    let all_facts: Vec<calc_fml.FactRead> = trace_final.facts.clone()
+    let efi: u64 = 0u64
+    while efi < eff_final.facts.len() {
+        all_facts.push(eff_final.facts[efi])
+        efi = efi + 1u64
+    }
+
+    let plan_vol: bool = plan.volatile()
+    let name_vol: bool = false
+    let nvi: u64 = 0u64
+    while nvi < user_eff_final.name_invocations.len() {
+        if plan.name_body_volatile(user_eff_final.name_invocations[nvi].body) {
+            name_vol = true
+        }
+        nvi = nvi + 1u64
+    }
+    let f2_vol: bool = match user_eff_final.volatility {
+        .Set { volatile: v } => v
+        .NoRequest => plan_vol || name_vol
+    }
+
+    let eff_udf_vol: Option<calc_fml.UdfVolatility> =
+        if user_eff_final.volatility != .NoRequest {
+            .Some(user_eff_final.volatility)
+        } else if f2_vol != plan_vol {
+            .Some(.Set { volatile: f2_vol })
+        } else {
+            .None
+        }
+
+    match eval_res {
+        .Some(.Ok(val)) => {
+            let scalar_val: calc_value.CalcValue = if role == .LegacyCell && !val.is_callable() {
+                match val.as_array() {
+                    .Some(arr) => match arr.get(0u64, 0u64) {
+                        .Some(v0) => shown(v0.to_owned())
+                        .None => calc_value.CalcValue.number(0.0)
+                    }
+                    .None => val
+                }
+            } else if !val.is_callable() {
+                match val.as_array() {
+                    .Some(arr) => {
+                        if arr.is_boxed() {
+                            match arr.get(0u64, 0u64) {
+                                .Some(v0) => shown(v0.to_owned())
+                                .None => calc_value.CalcValue.number(0.0)
+                            }
+                        } else {
+                            val
+                        }
+                    }
+                    .None => val
+                }
+            } else {
+                val
+            }
+            let checked: Result<calc_value.CalcValue, NotModeled> =
+                match publishable_cell_value(move scalar_val) {
+                    .Ok(v) => round_cell_result(state, uses_prec, anchor, move v)
+                    .Err(bad) => .Err(.Result { value: move bad })
+                }
+            match checked {
+                .Ok(pub_val) => {
+                    let calc_out: Calculation = base_calc.clone_calc()
+                    calc_out.evaluation = eval_ord
+                    calc_out.volatile = f2_vol
+                    calc_out.rounded_display = uses_prec
+                    calc_out.external_cache = eff_final.external
+                    calc_out.boundary_cache = eff_final.boundary_used
+                    calc_out.imported_cache = eff_final.imported_used
+                    if eff_final.external {
+                        calc_out = calc_out.with_external_links()
+                    }
+                    let comp: TargetCompletion = if pub_val.as_error() is .Some(_) {
+                        .WorksheetError
+                    } else {
+                        .Value
+                    }
+                    let stamp_data: ParallelStampData = ParallelStampData {
+                        anchor,
+                        stamp_areas: move eff_final.stamp_areas,
+                        blank_reads: move eff_final.blank_reads,
+                        facts: move all_facts,
+                        names: move all_nbs,
+                        callables: plan.callable_bindings().to_vec(),
+                        udf_vol: eff_udf_vol,
+                        is_volatile: f2_vol,
+                        external_cache: eff_final.external,
+                        boundary_used: eff_final.boundary_used,
+                        imported_used: eff_final.imported_used,
+                        eval_ord,
+                        completion: comp,
+                    }
+                    .Done {
+                        done: Done {
+                            result: .Calculated { value: move pub_val, calculation: move calc_out },
+                            spill: .None,
+                            blocked: .None,
+                            dynamic: move dyn_edges,
+                            udf_volatile: .Some(f2_vol),
+                        },
+                        entered: true,
+                        stamp_data: .Some(move stamp_data),
+                    }
+                }
+                .Err(refusal) => {
+                    let calc_out: Calculation = base_calc.clone_calc()
+                    calc_out.evaluation = eval_ord
+                    calc_out.volatile = f2_vol
+                    calc_out.external_cache = eff_final.external
+                    calc_out.boundary_cache = eff_final.boundary_used
+                    calc_out.imported_cache = eff_final.imported_used
+                    if eff_final.external {
+                        calc_out = calc_out.with_external_links()
+                    }
+                    let stamp_data: ParallelStampData = ParallelStampData {
+                        anchor,
+                        stamp_areas: move eff_final.stamp_areas,
+                        blank_reads: [],
+                        facts: move all_facts,
+                        names: move all_nbs,
+                        callables: plan.callable_bindings().to_vec(),
+                        udf_vol: eff_udf_vol,
+                        is_volatile: f2_vol,
+                        external_cache: eff_final.external,
+                        boundary_used: eff_final.boundary_used,
+                        imported_used: eff_final.imported_used,
+                        eval_ord,
+                        completion: .EngineRefusal,
+                    }
+                    .Done {
+                        done: Done {
+                            result: .NotModeled { refusal, calculation: move calc_out },
+                            spill: .None,
+                            blocked: .None,
+                            dynamic: move dyn_edges,
+                            udf_volatile: .Some(f2_vol),
+                        },
+                        entered: true,
+                        stamp_data: .Some(move stamp_data),
+                    }
+                }
+            }
+        }
+        .Some(.Err(fault)) => {
+            let calc_out: Calculation = base_calc.clone_calc()
+            calc_out.evaluation = eval_ord
+            calc_out.volatile = f2_vol
+            calc_out.external_cache = eff_final.external
+            calc_out.boundary_cache = eff_final.boundary_used
+            calc_out.imported_cache = eff_final.imported_used
+            if eff_final.external {
+                calc_out = calc_out.with_external_links()
+            }
+            let stamp_data: ParallelStampData = ParallelStampData {
+                anchor,
+                stamp_areas: move eff_final.stamp_areas,
+                blank_reads: [],
+                facts: move all_facts,
+                names: move all_nbs,
+                callables: plan.callable_bindings().to_vec(),
+                udf_vol: eff_udf_vol,
+                is_volatile: f2_vol,
+                external_cache: eff_final.external,
+                boundary_used: eff_final.boundary_used,
+                imported_used: eff_final.imported_used,
+                eval_ord,
+                completion: .EngineRefusal,
+            }
+            .Done {
+                done: Done {
+                    result: .NotModeled { refusal: .Evaluation { fault }, calculation: move calc_out },
+                    spill: .None,
+                    blocked: .None,
+                    dynamic: move dyn_edges,
+                    udf_volatile: .Some(f2_vol),
+                },
+                entered: true,
+                stamp_data: .Some(move stamp_data),
+            }
+        }
+        .None => .ReplaySerial { entered: true }
+    }
+}
+
+priv fn drain_ready_serial(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    lines: Lines,
+) needs {
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    while work.failure is .None {
+        let .Some(node) = work.ready.pop_front() else { break }
+        if !work.progress.is_evaluated(node) && !work.waits_on.contains(node) {
+            process_node(state, inputs, mut work, node, false, lines)
+        }
+    }
+}
+
+priv fn released_first_serial(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    node: calc_value.NodeId,
+    lines: Lines,
+) -> bool needs {
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    drain_ready_serial(state, inputs, mut work, lines)
+    (work.failure is .None)
+        && !work.progress.is_evaluated(node)
+        && !work.waits_on.contains(node)
+}
+
+priv fn run_level_parallel(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    positions: [u64],
+    lines: Lines,
+) needs {
+    std.tasks.Tasks,
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    if work.failure is .Some(_) {
+        return
+    }
+    if positions.len() < state.parallel_minimum.level || !work.kept.is_empty() {
+        let i: u64 = 0u64
+        while i < positions.len() {
+            if work.failure is .Some(_) {
+                break
+            }
+            let node: calc_value.NodeId = work.order[positions[i]]
+            if released_first_serial(state, inputs, mut work, node, lines) {
+                process_node(state, inputs, mut work, node, false, lines)
+            }
+            i = i + 1u64
+        }
+        drain_ready_serial(state, inputs, mut work, lines)
+        return
+    }
+
+    // Snapshot read-only inputs for `par_map_dynamic` workers
+    let live_ctx: LiveReadContext = build_live_read_context(work)
+    let mode_val: calc_value.NumericMode = work.calculation.mode().to_owned()
+    let env_val: Option<calc_func.CalcEnvironment> = work.environment.clone()
+    let uv_val: Option<calc_func.UserView> = work.user_view.clone()
+    let w_pass: CalcPassId = work.pass
+    let w_tick: CalcTick = work.calculation.tick()
+    let w_req: RequirementCut = work.requirements.clone_cut()
+    let uses_prec: bool = work.uses_displayed_precision()
+    let base_calc: Calculation = work.calculation.clone_calc()
+    let same_vals: bool = work.same_values
+    let can_keep: bool = keeps_results(state, work)
+    let is_manual_entry_ctx: bool = work.admission.selection == .FormulaEntry
+        || ((work.admission.scope is .Workbook)
+            && match state.workbook_facts {
+                .Some(wf) => wf.calculation_mode == .Some(.Manual)
+                .None => false
+            })
+
+    let nodes_to_eval: Vec<(calc_value.NodeId, u64)> = Vec.with_capacity(positions.len())
+    let pi: u64 = 0u64
+    while pi < positions.len() {
+        let n_id: calc_value.NodeId = work.order[positions[pi]]
+        let ev_ord: u64 = match work.evaluations.get_cloned(n_id) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        nodes_to_eval.push((n_id, ev_ord))
+        pi = pi + 1u64
+    }
+
+    lines.put_inner(std.mem.take<LinesInner>(mut work.progress.lines))
+    let coll_shared: std.sync.Shared<std.sync.Mutex<Option<calc_func.CollationTable>>> =
+        std.sync.Shared.new_mutex<Option<calc_func.CollationTable>>(
+            std.mem.take<Option<calc_func.CollationTable>>(mut work.collation),
+        )
+    let outcomes: Vec<LevelOutcome> = std.tasks.par_map_dynamic(
+        nodes_to_eval.view_of(),
+        PARALLEL_CHUNK,
+    ) { item =>
+        evaluate_worker_cell(
+            state,
+            inputs,
+            work.progress,
+            work.spills,
+            live_ctx,
+            lines,
+            coll_shared,
+            item.0,
+            item.1,
+            mode_val.clone(),
+            env_val.clone(),
+            uv_val.clone(),
+            w_pass,
+            w_tick,
+            w_req.clone_cut(),
+            uses_prec,
+            base_calc.clone_calc(),
+            same_vals,
+            can_keep,
+            is_manual_entry_ctx,
+        )
+    }
+    work.collation = std.sync.Shared.with_mutex(coll_shared) { mut slot =>
+        std.mem.take<Option<calc_func.CollationTable>>(mut slot)
+    }
+    std.sync.Shared.release_mutex(move coll_shared)
+    work.progress.lines = lines.take_inner()
+
+    // Record execution observation band if enabled
+    let exec_taken: Option<ExecutionObservation> =
+        std.mem.take<Option<ExecutionObservation>>(mut work.execution)
+    match exec_taken {
+        .Some(obs) => {
+            let entered_cells: Vec<calc_value.CellKey> = []
+            let ei: u64 = 0u64
+            while ei < outcomes.len() {
+                let ent: bool = match outcomes[ei] {
+                    .Done { entered, .. } => entered
+                    .ReplaySerial { entered } => entered
+                }
+                if ent {
+                    entered_cells.push(live_anchor(state, nodes_to_eval[ei].0))
+                }
+                ei = ei + 1u64
+            }
+            obs.observe(work.pass.ordinal, state.threads > 1u64, entered_cells.view_of())
+            work.execution = .Some(move obs)
+        }
+        .None => {}
+    }
+
+    let bnd_view: Option<ReadViewId> = match work.boundary_caches {
+        .Some(bc) => .Some(bc.view_id())
+        .None => .None
+    }
+
+    // Deterministic serial-order merge & replay (exact `work.order` order!)
+    let idx: u64 = 0u64
+    for outcome in move outcomes {
+        if work.failure is .Some(_) {
+            break
+        }
+        let node: calc_value.NodeId = nodes_to_eval[idx].0
+        idx = idx + 1u64
+        if !released_first_serial(state, inputs, mut work, node, lines) {
+            continue
+        }
+        match move outcome {
+            .Done { done, stamp_data, .. } => {
+                match move stamp_data {
+                    .Some(sd) => {
+                        if !work.iterating() {
+                            let val_since: CalcPassId = match done.result {
+                                .Calculated { .. } => match same_value_since(state, work, node, done) {
+                                    .Some(prev_pass) => prev_pass
+                                    .None => work.pass
+                                }
+                                _ => work.pass
+                            }
+                            let stamps: Vec<ReadSpan> = Vec.with_capacity(sd.stamp_areas.len())
+                            append_read_stamps(
+                                state,
+                                mut work.progress,
+                                work.requirements,
+                                node,
+                                sd.stamp_areas.view_of(),
+                                mut stamps,
+                            )
+                            let stamp: ResultStamp = build_result_stamp(
+                                state,
+                                inputs,
+                                mut work.progress,
+                                work.admission.scope.clone(),
+                                bnd_view,
+                                work.pass,
+                                work.admission.command,
+                                work.revision,
+                                work.calculation.tick(),
+                                work.calculation.mode().to_owned(),
+                                work.facts_version,
+                                work.volatile_input_version,
+                                work.requirements,
+                                node,
+                                sd.anchor,
+                                sd.eval_ord,
+                                work.reevaluation_reason,
+                                stamps.view_of(),
+                                sd.blank_reads.view_of(),
+                                .None,
+                                sd.facts.view_of(),
+                                sd.names.view_of(),
+                                sd.callables.view_of(),
+                                sd.udf_vol,
+                                sd.is_volatile,
+                                sd.external_cache,
+                                sd.boundary_used,
+                                sd.imported_used,
+                                val_since,
+                                sd.completion,
+                            )
+                            match done.result {
+                                .Calculated { value, calculation } => {
+                                    let c2: Calculation = calculation.clone_calc()
+                                    c2.set_stamp(move stamp)
+                                    done.result = .Calculated { value: value.clone(), calculation: move c2 }
+                                }
+                                .NotModeled { refusal, calculation } => {
+                                    let c2: Calculation = calculation.clone_calc()
+                                    c2.set_stamp(move stamp)
+                                    done.result = .NotModeled { refusal: refusal.clone(), calculation: move c2 }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                stage_result(state, inputs, mut work, node, move done)
+            }
+            .ReplaySerial { .. } => {
+                process_node(state, inputs, mut work, node, false, lines)
+            }
+        }
+    }
+    drain_ready_serial(state, inputs, mut work, lines)
+}
+
+/// Evaluates all eligible wave-0 levels in parallel (partitioned strictly by
+/// array-formula serial barriers), then finishes any remaining waits/rewaves serially.
+pub fn step_parallel(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+) -> RecalcProgress needs {
+    std.tasks.Tasks,
+    RecalcTrace,
+    calc_soft87.Fpu,
+} {
+    if work.admission.destination != state.destination {
+        work.failure = .Some(.WrongDestination)
+    }
+    if (work.failure is .None)
+        && (state.revision() != work.revision
+            || inputs.revision() != work.revision
+            || inputs.edition() != work.edition
+            || state.generation != work.generation
+            || state.linked_input_version != work.linked_input_version
+            || state.contract.external_inputs != work.external_input_version
+            || state.contract.environment != work.environment_version
+            || !work.callables_current(state))
+    {
+        work.failure = .Some(.Superseded { revision: work.revision })
+    }
+    if work.failure is .Some(_) {
+        return .Failed
+    }
+    if parallel_eligible(state, inputs, work) {
+        let levels_opt: Option<Levels> = match state.readers_cache.full_order {
+            .Some(kept_ord) => {
+                if kept_ord == work.order {
+                    match state.readers_cache.full_levels {
+                        .Some(lv) => .Some(Levels {
+                            level: lv.level.clone(),
+                            starts: lv.starts.clone(),
+                            grouped: lv.grouped.clone(),
+                        })
+                        .None => compute_levels(state, work.order.view_of())
+                    }
+                } else {
+                    compute_levels(state, work.order.view_of())
+                }
+            }
+            .None => compute_levels(state, work.order.view_of())
+        }
+        match levels_opt {
+            .Some(levels) => {
+                let lines: Lines = Lines.new()
+                let arrays: Vec<u64> = []
+                let ai: u64 = 0u64
+                while ai < work.order.len() {
+                    if is_array_barrier(state, work.order[ai]) {
+                        arrays.push(ai)
+                    }
+                    ai = ai + 1u64
+                }
+
+                let mode_copy: calc_value.NumericMode = work.calculation.mode().to_owned()
+                match mode_copy {
+                    .Model { model: .Intel } => {
+                        provide {
+                            calc_soft87.SoftIntelFpu,
+                            calc_func.Collation.Cached,
+                            calc_fml.UserFunctions.Null,
+                            calc_fml.UserFunctionHost.Null,
+                        } {
+                            run_partitioned_levels(state, inputs, mut work, levels, arrays.view_of(), lines)
+                        }
+                    }
+                    .Model { model: .Amd } => {
+                        provide {
+                            calc_soft87.SoftAmdFpu,
+                            calc_func.Collation.Cached,
+                            calc_fml.UserFunctions.Null,
+                            calc_fml.UserFunctionHost.Null,
+                        } {
+                            run_partitioned_levels(state, inputs, mut work, levels, arrays.view_of(), lines)
+                        }
+                    }
+                    _ => {
+                        provide {
+                            calc_func.Collation.Cached,
+                            calc_fml.UserFunctions.Null,
+                            calc_fml.UserFunctionHost.Null,
+                        } {
+                            run_partitioned_levels(state, inputs, mut work, levels, arrays.view_of(), lines)
+                        }
+                    }
+                }
+                Lines.release(move lines)
+            }
+            .None => {}
+        }
+    }
+    // Finish any remaining deferred waits, array continuations, or rewaves serially.
+    step(state, inputs, mut work, WORK_BUDGET_UNLIMITED)
+}
+
+priv fn run_partitioned_levels(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut work: RecalcWork,
+    levels: Levels,
+    arrays: [u64],
+    lines: Lines,
+) needs {
+    std.tasks.Tasks,
+    RecalcTrace,
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.UserFunctions,
+    calc_fml.UserFunctionHost,
+} {
+    if arrays.is_empty() {
+        if levels.starts.len() >= 2u64 {
+            let lv: u64 = 0u64
+            while lv + 1u64 < levels.starts.len() {
+                let lo: u64 = levels.starts[lv]
+                let hi: u64 = levels.starts[lv + 1u64]
+                run_level_parallel(state, inputs, mut work, levels.grouped.view_of()[lo..hi], lines)
+                lv = lv + 1u64
+            }
+        }
+        work.next = work.order.len()
+        return
+    }
+
+    // Partition strictly between consecutive array formulas (competing spills stay 100% serial!)
+    let from: u64 = 0u64
+    let seg_i: u64 = 0u64
+    while seg_i <= arrays.len() {
+        let stop_at: u64 = if seg_i < arrays.len() { arrays[seg_i] } else { work.order.len() }
+        if from < stop_at {
+            let low: u32 = std.u32.MAX
+            let high: u32 = 0u32
+            let k: u64 = from
+            while k < stop_at {
+                let l: u32 = levels.level[k]
+                if l < low { low = l }
+                if l > high { high = l }
+                k = k + 1u64
+            }
+            let buckets: u64 = (high - low).to_u64() + 1u64
+            let starts: Vec<u64> = Vec.with_capacity(buckets + 1u64)
+            let bi: u64 = 0u64
+            while bi <= buckets {
+                starts.push(0u64)
+                bi = bi + 1u64
+            }
+            let k2: u64 = from
+            while k2 < stop_at {
+                let b: u64 = (levels.level[k2] - low).to_u64() + 1u64
+                vec_set<u64>(mut starts, b, starts[b] + 1u64)
+                k2 = k2 + 1u64
+            }
+            let bi2: u64 = 1u64
+            while bi2 <= buckets {
+                vec_set<u64>(mut starts, bi2, starts[bi2] + starts[bi2 - 1u64])
+                bi2 = bi2 + 1u64
+            }
+            let seg_len: u64 = stop_at - from
+            let positions: Vec<u64> = Vec.with_capacity(seg_len)
+            let pi: u64 = 0u64
+            while pi < seg_len {
+                positions.push(0u64)
+                pi = pi + 1u64
+            }
+            let cursors: Vec<u64> = starts.clone()
+            let k3: u64 = from
+            while k3 < stop_at {
+                let b: u64 = (levels.level[k3] - low).to_u64()
+                let dst: u64 = cursors[b]
+                vec_set<u64>(mut positions, dst, k3)
+                vec_set<u64>(mut cursors, b, dst + 1u64)
+                k3 = k3 + 1u64
+            }
+            let bi3: u64 = 0u64
+            while bi3 < buckets {
+                let lo: u64 = starts[bi3]
+                let hi: u64 = starts[bi3 + 1u64]
+                run_level_parallel(state, inputs, mut work, positions.view_of()[lo..hi], lines)
+                bi3 = bi3 + 1u64
+            }
+        }
+        if (work.failure is .Some(_)) || stop_at == work.order.len() {
+            break
+        }
+        let arr_node: calc_value.NodeId = work.order[stop_at]
+        if !work.progress.is_evaluated(arr_node) && !work.waits_on.contains(arr_node) {
+            process_node(state, inputs, mut work, arr_node, false, lines)
+            drain_ready_serial(state, inputs, mut work, lines)
+        }
+        if work.waits_on.contains(arr_node) {
+            work.next = stop_at + 1u64
+            return
+        }
+        from = stop_at + 1u64
+        seg_i = seg_i + 1u64
+    }
+    work.next = work.order.len()
+}
+
+/// One-shot parallel recalculation (`begin_recalc` -> `step_parallel` -> `finish`).
+/// Pure `caps: []` via `needs { std.tasks.Tasks, RecalcTrace }`: caller provides
+/// `Tasks.Deterministic` (VM tests) or `PoolTasks` (roots).
+pub fn recalculate_parallel(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    mode: calc_value.NumericMode,
+) -> Result<ValueDelta, RecalcFailure> needs { std.tasks.Tasks, RecalcTrace } {
+    let work: RecalcWork = match begin_recalc(mut state, inputs, mode) {
+        .Ok(w) => w
+        .Err(error) => return .Err(.StartFailed { error })
+    }
+    match mode {
+        .Model { model: .Intel } => {
+            provide { calc_soft87.SoftIntelFpu } {
+                let _p: RecalcProgress = step_parallel(state, inputs, mut work)
+            }
+        }
+        _ => {
+            provide { calc_soft87.SoftAmdFpu } {
+                let _p: RecalcProgress = step_parallel(state, inputs, mut work)
+            }
+        }
+    }
+    finish(mut state, inputs, move work)
+}

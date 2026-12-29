@@ -1,0 +1,1747 @@
+namespace parity_driver
+
+// ---------------------------------------------------------------------------
+// BloodCell Chunk 4 Native `pkg/calc_engine` S1–S8 Acceptance Runner (`eval-s1-s8`)
+// & Differential DAG Evaluator (`eval-dag`)
+//
+// 1. `eval-s1-s8`: Executes all 8 `ENGINE_INVARIANTS.md` scenarios S1–S8 natively
+//    through `pkg/calc_engine` with `RecalcTrace.Capture` (and `Tasks` / `PoolTasks`
+//    for S8), asserting exact IEEE-754 values AND trace counts (waits, stages,
+//    cycles, stale, pending). Exits 0 iff all 8/8 pass.
+// 2. `eval-dag`: Parses the exact JSONL schema of `tools/parity-driver-rust/src/eval_dag.rs`,
+//    replays edits via `prepare_edit` / `ModelRoot.apply_structural` (`EngineFormulaRewriter`)
+//    / `commit_edit`, supports `--mode serial|parallel|both` (asserting `serial == parallel`
+//    bit-for-bit on every probe cell with `set_parallel_minimum(1, 1)`), and emits canonical
+//    `{"id":"<dag_id>:s<step_idx>:<sheet>!R<r>C<c>","actual":<WireVal>}` JSONL.
+// ---------------------------------------------------------------------------
+
+// --- Shared S1–S8 & DAG Engine Helpers ---
+
+priv fn ed_make_cell(sid: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey fails { WireError } {
+    try {
+        calc_value.CellKey.new(sid, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            fail WireError { msg: "invalid cell R${row}C${col}" }
+        }
+    }
+}
+
+priv fn ed_make_area(
+    sid: calc_value.SheetId,
+    top: u32,
+    left: u32,
+    bottom: u32,
+    right: u32,
+) -> calc_value.GridArea fails { WireError } {
+    let k1: calc_value.CellKey = ed_make_cell(sid, top, left)?
+    let k2: calc_value.CellKey = ed_make_cell(sid, bottom, right)?
+    try {
+        calc_value.GridArea.new(k1, k2)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            fail WireError { msg: "invalid area R${top}C${left}:R${bottom}C${right}" }
+        }
+    }
+}
+
+priv fn ed_num_input(v: f64) -> calc_engine.CellInput fails { WireError } {
+    match calc_engine.FiniteNumber.new(v) {
+        .Some(fn_val) => .Number { value: fn_val }
+        .None => fail WireError { msg: "non-finite number" }
+    }
+}
+
+priv fn ed_fml_input(text: str, form: calc_syntax.FormulaForm) -> calc_engine.CellInput fails { WireError } {
+    let body: str = ec_strip_leading_eq(text)
+    let ft: calc_engine.FormulaText = try {
+        calc_engine.FormulaText.from_str_with_form(body, form)?
+    } catch {
+        calc_engine.FormulaTextError.Empty => fail WireError { msg: "empty formula" }
+    }
+    .Formula { value: move ft }
+}
+
+priv fn ed_apply_ops(
+    mut engine: calc_engine.EngineState,
+    move root: calc_engine.ModelRoot,
+    move ops: Vec<calc_engine.WorkbookOp>,
+) -> calc_engine.ModelRoot fails { WireError } {
+    let batch: calc_engine.OpBatch = calc_engine.OpBatch.new(root.revision(), move ops)
+    let prep: calc_engine.PreparedEngineChange = match calc_engine.prepare_edit(mut engine, root, batch) {
+        .Ok(p) => p
+        .Err(err) => fail WireError { msg: "prepare_edit failed: $err" }
+    }
+    let next_root: calc_engine.ModelRoot = try {
+        provide { calc_engine.EngineFormulaRewriter } {
+            root.apply_structural(batch)?
+        }
+    } catch {
+        err => {
+            calc_engine.abort_edit(mut engine, move prep)
+            fail WireError { msg: "apply_structural failed: $err" }
+        }
+    }
+    let _receipt: calc_engine.CommitReceipt = calc_engine.commit_edit(mut engine, move prep)
+    next_root
+}
+
+priv fn ed_read_num_bits(engine: calc_engine.EngineState, at: calc_value.CellKey) -> Option<u64> {
+    match engine.result(at) {
+        .Some(.Calculated { value, .. }) => match value.as_number() {
+            .Some(x) => .Some(std.f64.to_bits(x))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ed_num_bits_eq(engine: calc_engine.EngineState, at: calc_value.CellKey, expected: f64) -> bool {
+    ed_read_num_bits(engine, at) == .Some(std.f64.to_bits(expected))
+}
+
+priv struct TraceCounts {
+    waits: u64
+    stages: u64
+    cycles: u64
+    cycle_len: u64
+    waves: u64
+}
+
+priv fn ed_count_trace(events: [calc_engine.TraceEvent]) -> TraceCounts {
+    let tc: TraceCounts = TraceCounts {
+        waits: 0u64,
+        stages: 0u64,
+        cycles: 0u64,
+        cycle_len: 0u64,
+        waves: 0u64,
+    }
+    let i: u64 = 0u64
+    while i < events.len() {
+        match events[i] {
+            .Wait { .. } => tc.waits = tc.waits + 1u64
+            .Stage { .. } => tc.stages = tc.stages + 1u64
+            .Cycle { nodes } => {
+                tc.cycles = tc.cycles + 1u64
+                if nodes.len() > tc.cycle_len {
+                    tc.cycle_len = nodes.len()
+                }
+            }
+            .Wave { .. } => tc.waves = tc.waves + 1u64
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    tc
+}
+
+priv fn ed_recalc_traced(
+    mut engine: calc_engine.EngineState,
+    root: calc_engine.ModelRoot,
+) -> Result<TraceCounts, str> {
+    let (res, events): (Result<calc_engine.ValueDelta, calc_engine.RecalcFailure>, Vec<calc_engine.TraceEvent>) =
+        provide { calc_engine.RecalcTrace.Capture } {
+            let r: Result<calc_engine.ValueDelta, calc_engine.RecalcFailure> =
+                calc_engine.recalculate(mut engine, root, .Model { model: .Amd })
+            let evs: Vec<calc_engine.TraceEvent> = calc_engine.RecalcTraceControl.take_events()
+            (move r, move evs)
+        }
+    match res {
+        .Ok(_) => .Ok(ed_count_trace(events.view_of()))
+        .Err(rf) => .Err("recalculate failed: $rf")
+    }
+}
+
+priv fn ed_make_sheet1_root() -> (calc_engine.ModelRoot, calc_value.SheetId) fails { WireError } {
+    let root: calc_engine.ModelRoot = calc_engine.ModelRoot.empty()
+    let sid: calc_value.SheetId = try {
+        root.add_sheet("Sheet1")?
+    } catch {
+        _ => fail WireError { msg: "add_sheet Sheet1 failed" }
+    }
+    (move root, sid)
+}
+
+priv fn ed_configure_amd_env(mut engine: calc_engine.EngineState) {
+    engine.set_environment(.Some(calc_func.CalcEnvironment {
+        date_system: .System1900,
+        compatibility_version: 2u32,
+        excel_version: calc_func.ExcelVersion.newest(),
+        profile: .None,
+        now: .None,
+    }))
+}
+
+priv fn ed_cells_contain(xs: [calc_value.CellKey], target: calc_value.CellKey) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ===========================================================================
+// PART 1: `eval-s1-s8` (All 8 `ENGINE_INVARIANTS.md` Acceptance Scenarios)
+// ===========================================================================
+
+priv struct SScenarioResult {
+    id: str
+    passed: bool
+    detail: str
+}
+
+priv fn run_s1() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let c1: calc_value.CellKey = ed_make_cell(s, 1u32, 3u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(10.0)? },
+            .SetCell { at: b1, input: ed_fml_input("A1*2", .Dynamic)? },
+            .SetCell { at: c1, input: ed_fml_input("B1+5", .Dynamic)? },
+        ])?
+
+        let tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S1", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 20.0) || !ed_num_bits_eq(engine, c1, 25.0)
+            || tc1.waits != 0u64 || tc1.stages != 2u64 || !engine.pending().is_empty()
+        {
+            return SScenarioResult {
+                id: "S1",
+                passed: false,
+                detail: "R1 mismatch: waits=${tc1.waits} stages=${tc1.stages} pending=${engine.pending().len()}",
+            }
+        }
+
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(20.0)? },
+        ])?
+        let tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S1", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 40.0) || !ed_num_bits_eq(engine, c1, 45.0)
+            || tc2.waits != 0u64 || tc2.stages != 2u64 || !engine.pending().is_empty()
+        {
+            return SScenarioResult {
+                id: "S1",
+                passed: false,
+                detail: "R2 mismatch: waits=${tc2.waits} stages=${tc2.stages} pending=${engine.pending().len()}",
+            }
+        }
+        SScenarioResult { id: "S1", passed: true, detail: "R1(20,25) R2(40,45) waits=0 stages=2 dirty=[]" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S1", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s2() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let c1: calc_value.CellKey = ed_make_cell(s, 1u32, 3u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(10.0)? },
+            .SetCell { at: b1, input: ed_fml_input("INDIRECT(\"A\"&\"1\")", .Dynamic)? },
+            .SetCell { at: c1, input: ed_fml_input("B1+1", .Dynamic)? },
+        ])?
+        let _tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S2", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 10.0) || !ed_num_bits_eq(engine, c1, 11.0) {
+            return SScenarioResult { id: "S2", passed: false, detail: "R1 values wrong" }
+        }
+
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(99.0)? },
+        ])?
+        let stale: Vec<calc_value.CellKey> = engine.stale(root) ?? []
+        if stale.len() != 2u64 || !ed_cells_contain(stale.view_of(), b1) || !ed_cells_contain(stale.view_of(), c1) {
+            return SScenarioResult {
+                id: "S2",
+                passed: false,
+                detail: "stale expected [B1,C1], got len=${stale.len()}",
+            }
+        }
+
+        let _tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S2", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 99.0) || !ed_num_bits_eq(engine, c1, 100.0) {
+            return SScenarioResult { id: "S2", passed: false, detail: "R2 values wrong" }
+        }
+        SScenarioResult { id: "S2", passed: true, detail: "stale=[B1,C1] R2(99,100)" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S2", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s3() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let d1: calc_value.CellKey = ed_make_cell(s, 1u32, 4u32)?
+        let e1: calc_value.CellKey = ed_make_cell(s, 1u32, 5u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: e1, input: ed_num_input(4.0)? },
+            .SetCell { at: d1, input: ed_fml_input("E1+1", .Dynamic)? },
+            .SetCell { at: a1, input: ed_fml_input("D1*2", .Dynamic)? },
+            .SetCell { at: b1, input: ed_fml_input("INDIRECT(\"A\"&\"1\")", .Dynamic)? },
+        ])?
+
+        let tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S3", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 10.0) || tc1.waits != 1u64 {
+            return SScenarioResult {
+                id: "S3",
+                passed: false,
+                detail: "R1 cold expected B1=10 waits=1, got waits=${tc1.waits}",
+            }
+        }
+
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: e1, input: ed_num_input(6.0)? },
+        ])?
+        let tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S3", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 14.0) || tc2.waits != 0u64 {
+            return SScenarioResult {
+                id: "S3",
+                passed: false,
+                detail: "R2 warm expected B1=14 waits=0, got waits=${tc2.waits}",
+            }
+        }
+        SScenarioResult { id: "S3", passed: true, detail: "R1(10,waits=1) R2(14,waits=0)" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S3", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s4() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let a2: calc_value.CellKey = ed_make_cell(s, 2u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let d1: calc_value.CellKey = ed_make_cell(s, 1u32, 4u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(100.0)? },
+            .SetCell { at: a2, input: ed_num_input(200.0)? },
+            .SetCell { at: d1, input: ed_num_input(1.0)? },
+            .SetCell { at: b1, input: ed_fml_input("INDIRECT(\"A\"&D1)", .Dynamic)? },
+        ])?
+        let _tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S4", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 100.0) {
+            return SScenarioResult { id: "S4", passed: false, detail: "R1 expected B1=100" }
+        }
+
+        // Switch D1: 1 -> 2
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: d1, input: ed_num_input(2.0)? },
+        ])?
+        let _tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S4", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 200.0) {
+            return SScenarioResult { id: "S4", passed: false, detail: "R2 expected B1=200" }
+        }
+        if !engine.dependents_at(root, a1).is_empty() || engine.dependents_at(root, a2).is_empty() {
+            return SScenarioResult { id: "S4", passed: false, detail: "A1->B1 not pruned or A2->B1 missing" }
+        }
+
+        // Edit A1=999 -> stale must be []
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(999.0)? },
+        ])?
+        let stale: Vec<calc_value.CellKey> = engine.stale(root) ?? []
+        if !stale.is_empty() {
+            return SScenarioResult { id: "S4", passed: false, detail: "A1=999 expected stale=[], got len=${stale.len()}" }
+        }
+        let _tc3: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S4", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 200.0) {
+            return SScenarioResult { id: "S4", passed: false, detail: "R3 expected B1=200" }
+        }
+        SScenarioResult { id: "S4", passed: true, detail: "pruned A1->B1, A1=999 stale=[], B1=200" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S4", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s5() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let a2: calc_value.CellKey = ed_make_cell(s, 2u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let d1: calc_value.CellKey = ed_make_cell(s, 1u32, 4u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(10.0)? },
+            .SetCell { at: a2, input: ed_num_input(20.0)? },
+            .SetCell { at: d1, input: ed_num_input(1.0)? },
+            .SetCell { at: b1, input: ed_fml_input("A1+INDIRECT(\"A\"&D1)", .Dynamic)? },
+        ])?
+        let _tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S5", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 20.0) {
+            return SScenarioResult { id: "S5", passed: false, detail: "R1 expected B1=20" }
+        }
+
+        // Switch D1: 1 -> 2 (dynamic switches from A1 to A2, static A1 MUST survive)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: d1, input: ed_num_input(2.0)? },
+        ])?
+        let _tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S5", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 30.0) {
+            return SScenarioResult { id: "S5", passed: false, detail: "R2 expected B1=30" }
+        }
+
+        // Edit A1=50 -> MUST dirty B1 and recalc to 70
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_num_input(50.0)? },
+        ])?
+        let stale: Vec<calc_value.CellKey> = engine.stale(root) ?? []
+        if !ed_cells_contain(stale.view_of(), b1) {
+            return SScenarioResult { id: "S5", passed: false, detail: "static A1->B1 lost after dynamic switch" }
+        }
+        let _tc3: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S5", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 70.0) {
+            return SScenarioResult { id: "S5", passed: false, detail: "R3 expected B1=70" }
+        }
+        SScenarioResult { id: "S5", passed: true, detail: "static A1 preserved after switch, A1=50 dirties B1->70" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S5", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s6() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: a1, input: ed_fml_input("INDIRECT(\"B1\")+1", .Dynamic)? },
+            .SetCell { at: b1, input: ed_fml_input("INDIRECT(\"A1\")+1", .Dynamic)? },
+        ])?
+
+        let tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S6", passed: false, detail: e }
+        }
+        let circ1: Vec<calc_value.CellKey> = engine.circular_cells()
+        if tc1.waits < 1u64 || tc1.cycles < 1u64 || tc1.cycle_len != 2u64
+            || circ1.len() != 2u64
+            || !ed_num_bits_eq(engine, a1, 0.0) || !ed_num_bits_eq(engine, b1, 0.0)
+        {
+            return SScenarioResult {
+                id: "S6",
+                passed: false,
+                detail: "R1 dynamic cycle mismatch: waits=${tc1.waits} cycles=${tc1.cycles} clen=${tc1.cycle_len} circ=${circ1.len()}",
+            }
+        }
+
+        // Second recalc MUST hold stably (0.0, 0.0 — never silently advancing!)
+        let _tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S6", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, a1, 0.0) || !ed_num_bits_eq(engine, b1, 0.0) || engine.circular_cells().len() != 2u64 {
+            return SScenarioResult { id: "S6", passed: false, detail: "R2 cycle not stably held" }
+        }
+        SScenarioResult { id: "S6", passed: true, detail: "waits=${tc1.waits} Cycle([A1,B1]) stably held (0,0) across R1 & R2" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S6", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s7() -> SScenarioResult {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        let b1: calc_value.CellKey = ed_make_cell(s, 1u32, 2u32)?
+        let d1: calc_value.CellKey = ed_make_cell(s, 1u32, 4u32)?
+        let z99: calc_value.CellKey = ed_make_cell(s, 99u32, 26u32)?
+
+        let engine: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut engine)
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: d1, input: ed_num_input(3.0)? },
+            .SetCell { at: a1, input: ed_fml_input("IF(D1=3,{1;2;3},{1;2;3;4;5})", .Dynamic)? },
+            .SetCell { at: b1, input: ed_fml_input("SUM(A1#)", .Dynamic)? },
+        ])?
+
+        let _tc1: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S7", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 6.0) || !engine.pending().is_empty() {
+            return SScenarioResult { id: "S7", passed: false, detail: "R1 expected B1=6 dirty=[]" }
+        }
+
+        // Resize spill D1: 3 -> 5
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: d1, input: ed_num_input(5.0)? },
+        ])?
+        let _tc2: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S7", passed: false, detail: e }
+        }
+        if !ed_num_bits_eq(engine, b1, 15.0) || !engine.pending().is_empty() {
+            return SScenarioResult {
+                id: "S7",
+                passed: false,
+                detail: "R2 expected B1=15 dirty=[], pending=${engine.pending().len()}",
+            }
+        }
+
+        // Unrelated edit Z99=1 -> 0 stages!
+        root = ed_apply_ops(mut engine, move root, [
+            .SetCell { at: z99, input: ed_num_input(1.0)? },
+        ])?
+        let tc3: TraceCounts = match ed_recalc_traced(mut engine, root) {
+            .Ok(t) => t
+            .Err(e) => return SScenarioResult { id: "S7", passed: false, detail: e }
+        }
+        if tc3.stages != 0u64 || !ed_num_bits_eq(engine, b1, 15.0) {
+            return SScenarioResult {
+                id: "S7",
+                passed: false,
+                detail: "R3 unrelated edit expected 0 stages, got ${tc3.stages}",
+            }
+        }
+        SScenarioResult { id: "S7", passed: true, detail: "R1(B1=6) R2(B1=15,dirty=[]) R3(Z99=1,stages=0)" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S7", passed: false, detail: msg }
+    }
+}
+
+priv fn run_s8() -> SScenarioResult needs { std.tasks.Tasks } {
+    try {
+        let (root, s): (calc_engine.ModelRoot, calc_value.SheetId) = ed_make_sheet1_root()?
+        let ops: Vec<calc_engine.WorkbookOp> = []
+        // B1 = 21, A1 = B1*2 (=42), plus Wave-0 peers C1..C5 and C6 = INDIRECT("A"&"1")
+        ops.push(.SetCell { at: ed_make_cell(s, 1u32, 2u32)?, input: ed_num_input(21.0)? })
+        ops.push(.SetCell { at: ed_make_cell(s, 1u32, 1u32)?, input: ed_fml_input("B1*2", .Dynamic)? })
+        let r: u32 = 1u32
+        while r <= 5u32 {
+            ops.push(.SetCell { at: ed_make_cell(s, r, 4u32)?, input: ed_num_input(r.to_f64() * 3.0)? })
+            ops.push(.SetCell { at: ed_make_cell(s, r, 3u32)?, input: ed_fml_input("D${r}+1", .Dynamic)? })
+            r = r + 1u32
+        }
+        let c6: calc_value.CellKey = ed_make_cell(s, 6u32, 3u32)?
+        ops.push(.SetCell { at: c6, input: ed_fml_input("INDIRECT(\"A\"&\"1\")", .Dynamic)? })
+
+        let batch: calc_engine.OpBatch = calc_engine.OpBatch.new(root.revision(), move ops)
+        root = try {
+            root.apply(batch)?
+        } catch {
+            err => fail WireError { msg: "S8 root.apply failed: $err" }
+        }
+
+        let ser: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut ser)
+        match provide { calc_engine.RecalcTrace.Null } {
+            calc_engine.recalculate(mut ser, root, .Model { model: .Amd })
+        } {
+            .Ok(_) => {}
+            .Err(e) => return SScenarioResult { id: "S8", passed: false, detail: "serial failed: $e" }
+        }
+
+        let par: calc_engine.EngineState = calc_engine.EngineState.new(root)
+        ed_configure_amd_env(mut par)
+        par.set_threads(4u64)
+        par.set_parallel_minimum(1u64, 1u64)
+        match provide { calc_engine.RecalcTrace.Null } {
+            calc_engine.recalculate_parallel(mut par, root, .Model { model: .Amd })
+        } {
+            .Ok(_) => {}
+            .Err(e) => return SScenarioResult { id: "S8", passed: false, detail: "parallel failed: $e" }
+        }
+
+        if !ed_num_bits_eq(ser, c6, 42.0) || !ed_num_bits_eq(par, c6, 42.0) {
+            return SScenarioResult { id: "S8", passed: false, detail: "C6 expected 42.0 in serial & parallel" }
+        }
+        // Check all cells match bit-for-bit
+        let a1: calc_value.CellKey = ed_make_cell(s, 1u32, 1u32)?
+        if ed_read_num_bits(ser, a1) != ed_read_num_bits(par, a1) {
+            return SScenarioResult { id: "S8", passed: false, detail: "A1 serial != parallel" }
+        }
+        let cr: u32 = 1u32
+        while cr <= 6u32 {
+            let ck: calc_value.CellKey = ed_make_cell(s, cr, 3u32)?
+            if ed_read_num_bits(ser, ck) != ed_read_num_bits(par, ck) {
+                return SScenarioResult { id: "S8", passed: false, detail: "C${cr} serial != parallel" }
+            }
+            cr = cr + 1u32
+        }
+        SScenarioResult { id: "S8", passed: true, detail: "PoolTasks parallel == serial bit-for-bit (C6=42)" }
+    } catch {
+        WireError { msg } => SScenarioResult { id: "S8", passed: false, detail: msg }
+    }
+}
+
+/// CLI entrypoint: `parity_driver eval-s1-s8 [--summary-json <PATH>]`
+/// Runs S1–S8 natively through `pkg/calc_engine` with `RecalcTrace.Capture` & `Tasks`.
+pub fn run_eval_s1_s8(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let summary_path: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-s1-s8: missing value for --summary-json")
+                return 1u8
+            }
+            summary_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("parity_driver eval-s1-s8: unknown argument \"$a\"")
+            return 1u8
+        }
+    }
+
+    let results: Vec<SScenarioResult> = [
+        run_s1(),
+        run_s2(),
+        run_s3(),
+        run_s4(),
+        run_s5(),
+        run_s6(),
+        run_s7(),
+        run_s8(),
+    ]
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < results.len() {
+        if results[ri].passed {
+            passed = passed + 1u64
+        } else {
+            failed = failed + 1u64
+        }
+        ri = ri + 1u64
+    }
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("suite", "calc-engine-s1-s8")
+    w.field_bool("ok", failed == 0u64 && passed == 8u64)
+    w.field_u64("passed", passed)
+    w.field_u64("failed", failed)
+    w.field_u64("total", results.len())
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.key("scenarios")
+    w.begin_array()
+    let j: u64 = 0u64
+    while j < results.len() {
+        let r: view SScenarioResult = results[j]
+        w.begin_object()
+        w.field_str("id", r.id)
+        w.field_bool("passed", r.passed)
+        w.field_str("detail", r.detail)
+        w.end_object()
+        j = j + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    let json_out: str = w.finish()
+
+    match summary_path {
+        .Some(sp) => {
+            if !ec_write_text_file("eval-s1-s8", sp, json_out) {
+                return 1u8
+            }
+        }
+        .None => {
+            if !write_stdout(json_out) {
+                return 1u8
+            }
+        }
+    }
+
+    if failed == 0u64 && passed == 8u64 { 0u8 } else { 1u8 }
+}
+
+// ===========================================================================
+// PART 2: `eval-dag` (Matches `tools/parity-driver-rust/src/eval_dag.rs` 1:1)
+// ===========================================================================
+
+priv enum DagRunMode {
+    Serial
+    Parallel
+    Both
+}
+
+priv struct DagRunSummary {
+    mode_name: str
+    scenarios: u64
+    steps: u64
+    recalcs: u64
+    probes: u64
+    faults: u64
+    parallel_mismatches: u64
+    parallel_diffs: Vec<str>
+}
+
+priv fn dag_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { WireError } {
+    let f_opt: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { b => fail WireError { msg: "bad opt f64 \"$key\": ${b.format()}" } }
+    match f_opt {
+        .None => .None
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { b => fail WireError { msg: "bad kind \"$key\": ${b.format()}" } }
+            if k is .Null {
+                .None
+            } else {
+                try { .Some(fc.as_f64()?) } catch { b => fail WireError { msg: "expected f64 \"$key\": ${b.format()}" } }
+            }
+        }
+    }
+}
+
+priv fn dag_decode_max_change(c: std.json.Cursor) -> f64 fails { WireError } {
+    match ec_opt_str(c, "max_change_bits")? {
+        .Some(hex) => std.f64.from_bits(parse_hex16(hex)?)
+        .None => match dag_opt_f64(c, "max_change")? {
+            .Some(v) => v
+            .None => calc_engine.ITERATION_EXCEL_DEFAULT.max_change()
+        }
+    }
+}
+
+priv fn dag_decode_array_kind(kind_opt: Option<str>, collapsed: bool) -> calc_engine.ArrayKind fails { WireError } {
+    match kind_opt {
+        .None => .Dynamic { collapsed }
+        .Some(k) => {
+            if k == "Dynamic" || k == "dynamic" {
+                .Dynamic { collapsed }
+            } else if k == "Legacy" || k == "legacy" {
+                .Legacy
+            } else {
+                fail WireError { msg: "invalid array kind \"$k\"" }
+            }
+        }
+    }
+}
+
+priv fn dag_decode_cell_input(c: std.json.Cursor) -> calc_engine.CellInput fails { WireError } {
+    let tag: str = ec_req_str(c, "t")?
+    if tag == "n" {
+        let fn_val: calc_engine.FiniteNumber = match ec_opt_str(c, "bits")? {
+            .Some(hex) => {
+                let raw: u64 = parse_hex16(hex)?
+                match calc_engine.FiniteNumber.from_bits(raw) {
+                    .Some(x) => x
+                    .None => fail WireError { msg: "non-finite number bits \"$hex\"" }
+                }
+            }
+            .None => match dag_opt_f64(c, "v")? {
+                .Some(num) => match calc_engine.FiniteNumber.new(num) {
+                    .Some(x) => x
+                    .None => fail WireError { msg: "non-finite number" }
+                }
+                .None => fail WireError { msg: "number input requires \"bits\" or \"v\"" }
+            }
+        }
+        .Number { value: fn_val }
+    } else if tag == "s" {
+        let et: calc_value.ExcelText = match ec_opt_u16_vec(c, "u16")? {
+            .Some(us) => calc_value.ExcelText.from_utf16_code_units(move us)
+            .None => calc_value.ExcelText.from_interop_assignment(ec_opt_str(c, "v")? ?? "")
+        }
+        let .Some(ct) = calc_engine.CellText.new(move et) else {
+            fail WireError { msg: "cell text exceeds Excel UTF-16 limit" }
+        }
+        .Text { value: move ct }
+    } else if tag == "b" {
+        .Logical { value: ec_req_bool(c, "v")? }
+    } else if tag == "err" {
+        .Error { code: ec_parse_error_code(ec_req_str(c, "code")?)? }
+    } else if tag == "f" {
+        let et: calc_value.ExcelText = match ec_opt_u16_vec(c, "text_u16")? {
+            .Some(us) => {
+                if us.len() > 0u64 && us[0u64] == 0x003Du16 {
+                    let stripped: Vec<u16> = Vec.with_capacity(us.len() - 1u64)
+                    let i: u64 = 1u64
+                    while i < us.len() {
+                        stripped.push(us[i])
+                        i = i + 1u64
+                    }
+                    calc_value.ExcelText.from_utf16_code_units(move stripped)
+                } else {
+                    calc_value.ExcelText.from_utf16_code_units(move us)
+                }
+            }
+            .None => {
+                let raw: str = ec_req_str(c, "text")?
+                calc_value.ExcelText.from_interop_assignment(ec_strip_leading_eq(raw))
+            }
+        }
+        let form_opt: Option<str> = ec_opt_str(c, "form")?
+        let ft: calc_engine.FormulaText = match form_opt {
+            .Some(f) => {
+                if f == "Dynamic" || f == "dynamic" {
+                    try { calc_engine.FormulaText.with_form(move et, .Dynamic)? } catch {
+                        calc_engine.FormulaTextError.Empty => fail WireError { msg: "empty formula text" }
+                    }
+                } else if f == "Legacy" || f == "legacy" {
+                    try { calc_engine.FormulaText.with_form(move et, .Legacy)? } catch {
+                        calc_engine.FormulaTextError.Empty => fail WireError { msg: "empty formula text" }
+                    }
+                } else {
+                    fail WireError { msg: "invalid formula form \"$f\"" }
+                }
+            }
+            .None => try { calc_engine.FormulaText.new(move et)? } catch {
+                calc_engine.FormulaTextError.Empty => fail WireError { msg: "empty formula text" }
+            }
+        }
+        let unbound: Vec<str> = ec_opt_str_vec(c, "unbound_sheets")?
+        if !unbound.is_empty() {
+            ft = ft.with_unbound_sheets(unbound.view_of())
+        }
+        .Formula { value: move ft }
+    } else {
+        fail WireError { msg: "unknown DAG cell input tag \"$tag\"" }
+    }
+}
+
+priv fn dag_decode_cached_value(c: std.json.Cursor) -> calc_engine.CachedValue fails { WireError } {
+    let tag: str = ec_req_str(c, "t")?
+    if tag == "n" {
+        let fn_val: calc_engine.FiniteNumber = match ec_opt_str(c, "bits")? {
+            .Some(hex) => {
+                let raw: u64 = parse_hex16(hex)?
+                match calc_engine.FiniteNumber.from_bits(raw) {
+                    .Some(x) => x
+                    .None => fail WireError { msg: "non-finite cached bits \"$hex\"" }
+                }
+            }
+            .None => match dag_opt_f64(c, "v")? {
+                .Some(num) => match calc_engine.FiniteNumber.new(num) {
+                    .Some(x) => x
+                    .None => fail WireError { msg: "non-finite cached number" }
+                }
+                .None => fail WireError { msg: "cached number requires \"bits\" or \"v\"" }
+            }
+        }
+        .Number { value: fn_val }
+    } else if tag == "s" {
+        let et: calc_value.ExcelText = match ec_opt_u16_vec(c, "u16")? {
+            .Some(us) => calc_value.ExcelText.from_utf16_code_units(move us)
+            .None => calc_value.ExcelText.from_interop_assignment(ec_opt_str(c, "v")? ?? "")
+        }
+        let .Some(ct) = calc_engine.CellText.new(move et) else {
+            fail WireError { msg: "cached text exceeds Excel UTF-16 limit" }
+        }
+        .Text { value: move ct }
+    } else if tag == "b" {
+        .Logical { value: ec_req_bool(c, "v")? }
+    } else if tag == "err" {
+        .Error { code: ec_parse_error_code(ec_req_str(c, "code")?)? }
+    } else {
+        fail WireError { msg: "unknown cached value tag \"$tag\"" }
+    }
+}
+
+priv fn dag_resolve_sheet(root: calc_engine.ModelRoot, name: str) -> calc_value.SheetId fails { WireError } {
+    let shs: [calc_engine.SheetEntry] = root.sheets()
+    let i: u64 = 0u64
+    while i < shs.len() {
+        if shs[i].name().to_string_lossy() == name {
+            return shs[i].id()
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < shs.len() {
+        if calc_value.workbook_names_equal(shs[j].name().to_string_lossy(), name) {
+            return shs[j].id()
+        }
+        j = j + 1u64
+    }
+    fail WireError { msg: "unknown sheet \"$name\"" }
+}
+
+/// Projects a cell value identically to `tools/parity-driver-rust/src/eval_dag.rs:479-518`.
+priv fn dag_project_cell(
+    engine: calc_engine.EngineState,
+    root: calc_engine.ModelRoot,
+    at: calc_value.CellKey,
+) -> WireVal {
+    match root.cell(at) {
+        .Some(.Number { value }) => .Num { bits: value.to_bits() }
+        .Some(.Text { value }) => fc_calc_value_to_wire(calc_value.CalcValue.text(value.text().to_owned()))
+        .Some(.Logical { value }) => .Bool { v: value }
+        .Some(.Error { code }) => .Err { code: code.excel_spelling() }
+        .Some(.Formula { .. }) => match engine.result(at) {
+            .Some(.Calculated { value, .. }) => fc_calc_value_to_wire(value)
+            .Some(.FileCached { cache }) => fc_calc_value_to_wire(cache.to_value())
+            .Some(.NotModeled { refusal, .. }) => .Fault { kind: "NotModeled:$refusal" }
+            .None => .Fault { kind: "NoResult" }
+        }
+        .None => {
+            if root.definitions_view().data_table_containing(at) is .Some(_) {
+                match engine.result(at) {
+                    .Some(.Calculated { value, .. }) => return fc_calc_value_to_wire(value)
+                    .Some(.FileCached { cache }) => return fc_calc_value_to_wire(cache.to_value())
+                    .Some(.NotModeled { refusal, .. }) => return .Fault { kind: "NotModeled:$refusal" }
+                    .None => {}
+                }
+            }
+            match engine.spill_covering(at) {
+                .Some(sp) => return fc_calc_value_to_wire(sp.value_at(at))
+                .None => {}
+            }
+            match engine.cached_array_covering(at) {
+                .Some(ca) => return fc_calc_value_to_wire(ca.value_at(at))
+                .None => {}
+            }
+            .Empty
+        }
+    }
+}
+
+priv struct DagProbeRef {
+    sheet: str
+    row: u32
+    col: u32
+}
+
+priv enum DagParsedStep {
+    Recalc { probes: Vec<DagProbeRef> }
+    Set { sheet: str, row: u32, col: u32, input: calc_engine.CellInput }
+    SetArray {
+        sheet: str
+        top: u32
+        left: u32
+        bottom: u32
+        right: u32
+        kind: calc_engine.ArrayKind
+        input: calc_engine.CellInput
+    }
+    Clear { sheet: str, row: u32, col: u32, bottom: u32, right: u32 }
+    InsertRows { sheet: str, first: u32, count: u32 }
+    DeleteRows { sheet: str, first: u32, count: u32 }
+    InsertCols { sheet: str, first: u32, count: u32 }
+    DeleteCols { sheet: str, first: u32, count: u32 }
+    SetIteration { settings: calc_engine.IterationSettings }
+}
+
+priv struct DagParsedScenario {
+    id: str
+    root: calc_engine.ModelRoot
+    file_caches: Vec<(calc_value.CellKey, calc_engine.FileCached)>
+    env: calc_func.CalcEnvironment
+    clock: Option<f64>
+    random_seed: Option<u64>
+    threads: Option<u64>
+    steps: Vec<DagParsedStep>
+}
+
+priv fn dag_parse_scenario(line: [u8]) -> DagParsedScenario fails { WireError } {
+    let c: std.json.Cursor = std.json.Cursor.new(line)
+    let id: str = ec_req_str(c, "id")?
+
+    let sheet_names: Vec<str> = ec_opt_str_vec(c, "sheets")?
+    if sheet_names.is_empty() {
+        sheet_names.push("Sheet1")
+    }
+
+    let sheet_ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let entries: Vec<calc_engine.SheetEntry> = Vec.with_capacity(sheet_names.len())
+    let si: u64 = 0u64
+    while si < sheet_names.len() {
+        let sid: calc_value.SheetId = try {
+            sheet_ids.issue()?
+        } catch {
+            e => fail WireError { msg: "sheet id allocator exhausted: $e" }
+        }
+        let sname: calc_engine.SheetName = try {
+            calc_engine.SheetName.from_str(sheet_names[si])?
+        } catch {
+            e => fail WireError { msg: "invalid sheet name \"${sheet_names[si]}\": $e" }
+        }
+        entries.push(calc_engine.SheetEntry.new(
+            sid,
+            calc_engine.SheetKey.new((si + 1u64).to_u32()),
+            move sname,
+            .Visible,
+        ))
+        si = si + 1u64
+    }
+
+    let skeleton: calc_engine.ModelRoot = try {
+        calc_engine.ModelRoot.new(calc_engine.AuthoredRevision.initial(), entries.clone())?
+    } catch {
+        e => fail WireError { msg: "create skeleton ModelRoot: $e" }
+    }
+
+    // Settings
+    let iter_enabled: bool = false
+    let max_iter: u32 = 100u32
+    let max_change: f64 = calc_engine.ITERATION_EXCEL_DEFAULT.max_change()
+    let date1904: bool = false
+    let compat_ver: u32 = 2u32
+    let clock: Option<f64> = .None
+    let random_seed: Option<u64> = .None
+    let sc_threads: Option<u64> = .None
+
+    let set_opt: Option<std.json.Cursor> = try { c.opt_field("settings")? } catch { b => fail WireError { msg: "bad settings: ${b.format()}" } }
+    match set_opt {
+        .Some(sc) => {
+            let sk: std.json.Kind = try { sc.kind()? } catch { b => fail WireError { msg: "bad settings kind: ${b.format()}" } }
+            if sk is .Object {
+                iter_enabled = ec_opt_bool(sc, "iteration", false)?
+                max_iter = (ec_opt_u64(sc, "max_iterations")? ?? 100u64).to_u32()
+                max_change = dag_decode_max_change(sc)?
+                date1904 = ec_opt_bool(sc, "date1904", false)?
+                compat_ver = (ec_opt_u64(sc, "compatibility_version")? ?? 2u64).to_u32()
+                match ec_opt_str(sc, "clock_bits")? {
+                    .Some(h) => clock = .Some(std.f64.from_bits(parse_hex16(h)?))
+                    .None => {}
+                }
+                random_seed = ec_opt_u64(sc, "random_seed")?
+                sc_threads = ec_opt_u64(sc, "threads")?
+            }
+        }
+        .None => {}
+    }
+
+    // Initial cells
+    let init_cells: Vec<(calc_value.CellKey, calc_engine.CellInput)> = []
+    let cells_opt: Option<std.json.Cursor> = try { c.opt_field("cells")? } catch { b => fail WireError { msg: "bad cells: ${b.format()}" } }
+    match cells_opt {
+        .Some(cc) => {
+            let iter: std.json.Cursor = cc
+            while true {
+                let elem: Option<std.json.Cursor> = try { iter.next_elem()? } catch { b => fail WireError { msg: "bad cell elem: ${b.format()}" } }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        let sh: str = ec_req_str(ec, "sheet")?
+                        let r: u32 = ec_req_u64(ec, "row")?.to_u32()
+                        let col: u32 = ec_req_u64(ec, "col")?.to_u32()
+                        let sid: calc_value.SheetId = dag_resolve_sheet(skeleton, sh)?
+                        let key: calc_value.CellKey = ed_make_cell(sid, r, col)?
+                        let ic: std.json.Cursor = try { ec.field("input")? } catch { b => fail WireError { msg: "cell missing input: ${b.format()}" } }
+                        init_cells.push((key, dag_decode_cell_input(ic)?))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Initial arrays
+    let init_arrays: Vec<calc_engine.ArrayFormula> = []
+    let arrs_opt: Option<std.json.Cursor> = try { c.opt_field("arrays")? } catch { b => fail WireError { msg: "bad arrays: ${b.format()}" } }
+    match arrs_opt {
+        .Some(ac) => {
+            let iter: std.json.Cursor = ac
+            while true {
+                let elem: Option<std.json.Cursor> = try { iter.next_elem()? } catch { b => fail WireError { msg: "bad array elem: ${b.format()}" } }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        let sh: str = ec_req_str(ec, "sheet")?
+                        let sid: calc_value.SheetId = dag_resolve_sheet(skeleton, sh)?
+                        let area: calc_value.GridArea = ed_make_area(
+                            sid,
+                            ec_req_u64(ec, "top")?.to_u32(),
+                            ec_req_u64(ec, "left")?.to_u32(),
+                            ec_req_u64(ec, "bottom")?.to_u32(),
+                            ec_req_u64(ec, "right")?.to_u32(),
+                        )?
+                        let ak: calc_engine.ArrayKind = dag_decode_array_kind(
+                            ec_opt_str(ec, "kind")?,
+                            ec_opt_bool(ec, "collapsed", false)?,
+                        )?
+                        init_arrays.push(calc_engine.ArrayFormula.new(area, ak))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let defs: calc_engine.Definitions = calc_engine.Definitions.new(move init_arrays, [], [], [])
+    defs.iteration = calc_engine.IterationSettings.new(iter_enabled, max_iter, max_change)
+
+    let root: calc_engine.ModelRoot = try {
+        calc_engine.ModelRoot.with_definitions(
+            calc_engine.AuthoredRevision.initial(),
+            move entries,
+            move init_cells,
+            move defs,
+        )?
+    } catch {
+        e => fail WireError { msg: "build ModelRoot for $id: $e" }
+    }
+
+    // File caches
+    let file_caches: Vec<(calc_value.CellKey, calc_engine.FileCached)> = []
+    let src_part: calc_engine.SourcePart = calc_engine.SourcePart.new("eval_dag", 0u32, 0u64)
+    let fc_opt: Option<std.json.Cursor> = try { c.opt_field("file_cached")? } catch { b => fail WireError { msg: "bad file_cached: ${b.format()}" } }
+    match fc_opt {
+        .Some(fcc) => {
+            let iter: std.json.Cursor = fcc
+            while true {
+                let elem: Option<std.json.Cursor> = try { iter.next_elem()? } catch { b => fail WireError { msg: "bad fc elem: ${b.format()}" } }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        let sh: str = ec_req_str(ec, "sheet")?
+                        let sid: calc_value.SheetId = dag_resolve_sheet(root, sh)?
+                        let key: calc_value.CellKey = ed_make_cell(
+                            sid,
+                            ec_req_u64(ec, "row")?.to_u32(),
+                            ec_req_u64(ec, "col")?.to_u32(),
+                        )?
+                        let vc: std.json.Cursor = try { ec.field("value")? } catch { b => fail WireError { msg: "fc missing value: ${b.format()}" } }
+                        file_caches.push((key, calc_engine.FileCached.new(dag_decode_cached_value(vc)?, src_part.clone())))
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Steps
+    let steps: Vec<DagParsedStep> = []
+    let steps_opt: Option<std.json.Cursor> = try { c.opt_field("steps")? } catch { b => fail WireError { msg: "bad steps: ${b.format()}" } }
+    match steps_opt {
+        .Some(stc) => {
+            let iter: std.json.Cursor = stc
+            while true {
+                let elem: Option<std.json.Cursor> = try { iter.next_elem()? } catch { b => fail WireError { msg: "bad step elem: ${b.format()}" } }
+                match elem {
+                    .None => break
+                    .Some(ec) => {
+                        let op: str = ec_req_str(ec, "op")?
+                        if op == "recalc" {
+                            let probes: Vec<DagProbeRef> = []
+                            let pr_opt: Option<std.json.Cursor> = try { ec.opt_field("probe")? } catch { b => fail WireError { msg: "bad probe: ${b.format()}" } }
+                            match pr_opt {
+                                .Some(pc) => {
+                                    let piter: std.json.Cursor = pc
+                                    while true {
+                                        let pe: Option<std.json.Cursor> = try { piter.next_elem()? } catch { b => fail WireError { msg: "bad probe elem: ${b.format()}" } }
+                                        match pe {
+                                            .None => break
+                                            .Some(p) => {
+                                                probes.push(DagProbeRef {
+                                                    sheet: ec_req_str(p, "sheet")?,
+                                                    row: ec_req_u64(p, "row")?.to_u32(),
+                                                    col: ec_req_u64(p, "col")?.to_u32(),
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            steps.push(.Recalc { probes: move probes })
+                        } else if op == "set" {
+                            let ic: std.json.Cursor = try { ec.field("input")? } catch { b => fail WireError { msg: "set missing input: ${b.format()}" } }
+                            steps.push(.Set {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                row: ec_req_u64(ec, "row")?.to_u32(),
+                                col: ec_req_u64(ec, "col")?.to_u32(),
+                                input: dag_decode_cell_input(ic)?,
+                            })
+                        } else if op == "set_array" {
+                            let ic: std.json.Cursor = try { ec.field("input")? } catch { b => fail WireError { msg: "set_array missing input: ${b.format()}" } }
+                            steps.push(.SetArray {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                top: ec_req_u64(ec, "top")?.to_u32(),
+                                left: ec_req_u64(ec, "left")?.to_u32(),
+                                bottom: ec_req_u64(ec, "bottom")?.to_u32(),
+                                right: ec_req_u64(ec, "right")?.to_u32(),
+                                kind: dag_decode_array_kind(
+                                    ec_opt_str(ec, "kind")?,
+                                    ec_opt_bool(ec, "collapsed", false)?,
+                                )?,
+                                input: dag_decode_cell_input(ic)?,
+                            })
+                        } else if op == "clear" {
+                            let r: u32 = ec_req_u64(ec, "row")?.to_u32()
+                            let col: u32 = ec_req_u64(ec, "col")?.to_u32()
+                            let bot: u32 = match ec_opt_u64(ec, "bottom")? { .Some(v) => v.to_u32(), .None => r }
+                            let rgt: u32 = match ec_opt_u64(ec, "right")? { .Some(v) => v.to_u32(), .None => col }
+                            steps.push(.Clear {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                row: r,
+                                col,
+                                bottom: bot,
+                                right: rgt,
+                            })
+                        } else if op == "insert_rows" {
+                            steps.push(.InsertRows {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                first: ec_req_u64(ec, "first")?.to_u32(),
+                                count: ec_req_u64(ec, "count")?.to_u32(),
+                            })
+                        } else if op == "delete_rows" {
+                            steps.push(.DeleteRows {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                first: ec_req_u64(ec, "first")?.to_u32(),
+                                count: ec_req_u64(ec, "count")?.to_u32(),
+                            })
+                        } else if op == "insert_cols" {
+                            steps.push(.InsertCols {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                first: ec_req_u64(ec, "first")?.to_u32(),
+                                count: ec_req_u64(ec, "count")?.to_u32(),
+                            })
+                        } else if op == "delete_cols" {
+                            steps.push(.DeleteCols {
+                                sheet: ec_req_str(ec, "sheet")?,
+                                first: ec_req_u64(ec, "first")?.to_u32(),
+                                count: ec_req_u64(ec, "count")?.to_u32(),
+                            })
+                        } else if op == "set_iteration" {
+                            let en: bool = ec_req_bool(ec, "enabled")?
+                            let mi: u32 = (ec_opt_u64(ec, "max_iterations")? ?? 100u64).to_u32()
+                            let mc: f64 = dag_decode_max_change(ec)?
+                            steps.push(.SetIteration {
+                                settings: calc_engine.IterationSettings.new(en, mi, mc),
+                            })
+                        } else {
+                            fail WireError { msg: "unknown DAG step op \"$op\"" }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let date_sys: calc_func.DateSystem = if date1904 { .System1904 } else { .System1900 }
+    let env: calc_func.CalcEnvironment = calc_func.CalcEnvironment {
+        date_system: date_sys,
+        compatibility_version: compat_ver,
+        excel_version: calc_func.ExcelVersion.newest(),
+        profile: .None,
+        now: clock,
+    }
+
+    DagParsedScenario {
+        id: move id,
+        root: move root,
+        file_caches: move file_caches,
+        env: move env,
+        clock,
+        random_seed,
+        threads: sc_threads,
+        steps: move steps,
+    }
+}
+
+priv fn dag_init_engine(
+    root: calc_engine.ModelRoot,
+    file_caches: [(calc_value.CellKey, calc_engine.FileCached)],
+    env: calc_func.CalcEnvironment,
+    clock: Option<f64>,
+    random_seed: Option<u64>,
+    parallel: bool,
+    threads: u64,
+) -> calc_engine.EngineState fails { WireError } {
+    let engine: calc_engine.EngineState = if file_caches.is_empty() {
+        calc_engine.EngineState.new(root)
+    } else {
+        match calc_engine.EngineState.with_file_caches(root, file_caches) {
+            .Ok(e) => e
+            .Err(err) => fail WireError { msg: "with_file_caches failed: $err" }
+        }
+    }
+    engine.set_environment(.Some(env.clone()))
+    match clock {
+        .Some(c) => engine.set_clock(.Some(c))
+        .None => {}
+    }
+    match random_seed {
+        .Some(seed) => engine.set_random_seed(seed)
+        .None => {}
+    }
+    if parallel {
+        let eff_t: u64 = if threads < 2u64 { 4u64 } else { threads }
+        engine.set_threads(eff_t)
+        engine.set_parallel_minimum(1u64, 1u64)
+    } else {
+        engine.set_threads(1u64)
+    }
+    engine
+}
+
+priv fn dag_step_to_ops(
+    root: calc_engine.ModelRoot,
+    st: DagParsedStep,
+) -> Vec<calc_engine.WorkbookOp> fails { WireError } {
+    match st {
+        .Recalc { .. } => []
+        .Set { sheet, row, col, input } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let at: calc_value.CellKey = ed_make_cell(sid, row, col)?
+            [.SetCell { at, input: input.clone() }]
+        }
+        .SetArray { sheet, top, left, bottom, right, kind, input } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let area: calc_value.GridArea = ed_make_area(sid, top, left, bottom, right)?
+            [.SetArray { array: calc_engine.ArrayFormula.new(area, kind), input: input.clone() }]
+        }
+        .Clear { sheet, row, col, bottom, right } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let area: calc_value.GridArea = ed_make_area(sid, row, col, bottom, right)?
+            [.Clear { area }]
+        }
+        .InsertRows { sheet, first, count } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let edit: calc_engine.AxisEdit = try {
+                calc_engine.AxisEdit.new(sid, .Rows, .Insert, first, count)?
+            } catch {
+                e => fail WireError { msg: "insert_rows: $e" }
+            }
+            [.EditAxis { edit }]
+        }
+        .DeleteRows { sheet, first, count } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let edit: calc_engine.AxisEdit = try {
+                calc_engine.AxisEdit.new(sid, .Rows, .Delete, first, count)?
+            } catch {
+                e => fail WireError { msg: "delete_rows: $e" }
+            }
+            [.EditAxis { edit }]
+        }
+        .InsertCols { sheet, first, count } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let edit: calc_engine.AxisEdit = try {
+                calc_engine.AxisEdit.new(sid, .Columns, .Insert, first, count)?
+            } catch {
+                e => fail WireError { msg: "insert_cols: $e" }
+            }
+            [.EditAxis { edit }]
+        }
+        .DeleteCols { sheet, first, count } => {
+            let sid: calc_value.SheetId = dag_resolve_sheet(root, sheet)?
+            let edit: calc_engine.AxisEdit = try {
+                calc_engine.AxisEdit.new(sid, .Columns, .Delete, first, count)?
+            } catch {
+                e => fail WireError { msg: "delete_cols: $e" }
+            }
+            [.EditAxis { edit }]
+        }
+        .SetIteration { settings } => [.SetIteration { settings }]
+    }
+}
+
+priv fn dag_run_one_pass(
+    scenario: DagParsedScenario,
+    parallel: bool,
+    threads: u64,
+) -> Vec<(str, WireVal)> needs { std.tasks.Tasks } fails { WireError } {
+    let root: calc_engine.ModelRoot = scenario.root.clone()
+    let engine: calc_engine.EngineState = dag_init_engine(
+        root,
+        scenario.file_caches.view_of(),
+        scenario.env.clone(),
+        scenario.clock,
+        scenario.random_seed,
+        parallel,
+        threads,
+    )?
+
+    let out: Vec<(str, WireVal)> = []
+    let si: u64 = 0u64
+    while si < scenario.steps.len() {
+        let st: view DagParsedStep = scenario.steps[si]
+        match st {
+            .Recalc { probes } => {
+                let recalc_err: Option<str> = provide { calc_engine.RecalcTrace.Null } {
+                    let res: Result<calc_engine.ValueDelta, calc_engine.RecalcFailure> = if parallel {
+                        calc_engine.recalculate_parallel(mut engine, root, .Model { model: .Amd })
+                    } else {
+                        calc_engine.recalculate(mut engine, root, .Model { model: .Amd })
+                    }
+                    match res {
+                        .Ok(_) => .None
+                        .Err(rf) => .Some("recalc failed: $rf")
+                    }
+                }
+                let pi: u64 = 0u64
+                while pi < probes.len() {
+                    let pr: view DagProbeRef = probes[pi]
+                    let row_id: str = "${scenario.id}:s$si:${pr.sheet}!R${pr.row}C${pr.col}"
+                    let actual: WireVal = match recalc_err {
+                        .Some(msg) => .Fault { kind: msg.clone() }
+                        .None => {
+                            try {
+                                let sid: calc_value.SheetId = dag_resolve_sheet(root, pr.sheet)?
+                                let at: calc_value.CellKey = ed_make_cell(sid, pr.row, pr.col)?
+                                dag_project_cell(engine, root, at)
+                            } catch {
+                                WireError { msg } => .Fault { kind: msg }
+                            }
+                        }
+                    }
+                    out.push((move row_id, move actual))
+                    pi = pi + 1u64
+                }
+            }
+            _ => {
+                let ops: Vec<calc_engine.WorkbookOp> = dag_step_to_ops(root, st)?
+                root = ed_apply_ops(mut engine, move root, move ops)?
+            }
+        }
+        si = si + 1u64
+    }
+    out
+}
+
+priv fn dag_read_stdin_bytes() -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    try {
+        let bs: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(65536u64)?
+        .Some(bs.into_vec())
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("parity_driver eval-dag: stdin read failed ($path: $kind)")
+            .None
+        }
+    }
+}
+
+/// CLI entrypoint:
+/// `parity_driver eval-dag --input <PATH|-> --out <PATH|-> [--mode serial|parallel|both] [--threads N] [--limit N] [--summary-json <PATH>]`
+pub fn run_eval_dag(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let t0_ns: u64 = std.perf.now_ns()
+    let input_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let mode: DagRunMode = .Serial
+    let mode_name: str = "serial"
+    let threads_override: Option<u64> = .None
+    let limit_opt: Option<u64> = .None
+    let summary_path: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--input" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --input")
+                return 1u8
+            }
+            input_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --out")
+                return 1u8
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--mode" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --mode")
+                return 1u8
+            }
+            let m: str = args[i + 1u64]
+            if m == "serial" {
+                mode = .Serial
+                mode_name = "serial"
+            } else if m == "parallel" {
+                mode = .Parallel
+                mode_name = "parallel"
+            } else if m == "both" {
+                mode = .Both
+                mode_name = "both"
+            } else {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: invalid --mode \"$m\" (expected serial|parallel|both)")
+                return 1u8
+            }
+            i = i + 2u64
+        } else if a == "--threads" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --threads")
+                return 1u8
+            }
+            match parse_u64_flag("--threads", args[i + 1u64]) {
+                .None => return 1u8
+                .Some(n) => threads_override = .Some(n)
+            }
+            i = i + 2u64
+        } else if a == "--limit" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --limit")
+                return 1u8
+            }
+            match parse_u64_flag("--limit", args[i + 1u64]) {
+                .None => return 1u8
+                .Some(n) => limit_opt = .Some(n)
+            }
+            i = i + 2u64
+        } else if a == "--summary-json" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: missing value for --summary-json")
+                return 1u8
+            }
+            summary_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("parity_driver eval-dag: unknown argument \"$a\"")
+            return 1u8
+        }
+    }
+
+    let in_bytes: Vec<u8> = match input_path {
+        .None => match dag_read_stdin_bytes() { .Some(b) => move b, .None => return 1u8 }
+        .Some(p) => {
+            if p == "-" {
+                match dag_read_stdin_bytes() { .Some(b) => move b, .None => return 1u8 }
+            } else {
+                match read_file_bytes(p) { .Some(b) => move b, .None => return 1u8 }
+            }
+        }
+    }
+
+    let summary: DagRunSummary = DagRunSummary {
+        mode_name,
+        scenarios: 0u64,
+        steps: 0u64,
+        recalcs: 0u64,
+        probes: 0u64,
+        faults: 0u64,
+        parallel_mismatches: 0u64,
+        parallel_diffs: [],
+    }
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let at: u64 = 0u64
+    let n: u64 = in_bytes.len()
+    let line_no: u64 = 0u64
+    while at < n {
+        match limit_opt {
+            .Some(cap) => if summary.scenarios >= cap { break }
+            .None => {}
+        }
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(in_bytes.view_of(), mut at)
+        line_no = line_no + 1u64
+        let slice: [u8] = in_bytes.view_of()[start..end]
+        if is_blank_line(slice) {
+            continue
+        }
+
+        let scenario: DagParsedScenario = try {
+            dag_parse_scenario(slice)?
+        } catch {
+            WireError { msg } => {
+                std.sys.Stdio.eprintln("parity_driver eval-dag: line $line_no: $msg")
+                return 1u8
+            }
+        }
+        summary.scenarios = summary.scenarios + 1u64
+        summary.steps = summary.steps + scenario.steps.len()
+        let sti: u64 = 0u64
+        while sti < scenario.steps.len() {
+            if scenario.steps[sti] is .Recalc { .. } {
+                summary.recalcs = summary.recalcs + 1u64
+            }
+            sti = sti + 1u64
+        }
+
+        let eff_threads: u64 = match threads_override {
+            .Some(t) => t
+            .None => scenario.threads ?? 4u64
+        }
+
+        let rows: Vec<(str, WireVal)> = match mode {
+            .Serial => {
+                try {
+                    dag_run_one_pass(scenario, false, 1u64)?
+                } catch {
+                    WireError { msg } => {
+                        std.sys.Stdio.eprintln("parity_driver eval-dag: scenario ${scenario.id} serial error: $msg")
+                        return 1u8
+                    }
+                }
+            }
+            .Parallel => {
+                try {
+                    dag_run_one_pass(scenario, true, eff_threads)?
+                } catch {
+                    WireError { msg } => {
+                        std.sys.Stdio.eprintln("parity_driver eval-dag: scenario ${scenario.id} parallel error: $msg")
+                        return 1u8
+                    }
+                }
+            }
+            .Both => {
+                let ser_rows: Vec<(str, WireVal)> = try {
+                    dag_run_one_pass(scenario, false, 1u64)?
+                } catch {
+                    WireError { msg } => {
+                        std.sys.Stdio.eprintln("parity_driver eval-dag: scenario ${scenario.id} serial error: $msg")
+                        return 1u8
+                    }
+                }
+                let par_rows: Vec<(str, WireVal)> = try {
+                    dag_run_one_pass(scenario, true, eff_threads)?
+                } catch {
+                    WireError { msg } => {
+                        std.sys.Stdio.eprintln("parity_driver eval-dag: scenario ${scenario.id} parallel error: $msg")
+                        return 1u8
+                    }
+                }
+                if ser_rows.len() != par_rows.len() {
+                    summary.parallel_mismatches = summary.parallel_mismatches + 1u64
+                    if summary.parallel_diffs.len() < 20u64 {
+                        summary.parallel_diffs.push("${scenario.id}: probe count serial=${ser_rows.len()} != parallel=${par_rows.len()}")
+                    }
+                } else {
+                    let ki: u64 = 0u64
+                    while ki < ser_rows.len() {
+                        if !wire_val_eq(ser_rows[ki].1, par_rows[ki].1) {
+                            summary.parallel_mismatches = summary.parallel_mismatches + 1u64
+                            if summary.parallel_diffs.len() < 20u64 {
+                                summary.parallel_diffs.push(
+                                    "${ser_rows[ki].0}: serial=${wire_val_summary(ser_rows[ki].1)} != parallel=${wire_val_summary(par_rows[ki].1)}"
+                                )
+                            }
+                        }
+                        ki = ki + 1u64
+                    }
+                }
+                move ser_rows
+            }
+        }
+
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            summary.probes = summary.probes + 1u64
+            if wire_val_has_fault(rows[ri].1) {
+                summary.faults = summary.faults + 1u64
+            }
+            let rw: std.json.Writer = std.json.Writer.new()
+            rw.begin_object()
+            rw.field_str("id", rows[ri].0)
+            rw.key("actual")
+            write_wire_val(mut rw, rows[ri].1)
+            rw.end_object()
+            rw.newline()
+            out_buf.push_str(rw.finish())
+            ri = ri + 1u64
+        }
+    }
+
+    let out_str: str = try {
+        std.bytes.Bytes.into_str(move out_buf)?
+    } catch {
+        std.Malformed => {
+            std.sys.Stdio.eprintln("parity_driver eval-dag: UTF-8 error building output")
+            return 1u8
+        }
+    }
+
+    let eff_out: str = out_path ?? "-"
+    if eff_out == "-" {
+        if !write_stdout(out_str) { return 1u8 }
+    } else {
+        if !ec_write_text_file("eval-dag", eff_out, out_str) { return 1u8 }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let ok: bool = summary.faults == 0u64 && summary.parallel_mismatches == 0u64
+
+    let sw: std.json.Writer = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_str("mode", summary.mode_name)
+    sw.field_bool("ok", ok)
+    sw.field_u64("scenarios", summary.scenarios)
+    sw.field_u64("steps", summary.steps)
+    sw.field_u64("recalcs", summary.recalcs)
+    sw.field_u64("probes", summary.probes)
+    sw.field_u64("faults", summary.faults)
+    sw.field_u64("parallel_mismatches", summary.parallel_mismatches)
+    sw.field_u64("elapsed_ms", elapsed_ms)
+    sw.key("parallel_diffs")
+    sw.begin_array()
+    let di: u64 = 0u64
+    while di < summary.parallel_diffs.len() {
+        sw.str(summary.parallel_diffs[di])
+        di = di + 1u64
+    }
+    sw.end_array()
+    sw.end_object()
+    sw.newline()
+    let sum_json: str = sw.finish()
+
+    match summary_path {
+        .Some(sp) => {
+            if !ec_write_text_file("eval-dag", sp, sum_json) { return 1u8 }
+        }
+        .None => {}
+    }
+
+    if eff_out == "-" {
+        std.sys.Stdio.eprintln(
+            "eval-dag (${summary.mode_name}): scenarios=${summary.scenarios} steps=${summary.steps} recalcs=${summary.recalcs} probes=${summary.probes} faults=${summary.faults} par_mm=${summary.parallel_mismatches} [${elapsed_ms} ms]"
+        )
+    } else {
+        let _w: bool = write_stdout(
+            "eval-dag (${summary.mode_name}): scenarios=${summary.scenarios} steps=${summary.steps} recalcs=${summary.recalcs} probes=${summary.probes} faults=${summary.faults} par_mm=${summary.parallel_mismatches} [${elapsed_ms} ms]\n"
+        )
+    }
+
+    if ok { 0u8 } else { 1u8 }
+}

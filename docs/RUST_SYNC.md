@@ -45,7 +45,7 @@ idiomatic Blood architecture inside each package.
 | `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced (Chunk 1 — 100% 0-ULP) |
 | `calc-func` (worksheet functions) | `calc_func` | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced (Chunk 2 — 100% 0-ULP) |
 | `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced (Chunk 3 — 100% 0-ULP) |
-| `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | Pending |
+| `calc-engine` | `calc_engine` | `docs/design/calc_engine-map.md` | 1 (Chunk 4) | DONE (100% parity — Synced Chunk 4, 0-ULP) |
 | `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Pending |
 | `calc-doc`, `calc-host`, `CalcVBA`, `CalcForms`, add-ins, UI | Campaign 2+ packages | TBD | 2+ | Planned |
 
@@ -88,6 +88,22 @@ Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77e
 | Blood `pkg/verify` differential fuzzing | `verify.compare` + `std.Tape` | `5 / 5` suites passing (also surfaced `1` upstream Rust bug in `convert_notation` R1C1→A1 trim-range round-trip, logged in `docs/deviations/EXCEL_VS_RUST.md`) |
 | Adversarial Differential Probes (Iter 1–3 vs live Rust `calc-fml`) | Formula eval, `SheetRead`/`TraceReads`/`EvalWait`, UTF-8/Unicode scalars (`1,112,064 / 1,112,064`), planted faults | `15,848+` adversarial differential probes across Iter 1–3 (`8,093` + `6,398` + `7,373` + `382` = `22,246` total, `0` diffs post-`D1`/`D2` fixes; `6 / 6` planted faults caught on real 323-row `fml-captures`) |
 | Blood workspace suite (`blood check --all-errors && blood lint && blood test`) | `calc_value`, `calc_soft87`, `calc_x87_hw`, `calc_syntax`, `calc_func`, `calc_fml`, `parity_driver` | `429 / 429` tests passing (`0` lint warnings/errors, `caps: []`, `0` `unsafe`) |
+
+## Chunk 4 BloodCell Parity Verification
+
+Verified with `BLOOD_NO_VERDICT_CACHE=1` against read-only `DnaCalc` commit `77ec2d12ff138f566a396ca492e795b833f336f1` (`DNACALC_DIRTY=0`; `pkg/calc_engine` covering the full incremental + runtime-discovered DAG engine, `ModelRoot`/`OpBatch`, `placed`/`dynamic` edge split, `no_longer_read`, cold `EvalWait`, dynamic cycles, Gauss-Seidel iteration, spill rewave, leveled spatial block index, `RecalcTrace`, `Tasks.Deterministic` + `PoolTasks` parallel waves, `Arena`/`SlotMap`/`@derive(SoA)`/`Worklist`, explicit `caps: []`, `0` `unsafe` in `.blood`, `42/42` `calc-engine` + `34/34` `calc-doc-model` sync map in `docs/design/calc_engine-map.md`):
+
+| Check / Corpus | Mode / Scope | Result |
+|---|---|---|
+| Canonical Parity Gate (`./tools/parity-gate --milestone chunk4`) | Full 19-check uncached gate (`BLOOD_NO_VERDICT_CACHE=1`) | `19 / 19 PASS` (`0` diffs across all Chunk 1–4 corpora; `planted faults`: `drv=4/4 x87=4/4 wit=2/2 fml=2/2 eng=2/2 caught`) |
+| Blood workspace tests (`--all-reaching --release` + `--engine vm`) | All 8 workspace members incl. `pkg/calc_engine` (`289/289` native + `3/3` VM) | `716 / 716` native release tests PASS + `5 / 5` VM tests PASS (incl. all 3 `calc_engine_det_*` `Tasks.Deterministic` tests; `0` lint warnings/errors) |
+| `crates/calc-engine/tests/captures/` (`7` files) | `Processor::Amd` (0-ULP) | `1,719 / 1,719` (`mm=0`, vs Rust `0` diffs) |
+| `ENGINE_INVARIANTS.md` S1–S8 | `RecalcTrace` + `PoolTasks` | `8 / 8` scenarios PASS |
+| `engine-dag-fuzz` (`1,000` DAGs) | Serial == Parallel == Rust (`--mode both`) | `1,000 / 1,000` DAGs, `24,154 / 24,154` probes (`ser==par==Rust`, `0` diffs) |
+| Blood `pkg/verify` finite-state model checking (`verify_model_tests.blood`) | Exhaustive `Model<S, A>` `conform` + `verify.breaks` mutation gate | Exhaustive `conform` `.Proved` (`is_exhausted()`) vs independent naive fixpoint oracle + `verify.breaks` `5 / 5` `EngineMutant` bugs caught as `.ConformDrift` |
+| Steady-state hot-path allocation budgets (`bench_b1_b3.blood`) | `@budget(max_heap_allocs: 0)` probes | `3 / 3` `@budget(max_heap_allocs: 0)` probes PASS |
+| B1 / B2 / B3 Head-to-Head Benchmark Parity (`docs/benchmarks/chunk4-engine-profile.md`) | Interleaved `blood profile --against` (`ck=verified`) + `blood bench --save chunk4` | Exact byte-for-byte FNV-1a checksum parity on `B1` (`10,000` cells), `B2` (`500` `INDIRECT`s), `B3` (`1,000` running totals) (`0` diffs vs Rust) |
+| Upstream Rust Bugs Logged (`docs/deviations/EXCEL_VS_RUST.md`) | Verified line-for-line against live `$DNACALC_ROOT` @ `77ec2d12` | Entries `#1`–`#6` logged (Entry `#1` from Chunk 3 `calc-fml`, Entries `#2`–`#6` from Chunk 4 `calc-engine`; BloodCell matches Excel on all 6) |
 
 ## Ongoing Sync Workflow
 

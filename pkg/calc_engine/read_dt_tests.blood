@@ -1,0 +1,1424 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Tests for read.blood & data_table.blood
+// Ports inline tests from $DNACALC_ROOT/crates/calc-engine/src/{read,data_table}.rs
+// plus Risk R2 (search_line/shared_sum footprint), Lotus non-sharing, P05 own-spill,
+// lazy reads, Gauss-Seidel sweep order, DEPTH=16 trampoline, and cycle/RAND refusals.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RdtTestFail {
+    msg: str
+}
+
+priv fn rdt_fail(msg: str) -> RdtTestFail {
+    RdtTestFail { msg: msg.clone() }
+}
+
+priv fn rdt_sheet(slot: u32) -> calc_value.SheetId {
+    calc_value.SheetId.from_parts(slot, 0u32)
+}
+
+priv fn rdt_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => calc_value.GridArea.full_sheet(sheet).first()
+    }
+}
+
+priv fn rdt_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.GridArea {
+    try {
+        calc_value.GridArea.new(rdt_cell(sheet, r1, c1), rdt_cell(sheet, r2, c2))?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => calc_value.GridArea.full_sheet(sheet)
+    }
+}
+
+priv fn rdt_sheet_entry(
+    id: calc_value.SheetId,
+    key: u32,
+    name: str,
+    lotus: bool,
+) -> SheetEntry {
+    let sn: SheetName = try {
+        SheetName.from_str(name)?
+    } catch {
+        SheetNameError.Empty
+        | SheetNameError.TooLong { .. }
+        | SheetNameError.ForbiddenCharacter { .. }
+        | SheetNameError.BoundaryApostrophe => {
+            SheetName { text: calc_value.ExcelText.from_interop_assignment("Sheet1") }
+        }
+    }
+    SheetEntry.new(id, SheetKey.new(key), move sn, .Visible).with_lotus_evaluation(lotus)
+}
+
+priv fn rdt_num(v: f64) -> CellInput {
+    match CellInput.number(v) {
+        .Some(c) => c
+        .None => CellInput.error(.Num)
+    }
+}
+
+priv fn rdt_formula(text: str) -> CellInput {
+    try {
+        CellInput.formula(text)?
+    } catch {
+        FormulaTextError.Empty => CellInput.error(.Value)
+    }
+}
+
+priv fn rdt_formula_dyn(text: str) -> CellInput {
+    try {
+        CellInput.formula_with_form(text, .Dynamic)?
+    } catch {
+        FormulaTextError.Empty => CellInput.error(.Value)
+    }
+}
+
+priv fn rdt_root(
+    move sheets: Vec<SheetEntry>,
+    move cells: Vec<(calc_value.CellKey, CellInput)>,
+    move defs: Definitions,
+) -> ModelRoot {
+    try {
+        ModelRoot.with_definitions(AuthoredRevision.new(0u64), move sheets, move cells, move defs)?
+    } catch {
+        ModelRootError.DuplicateSheetKey { .. }
+        | ModelRootError.DuplicateSheetId { .. }
+        | ModelRootError.CellOnUnknownSheet { .. }
+        | ModelRootError.DefinitionOnUnknownSheet { .. }
+        | ModelRootError.ArrayWithoutFormula { .. } => ModelRoot.empty()
+    }
+}
+
+/// Compiles & binds every formula node in `state` (with prerequisites indexed) so
+/// `SheetRead.Live` and `evaluate_data_table_cell` can evaluate them directly.
+priv fn rdt_bind_all_formulas(mut state: EngineState, inputs: ModelRoot) needs { calc_soft87.Fpu } {
+    let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node: calc_value.NodeId = nodes[i]
+        match state.node_anchor(node) {
+            .Some(at) => match inputs.cell(at) {
+                .Some(.Formula { value: fml }) => {
+                    let raw: str = fml.text().to_string_lossy()
+                    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(raw)
+                    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+                    let form: calc_syntax.FormulaForm = match inputs.definitions.array(at) {
+                        .Some(_) => .Dynamic
+                        .None => fml.form()
+                    }
+                    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+                        std.sync.Mutex.new(SnapshotCatalogState.traced_for_formula(fml))
+                    let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> = provide {
+                        SnapshotCatalogWith(inputs, cat_mtx),
+                    } {
+                        calc_fml.compile_loaded(tree, anchor, form)
+                    }
+                    let cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+                    match compiled {
+                        .Ok(plan) => {
+                            let inst: calc_fml.FormulaInstance = calc_fml.instantiate(plan, anchor)
+                            let prereqs: Vec<Prerequisite> = []
+                            let areas: [Result<calc_value.GridArea, calc_fml.PlacementError>] =
+                                inst.areas_view()
+                            let ai: u64 = 0u64
+                            while ai < areas.len() {
+                                match areas[ai] {
+                                    .Ok(a) => {
+                                        if a.cell_count() == 1u64 {
+                                            prereqs.push(.Cell { at: a.first() })
+                                        } else {
+                                            prereqs.push(.Area { area: a })
+                                        }
+                                    }
+                                    .Err(_) => {}
+                                }
+                                ai = ai + 1u64
+                            }
+                            let role: ArrayRole = match inputs.definitions.array(at) {
+                                .Some(af) => match af.kind() {
+                                    .Legacy => {
+                                        if af.area().cell_count() == 1u64 {
+                                            .LegacyCell
+                                        } else {
+                                            .LegacyFill { area: af.area() }
+                                        }
+                                    }
+                                    .Dynamic { .. } => .Spill
+                                }
+                                .None => if form == .Dynamic { .Spill } else { .Cell }
+                            }
+                            let _ok: bool = try {
+                                state.set_prerequisites(inputs, node, move prereqs)?
+                                true
+                            } catch {
+                                PrerequisiteError.StaleInputs { .. }
+                                | PrerequisiteError.UnknownNode { .. }
+                                | PrerequisiteError.UnknownName { .. }
+                                | PrerequisiteError.UnknownSheet { .. } => false
+                            }
+                            state.set_node_binding(
+                                node,
+                                .Placed { instance: move inst, plan_id: .None, role },
+                                move cat_done.name_proofs,
+                                [],
+                            )
+                        }
+                        .Err(error) => {
+                            state.set_node_binding(node, .Refused { refusal: .Compile { error } }, [], [])
+                        }
+                    }
+                }
+                _ => match inputs.definitions.data_table_containing(at) {
+                    .Some(dt) => {
+                        state.set_node_binding(node, .DataTable { table: dt }, [], [])
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn rdt_calc(inputs: ModelRoot, tick: u64) -> Calculation {
+    Calculation.new(inputs.revision(), CalcTick.new(tick), calc_value.NumericMode.default())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Ported read.rs inline tests
+// ---------------------------------------------------------------------------
+
+test "read: provider_targets_are_not_rebound_by_ambiguous_file_name" {
+    let b1: ExternalBook = ExternalBook {
+        target: .Some("probe.xlam"),
+        absolute_target: .Some("file:///C:/original/probe.xlam"),
+        file_name: .Some("probe.xlam"),
+        sheets: [],
+        defined_names: [],
+        folder: .None,
+        whole: false,
+        positions: 0u64,
+    }
+    let b2: ExternalBook = ExternalBook {
+        target: .Some("probe.xlam"),
+        absolute_target: .Some("file:///C:/other/probe.xlam"),
+        file_name: .Some("probe.xlam"),
+        sheets: [],
+        defined_names: [],
+        folder: .None,
+        whole: false,
+        positions: 0u64,
+    }
+    let defs: Definitions = Definitions.empty()
+    defs.external_books = [.Some(move b1), .Some(move b2)]
+    let root: ModelRoot = rdt_root([], [], move defs)
+
+    provide { SnapshotCatalog(root) } {
+        assert(
+            calc_fml.ReferenceCatalog.external_function_target(.Number { index: 1u32 })
+                == .Some("file:///C:/original/probe.xlam")
+        )
+        assert(
+            calc_fml.ReferenceCatalog.external_function_target(.Number { index: 2u32 })
+                == .Some("file:///C:/other/probe.xlam")
+        )
+        assert(
+            calc_fml.ReferenceCatalog.external_function_target(.File { name: "probe.xlam" })
+                == .None
+        )
+        assert(
+            calc_fml.ReferenceCatalog.external_function_target(
+                .File { name: "file:///C:/original/probe.xlam" },
+            ) == .Some("file:///C:/original/probe.xlam")
+        )
+        assert(
+            calc_fml.ReferenceCatalog.external_function_target(
+                .File { name: "file:///C:/missing/probe.xlam" },
+            ) == .None
+        )
+    }
+}
+
+test "read: refused_scalar_shape_keeps_external_provenance_and_denies_its_value" {
+    let sheet: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(sheet, 1u32, 1u32)
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(sheet, 1u32, "Sheet1", false)],
+        [(a1, rdt_formula("A1+1"))],
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    let .Some(node) = state.node_at(a1) else { fail rdt_fail("expected node at A1") }
+
+    let pin: BoundarySnapshot = BoundarySnapshot.empty(state.result_view())
+    pin.entries.insert(
+        a1,
+        BoundaryValue {
+            node,
+            value: calc_value.CalcValue.number(77.0),
+            dirty: true,
+            imported: false,
+            external: true,
+            source: .None,
+            extent: .None,
+        },
+    )
+
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    ctx.scope = .Some(.Range { areas: [calc_value.GridArea.cell(a1)] })
+    let _ins: bool = ctx.range_refused.insert(node)
+    ctx.boundary_caches = .Some(move pin)
+
+    let progress: Progress = Progress.new(1u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let lines: Lines = Lines.new()
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.None))
+
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_mtx, lines),
+    } {
+        let ext: calc_fml.SpillExtent = try {
+            calc_fml.SheetRead.spill_extent(a1)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .NotModelled
+            }
+        }
+        assert(ext == .Area { area: calc_value.GridArea.cell(a1) })
+    }
+
+    let eff: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    assert(eff.boundary_used)
+    assert(eff.external)
+
+    let val: Option<calc_value.CalcValue> =
+        live_formula_lookup_check(state, root, progress, ctx, mut eff, a1)
+    assert(val is .None)
+    assert(eff.effective_denial() == .Some(iterative_range_denial()))
+    lines.release()
+}
+
+// ---------------------------------------------------------------------------
+// 2. SnapshotCatalog: unbound_sheets (dc-s2nf4), scoped names, tables, spans
+// ---------------------------------------------------------------------------
+
+test "read: unbound_sheet_names_and_dc_s2nf4_isolation" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(s1, 1u32, 1u32)
+    let root1: ModelRoot = rdt_root(
+        [rdt_sheet_entry(s1, 1u32, "Sheet1", false)],
+        [(a1, rdt_num(10.0))],
+        Definitions.empty(),
+    )
+    let ft: FormulaText = try {
+        FormulaText.from_str("Missing!A1+Sheet1!A1")?
+    } catch {
+        _ => fail rdt_fail("formula text failed")
+    }
+    let missing: Vec<str> = provide { calc_soft87.SoftAmdFpu } {
+        unbound_sheet_names(root1, a1, ft)
+    }
+    assert(missing.len() == 1u64)
+    assert(missing[0u64] == "Missing")
+
+    // Even after a sheet named "Missing" is later added, ft with unbound_sheets keeps it unbound!
+    let s2: calc_value.SheetId = rdt_sheet(1u32)
+    let root2: ModelRoot = rdt_root(
+        [
+            rdt_sheet_entry(s1, 1u32, "Sheet1", false),
+            rdt_sheet_entry(s2, 2u32, "Missing", false),
+        ],
+        [],
+        Definitions.empty(),
+    )
+    let ft_unbound: FormulaText = ft.with_unbound_sheets(["Missing"])
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.for_formula(ft_unbound))
+    provide { SnapshotCatalogWith(root2, cat_mtx) } {
+        assert(calc_fml.ReferenceCatalog.sheet_named("Missing") is .None)
+        assert(calc_fml.ReferenceCatalog.sheet_named("missing") is .None)
+        assert(calc_fml.ReferenceCatalog.sheet_named("Sheet1") == .Some(s1))
+    }
+    let _cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+
+    // resolve_reference_text resolves live sheets without reading values
+    assert(resolve_reference_text(root2, a1, "Missing!B2:C4") == .Area { area: rdt_area(s2, 2u32, 2u32, 4u32, 3u32) })
+    assert(resolve_reference_text(root2, a1, "NoSuch!A1") == .Invalid)
+}
+
+test "read: snapshot_catalog_scoped_names_proof_tracing_and_tables" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let s2: calc_value.SheetId = rdt_sheet(1u32)
+    let defs: Definitions = Definitions.empty()
+    let _g: calc_value.NameId = defs.names.insert_record(DefinedName.simple("Rate", .Workbook, "0.1"))
+    let _l: calc_value.NameId = defs.names.insert_record(DefinedName.simple("Rate", .Sheet { sheet: s2 }, "0.2"))
+    let macro_dn: DefinedName = DefinedName.simple("MacroFn", .Workbook, "1")
+    macro_dn.xlm = true
+    let _m: calc_value.NameId = defs.names.insert_record(move macro_dn)
+    defs.tables.push(Table.simple("Sales", s1, rdt_area(s1, 1u32, 1u32, 5u32, 2u32), ["Item", "Amt"]))
+    defs.workbook_name = .Some("Book1.xlsx")
+
+    let root: ModelRoot = rdt_root(
+        [
+            rdt_sheet_entry(s1, 1u32, "Sheet1", false),
+            rdt_sheet_entry(s2, 2u32, "Sheet2", false),
+        ],
+        [],
+        move defs,
+    )
+
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.traced())
+    provide { SnapshotCatalogWith(root, cat_mtx) } {
+        // Sheet1 has no local Rate -> falls back to Workbook (2 probes)
+        assert(calc_fml.ReferenceCatalog.defined_name("Rate", .Formula { sheet: s1 }) == .Formula { text: "0.1" })
+        // Sheet2 has local Rate -> shadows Workbook (1 probe)
+        assert(calc_fml.ReferenceCatalog.defined_name("Rate", .Formula { sheet: s2 }) == .Formula { text: "0.2" })
+        // XLM macro name -> NotModelled
+        assert(calc_fml.ReferenceCatalog.defined_name("MacroFn", .Formula { sheet: s1 }) == .NotModelled)
+        // Table lookup & containing
+        assert(calc_fml.ReferenceCatalog.table("sales") is .Found { .. })
+        assert(calc_fml.ReferenceCatalog.table_containing(rdt_cell(s1, 3u32, 2u32)) is .Found { .. })
+        // 3D sheet span (reversed order still yields ascending tab order)
+        assert(calc_fml.ReferenceCatalog.sheet_span(s2, s1) == .Some([s1, s2]))
+        assert(calc_fml.ReferenceCatalog.workbook_name() == .Some("Book1.xlsx"))
+        assert(calc_fml.ReferenceCatalog.unknown_calls_are_names())
+    }
+    let cat_final: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    assert(cat_final.tables.named)
+    assert(cat_final.tables.own)
+    assert(cat_final.name_proofs.len() >= 3u64)
+}
+
+// ---------------------------------------------------------------------------
+// 3. SheetRead.Live: EvalWait cold vs warm, TraceWith, Lazy reads, P05 own-spill
+// ---------------------------------------------------------------------------
+
+test "read: sheet_read_live_cold_eval_wait_to_warm_value_with_trace" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(s1, 1u32, 1u32)
+    let b1: calc_value.CellKey = rdt_cell(s1, 1u32, 2u32)
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(s1, 1u32, "Sheet1", false)],
+        [(a1, rdt_formula("40+1")), (b1, rdt_formula("INDIRECT(\"A1\")+1"))],
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state, root)
+    }
+    let .Some(a1_node) = state.node_at(a1) else { fail rdt_fail("missing A1") }
+    let .Some(b1_node) = state.node_at(b1) else { fail rdt_fail("missing B1") }
+    let inst_b1: calc_fml.FormulaInstance = match state.bindings.get_view(b1_node) {
+        .Some(.Placed { instance, .. }) => instance.clone()
+        _ => fail rdt_fail("B1 not bound")
+    }
+
+    let progress: Progress = Progress.new(4u64)
+    progress.schedule(a1_node)
+    progress.schedule(b1_node)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let lines: Lines = Lines.new()
+    let eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        calc_value.NumericMode.default(),
+        .None,
+        calc_fml.READ_REQUEST_DEPENDENCY,
+    )
+
+    // Cold pass: A1 is scheduled/unevaluated -> B1 parks via EvalWait { target: A1 }
+    let scratch1: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let (out1, trace1, eff1): (LiveEvalOutcome, calc_fml.ReadTraceLog, ReadEffects) = provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+    } {
+        eval_formula_live(
+            state,
+            root,
+            progress,
+            spills,
+            ctx,
+            lines,
+            inst_b1,
+            mut scratch1,
+            eval_ctx,
+            ReadEffects.for_cell(root, b1_node, b1),
+            SnapshotCatalogState.new(),
+        )
+    }
+    assert(out1 == .Waits { target: a1, producer: .Some(a1_node) })
+    assert(eff1.uncomputed == .Some((a1, a1_node)))
+    assert(!trace1.cells.is_empty())
+
+    // Stage A1 = 41.0 -> Warm pass evaluates to 42.0 with zero waits!
+    progress.stage(a1_node, .Calculated {
+        value: calc_value.CalcValue.number(41.0),
+        calculation: rdt_calc(root, 1u64),
+    })
+    let scratch2: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let (out2, trace2, eff2): (LiveEvalOutcome, calc_fml.ReadTraceLog, ReadEffects) = provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+    } {
+        eval_formula_live(
+            state,
+            root,
+            progress,
+            spills,
+            ctx,
+            lines,
+            inst_b1,
+            mut scratch2,
+            eval_ctx,
+            ReadEffects.for_cell(root, b1_node, b1),
+            SnapshotCatalogState.new(),
+        )
+    }
+    assert(out2 == .Value { value: calc_value.CalcValue.number(42.0) })
+    assert(eff2.uncomputed is .None)
+    assert(trace2.cells.len() >= 1u64)
+    lines.release()
+}
+
+test "read: read_area_lazily_never_waits_and_restores_effects" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(s1, 1u32, 1u32)
+    let a2: calc_value.CellKey = rdt_cell(s1, 2u32, 1u32)
+    let a3: calc_value.CellKey = rdt_cell(s1, 3u32, 1u32)
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(s1, 1u32, "Sheet1", false)],
+        [(a1, rdt_num(10.0)), (a2, rdt_formula("1+1")), (a3, rdt_num(30.0))],
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    let .Some(a2_node) = state.node_at(a2) else { fail rdt_fail("missing A2") }
+
+    let progress: Progress = Progress.new(2u64)
+    progress.schedule(a2_node)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let lines: Lines = Lines.new()
+    let init_eff: ReadEffects = ReadEffects.new(.Some(a2_node))
+    init_eff.enable_spill_anchor_read = true
+    init_eff.lazy_anchor = true
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(move init_eff)
+
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_mtx, lines),
+    } {
+        let lazy: calc_fml.LazyAreaReadOutcome = calc_fml.SheetRead.read_area_lazily(
+            calc_fml.READ_REQUEST_DEPENDENCY,
+            rdt_area(s1, 1u32, 1u32, 3u32, 1u32),
+        )
+        match lazy {
+            .Values { array } => {
+                assert(array.get(0u64, 0u64) == .Some(calc_value.CalcValue.number(10.0)))
+                assert(array.get(1u64, 0u64) == .Some(calc_value.CalcValue.unread(a2)))
+                assert(array.get(2u64, 0u64) == .Some(calc_value.CalcValue.number(30.0)))
+            }
+            _ => assert(false)
+        }
+    }
+    let eff: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    assert(eff.uncomputed is .None)
+    assert(!eff.kept)
+    assert(eff.enable_spill_anchor_read)
+    assert(eff.spill_work.lazy_anchor_reads == 1u64)
+    lines.release()
+}
+
+test "read: own_spill_visibility_excel_p05_and_spill_extent" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(s1, 1u32, 1u32)
+    let a2: calc_value.CellKey = rdt_cell(s1, 2u32, 1u32)
+    let a3: calc_value.CellKey = rdt_cell(s1, 3u32, 1u32)
+    let b1: calc_value.CellKey = rdt_cell(s1, 1u32, 2u32)
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(s1, 1u32, "Sheet1", false)],
+        [(a1, rdt_formula_dyn("SEQUENCE(3)")), (b1, rdt_formula("A2"))],
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    let .Some(a1_node) = state.node_at(a1) else { fail rdt_fail("missing A1") }
+    let .Some(b1_node) = state.node_at(b1) else { fail rdt_fail("missing B1") }
+
+    // Publish A1 spill A1:A3 = {10; 20; 30}
+    let sp_arr: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 3u64, cols: 1u64 },
+        [
+            calc_value.CalcValue.number(10.0),
+            calc_value.CalcValue.number(20.0),
+            calc_value.CalcValue.number(30.0),
+        ],
+    ) {
+        .Some(a) => a
+        .None => fail rdt_fail("spill array")
+    }
+    state.spills.insert(spill_of(rdt_area(s1, 1u32, 1u32, 3u32, 1u32), sp_arr))
+    state.results.publish(a1_node, a1, .Calculated {
+        value: calc_value.CalcValue.number(10.0),
+        calculation: rdt_calc(root, 1u64),
+    })
+
+    let progress: Progress = Progress.new(4u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let lines: Lines = Lines.new()
+
+    // Caller A1 reads its own spill child A2 -> Blank (Excel P05!)
+    let eff_self_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.Some(a1_node)))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_self_mtx, lines),
+    } {
+        let res: calc_fml.CellReadOutcome = try {
+            calc_fml.SheetRead.read_cell(calc_fml.READ_REQUEST_DEPENDENCY, a2)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .Missing
+            }
+        }
+        assert(res == .Blank)
+    }
+    let _e1: ReadEffects = std.sync.Mutex.into_inner(move eff_self_mtx)
+
+    // Caller B1 reads A2 and A3 -> sees 20.0 and 30.0, and spill_extent(A1) == A1:A3
+    let eff_other_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.Some(b1_node)))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_other_mtx, lines),
+    } {
+        let r2: calc_fml.CellReadOutcome = try {
+            calc_fml.SheetRead.read_cell(calc_fml.READ_REQUEST_DEPENDENCY, a2)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .Missing
+            }
+        }
+        let r3: calc_fml.CellReadOutcome = try {
+            calc_fml.SheetRead.read_cell(calc_fml.READ_REQUEST_DEPENDENCY, a3)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .Missing
+            }
+        }
+        let ext: calc_fml.SpillExtent = try {
+            calc_fml.SheetRead.spill_extent(a1)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .NotModelled
+            }
+        }
+        assert(r2 == .Value { value: calc_value.CalcValue.number(20.0) })
+        assert(r3 == .Value { value: calc_value.CalcValue.number(30.0) })
+        assert(ext == .Area { area: rdt_area(s1, 1u32, 1u32, 3u32, 1u32) })
+    }
+    let _e2: ReadEffects = std.sync.Mutex.into_inner(move eff_other_mtx)
+    lines.release()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Risk R2 Fix: search_line & shared_sum footprint logging + Lotus non-sharing
+// ---------------------------------------------------------------------------
+
+priv fn rdt_run_one(
+    st: EngineState,
+    inp: ModelRoot,
+    prog: Progress,
+    sps: SpillIndex,
+    lctx: LiveReadContext,
+    lns: Lines,
+    cell: calc_value.CellKey,
+    is_lotus: bool,
+    ectx: calc_fml.FormulaEvaluationContext,
+) -> (LiveEvalOutcome, ReadEffects) needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+} {
+    let .Some(nd) = st.node_at(cell) else {
+        assert(false)
+        return (.Fault { fault: .MissingInput { cell } }, ReadEffects.new(.None))
+    }
+    let inst: calc_fml.FormulaInstance = match st.bindings.get_view(nd) {
+        .Some(.Placed { instance, .. }) => instance.clone()
+        _ => {
+            assert(false)
+            return (.Fault { fault: .MissingInput { cell } }, ReadEffects.new(.None))
+        }
+    }
+    let sc: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let ec: calc_fml.FormulaEvaluationContext = if is_lotus {
+        ectx.clone().with_lotus_evaluation()
+    } else {
+        ectx.clone()
+    }
+    let res: (LiveEvalOutcome, calc_fml.ReadTraceLog, ReadEffects) = eval_formula_live(
+        st,
+        inp,
+        prog,
+        sps,
+        lctx,
+        lns,
+        inst,
+        mut sc,
+        ec,
+        ReadEffects.for_cell(inp, nd, cell),
+        SnapshotCatalogState.new(),
+    )
+    (move res.0, move res.2)
+}
+
+test "read: search_line_and_shared_sum_log_footprint_and_respect_lotus" {
+    let plain: calc_value.SheetId = rdt_sheet(0u32)
+    let lotus: calc_value.SheetId = rdt_sheet(1u32)
+    let cells: Vec<(calc_value.CellKey, CellInput)> = [
+        (rdt_cell(plain, 1u32, 1u32), rdt_num(5.0)),
+        (rdt_cell(plain, 2u32, 1u32), CellInput.logical(true)),
+    ]
+    let r: u32 = 3u32
+    while r <= 30u32 {
+        cells.push((rdt_cell(plain, r, 1u32), rdt_num(r.to_f64())))
+        r = r + 1u32
+    }
+    // Formulas on Plain and Lotus sheets
+    let p_m1: calc_value.CellKey = rdt_cell(plain, 1u32, 2u32)
+    let p_m2: calc_value.CellKey = rdt_cell(plain, 2u32, 2u32)
+    let p_s1: calc_value.CellKey = rdt_cell(plain, 3u32, 2u32)
+    let p_s2: calc_value.CellKey = rdt_cell(plain, 4u32, 2u32)
+    let l_s1: calc_value.CellKey = rdt_cell(lotus, 1u32, 2u32)
+    cells.push((p_m1, rdt_formula("MATCH(5,Plain!$$A$$1:$$A$$30,0)")))
+    cells.push((p_m2, rdt_formula("MATCH(7,Plain!$$A$$1:$$A$$30,0)")))
+    cells.push((p_s1, rdt_formula("SUM(Plain!$$A$$1:$$A$$30)")))
+    cells.push((p_s2, rdt_formula("SUM(Plain!$$A$$1:$$A$$30)")))
+    cells.push((l_s1, rdt_formula("SUM(Plain!$$A$$1:$$A$$30)")))
+
+    let root: ModelRoot = rdt_root(
+        [
+            rdt_sheet_entry(plain, 1u32, "Plain", false),
+            rdt_sheet_entry(lotus, 2u32, "Lotus", true),
+        ],
+        move cells,
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state, root)
+    }
+
+    let progress: Progress = Progress.new(16u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let lines: Lines = Lines.new()
+    let base_eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        calc_value.NumericMode.default(),
+        .None,
+        calc_fml.READ_REQUEST_DEPENDENCY,
+    )
+
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+    } {
+        // 1st MATCH activates the line in Lines (no index hit yet)
+        let (m1_out, m1_eff): (LiveEvalOutcome, ReadEffects) =
+            rdt_run_one(state, root, progress, spills, ctx, lines, p_m1, false, base_eval_ctx)
+        assert(m1_out == .Value { value: calc_value.CalcValue.number(1.0) })
+        assert(m1_eff.spill_work.indexed_searches == 0u64)
+
+        // 2nd MATCH hits Lines exact index AND logs searched prefix GridArea in footprint_areas (Risk R2!)
+        let (m2_out, m2_eff): (LiveEvalOutcome, ReadEffects) =
+            rdt_run_one(state, root, progress, spills, ctx, lines, p_m2, false, base_eval_ctx)
+        assert(m2_out == .Value { value: calc_value.CalcValue.number(7.0) })
+        assert(m2_eff.spill_work.indexed_searches == 1u64)
+        assert(m2_eff.footprint_areas.len() == 1u64)
+        assert(m2_eff.footprint_areas[0u64].first() == rdt_cell(plain, 1u32, 1u32))
+        assert(m2_eff.footprint_areas[0u64].last().row() >= 7u32)
+
+        // 1st SUM on Plain caches RunningSum (5 + 3+4+...+30 = 5 + 462 = 467)
+        let (s1_out, s1_eff): (LiveEvalOutcome, ReadEffects) =
+            rdt_run_one(state, root, progress, spills, ctx, lines, p_s1, false, base_eval_ctx)
+        assert(s1_out == .Value { value: calc_value.CalcValue.number(467.0) })
+        assert(s1_eff.spill_work.shared_sums == 0u64)
+
+        // 2nd SUM on Plain hits shared_sum AND logs Plain!A1:A30 in footprint_areas (Risk R2!)
+        let (s2_out, s2_eff): (LiveEvalOutcome, ReadEffects) =
+            rdt_run_one(state, root, progress, spills, ctx, lines, p_s2, false, base_eval_ctx)
+        assert(s2_out == .Value { value: calc_value.CalcValue.number(467.0) })
+        assert(s2_eff.spill_work.shared_sums == 1u64)
+        assert(s2_eff.footprint_areas.len() == 1u64)
+        assert(s2_eff.footprint_areas[0u64] == rdt_area(plain, 1u32, 1u32, 30u32, 1u32))
+
+        // SUM on Lotus sheet does NOT share Plain's sum (adds TRUE = 1 -> 468.0!)
+        let (ls_out, ls_eff): (LiveEvalOutcome, ReadEffects) =
+            rdt_run_one(state, root, progress, spills, ctx, lines, l_s1, true, base_eval_ctx)
+        assert(ls_out == .Value { value: calc_value.CalcValue.number(468.0) })
+        assert(ls_eff.spill_work.shared_sums == 0u64)
+    }
+    lines.release()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Gauss-Seidel Iterative Sweep Visibility & Canonical Sheet Order (dc_86f)
+// ---------------------------------------------------------------------------
+
+test "read: gauss_seidel_canonical_sheet_order_and_prior_vs_current_reads" {
+    // Tab order: SheetB (tab 0), SheetA (tab 1) -> canonical order puts SheetA BEFORE SheetB!
+    let sb: calc_value.SheetId = rdt_sheet(0u32)
+    let sa: calc_value.SheetId = rdt_sheet(1u32)
+    let a_cell: calc_value.CellKey = rdt_cell(sa, 1u32, 1u32)
+    let b_cell: calc_value.CellKey = rdt_cell(sb, 1u32, 1u32)
+    let root: ModelRoot = rdt_root(
+        [
+            rdt_sheet_entry(sb, 1u32, "SheetB", false),
+            rdt_sheet_entry(sa, 2u32, "SheetA", false),
+        ],
+        [(a_cell, rdt_formula("SheetB!A1+1")), (b_cell, rdt_formula("SheetA!A1+1"))],
+        Definitions.empty(),
+    )
+    let state: EngineState = EngineState.new(root)
+    let .Some(na) = state.node_at(a_cell) else { fail rdt_fail("missing SheetA!A1") }
+    let .Some(nb) = state.node_at(b_cell) else { fail rdt_fail("missing SheetB!A1") }
+
+    let sweep: IterativeSweepView = IterativeSweepView.new(root)
+    assert(sweep.sheet_rank(sa) < sweep.sheet_rank(sb))
+    assert(sweep.reads_start(b_cell, a_cell))
+    assert(!sweep.reads_start(a_cell, b_cell))
+    assert(sweep.reads_start(a_cell, a_cell))
+
+    sweep.values.insert(na, SweepValue {
+        start: .Some(calc_value.CalcValue.number(10.0)),
+        now: .Some(calc_value.CalcValue.number(100.0)),
+    })
+    sweep.values.insert(nb, SweepValue {
+        start: .Some(calc_value.CalcValue.number(20.0)),
+        now: .None,
+    })
+
+    let progress: Progress = Progress.new(4u64)
+    progress.schedule(na)
+    progress.schedule(nb)
+    progress.stage(na, .Calculated {
+        value: calc_value.CalcValue.number(100.0),
+        calculation: rdt_calc(root, 1u64),
+    })
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    ctx.iterates = .Some(move sweep)
+    ctx.record_iterative_reads = true
+    let lines: Lines = Lines.new()
+
+    // SheetA!A1 reads pending SheetB!A1 -> reads start (20.0), NO EvalWait, records PriorPass
+    let eff_a_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.Some(na)))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_a_mtx, lines),
+    } {
+        let r: calc_fml.CellReadOutcome = try {
+            calc_fml.SheetRead.read_cell(calc_fml.READ_REQUEST_DEPENDENCY, b_cell)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .Missing
+            }
+        }
+        assert(r == .Value { value: calc_value.CalcValue.number(20.0) })
+    }
+    let eff_a: ReadEffects = std.sync.Mutex.into_inner(move eff_a_mtx)
+    assert(eff_a.iterative_reads.len() == 1u64)
+    assert(eff_a.iterative_reads[0u64].kind == .PriorPass)
+
+    // SheetB!A1 reads staged SheetA!A1 -> reads current pass (100.0), records CurrentPass
+    let eff_b_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.Some(nb)))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_b_mtx, lines),
+    } {
+        let r: calc_fml.CellReadOutcome = try {
+            calc_fml.SheetRead.read_cell(calc_fml.READ_REQUEST_DEPENDENCY, a_cell)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                assert(false)
+                .Missing
+            }
+        }
+        assert(r == .Value { value: calc_value.CalcValue.number(100.0) })
+    }
+    let eff_b: ReadEffects = std.sync.Mutex.into_inner(move eff_b_mtx)
+    assert(eff_b.iterative_reads.len() == 1u64)
+    assert(eff_b.iterative_reads[0u64].kind == .CurrentPass)
+    lines.release()
+}
+
+// ---------------------------------------------------------------------------
+// 6. EngineHostFacts, SubtotalExclusions, CachedReadLease & SpillCheck.Live
+// ---------------------------------------------------------------------------
+
+test "read: host_facts_subtotal_exclusions_cached_lease_and_spill_check" {
+    let s1: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(s1, 1u32, 1u32)
+    let a2: calc_value.CellKey = rdt_cell(s1, 2u32, 1u32)
+    let a3: calc_value.CellKey = rdt_cell(s1, 3u32, 1u32)
+    let a5: calc_value.CellKey = rdt_cell(s1, 5u32, 1u32)
+    let defs: Definitions = Definitions.empty()
+    defs.workbook_name = .Some("Ledger.xlsx")
+    defs = defs.with_hidden_rows([(s1, 2u32, .Manual), (s1, 3u32, .Filtered)])
+    defs.set_rows_hidden_by_default(s1, true)
+    defs.set_listed_rows(s1, [1u32, 2u32, 3u32])
+    defs.set_merges(s1, [rdt_area(s1, 1u32, 3u32, 2u32, 3u32)])
+    defs.set_collapsed_pivots(s1, [CollapsedPivot { id: 1u32, area: rdt_area(s1, 8u32, 1u32, 9u32, 2u32), collapsed: true }])
+
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(s1, 1u32, "Data", false)],
+        [(a1, rdt_formula("1+2")), (a5, rdt_num(99.0))],
+        move defs,
+    )
+    let state: EngineState = EngineState.new(root)
+    let _ins_sub: bool = state.subtotal_cells.insert(a1)
+    let .Some(a1_node) = state.node_at(a1) else { fail rdt_fail("missing A1") }
+    state.results.publish(a1_node, a1, .Calculated {
+        value: calc_value.CalcValue.number(3.0),
+        calculation: rdt_calc(root, 1u64),
+    })
+
+    // EngineHostFacts checks
+    provide { EngineHostFacts(state, root) } {
+        assert(calc_func.HostFacts.is_present())
+        assert(calc_func.HostFacts.is_formula(a1) == .Some(true))
+        assert(calc_func.HostFacts.is_formula(a5) == .Some(false))
+        assert(calc_func.HostFacts.formula_text(a1) == .Some(.Some("=1+2")))
+        assert(calc_func.HostFacts.sheet_index(s1) == .Some(1u32))
+        assert(calc_func.HostFacts.sheet_named("DATA") == .Some(s1))
+        assert(calc_func.HostFacts.sheet_name(s1) == .Some("Data"))
+        assert(calc_func.HostFacts.sheet_count() == .Some(1u32))
+        assert(calc_func.HostFacts.workbook_name() == .Some("Ledger.xlsx"))
+        assert(calc_func.HostFacts.last_used_row(s1) == .Some(9u32))
+        assert(calc_func.HostFacts.pivot_table_at([rdt_area(s1, 8u32, 1u32, 8u32, 1u32)]) == .Some(true))
+        assert(calc_func.HostFacts.pivot_table_at([rdt_area(s1, 1u32, 1u32, 2u32, 1u32)]) == .Some(false))
+        assert(calc_func.HostFacts.merged_areas(s1).len() == 1u64)
+    }
+
+    // Subtotal exclusions: row 1 nested subtotal, row 2 manual, row 3 filtered, row 5 unlisted default-hidden!
+    let progress: Progress = Progress.new(2u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let lines: Lines = Lines.new()
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.None))
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        SheetRead.Live(state, root, progress, spills, ctx, eff_mtx, lines),
+    } {
+        match calc_fml.SheetRead.subtotal_exclusions(rdt_area(s1, 1u32, 1u32, 5u32, 1u32)) {
+            .Some(excl) => {
+                assert(excl.nested_subtotals == [a1])
+                assert(excl.filtered_rows == [3u32])
+                assert(excl.hidden_rows.len() == 2u64)
+            }
+            .None => assert(false)
+        }
+    }
+    let _eff_done: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+
+    // CachedReadLease captures dirty state cleanly across invalidation (read.rs:200-226)
+    let empty_excl: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let lease1: CachedReadLease = CachedReadLease.capture(
+        state,
+        root,
+        state.linked_workbooks,
+        progress,
+        spills,
+        state.volatile_input_version,
+        .None,
+        .None,
+        empty_excl,
+    )
+    let _rm_p: bool = state.pending.remove(a1_node)
+    state.contract.satisfy_at(a1_node, .None, CalcPassId {
+        command: CalcCommandId { domain_incarnation: 1u64, sequence: 1u64 },
+        ordinal: 0u32,
+        reason: .Initial,
+    })
+    let lease_clean: CachedReadLease = CachedReadLease.capture(
+        state,
+        root,
+        state.linked_workbooks,
+        progress,
+        spills,
+        state.volatile_input_version,
+        .None,
+        .None,
+        empty_excl,
+    )
+    state.contract.invalidate([a1_node])
+    let lease_dirty: CachedReadLease = CachedReadLease.capture(
+        state,
+        root,
+        state.linked_workbooks,
+        progress,
+        spills,
+        state.volatile_input_version,
+        .None,
+        .None,
+        empty_excl,
+    )
+    assert(lease1.frontier().results == lease_dirty.frontier().results)
+    assert(match lease_clean.cache.entries.get_view(a1) { .Some(bv) => !bv.dirty, .None => false })
+    assert(match lease_dirty.cache.entries.get_view(a1) { .Some(bv) => bv.dirty, .None => false })
+
+    // SpillCheck.Live: blocked by merge at C1:C2, free at D1:D2
+    let c1: calc_value.CellKey = rdt_cell(s1, 1u32, 3u32)
+    let d1: calc_value.CellKey = rdt_cell(s1, 1u32, 4u32)
+    let (_, col_merge): (calc_value.GridArea, SpillPlacementCollision) = check_spill_placement(
+        state,
+        root,
+        progress,
+        spills,
+        ctx,
+        a1_node,
+        c1,
+        calc_value.ArrayShape { rows: 2u64, cols: 1u64 },
+    )
+    let (_, col_free): (calc_value.GridArea, SpillPlacementCollision) = check_spill_placement(
+        state,
+        root,
+        progress,
+        spills,
+        ctx,
+        a1_node,
+        d1,
+        calc_value.ArrayShape { rows: 2u64, cols: 1u64 },
+    )
+    assert(col_merge == .Blocked)
+    assert(col_free == .Free)
+    let _unused: calc_value.CellKey = a2
+    let _unused3: calc_value.CellKey = a3
+    lines.release()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Ported data_table.rs inline tests + DEPTH=16 trampoline & refusals
+// ---------------------------------------------------------------------------
+
+test "data_table: the_affected_cells_of_an_area_are_those_a_scan_finds" {
+    let sheets: Vec<calc_value.SheetId> = [rdt_sheet(0u32), rdt_sheet(1u32)]
+    let cells: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let sh: calc_value.SheetId = sheets[si]
+        let row: u32 = 1u32
+        while row <= 9u32 {
+            let col: u32 = 1u32
+            while col <= 9u32 {
+                if ((row * 7u32) + (col * 5u32)) % 4u32 == 0u32 {
+                    let id: calc_value.NodeId = calc_value.NodeId.from_parts(cells.len().to_u32(), 1u32)
+                    cells.push((rdt_cell(sh, row, col), id))
+                }
+                col = col + 1u32
+            }
+            row = row + 1u32
+        }
+        si = si + 1u64
+    }
+    let set: Affected = Affected { cells: move cells, arrays: [] }
+    assert(!set.cells.is_empty())
+
+    let sj: u64 = 0u64
+    while sj < sheets.len() {
+        let sh: calc_value.SheetId = sheets[sj]
+        let top: u32 = 1u32
+        while top <= 9u32 {
+            let left: u32 = 1u32
+            while left <= 9u32 {
+                let corners: Vec<(u32, u32)> = [(top, left), (top, 9u32), (9u32, left), (9u32, 9u32)]
+                let ci: u64 = 0u64
+                while ci < corners.len() {
+                    let area: calc_value.GridArea = rdt_area(sh, top, left, corners[ci].0, corners[ci].1)
+                    let scan: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
+                    let k: u64 = 0u64
+                    while k < set.cells.len() {
+                        if area.contains(set.cells[k].0) {
+                            scan.push(set.cells[k])
+                        }
+                        k = k + 1u64
+                    }
+                    assert(set.within(area) == scan)
+                    ci = ci + 1u64
+                }
+                left = left + 1u32
+            }
+            top = top + 1u32
+        }
+        sj = sj + 1u64
+    }
+    let m: u64 = 0u64
+    while m < set.cells.len() {
+        assert(set.at(set.cells[m].0) == .Some(set.cells[m].1))
+        m = m + 1u64
+    }
+}
+
+priv fn build_multi_data_tables_root() -> (ModelRoot, Vec<DataTable>) {
+    let sh: calc_value.SheetId = rdt_sheet(0u32)
+    let x: calc_value.CellKey = rdt_cell(sh, 1u32, 1u32)
+    let y: calc_value.CellKey = rdt_cell(sh, 1u32, 2u32)
+    let cells: Vec<(calc_value.CellKey, CellInput)> = [
+        (x, rdt_num(5.0)),
+        (y, rdt_num(7.0)),
+        (rdt_cell(sh, 1u32, 3u32), rdt_formula("A1*100+B1")),
+        (rdt_cell(sh, 2u32, 4u32), rdt_formula("C1+1")),
+        (rdt_cell(sh, 2u32, 6u32), rdt_formula("C1+1")),
+        (rdt_cell(sh, 2u32, 8u32), rdt_formula("C1+1")),
+        (rdt_cell(sh, 2u32, 9u32), rdt_formula("SUM(A1:C1)")),
+        (rdt_cell(sh, 2u32, 10u32), rdt_num(3.0)),
+    ]
+    let row: u32 = 3u32
+    while row < 15u32 {
+        cells.push((rdt_cell(sh, row, 3u32), rdt_num(row.to_f64())))
+        cells.push((rdt_cell(sh, row, 5u32), rdt_num(row.to_f64())))
+        cells.push((rdt_cell(sh, row, 7u32), rdt_num(row.to_f64())))
+        cells.push((rdt_cell(sh, row, 9u32), rdt_num(row.to_f64())))
+        row = row + 1u32
+    }
+    let mk_dt: fn(calc_value.SheetId, u32, DataTableInputs) -> DataTable = { s, col, inps =>
+        match DataTable.new(rdt_area(s, 3u32, col, 14u32, col), inps) {
+            .Some(dt) => dt
+            .None => DataTable { area: rdt_area(s, 3u32, col, 14u32, col), inputs: inps }
+        }
+    }
+    let dts: Vec<DataTable> = [
+        mk_dt(sh, 4u32, .Column { input: x }),
+        mk_dt(sh, 6u32, .Column { input: x }),
+        mk_dt(sh, 8u32, .Column { input: y }),
+        mk_dt(sh, 10u32, .Both { row: x, column: y }),
+    ]
+    let defs: Definitions = Definitions.empty()
+    defs.data_tables = dts.clone()
+    let root: ModelRoot = rdt_root([rdt_sheet_entry(sh, 1u32, "Sheet1", false)], move cells, move defs)
+    (move root, move dts)
+}
+
+test "data_table: each_group_of_overridden_cells_is_worked_out_once_and_values_match" {
+    let (root, dts): (ModelRoot, Vec<DataTable>) = build_multi_data_tables_root()
+    let state: EngineState = EngineState.new(root)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state, root)
+    }
+    let progress: Progress = Progress.new(64u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let sets: AffectedSets = AffectedSets.new()
+    let sh: calc_value.SheetId = rdt_sheet(0u32)
+
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let row: u32 = 3u32
+        while row < 15u32 {
+            let held: f64 = row.to_f64()
+            let checks: Vec<(u64, u32, f64)> = [
+                (0u64, 4u32, (held * 100.0) + 8.0),
+                (1u64, 6u32, (held * 100.0) + 8.0),
+                (2u64, 8u32, 501.0 + held),
+                (3u64, 10u32, 3.0 + held + 300.0 + held),
+            ]
+            let ci: u64 = 0u64
+            while ci < checks.len() {
+                let dt_idx: u64 = checks[ci].0
+                let col: u32 = checks[ci].1
+                let expected: f64 = checks[ci].2
+                let res: TableOutcome = evaluate_data_table_cell(
+                    state,
+                    root,
+                    progress,
+                    spills,
+                    ctx,
+                    calc_value.NumericMode.default(),
+                    .None,
+                    dts[dt_idx],
+                    rdt_cell(sh, row, col),
+                    mut sets,
+                )
+                assert(res == .Value { value: calc_value.CalcValue.number(expected), external_cached: false })
+                ci = ci + 1u64
+            }
+            row = row + 1u32
+        }
+    }
+    // 4 tables across 3 distinct override groups ({A1}, {B1}, {A1, B1}) -> built exactly 3 times!
+    assert(sets.built_count == 3u64)
+}
+
+test "data_table: a_held_set_ends_with_the_graph_and_trim_keeps_newest" {
+    let (root, _dts): (ModelRoot, Vec<DataTable>) = build_multi_data_tables_root()
+    let state: EngineState = EngineState.new(root)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state, root)
+    }
+    let sh: calc_value.SheetId = rdt_sheet(0u32)
+    let sets: AffectedSets = AffectedSets.new()
+
+    let ov_a1: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    ov_a1.insert(rdt_cell(sh, 1u32, 1u32), calc_value.CalcValue.number(1.0))
+    let first: Affected = sets.get(state, root, ov_a1)
+    assert(first.at(rdt_cell(sh, 1u32, 3u32)) == state.node_at(rdt_cell(sh, 1u32, 3u32)))
+    assert(first.at(rdt_cell(sh, 1u32, 2u32)) is .None)
+    let _cached: Affected = sets.get(state, root, ov_a1)
+    assert(sets.built_count == 1u64)
+
+    // Remove C1's prerequisites -> ReadersKey changes -> rebuilt without C1!
+    let .Some(c1_node) = state.node_at(rdt_cell(sh, 1u32, 3u32)) else { fail rdt_fail("missing C1") }
+    let _ok: bool = try {
+        state.set_prerequisites(root, c1_node, [])?
+        true
+    } catch {
+        PrerequisiteError.StaleInputs { .. }
+        | PrerequisiteError.UnknownNode { .. }
+        | PrerequisiteError.UnknownName { .. }
+        | PrerequisiteError.UnknownSheet { .. } => false
+    }
+    let second: Affected = sets.get(state, root, ov_a1)
+    assert(second.at(rdt_cell(sh, 1u32, 3u32)) is .None)
+    assert(sets.built_count == 2u64)
+
+    let ov_b1: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    ov_b1.insert(rdt_cell(sh, 1u32, 2u32), calc_value.CalcValue.number(1.0))
+    let third: Affected = sets.get(state, root, ov_b1)
+    assert(sets.set_count() == 2u64)
+
+    let combined: u64 = second.cells.len() + third.cells.len()
+    sets.trim(combined)
+    assert(sets.set_count() == 2u64)
+    if combined > 0u64 {
+        sets.trim(combined - 1u64)
+        assert(sets.set_count() == 1u64)
+    }
+    sets.trim(0u64)
+    assert(sets.set_count() == 1u64)
+    assert(match sets.first_set_view() { .Some(a) => a.to_owned() == third, .None => false })
+}
+
+test "data_table: dynamic_edge_invalidates_held_set_dc_2p221" {
+    let sh: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(sh, 1u32, 1u32)
+    let b1: calc_value.CellKey = rdt_cell(sh, 1u32, 2u32)
+    let d2: calc_value.CellKey = rdt_cell(sh, 2u32, 4u32)
+    let dt: DataTable = match DataTable.new(rdt_area(sh, 3u32, 4u32, 5u32, 4u32), .Column { input: a1 }) {
+        .Some(t) => t
+        .None => fail rdt_fail("dt")
+    }
+    let defs: Definitions = Definitions.empty()
+    defs.data_tables = [dt]
+    let root: ModelRoot = rdt_root(
+        [rdt_sheet_entry(sh, 1u32, "Sheet1", false)],
+        [
+            (a1, rdt_num(5.0)),
+            (b1, rdt_formula("INDIRECT(\"A1\")*2")),
+            (d2, rdt_formula("B1+1")),
+            (rdt_cell(sh, 3u32, 3u32), rdt_num(1.0)),
+            (rdt_cell(sh, 4u32, 3u32), rdt_num(2.0)),
+            (rdt_cell(sh, 5u32, 3u32), rdt_num(3.0)),
+        ],
+        move defs,
+    )
+    let state: EngineState = EngineState.new(root)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state, root)
+    }
+    let .Some(b1_node) = state.node_at(b1) else { fail rdt_fail("missing B1") }
+    let progress: Progress = Progress.new(16u64)
+    let spills: SpillIndex = SpillIndex.new()
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    let sets: AffectedSets = AffectedSets.new()
+
+    // Record dynamic edge discovered by B1 during this recalc BEFORE graph commit (dc-2p221)
+    let ov: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    ov.insert(a1, calc_value.CalcValue.number(1.0))
+    let before: Affected = sets.get(state, root, ov)
+    assert(before.at(b1) is .None)
+    assert(sets.built_count == 1u64)
+
+    sets.read(b1_node, [.Cell { at: a1 }])
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let r3: TableOutcome = evaluate_data_table_cell(
+            state, root, progress, spills, ctx, calc_value.NumericMode.default(), .None, dt, rdt_cell(sh, 3u32, 4u32), mut sets,
+        )
+        let r4: TableOutcome = evaluate_data_table_cell(
+            state, root, progress, spills, ctx, calc_value.NumericMode.default(), .None, dt, rdt_cell(sh, 4u32, 4u32), mut sets,
+        )
+        let r5: TableOutcome = evaluate_data_table_cell(
+            state, root, progress, spills, ctx, calc_value.NumericMode.default(), .None, dt, rdt_cell(sh, 5u32, 4u32), mut sets,
+        )
+        assert(r3 == .Value { value: calc_value.CalcValue.number(3.0), external_cached: false })
+        assert(r4 == .Value { value: calc_value.CalcValue.number(5.0), external_cached: false })
+        assert(r5 == .Value { value: calc_value.CalcValue.number(7.0), external_cached: false })
+    }
+    assert(sets.built_count == 2u64)
+}
+
+test "data_table: depth_16_trampoline_cycle_refusal_rand_refusal_and_empty_zero" {
+    let sh: calc_value.SheetId = rdt_sheet(0u32)
+    let a1: calc_value.CellKey = rdt_cell(sh, 1u32, 1u32)
+
+    // 1. 24-node chain (> DATA_TABLE_DEPTH = 16) tests iterative waiting trampoline!
+    let chain_cells: Vec<(calc_value.CellKey, CellInput)> = [(a1, rdt_num(0.0))]
+    let r: u32 = 2u32
+    while r <= 25u32 {
+        let prev_row: u32 = r - 1u32
+        chain_cells.push((rdt_cell(sh, r, 1u32), rdt_formula("A$prev_row+1")))
+        r = r + 1u32
+    }
+    // Formula header at D2 = A25, row input at C3 = 100 -> table cell D3 = 124
+    chain_cells.push((rdt_cell(sh, 2u32, 4u32), rdt_formula("A25")))
+    chain_cells.push((rdt_cell(sh, 3u32, 3u32), rdt_num(100.0)))
+    let dt_chain: DataTable = match DataTable.new(rdt_area(sh, 3u32, 4u32, 3u32, 4u32), .Column { input: a1 }) {
+        .Some(t) => t
+        .None => fail rdt_fail("dt_chain")
+    }
+    let defs1: Definitions = Definitions.empty()
+    defs1.data_tables = [dt_chain]
+    let root1: ModelRoot = rdt_root([rdt_sheet_entry(sh, 1u32, "Sheet1", false)], move chain_cells, move defs1)
+    let state1: EngineState = EngineState.new(root1)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state1, root1)
+    }
+    let prog1: Progress = Progress.new(40u64)
+    let sp1: SpillIndex = SpillIndex.new()
+    let ctx1: LiveReadContext = LiveReadContext.standard()
+    let sets1: AffectedSets = AffectedSets.new()
+
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let out: TableOutcome = evaluate_data_table_cell(
+            state1, root1, prog1, sp1, ctx1, calc_value.NumericMode.default(), .None, dt_chain, rdt_cell(sh, 3u32, 4u32), mut sets1,
+        )
+        assert(out == .Value { value: calc_value.CalcValue.number(124.0), external_cached: false })
+    }
+
+    // 2. Cycle reached by substitution -> typed circular refusal
+    let cyc_cells: Vec<(calc_value.CellKey, CellInput)> = [
+        (a1, rdt_num(1.0)),
+        (rdt_cell(sh, 2u32, 1u32), rdt_formula("A1+A3")),
+        (rdt_cell(sh, 3u32, 1u32), rdt_formula("A2+1")),
+        (rdt_cell(sh, 2u32, 4u32), rdt_formula("A2")),
+        (rdt_cell(sh, 3u32, 3u32), rdt_num(5.0)),
+    ]
+    let defs2: Definitions = Definitions.empty()
+    defs2.data_tables = [dt_chain]
+    let root2: ModelRoot = rdt_root([rdt_sheet_entry(sh, 1u32, "Sheet1", false)], move cyc_cells, move defs2)
+    let state2: EngineState = EngineState.new(root2)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state2, root2)
+    }
+    let prog2: Progress = Progress.new(10u64)
+    let sp2: SpillIndex = SpillIndex.new()
+    let sets2: AffectedSets = AffectedSets.new()
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let out_cyc: TableOutcome = evaluate_data_table_cell(
+            state2, root2, prog2, sp2, ctx1, calc_value.NumericMode.default(), .None, dt_chain, rdt_cell(sh, 3u32, 4u32), mut sets2,
+        )
+        assert(out_cyc == .Refused { reason: data_table_circular() })
+    }
+
+    // 3. RAND() inside data table substitution -> typed refusal (RandomSource.Null)
+    let rnd_cells: Vec<(calc_value.CellKey, CellInput)> = [
+        (a1, rdt_num(1.0)),
+        (rdt_cell(sh, 2u32, 4u32), rdt_formula("A1+RAND()")),
+        (rdt_cell(sh, 3u32, 3u32), rdt_num(5.0)),
+    ]
+    let defs3: Definitions = Definitions.empty()
+    defs3.data_tables = [dt_chain]
+    let root3: ModelRoot = rdt_root([rdt_sheet_entry(sh, 1u32, "Sheet1", false)], move rnd_cells, move defs3)
+    let state3: EngineState = EngineState.new(root3)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state3, root3)
+    }
+    let prog3: Progress = Progress.new(10u64)
+    let sp3: SpillIndex = SpillIndex.new()
+    let sets3: AffectedSets = AffectedSets.new()
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let out_rnd: TableOutcome = evaluate_data_table_cell(
+            state3, root3, prog3, sp3, ctx1, calc_value.NumericMode.default(), .None, dt_chain, rdt_cell(sh, 3u32, 4u32), mut sets3,
+        )
+        assert(out_rnd is .Refused { .. })
+    }
+
+    // 4. Empty formula cell result coerces to 0.0
+    let emp_cells: Vec<(calc_value.CellKey, CellInput)> = [
+        (a1, rdt_num(1.0)),
+        (rdt_cell(sh, 3u32, 3u32), rdt_num(5.0)),
+    ]
+    let defs4: Definitions = Definitions.empty()
+    defs4.data_tables = [dt_chain]
+    let root4: ModelRoot = rdt_root([rdt_sheet_entry(sh, 1u32, "Sheet1", false)], move emp_cells, move defs4)
+    let state4: EngineState = EngineState.new(root4)
+    provide { calc_soft87.SoftAmdFpu } {
+        rdt_bind_all_formulas(mut state4, root4)
+    }
+    let prog4: Progress = Progress.new(10u64)
+    let sp4: SpillIndex = SpillIndex.new()
+    let sets4: AffectedSets = AffectedSets.new()
+    provide {
+        calc_soft87.SoftAmdFpu,
+        calc_func.Collation.Cached,
+        DataTableRounder.Identity,
+    } {
+        let out_emp: TableOutcome = evaluate_data_table_cell(
+            state4, root4, prog4, sp4, ctx1, calc_value.NumericMode.default(), .None, dt_chain, rdt_cell(sh, 3u32, 4u32), mut sets4,
+        )
+        assert(out_emp == .Value { value: calc_value.CalcValue.number(0.0), external_cached: false })
+    }
+}

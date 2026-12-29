@@ -1,0 +1,2575 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit & Integration Tests for Wave B2a:
+// recalc_plan.blood, recalc.blood, recalc_parallel.blood
+// Covers S1-S8, all 7 Engine Invariants, Gauss-Seidel Iteration, Spill Rewave
+// & Volatile Sizing, Kept-Result Reuse, Cooperative Budgets, Data Tables,
+// Precision-as-Displayed, PinnedCalculation, Scoped/Prefix/Supersede, and
+// Parallel Execution under Tasks.Deterministic AND PoolTasks.
+// ---------------------------------------------------------------------------
+
+priv fn rt_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet).first()
+        }
+    }
+}
+
+priv fn rt_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.GridArea {
+    try {
+        calc_value.GridArea.new(rt_cell(sheet, r1, c1), rt_cell(sheet, r2, c2))?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet)
+        }
+    }
+}
+
+priv fn rt_formula(text: str) -> CellInput {
+    let ft: FormulaText = try {
+        FormulaText.from_str_with_form(text, .Dynamic)?
+    } catch {
+        FormulaTextError.Empty => FormulaText {
+            text: calc_value.ExcelText.from_interop_assignment("=1"),
+            form: .Dynamic,
+            explicit_form: false,
+            unbound_sheets: [],
+            block: .None,
+        }
+    }
+    .Formula { value: move ft }
+}
+
+priv fn rt_legacy_formula(text: str) -> CellInput {
+    let ft: FormulaText = try {
+        FormulaText.from_str_with_form(text, .Legacy)?
+    } catch {
+        FormulaTextError.Empty => FormulaText {
+            text: calc_value.ExcelText.from_interop_assignment("=1"),
+            form: .Legacy,
+            explicit_form: false,
+            unbound_sheets: [],
+            block: .None,
+        }
+    }
+    .Formula { value: move ft }
+}
+
+priv fn rt_num(v: f64) -> CellInput {
+    let fn_val: FiniteNumber = FiniteNumber.new(v) ?? FiniteNumber { value: 0.0 }
+    .Number { value: fn_val }
+}
+
+priv fn rt_text(s: str) -> CellInput {
+    let ct: CellText = CellText.from_str(s) ?? CellText { text: calc_value.ExcelText.from_interop_assignment("") }
+    .Text { value: move ct }
+}
+
+priv fn rt_make_workbook(
+    names: [str],
+) -> (ModelRoot, Vec<calc_value.SheetId>) fails { SheetNameError, calc_value.IdError } {
+    let root: ModelRoot = ModelRoot.empty()
+    let sheets: Vec<calc_value.SheetId> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        let sh: calc_value.SheetId = root.add_sheet(names[i])?
+        sheets.push(sh)
+        i = i + 1u64
+    }
+    (move root, move sheets)
+}
+
+priv fn rt_apply_edit(
+    mut state: EngineState,
+    move root: ModelRoot,
+    ops: Vec<WorkbookOp>,
+) -> ModelRoot fails { ApplyError } {
+    let batch: OpBatch = OpBatch.new(root.revision(), ops.clone())
+    let prep: PreparedEngineChange = match prepare_edit(mut state, root, batch) {
+        .Ok(p) => p
+        .Err(_) => return root
+    }
+    let next_root: ModelRoot = try {
+        root.apply(batch)?
+    } catch {
+        err => {
+            abort_edit(mut state, move prep)
+            fail err
+        }
+    }
+    let _receipt: CommitReceipt = commit_edit(mut state, move prep)
+    next_root
+}
+
+priv fn rt_recalc(
+    mut state: EngineState,
+    root: ModelRoot,
+    mode: calc_value.NumericMode,
+) -> Result<ValueDelta, RecalcFailure> {
+    provide { RecalcTrace.Null } {
+        recalculate(mut state, root, mode)
+    }
+}
+
+priv fn rt_recalc_mutant(
+    mut state: EngineState,
+    root: ModelRoot,
+    mode: calc_value.NumericMode,
+    mutant: EngineMutant,
+) -> Result<ValueDelta, RecalcFailure> {
+    provide { RecalcTrace.Null } {
+        recalculate_with_mutant(mut state, root, mode, mutant)
+    }
+}
+
+priv fn rt_num_val(state: EngineState, at: calc_value.CellKey) -> Option<f64> {
+    match state.result(at) {
+        .Some(.Calculated { value, .. }) => value.as_number()
+        _ => .None
+    }
+}
+
+priv fn rt_err_val(state: EngineState, at: calc_value.CellKey) -> Option<calc_value.WorksheetErrorCode> {
+    match state.result(at) {
+        .Some(.Calculated { value, .. }) => value.as_error()
+        _ => .None
+    }
+}
+
+priv fn rt_bits_eq(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Basic DAG, Incremental Dirty-Only Recalc & Invariant #1 Epoch Fast-Path
+// ---------------------------------------------------------------------------
+
+test "recalc: basic DAG, incremental edit, and Invariant #1 index.epoch preservation" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+    let e1: calc_value.CellKey = rt_cell(s, 1u32, 5u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(10.0) },
+        .SetCell { at: b1, input: rt_formula("=A1*2") },
+        .SetCell { at: c1, input: rt_formula("=B1+5") },
+        .SetCell { at: d1, input: rt_num(99.0) },
+        .SetCell { at: e1, input: rt_formula("=D1+1") },
+    ])?
+
+    let delta1: ValueDelta = match rt_recalc(mut state, root, .Fast) {
+        .Ok(d) => d
+        .Err(_) => { assert(false); return }
+    }
+    assert(delta1.changes().len() == 3u64)
+    assert(rt_num_val(state, b1) == .Some(20.0))
+    assert(rt_num_val(state, c1) == .Some(25.0))
+    assert(rt_num_val(state, e1) == .Some(100.0))
+    assert(state.verify_soa_lockstep())
+
+    let epoch_before: u64 = state.index.epoch()
+    // Edit A1 -> only B1 and C1 should recalculate; E1 stays untouched and index.epoch unchanged!
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(30.0) },
+    ])?
+    let delta2: ValueDelta = match rt_recalc(mut state, root, .Fast) {
+        .Ok(d) => d
+        .Err(_) => { assert(false); return }
+    }
+    assert(delta2.changes().len() == 2u64)
+    assert(rt_num_val(state, b1) == .Some(60.0))
+    assert(rt_num_val(state, c1) == .Some(65.0))
+    assert(rt_num_val(state, e1) == .Some(100.0))
+    // Invariant #1: unchanged dynamic prerequisites do not bump index.epoch!
+    assert(state.index.epoch() == epoch_before)
+}
+
+// ---------------------------------------------------------------------------
+// 2. S1 & S3: Cold INDIRECT Wait Ordering + RecalcTrace.Capture + Mutant Check
+// ---------------------------------------------------------------------------
+
+test "recalc S1+S3: cold INDIRECT waits for uncomputed producer and RecalcTrace records Wait" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+
+    // A1 (earlier anchor!) dynamically reads C1 (later anchor!) via cold INDIRECT.
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=INDIRECT(\"C1\")+1") },
+        .SetCell { at: b1, input: rt_num(41.0) },
+        .SetCell { at: c1, input: rt_formula("=B1*2") },
+    ])?
+
+    let events: Vec<TraceEvent> = provide { RecalcTrace.Capture } {
+        let _d: Result<ValueDelta, RecalcFailure> = recalculate(mut state, root, .Fast)
+        RecalcTraceControl.take_events()
+    }
+    // A1 MUST have waited for C1 (=82) and produced 83 (never 1 from blank)!
+    assert(rt_num_val(state, c1) == .Some(82.0))
+    assert(rt_num_val(state, a1) == .Some(83.0))
+
+    let saw_wait: bool = false
+    let i: u64 = 0u64
+    while i < events.len() {
+        if events[i] is .Wait { .. } { saw_wait = true }
+        i = i + 1u64
+    }
+    assert(saw_wait)
+
+    // Verify planted mutant MissingColdWait actually breaks S1/S3!
+    let state_mut: EngineState = EngineState.new(root)
+    let _dm: Result<ValueDelta, RecalcFailure> =
+        rt_recalc_mutant(mut state_mut, root, .Fast, .MissingColdWait)
+    assert(rt_num_val(state_mut, a1) != .Some(83.0))
+}
+
+// ---------------------------------------------------------------------------
+// 3. S2: Volatile Root Propagates Through Entire Downstream Closure
+// ---------------------------------------------------------------------------
+
+test "recalc S2: volatile root dirties full downstream cone on every recalc" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+
+    let state: EngineState = EngineState.new(root)
+    state.set_random_seed(42u64)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=RAND()") },
+        .SetCell { at: b1, input: rt_formula("=A1*10") },
+        .SetCell { at: c1, input: rt_formula("=B1+1") },
+    ])?
+
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    let v1_a: f64 = rt_num_val(state, a1) ?? -1.0
+    let v1_c: f64 = rt_num_val(state, c1) ?? -1.0
+    assert(v1_a >= 0.0 && v1_a < 1.0)
+    assert(rt_bits_eq(v1_c, (v1_a * 10.0) + 1.0))
+
+    // Second recalc with zero edits: volatile A1 draws fresh value AND C1 updates!
+    let _d2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    let v2_a: f64 = rt_num_val(state, a1) ?? -1.0
+    let v2_c: f64 = rt_num_val(state, c1) ?? -1.0
+    assert(!rt_bits_eq(v1_a, v2_a))
+    assert(rt_bits_eq(v2_c, (v2_a * 10.0) + 1.0))
+
+    // Verify planted mutant SkipVolatileClosure leaves C1 stale!
+    let _d3: Result<ValueDelta, RecalcFailure> =
+        rt_recalc_mutant(mut state, root, .Fast, .SkipVolatileClosure)
+    let v3_a: f64 = rt_num_val(state, a1) ?? -1.0
+    let v3_c: f64 = rt_num_val(state, c1) ?? -1.0
+    assert(!rt_bits_eq(v2_a, v3_a))
+    assert(rt_bits_eq(v3_c, v2_c))
+}
+
+// ---------------------------------------------------------------------------
+// 4. S4: Dynamic Target Switch Prunes Abandoned Edge
+// ---------------------------------------------------------------------------
+
+test "recalc S4: INDIRECT switching B1->C1 prunes abandoned B1 dynamic edge" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_text("B1") },
+        .SetCell { at: b1, input: rt_num(10.0) },
+        .SetCell { at: c1, input: rt_num(20.0) },
+        .SetCell { at: d1, input: rt_formula("=INDIRECT(A1)") },
+    ])?
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, d1) == .Some(10.0))
+
+    // Switch A1 from "B1" to "C1"
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_text("C1") },
+    ])?
+    let _d2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, d1) == .Some(20.0))
+
+    // Now B1 must have NO dependents in ReverseIndex!
+    assert(state.dependents_at(root, b1).is_empty())
+    assert(!state.dependents_at(root, c1).is_empty())
+
+    // Verify planted mutant StaleDynamicNotPruned retains stale B1 edge!
+    let state_m: EngineState = EngineState.new(root)
+    let root_m: ModelRoot = root.clone()
+    root_m = rt_apply_edit(mut state_m, move root_m, [.SetCell { at: a1, input: rt_text("B1") }])?
+    let _m1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state_m, root_m, .Fast)
+    root_m = rt_apply_edit(mut state_m, move root_m, [.SetCell { at: a1, input: rt_text("C1") }])?
+    let _m2: Result<ValueDelta, RecalcFailure> =
+        rt_recalc_mutant(mut state_m, root_m, .Fast, .StaleDynamicNotPruned)
+    assert(!state_m.dependents_at(root_m, b1).is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// 5. S5: Static + Dynamic Overlap Preserved by no_longer_read
+// ---------------------------------------------------------------------------
+
+test "recalc S5: static+dynamic overlap (=A1+INDIRECT(B1)) preserves static A1 edge after switch" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(5.0) },
+        .SetCell { at: b1, input: rt_text("A1") },
+        .SetCell { at: c1, input: rt_num(100.0) },
+        .SetCell { at: d1, input: rt_formula("=A1+INDIRECT(B1)") },
+    ])?
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, d1) == .Some(10.0))
+
+    // Switch B1 from "A1" to "C1"
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: b1, input: rt_text("C1") },
+    ])?
+    let _d2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, d1) == .Some(105.0))
+
+    // Edit A1 -> D1 MUST still recalculate (static A1 edge preserved!)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(7.0) },
+    ])?
+    let _d3: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, d1) == .Some(107.0))
+
+    // Verify planted mutant SkipNoLongerRead breaks S5!
+    let state_m: EngineState = EngineState.new(root)
+    let root_m: ModelRoot = root.clone()
+    root_m = rt_apply_edit(mut state_m, move root_m, [
+        .SetCell { at: a1, input: rt_num(5.0) },
+        .SetCell { at: b1, input: rt_text("A1") },
+    ])?
+    let _m1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state_m, root_m, .Fast)
+    // Inject dynamic edge A1 manually on top of static A1 so SkipNoLongerRead strips A1 on switch!
+    let .Some(d1_node) = state_m.node_at(d1) else { assert(false); return }
+    state_m.set_dynamic(d1_node, [.Cell { at: a1 }])
+    root_m = rt_apply_edit(mut state_m, move root_m, [.SetCell { at: b1, input: rt_text("C1") }])?
+    let _m2: Result<ValueDelta, RecalcFailure> =
+        rt_recalc_mutant(mut state_m, root_m, .Fast, .SkipNoLongerRead)
+    // SkipNoLongerRead erroneously stripped the static A1 edge from ReverseIndex!
+    assert(state_m.dependents_at(root_m, a1).is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// 6. S6: Dynamic & Static Cycles (Iteration OFF Hold + Iteration ON Gauss-Seidel)
+// ---------------------------------------------------------------------------
+
+test "recalc S6a: dynamic cycle with iteration OFF holds 0.0 for new entries and reports circular" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=INDIRECT(\"B1\")+1") },
+        .SetCell { at: b1, input: rt_formula("=INDIRECT(\"A1\")+1") },
+    ])?
+
+    let _d: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a1) == .Some(0.0))
+    assert(rt_num_val(state, b1) == .Some(0.0))
+    assert(state.circular_cells().len() == 2u64)
+    assert(state.circular_reported() is .Some(_))
+    match state.result(a1) {
+        .Some(.Calculated { calculation, .. }) => assert(calculation.held_by_circular_rule())
+        _ => assert(false)
+    }
+}
+
+test "recalc S6b: iterative Gauss-Seidel converges in canonical sheet order and stops on NoNumericSample" {
+    // Sheet tab order is C, b, A; canonical order MUST be A < b < C!
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["C", "b", "A"])?
+    let sc: calc_value.SheetId = sheets[0u64]
+    let sb: calc_value.SheetId = sheets[1u64]
+    let sa: calc_value.SheetId = sheets[2u64]
+
+    let a1: calc_value.CellKey = rt_cell(sa, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(sb, 1u32, 1u32)
+    let c1: calc_value.CellKey = rt_cell(sc, 1u32, 1u32)
+
+    let iter_cfg: IterationSettings = IterationSettings.new(true, 1u32, 0.0)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: iter_cfg },
+        .SetCell { at: a1, input: rt_formula("=C!A1+1") },
+        .SetCell { at: b1, input: rt_formula("=A!A1+10") },
+        .SetCell { at: c1, input: rt_formula("=b!A1+100") },
+    ]))?
+
+    let state: EngineState = EngineState.new(root)
+    let delta: ValueDelta = match rt_recalc(mut state, root, .Fast) {
+        .Ok(d) => d
+        .Err(_) => { assert(false); return }
+    }
+    // 1 Gauss-Seidel pass in canonical order A -> b -> C:
+    // A!A1 sees C!A1.start (0) -> 1
+    // b!A1 sees A!A1.now (1)   -> 11
+    // C!A1 sees b!A1.now (11)  -> 111
+    assert(rt_num_val(state, a1) == .Some(1.0))
+    assert(rt_num_val(state, b1) == .Some(11.0))
+    assert(rt_num_val(state, c1) == .Some(111.0))
+
+    // Verify change_between P14 NoNumericSample rule: text after -> .None even at max_change=0
+    let txt_val: calc_value.CalcValue = calc_value.CalcValue.text(
+        calc_value.ExcelText.from_interop_assignment("hi"),
+    )
+    let bool_val: calc_value.CalcValue = calc_value.CalcValue.logical(true)
+    let num_val: calc_value.CalcValue = calc_value.CalcValue.number(0.125)
+    assert(change_between(.Some(num_val), .Some(txt_val)) is .None)
+    assert(change_between(.Some(bool_val), .Some(num_val)) == .Some(0.125))
+    let _ev_count: u64 = delta.events().len()
+}
+
+// ---------------------------------------------------------------------------
+// 7. S7: Spill Growth/Shrinkage Rewave, Unblocking #SPILL!, and Sizing Bound
+// ---------------------------------------------------------------------------
+
+test "recalc S7: spill growth/shrinkage rewaves readers and unblocks #SPILL!" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+
+    let state: EngineState = EngineState.new(root)
+    // Put reader in A2 (before B1 in anchor order!) to force a real rewave when B1 grows!
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(3.0) },
+        .SetCell { at: a2, input: rt_formula("=SUM(B1:B5)") },
+        .SetCell { at: b1, input: rt_formula("=_xlfn.SEQUENCE(A1)") },
+        .SetCell { at: c1, input: rt_formula("=B1#") },
+        .SetCell { at: d1, input: rt_formula("=SUM(C1:C5)") },
+    ])?
+
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a2) == .Some(6.0))
+    assert(rt_num_val(state, d1) == .Some(6.0))
+    assert(state.spill(b1) is .Some(_))
+
+    // Grow spill from 3 to 5 -> A2 must rewave to 15!
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(5.0) },
+    ])?
+    let _d2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a2) == .Some(15.0))
+    assert(rt_num_val(state, d1) == .Some(15.0))
+
+    // Shrink spill from 5 to 2 -> A2 must rewave to 3!
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(2.0) },
+    ])?
+    let _d3: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a2) == .Some(3.0))
+    assert(rt_num_val(state, d1) == .Some(3.0))
+
+    // Verify planted mutant SkipSpillRewave fails to rewave A2 when spill shrinks!
+    let state_m: EngineState = EngineState.new(root)
+    let root_m: ModelRoot = root.clone()
+    let _m1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state_m, root_m, .Fast)
+    // Put a reader of B3:B5 alone (not touching B1!) so only spill rewave can catch B1 growth!
+    let e2: calc_value.CellKey = rt_cell(s, 2u32, 5u32)
+    root_m = rt_apply_edit(mut state_m, move root_m, [
+        .SetCell { at: e2, input: rt_formula("=SUM(B3:B5)") },
+    ])?
+    let _m2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state_m, root_m, .Fast)
+    assert(rt_num_val(state_m, e2) == .Some(0.0))
+    root_m = rt_apply_edit(mut state_m, move root_m, [
+        .SetCell { at: a1, input: rt_num(5.0) },
+    ])?
+    let _m3: Result<ValueDelta, RecalcFailure> =
+        rt_recalc_mutant(mut state_m, root_m, .Fast, .SkipSpillRewave)
+    assert(rt_num_val(state_m, e2) == .Some(0.0))
+}
+
+test "recalc S7b: blocked #SPILL! unblocks when obstruction is cleared" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=_xlfn.SEQUENCE(3)") },
+        .SetCell { at: a2, input: rt_num(999.0) },
+    ])?
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_err_val(state, a1) == .Some(.Spill))
+    assert(state.blocked_spill_area(a1) is .Some(_))
+
+    // Clear obstruction A2 -> A1 spills cleanly!
+    root = rt_apply_edit(mut state, move root, [
+        .Clear { area: calc_value.GridArea.cell(a2) },
+    ])?
+    let _d2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a1) == .Some(1.0))
+    assert(state.spill(a1) is .Some(_))
+    assert(state.blocked_spill_area(a1) is .None)
+}
+
+// ---------------------------------------------------------------------------
+// 8. S8: Parallel Wave Execution (Tasks.Deterministic AND PoolTasks) == Serial
+// ---------------------------------------------------------------------------
+
+test "calc_engine_det_s8a (recalc S8a): recalculate_parallel under Tasks.Deterministic matches serial bit-for-bit" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+
+    // Build a 3-layer DAG (24 cells: A1:A8 inputs, B1:B8 formulas, C1:C8 formulas + Wave-0 INDIRECT)
+    let ops: Vec<WorkbookOp> = []
+    let r: u32 = 1u32
+    while r <= 8u32 {
+        let a: calc_value.CellKey = rt_cell(s, r, 1u32)
+        let b: calc_value.CellKey = rt_cell(s, r, 2u32)
+        let c: calc_value.CellKey = rt_cell(s, r, 3u32)
+        ops.push(.SetCell { at: a, input: rt_num(r.to_f64() * 1.5) })
+        let fb: str = "=A"
+        std.Show.show(r, mut fb)
+        fb.push("*3+0.1")
+        ops.push(.SetCell { at: b, input: rt_legacy_formula(fb) })
+        let fc: str = "=B"
+        std.Show.show(r, mut fc)
+        fc.push("+INDIRECT(\"B8\")")
+        ops.push(.SetCell { at: c, input: rt_legacy_formula(fc) })
+        r = r + 1u32
+    }
+    root = root.apply(OpBatch.new(root.revision(), move ops))?
+
+    let serial_state: EngineState = EngineState.new(root)
+    let _ds: Result<ValueDelta, RecalcFailure> = rt_recalc(mut serial_state, root, .Fast)
+
+    let par_state: EngineState = EngineState.new(root)
+    par_state.set_threads(4u64)
+    par_state.set_parallel_minimum(4u64, 4u64)
+    let _dp: Result<ValueDelta, RecalcFailure> = provide { std.tasks.Tasks.Deterministic, RecalcTrace.Null } {
+        recalculate_parallel(mut par_state, root, .Fast)
+    }
+
+    // Verify bit-exact 0-ULP equality on EVERY cell (including Wave-0 INDIRECT C1..C8!)
+    let check_r: u32 = 1u32
+    while check_r <= 8u32 {
+        let b: calc_value.CellKey = rt_cell(s, check_r, 2u32)
+        let c: calc_value.CellKey = rt_cell(s, check_r, 3u32)
+        let sb: f64 = rt_num_val(serial_state, b) ?? -1.0
+        let pb: f64 = rt_num_val(par_state, b) ?? -2.0
+        let sc: f64 = rt_num_val(serial_state, c) ?? -1.0
+        let pc: f64 = rt_num_val(par_state, c) ?? -2.0
+        assert(rt_bits_eq(sb, pb))
+        assert(rt_bits_eq(sc, pc))
+        check_r = check_r + 1u32
+    }
+}
+
+test "recalc S8b: recalculate_parallel under PoolTasks with array barriers matches serial bit-for-bit" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+
+    let ops: Vec<WorkbookOp> = []
+    let r: u32 = 1u32
+    while r <= 12u32 {
+        ops.push(.SetCell { at: rt_cell(s, r, 1u32), input: rt_num(r.to_f64()) })
+        let f: str = "=A"
+        std.Show.show(r, mut f)
+        f.push("*2+1")
+        ops.push(.SetCell { at: rt_cell(s, r, 2u32), input: rt_legacy_formula(f) })
+        r = r + 1u32
+    }
+    // Dynamic array barrier in D1 spilling D1:D3 + reader in E1
+    ops.push(.SetCell { at: rt_cell(s, 1u32, 4u32), input: rt_formula("=_xlfn.SEQUENCE(3)") })
+    ops.push(.SetCell { at: rt_cell(s, 1u32, 5u32), input: rt_legacy_formula("=SUM(D1:D3)+SUM(B1:B12)") })
+    root = root.apply(OpBatch.new(root.revision(), move ops))?
+
+    let serial_state: EngineState = EngineState.new(root)
+    let _ds: Result<ValueDelta, RecalcFailure> = rt_recalc(mut serial_state, root, .Fast)
+
+    let par_state: EngineState = EngineState.new(root)
+    par_state.set_threads(4u64)
+    par_state.set_parallel_minimum(4u64, 4u64)
+    let _dp: Result<ValueDelta, RecalcFailure> = provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        recalculate_parallel(mut par_state, root, .Fast)
+    }
+
+    let e1: calc_value.CellKey = rt_cell(s, 1u32, 5u32)
+    let sv: f64 = rt_num_val(serial_state, e1) ?? -1.0
+    let pv: f64 = rt_num_val(par_state, e1) ?? -2.0
+    assert(rt_bits_eq(sv, 174.0))
+    assert(rt_bits_eq(sv, pv))
+    assert(par_state.spill(rt_cell(s, 1u32, 4u32)) is .Some(_))
+}
+
+// ---------------------------------------------------------------------------
+// 9. Kept-Result Reuse (`work.reused()` + `RecalcTrace.Reused`)
+// ---------------------------------------------------------------------------
+
+test "recalc: kept-result reuse skips re-evaluating pure downstream cell when value is unchanged" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(1.0) },
+        .SetCell { at: b1, input: rt_legacy_formula("=IF(A1>0,10,10)") },
+        .SetCell { at: c1, input: rt_legacy_formula("=B1*5") },
+    ])?
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, c1) == .Some(50.0))
+
+    // Edit A1 from 1 to 2 -> B1 produces identical 10.0 -> C1 reuses its certified result!
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(2.0) },
+    ])?
+    let (reused_n, trace_evs): (u64, Vec<TraceEvent>) = provide { RecalcTrace.Capture, calc_soft87.SoftAmdFpu } {
+        let w: RecalcWork = match begin_recalc(mut state, root, .Fast) {
+            .Ok(wk) => wk
+            .Err(_) => { assert(false); return }
+        }
+        let _p: RecalcProgress = step(state, root, mut w, WORK_BUDGET_UNLIMITED)
+        let r_cnt: u64 = w.reused()
+        let _d2: Result<ValueDelta, RecalcFailure> = finish(mut state, root, move w)
+        (r_cnt, RecalcTraceControl.take_events())
+    }
+    assert(reused_n == 1u64)
+    assert(rt_num_val(state, c1) == .Some(50.0))
+    let saw_reused: bool = false
+    let i: u64 = 0u64
+    while i < trace_evs.len() {
+        if trace_evs[i] is .Reused { .. } { saw_reused = true }
+        i = i + 1u64
+    }
+    assert(saw_reused)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Cooperative Finite WorkBudget Stepping
+// ---------------------------------------------------------------------------
+
+test "recalc: finite WorkBudget.evaluations(1) yields and completes with bit-exact results" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_num(4.0) },
+        .SetCell { at: b1, input: rt_formula("=A1*3") },
+        .SetCell { at: c1, input: rt_formula("=B1+7") },
+    ])?
+
+    provide { RecalcTrace.Null, calc_soft87.SoftAmdFpu } {
+        let work: RecalcWork = match begin_recalc(mut state, root, .Fast) {
+            .Ok(w) => w
+            .Err(_) => { assert(false); return }
+        }
+        let p1: RecalcProgress = step(state, root, mut work, WorkBudget.evaluations(1u64))
+        assert(p1 is .Pending { .. })
+        let p2: RecalcProgress = step(state, root, mut work, WorkBudget.evaluations(1u64))
+        assert(p2 == .Complete)
+        let _d: Result<ValueDelta, RecalcFailure> = finish(mut state, root, move work)
+    }
+    assert(rt_num_val(state, b1) == .Some(12.0))
+    assert(rt_num_val(state, c1) == .Some(19.0))
+}
+
+// ---------------------------------------------------------------------------
+// 11. What-If Data Table Integration + tables_deferred + PinnedCalculation
+// ---------------------------------------------------------------------------
+
+test "recalc: DataTable integration, tables_deferred, and PinnedCalculation" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    // Column input cell A1; formula header C1 = A1*A1; row values B2=2, B3=5; table interior C2:C3
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b2: calc_value.CellKey = rt_cell(s, 2u32, 2u32)
+    let b3: calc_value.CellKey = rt_cell(s, 3u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+    let table_opt: Option<DataTable> = DataTable.new(rt_area(s, 2u32, 3u32, 3u32, 3u32), .Column { input: a1 })
+    let .Some(table) = table_opt else { assert(false); return }
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetCell { at: a1, input: rt_num(10.0) },
+        .SetCell { at: c1, input: rt_formula("=A1*A1") },
+        .SetCell { at: b2, input: rt_num(2.0) },
+        .SetCell { at: b3, input: rt_num(5.0) },
+        .SetDataTable { table },
+    ]))?
+
+    let state: EngineState = EngineState.new(root)
+    state.set_tables_deferred(true)
+    let _d1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    // C1 calculated (=100), but data table cells C2:C3 deferred!
+    assert(rt_num_val(state, c1) == .Some(100.0))
+    assert(rt_num_val(state, c2) is .None)
+
+    // PinnedCalculation forces tables_deferred = false without mutating live state!
+    let pinned: PinnedCalculation = PinnedCalculation.new(
+        state,
+        root,
+        CommandId { client_session: 1u64, sequence: 1u64 },
+    )
+    let _dp: Result<ValueDelta, RecalcFailure> = provide { RecalcTrace.Null } {
+        pinned.recalculate(.Fast)
+    }
+    assert(rt_num_val(pinned.state, c2) == .Some(4.0))
+    assert(rt_num_val(pinned.state, c3) == .Some(25.0))
+    // Live state still untouched by pinned save snapshot!
+    assert(rt_num_val(state, c2) is .None)
+}
+
+// ---------------------------------------------------------------------------
+// 12. Precision-as-Displayed & Scoped / Prefix / Supersede
+// ---------------------------------------------------------------------------
+
+test "recalc: precision-as-displayed rounds finite numbers per cell format" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=1/3") },
+        .SetCell { at: b1, input: rt_formula("=A1*3") },
+    ])?
+
+    let facts: WorkbookFactsSnapshot = WorkbookFactsSnapshot.empty()
+    let fmt2: calc_func.CellFormatFacts = calc_func.CellFormatFacts {
+        number_format: "0.00",
+        builtin: .None,
+        horizontal: .General,
+        locked: true,
+    }
+    facts.cell_formats.insert(a1, fmt2.clone())
+    facts.cell_formats.insert(b1, move fmt2)
+    state.set_workbook_facts(.Some(move facts))
+    state.set_user_view(.Some(calc_func.UserView {
+        active_sheet: s,
+        selection: a1,
+        areas: [],
+        settings: .Some(calc_func.AppSettings {
+            calculation: 0i32,
+            calculate_before_save: false,
+            iteration: false,
+            max_iterations: 100u32,
+            max_change_bits: std.f64.to_bits(0.001),
+            date1904: false,
+            precision_as_displayed: true,
+        }),
+    }))
+
+    let _d: Result<ValueDelta, RecalcFailure> = rt_recalc(mut state, root, .Fast)
+    assert(rt_num_val(state, a1) == .Some(0.33))
+    assert(rt_num_val(state, b1) == .Some(0.99))
+}
+
+test "recalc: scoped sheet recalc, publish_ready prefix, and supersede_recalc" {
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["S1", "S2"])?
+    let s1: calc_value.SheetId = sheets[0u64]
+    let s2: calc_value.SheetId = sheets[1u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let s2_a1: calc_value.CellKey = rt_cell(s2, 1u32, 1u32)
+
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: a1, input: rt_formula("=10+2") },
+        .SetCell { at: b1, input: rt_formula("=A1*2") },
+        .SetCell { at: s2_a1, input: rt_formula("=99+1") },
+    ])?
+
+    provide { RecalcTrace.Null, calc_soft87.SoftAmdFpu } {
+        // Scoped recalc on S1 only calculates S1 cells; S2 remains uncalculated
+        let work: RecalcWork = match begin_recalc_scoped(
+            mut state,
+            root,
+            .Fast,
+            .Sheet { sheet: s1 },
+            .DirtyAndVolatile,
+        ) {
+            .Ok(w) => w
+            .Err(_) => { assert(false); return }
+        }
+        let _p1: RecalcProgress = step(state, root, mut work, WorkBudget.evaluations(1u64))
+        let prefix: Option<ValueDelta> = match publish_ready(mut state, root, mut work) {
+            .Ok(opt) => opt
+            .Err(_) => { assert(false); return }
+        }
+        assert(prefix is .Some(_))
+        assert(rt_num_val(state, a1) == .Some(12.0))
+        assert(rt_num_val(state, s2_a1) is .None)
+
+        // Supersede in-flight work with a full workbook recalculation
+        let (next_w, sup_receipt): (RecalcWork, CompletionReceipt) =
+            match supersede_recalc(mut state, root, .Fast, move work) {
+                .Ok(pair) => pair
+                .Err(_) => { assert(false); return }
+            }
+        assert(sup_receipt.outcome is .Superseded { .. })
+        let _p2: RecalcProgress = step(state, root, mut next_w, WORK_BUDGET_UNLIMITED)
+        let _d2: Result<ValueDelta, RecalcFailure> = finish(mut state, root, move next_w)
+    }
+    assert(rt_num_val(state, b1) == .Some(24.0))
+    assert(rt_num_val(state, s2_a1) == .Some(100.0))
+}
+
+priv fn rt_bits_of(state: EngineState, at: calc_value.CellKey) -> Option<u64> {
+    match rt_num_val(state, at) {
+        .Some(v) => .Some(std.f64.to_bits(v))
+        .None => .None
+    }
+}
+
+priv fn rt_is_empty_text(state: EngineState, at: calc_value.CellKey) -> bool {
+    match state.result(at) {
+        .Some(.Calculated { value, .. }) => match value.as_text() {
+            .Some(t) => t.to_owned() == calc_value.ExcelText.from_utf16_code_units([])
+            .None => false
+        }
+        _ => false
+    }
+}
+
+test "bug1: SUM area error short-circuits before self-cell while COUNT stays cyclic and MATCH stops early" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Case A: A2 = #DIV/0!, C3 = =IFERROR(SUM(A2:D3),-7) -> -7.0 (0xc01c000000000000)
+    let (root1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a2_1: calc_value.CellKey = rt_cell(s1, 2u32, 1u32)
+    let c3_1: calc_value.CellKey = rt_cell(s1, 3u32, 3u32)
+    let st1: EngineState = EngineState.new(root1)
+    root1 = rt_apply_edit(mut st1, move root1, [
+        .SetCell { at: a2_1, input: .Error { code: .Div0 } },
+        .SetCell { at: c3_1, input: rt_formula("=IFERROR(SUM(A2:D3),-7)") },
+    ])?
+    let r1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st1, root1, mode.clone())
+    assert(r1 is .Ok(_))
+    assert(rt_bits_of(st1, c3_1) == .Some(0xc01c000000000000u64))
+
+    // Case B: A2 = #DIV/0!, C3 = =IFERROR(COUNT(A2:D3),-7) -> COUNT ignores errors, reaches self C3!
+    // Newly entered formula holds 0.0; file-loaded formula (fresh EngineState) holds "".
+    let (root2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let a2_2: calc_value.CellKey = rt_cell(s2, 2u32, 1u32)
+    let c3_2: calc_value.CellKey = rt_cell(s2, 3u32, 3u32)
+    let st2_entered: EngineState = EngineState.new(root2)
+    root2 = rt_apply_edit(mut st2_entered, move root2, [
+        .SetCell { at: a2_2, input: .Error { code: .Div0 } },
+        .SetCell { at: c3_2, input: rt_formula("=IFERROR(COUNT(A2:D3),-7)") },
+    ])?
+    let r2a: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2_entered, root2, mode.clone())
+    assert(r2a is .Ok(_))
+    assert(rt_bits_of(st2_entered, c3_2) == .Some(0x0000000000000000u64))
+
+    let st2_loaded: EngineState = EngineState.new(root2)
+    let r2b: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2_loaded, root2, mode.clone())
+    assert(r2b is .Ok(_))
+    assert(rt_is_empty_text(st2_loaded, c3_2))
+
+    // Case C: A1 = 5, A3 = =MATCH(5,A1:A4,0) -> 1.0 (stops at A1 before self A3!)
+    let (root3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let a1_3: calc_value.CellKey = rt_cell(s3, 1u32, 1u32)
+    let a3_3: calc_value.CellKey = rt_cell(s3, 3u32, 1u32)
+    let st3: EngineState = EngineState.new(root3)
+    root3 = rt_apply_edit(mut st3, move root3, [
+        .SetCell { at: a1_3, input: rt_num(5.0) },
+        .SetCell { at: a3_3, input: rt_formula("=MATCH(5,A1:A4,0)") },
+    ])?
+    let r3: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st3, root3, mode)
+    assert(r3 is .Ok(_))
+    assert(rt_bits_of(st3, a3_3) == .Some(0x3ff0000000000000u64))
+}
+
+test "bug2: wave-1 spill resolution clears wave-0 circular kept hold for self and downstream" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // adv_f12_chs_0083 (Excel truth: B1 = ATAN2(-1,2), D3 = 0.0)
+    let (root1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s1, 1u32, 3u32)
+    let d3: calc_value.CellKey = rt_cell(s1, 3u32, 4u32)
+    let st1: EngineState = EngineState.new(root1)
+    root1 = rt_apply_edit(mut st1, move root1, [
+        .SetCell { at: b1, input: rt_formula("=IF(ISBLANK(C2),-0.0,IF(ISERROR(C2),0,ATAN2(-1,N(C2))))") },
+        .SetCell { at: c1, input: rt_formula("=_xlfn.SEQUENCE(2,1,1,1)") },
+        .SetCell { at: d3, input: rt_legacy_formula("=IF(N(B1)>0,B3,D3)") },
+    ])?
+    let r1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st1, root1, mode.clone())
+    assert(r1 is .Ok(_))
+    assert(rt_bits_of(st1, b1) == .Some(0x4000468a8ace4df6u64))
+    assert(rt_bits_of(st1, d3) == .Some(0x0000000000000000u64))
+
+    // Downstream D4 = =D3+1 must see D3 = 99 -> D4 = 100 (not held "")
+    let (root2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let b1_2: calc_value.CellKey = rt_cell(s2, 1u32, 2u32)
+    let c1_2: calc_value.CellKey = rt_cell(s2, 1u32, 3u32)
+    let d3_2: calc_value.CellKey = rt_cell(s2, 3u32, 4u32)
+    let d4_2: calc_value.CellKey = rt_cell(s2, 4u32, 4u32)
+    let st2: EngineState = EngineState.new(root2)
+    root2 = rt_apply_edit(mut st2, move root2, [
+        .SetCell { at: b1_2, input: rt_formula("=IF(ISBLANK(C2),-0.0,10)") },
+        .SetCell { at: c1_2, input: rt_formula("=_xlfn.SEQUENCE(2,1,1,1)") },
+        .SetCell { at: d3_2, input: rt_legacy_formula("=IF(B1>0,99,D3)") },
+        .SetCell { at: d4_2, input: rt_legacy_formula("=D3+1") },
+    ])?
+    let r2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2, root2, mode)
+    assert(r2 is .Ok(_))
+    assert(rt_bits_of(st2, d3_2) == .Some(0x4058c00000000000u64))
+    assert(rt_bits_of(st2, d4_2) == .Some(0x4059000000000000u64))
+}
+
+test "bug3 & bug4: iterative below_in admission, add_cyclic, join_sweep, and UnscheduledRead" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // 0027m: acyclic downstream B3 = A1 - C3 waits on C3 (-3.0) -> +3.0
+    let (root1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let st1: EngineState = EngineState.new(root1)
+    let it1: IterationSettings = IterationSettings.new(true, 1u32, 0.0)
+    root1 = rt_apply_edit(mut st1, move root1, [
+        .SetIteration { settings: it1 },
+        .SetCell { at: rt_cell(s1, 2u32, 2u32), input: rt_legacy_formula("=IFERROR(MATCH(A2,D1:D4,0),-5)") },
+        .SetCell { at: rt_cell(s1, 3u32, 2u32), input: rt_formula("=IFERROR(A1-C3,-1)") },
+        .SetCell { at: rt_cell(s1, 3u32, 3u32), input: rt_legacy_formula("=IFERROR(OFFSET(B2,0,-2)+1,-3)") },
+        .SetCell { at: rt_cell(s1, 4u32, 4u32), input: rt_legacy_formula("=IFERROR(A1-D4,-1)") },
+    ])?
+    let r1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st1, root1, mode.clone())
+    assert(r1 is .Ok(_))
+    assert(rt_bits_of(st1, rt_cell(s1, 3u32, 2u32)) == .Some(0x4008000000000000u64))
+
+    // 0004m: dynamic iterative cycle runs full 2 passes -> R4C2=2.0, R4C4=2.0
+    let (root2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1", "Sheet2"])?
+    let s2_1: calc_value.SheetId = sh2[0u64]
+    let s2_2: calc_value.SheetId = sh2[1u64]
+    let st2: EngineState = EngineState.new(root2)
+    let it2: IterationSettings = IterationSettings.new(true, 2u32, 0.0)
+    root2 = rt_apply_edit(mut st2, move root2, [
+        .SetIteration { settings: it2 },
+        .SetCell { at: rt_cell(s2_1, 2u32, 2u32), input: rt_legacy_formula("=IFERROR(INDIRECT(\"Sheet2!C\"&MAX(1,MIN(4,INT(N(C1))))),0)+1") },
+        .SetCell { at: rt_cell(s2_1, 4u32, 2u32), input: rt_legacy_formula("=IFERROR(INDIRECT(\"D\"&MAX(1,MIN(4,INT(N(B2))))),0)+1") },
+        .SetCell { at: rt_cell(s2_1, 4u32, 4u32), input: rt_formula("=IFERROR(B4-Sheet2!C3,-1)") },
+        .SetCell { at: rt_cell(s2_2, 1u32, 3u32), input: rt_legacy_formula("=IFERROR(Sheet1!B2+INDIRECT(\"D\"&1)+SUM(A4:B4),-7)") },
+        .SetCell { at: rt_cell(s2_2, 1u32, 4u32), input: rt_num(14.0) },
+    ])?
+    let r2: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2, root2, mode.clone())
+    assert(r2 is .Ok(_))
+    assert(rt_bits_of(st2, rt_cell(s2_1, 4u32, 2u32)) == .Some(0x4000000000000000u64))
+    assert(rt_bits_of(st2, rt_cell(s2_1, 4u32, 4u32)) == .Some(0x4000000000000000u64))
+
+    // 0089m: 4-node dynamic iterative cycle -> C1=4.0, C3=5.0, D4=6.0
+    let (root3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let st3: EngineState = EngineState.new(root3)
+    let it3: IterationSettings = IterationSettings.new(true, 4u32, 0.0001)
+    root3 = rt_apply_edit(mut st3, move root3, [
+        .SetIteration { settings: it3 },
+        .SetCell { at: rt_cell(s3, 1u32, 3u32), input: rt_formula("=IFERROR(SUM(A2#),-4)") },
+        .SetCell { at: rt_cell(s3, 2u32, 1u32), input: rt_legacy_formula("=IFERROR(ROUND(D4,0),-6)") },
+        .SetCell { at: rt_cell(s3, 2u32, 3u32), input: rt_formula("=IFERROR(INDIRECT(\"A\"&MAX(1,MIN(4,INT(N(D4))))),0)+1") },
+        .SetCell { at: rt_cell(s3, 3u32, 3u32), input: rt_formula("=IFERROR(INDIRECT(\"C\"&MAX(1,MIN(4,INT(N(B4))))),0)+1") },
+        .SetCell { at: rt_cell(s3, 4u32, 4u32), input: rt_formula("=IFERROR(C3+INDIRECT(\"B\"&2)+SUM(C2:C2),-7)") },
+    ])?
+    let r3: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st3, root3, mode.clone())
+    assert(r3 is .Ok(_))
+    assert(rt_bits_of(st3, rt_cell(s3, 1u32, 3u32)) == .Some(0x4010000000000000u64))
+    assert(rt_bits_of(st3, rt_cell(s3, 3u32, 3u32)) == .Some(0x4014000000000000u64))
+    assert(rt_bits_of(st3, rt_cell(s3, 4u32, 4u32)) == .Some(0x4018000000000000u64))
+
+    // 0027: dynamic cycle member reading uncomputed static precedent -> UnscheduledRead(R3C2, R3C3)
+    let (root4, sh4): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s4: calc_value.SheetId = sh4[0u64]
+    let st4: EngineState = EngineState.new(root4)
+    let it4: IterationSettings = IterationSettings.new(true, 1u32, 0.0)
+    root4 = rt_apply_edit(mut st4, move root4, [
+        .SetIteration { settings: it4 },
+        .SetCell { at: rt_cell(s4, 1u32, 1u32), input: rt_legacy_formula("=IF(ISBLANK(D2),-0.0,IF(ISERROR(D2),0,ATAN2(-1,N(D2))))") },
+        .SetCell { at: rt_cell(s4, 1u32, 2u32), input: rt_formula("=OFFSET(A1,2,1)") },
+        .SetCell { at: rt_cell(s4, 2u32, 4u32), input: rt_formula("=IFERROR(ROUND(B1,-308),-6)") },
+        .SetCell { at: rt_cell(s4, 3u32, 2u32), input: rt_formula("=IFERROR(A1-C3,-1)") },
+        .SetCell { at: rt_cell(s4, 3u32, 3u32), input: rt_legacy_formula("=IFERROR(OFFSET(B2,0,-2)+1,-3)") },
+    ])?
+    let r4: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st4, root4, mode)
+    match r4 {
+        .Err(.UnscheduledRead { reader, target }) => {
+            assert(reader == rt_cell(s4, 3u32, 2u32))
+            assert(target == rt_cell(s4, 3u32, 3u32))
+        }
+        _ => assert(false)
+    }
+}
+
+test "bug5: evaluation_seed uses pass.ordinal and 0-based evaluation across sweeps, spill sizing, and F9" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Repro 1: iterative RAND() -> exact 0-ULP 0x3fe6287ae7751137
+    let (root1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let st1: EngineState = EngineState.new(root1)
+    st1.set_random_seed(12345u64)
+    let it1: IterationSettings = IterationSettings.new(true, 2u32, 0.0)
+    root1 = rt_apply_edit(mut st1, move root1, [
+        .SetIteration { settings: it1 },
+        .SetCell { at: a1, input: rt_formula("=A1+RAND()") },
+    ])?
+    let r1: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st1, root1, mode.clone())
+    assert(r1 is .Ok(_))
+    assert(rt_bits_of(st1, a1) == .Some(0x3fe6287ae7751137u64))
+
+    // Repro 2: volatile dynamic spill sizing -> Step 0 #SPILL!/#SPILL!, Step 2 1.0/45.0
+    let (root2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let a1_2: calc_value.CellKey = rt_cell(s2, 1u32, 1u32)
+    let b1_2: calc_value.CellKey = rt_cell(s2, 1u32, 2u32)
+    let e1_2: calc_value.CellKey = rt_cell(s2, 1u32, 5u32)
+    let st2: EngineState = EngineState.new(root2)
+    st2.set_random_seed(12345u64)
+    root2 = rt_apply_edit(mut st2, move root2, [
+        .SetCell { at: a1_2, input: rt_formula("=_xlfn.SEQUENCE(1+MOD(INT(RAND()*1000000),9))") },
+        .SetCell { at: b1_2, input: rt_formula("=SUM(A1#)") },
+    ])?
+    let r2a: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2, root2, mode.clone())
+    assert(r2a is .Ok(_))
+    assert(rt_err_val(st2, a1_2) == .Some(.Spill))
+    assert(rt_err_val(st2, b1_2) == .Some(.Spill))
+
+    root2 = rt_apply_edit(mut st2, move root2, [
+        .SetCell { at: e1_2, input: rt_num(1.0) },
+    ])?
+    let r2b: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st2, root2, mode.clone())
+    assert(r2b is .Ok(_))
+    assert(rt_bits_of(st2, a1_2) == .Some(0x3ff0000000000000u64))
+    assert(rt_bits_of(st2, b1_2) == .Some(0x4046800000000000u64))
+
+    // Repro 3: detached F9 FormulaInspection.random_stream replays exact same RAND() bits
+    let (root3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let a1_3: calc_value.CellKey = rt_cell(s3, 1u32, 1u32)
+    let st3: EngineState = EngineState.new(root3)
+    st3.set_random_seed(12345u64)
+    root3 = rt_apply_edit(mut st3, move root3, [
+        .SetCell { at: a1_3, input: rt_formula("=RAND()") },
+    ])?
+    let r3: Result<ValueDelta, RecalcFailure> = rt_recalc(mut st3, root3, mode.clone())
+    assert(r3 is .Ok(_))
+    let .Some(cell_bits) = rt_bits_of(st3, a1_3) else { assert(false); return }
+    let insp: FormulaInspection = match FormulaInspection.new(st3, root3, calc_fml.CallableBindings.new(), a1_3) {
+        .Ok(ins) => move ins
+        .Err(_) => { assert(false); return }
+    }
+    let replay_rs: RandomStream = insp.random_stream(st3)
+    let replayed: f64 = replay_rs.next_unit()
+    assert(std.f64.to_bits(replayed) == cell_bits)
+}
+
+// ---------------------------------------------------------------------------
+// Iteration 2 Regression Tests (Fixes 1-5)
+// ---------------------------------------------------------------------------
+
+test "iter2_fix1: parallel RAND() rewave evaluation_seed matches serial bit-for-bit" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (r_ser, sh_ser): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh_ser[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let b2: calc_value.CellKey = rt_cell(s1, 2u32, 2u32)
+    let e5: calc_value.CellKey = rt_cell(s1, 5u32, 5u32)
+
+    let st_ser: EngineState = EngineState.new(r_ser)
+    st_ser.set_random_seed(12345u64)
+    r_ser = rt_apply_edit(mut st_ser, move r_ser, [
+        .SetCell { at: a1, input: rt_formula("=_xlfn.SEQUENCE(1+MOD(INT(RAND()*1000000),6))") },
+        .SetCell { at: b1, input: rt_legacy_formula("=SUM(A1#)+RAND()") },
+        .SetCell { at: b2, input: rt_legacy_formula("=RAND()") },
+    ])?
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+    r_ser = rt_apply_edit(mut st_ser, move r_ser, [.SetCell { at: e5, input: rt_num(1.0) }])?
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+
+    let (r_par, sh_par): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let sp: calc_value.SheetId = sh_par[0u64]
+    let a1p: calc_value.CellKey = rt_cell(sp, 1u32, 1u32)
+    let b1p: calc_value.CellKey = rt_cell(sp, 1u32, 2u32)
+    let b2p: calc_value.CellKey = rt_cell(sp, 2u32, 2u32)
+    let e5p: calc_value.CellKey = rt_cell(sp, 5u32, 5u32)
+
+    let st_par: EngineState = EngineState.new(r_par)
+    st_par.set_random_seed(12345u64)
+    st_par.set_threads(4u64)
+    st_par.set_parallel_minimum(2u64, 2u64)
+    r_par = rt_apply_edit(mut st_par, move r_par, [
+        .SetCell { at: a1p, input: rt_formula("=_xlfn.SEQUENCE(1+MOD(INT(RAND()*1000000),6))") },
+        .SetCell { at: b1p, input: rt_legacy_formula("=SUM(A1#)+RAND()") },
+        .SetCell { at: b2p, input: rt_legacy_formula("=RAND()") },
+    ])?
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+    r_par = rt_apply_edit(mut st_par, move r_par, [.SetCell { at: e5p, input: rt_num(1.0) }])?
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+
+    assert(rt_bits_of(st_ser, b1) == .Some(0x401a60c164df5622u64))
+    assert(rt_bits_of(st_par, b1p) == rt_bits_of(st_ser, b1))
+    assert(rt_bits_of(st_par, b2p) == rt_bits_of(st_ser, b2))
+}
+
+test "iter2_fix2: mutual-cycle SUM and MATCH short-circuit without certificate ping-pong" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Repro 1A-1: SUM mutual cycle with early #DIV/0! then edit activates real cycle
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let a2: calc_value.CellKey = rt_cell(s1, 2u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let st1: EngineState = EngineState.new(r1)
+    r1 = rt_apply_edit(mut st1, move r1, [
+        .SetCell { at: a1, input: .Error { code: .Div0 } },
+        .SetCell { at: a2, input: rt_formula("=B1+1") },
+        .SetCell { at: b1, input: rt_formula("=SUM(A1:A3)") },
+    ])?
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_err_val(st1, b1) == .Some(.Div0))
+    assert(rt_err_val(st1, a2) == .Some(.Div0))
+    r1 = rt_apply_edit(mut st1, move r1, [.SetCell { at: a1, input: rt_num(3.0) }])?
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_err_val(st1, b1) == .Some(.Div0))
+    assert(rt_err_val(st1, a2) == .Some(.Div0))
+
+    // Repro 1A-2: MATCH mutual cycle with early hit then edit activates real cycle
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let a1_2: calc_value.CellKey = rt_cell(s2, 1u32, 1u32)
+    let a2_2: calc_value.CellKey = rt_cell(s2, 2u32, 1u32)
+    let b1_2: calc_value.CellKey = rt_cell(s2, 1u32, 2u32)
+    let st2: EngineState = EngineState.new(r2)
+    r2 = rt_apply_edit(mut st2, move r2, [
+        .SetCell { at: a1_2, input: rt_text("hit") },
+        .SetCell { at: a2_2, input: rt_formula("=B1+1") },
+        .SetCell { at: b1_2, input: rt_formula("=MATCH(\"hit\",A1:A3,0)") },
+    ])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, b1_2) == .Some(std.f64.to_bits(1.0)))
+    assert(rt_bits_of(st2, a2_2) == .Some(std.f64.to_bits(2.0)))
+    r2 = rt_apply_edit(mut st2, move r2, [.SetCell { at: a1_2, input: rt_text("miss") }])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, b1_2) == .Some(std.f64.to_bits(1.0)))
+    assert(rt_bits_of(st2, a2_2) == .Some(std.f64.to_bits(2.0)))
+}
+
+test "iter2_fix3: manual-entry OFFSET self-spill anchor read and deferred spill_anchor on early error" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Part A: offset_self_spill_1cell_after_set spills 2x2 [[0,0],[0,0]]
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let d3: calc_value.CellKey = rt_cell(s1, 3u32, 4u32)
+    let e3: calc_value.CellKey = rt_cell(s1, 3u32, 5u32)
+    let d4: calc_value.CellKey = rt_cell(s1, 4u32, 4u32)
+    let e4: calc_value.CellKey = rt_cell(s1, 4u32, 5u32)
+    let st1: EngineState = EngineState.new(r1)
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    r1 = rt_apply_edit(mut st1, move r1, [
+        .SetCell { at: d3, input: rt_formula("=IFERROR(OFFSET(D3,0,0,2,2),-13)") },
+    ])?
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_bits_of(st1, d3) == .Some(0u64))
+    match st1.spill(d3) {
+        .Some(sp) => {
+            assert(sp.area() == rt_area(s1, 3u32, 4u32, 4u32, 5u32))
+            assert(sp.value_at(d3).as_number() == .Some(0.0))
+            assert(sp.value_at(e3).as_number() == .Some(0.0))
+            assert(sp.value_at(d4).as_number() == .Some(0.0))
+            assert(sp.value_at(e4).as_number() == .Some(0.0))
+        }
+        .None => assert(false)
+    }
+
+    // Part B: error BEFORE self on manually entered Dynamic SUBTOTAL must NOT set spill_anchor (-8.0)
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let c1_2: calc_value.CellKey = rt_cell(s2, 1u32, 3u32)
+    let d3_2: calc_value.CellKey = rt_cell(s2, 3u32, 4u32)
+    let st2: EngineState = EngineState.new(r2)
+    r2 = rt_apply_edit(mut st2, move r2, [.SetCell { at: c1_2, input: .Error { code: .NA } }])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    r2 = rt_apply_edit(mut st2, move r2, [
+        .SetCell { at: d3_2, input: rt_formula("=IFERROR(SUBTOTAL(9,A1:D4),-8)") },
+    ])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, d3_2) == .Some(std.f64.to_bits(-8.0)))
+
+    // Part C: error AFTER self on manually entered Dynamic SUM commits spill_anchor -> circular hold 0.0
+    let (r3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let d3_3: calc_value.CellKey = rt_cell(s3, 3u32, 4u32)
+    let d4_3: calc_value.CellKey = rt_cell(s3, 4u32, 4u32)
+    let st3: EngineState = EngineState.new(r3)
+    r3 = rt_apply_edit(mut st3, move r3, [.SetCell { at: d4_3, input: .Error { code: .Div0 } }])?
+    assert(rt_recalc(mut st3, r3, mode) is .Ok(_))
+    r3 = rt_apply_edit(mut st3, move r3, [
+        .SetCell { at: d3_3, input: rt_formula("=IFERROR(SUM(A1:D4),-8)") },
+    ])?
+    assert(rt_recalc(mut st3, r3, mode) is .Ok(_))
+    assert(rt_bits_of(st3, d3_3) == .Some(0u64))
+}
+
+test "iter2_fix4: range-consuming SUBTOTAL, SMALL, AND, SUMPRODUCT short-circuit before self" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let exprs: [str; 4] = [
+        "=IFERROR(SUBTOTAL(9,A2:D3),-7)",
+        "=IFERROR(SMALL(A2:D3,1),-7)",
+        "=IFERROR(AND(A2:D3),-7)",
+        "=IFERROR(SUMPRODUCT(A2:D3),-7)",
+    ]
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+        let s: calc_value.SheetId = sheets[0u64]
+        let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+        let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+        let st: EngineState = EngineState.new(root)
+        root = rt_apply_edit(mut st, move root, [
+            .SetCell { at: a2, input: .Error { code: .Div0 } },
+            .SetCell { at: c3, input: rt_formula(exprs[ei]) },
+        ])?
+        assert(rt_recalc(mut st, root, mode) is .Ok(_))
+        assert(rt_bits_of(st, c3) == .Some(std.f64.to_bits(-7.0)))
+        ei = ei + 1u64
+    }
+}
+
+test "iter2_fix5: MissingInput before self-cycle preserves MissingInput refusal" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // SUM over compile-rejected formula at A1 before self-cycle at A4
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let a4: calc_value.CellKey = rt_cell(s1, 4u32, 1u32)
+    let a5: calc_value.CellKey = rt_cell(s1, 5u32, 1u32)
+    let st1: EngineState = EngineState.new(r1)
+    r1 = rt_apply_edit(mut st1, move r1, [
+        .SetCell { at: a1, input: rt_formula("={1;1/0;3}") },
+        .SetCell { at: a4, input: rt_formula("=SUM(A1:A5)") },
+        .SetCell { at: a5, input: rt_num(99.0) },
+    ])?
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    match st1.result(a4) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a1)
+        }
+        _ => assert(false)
+    }
+
+    // COUNT over compile-rejected formula at A1 before self-cycle at A3
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let a1_2: calc_value.CellKey = rt_cell(s2, 1u32, 1u32)
+    let a2_2: calc_value.CellKey = rt_cell(s2, 2u32, 1u32)
+    let a3_2: calc_value.CellKey = rt_cell(s2, 3u32, 1u32)
+    let st2: EngineState = EngineState.new(r2)
+    r2 = rt_apply_edit(mut st2, move r2, [
+        .SetCell { at: a1_2, input: rt_formula("={1;1/0;3}") },
+        .SetCell { at: a2_2, input: rt_num(5.0) },
+        .SetCell { at: a3_2, input: rt_formula("=COUNT(A1:A4)") },
+    ])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    match st2.result(a3_2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a1_2)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter3_fix1_iterative_short_circuit_no_join_sweep" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Case A: iter3_bug1_sum_4cell — SUM short-circuits on C1=#N/A before cyclic C2==C2
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let c1: calc_value.CellKey = rt_cell(s1, 1u32, 3u32)
+    let c2: calc_value.CellKey = rt_cell(s1, 2u32, 3u32)
+    let b4: calc_value.CellKey = rt_cell(s1, 4u32, 2u32)
+    let c4: calc_value.CellKey = rt_cell(s1, 4u32, 3u32)
+    r1 = r1.apply(OpBatch.new(r1.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: c1, input: .Error { code: .NA } },
+        .SetCell { at: c2, input: rt_formula("=C2") },
+        .SetCell { at: b4, input: rt_formula("=B4+C4") },
+        .SetCell { at: c4, input: rt_formula("=IFERROR(SUM(B1:C3),-1)") },
+    ]))?
+    let st1: EngineState = EngineState.new(r1)
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_bits_of(st1, c4) == .Some(std.f64.to_bits(-1.0)))
+    assert(rt_bits_of(st1, b4) == .Some(std.f64.to_bits(-1.0)))
+
+    // Case B: iter3_bug1_match_4cell — MATCH short-circuits on C1=5 before cyclic C3==C3
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let c1_2: calc_value.CellKey = rt_cell(s2, 1u32, 3u32)
+    let c3_2: calc_value.CellKey = rt_cell(s2, 3u32, 3u32)
+    let b4_2: calc_value.CellKey = rt_cell(s2, 4u32, 2u32)
+    let c4_2: calc_value.CellKey = rt_cell(s2, 4u32, 3u32)
+    r2 = r2.apply(OpBatch.new(r2.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: c1_2, input: rt_num(5.0) },
+        .SetCell { at: c3_2, input: rt_formula("=C3") },
+        .SetCell { at: b4_2, input: rt_formula("=B4+C4") },
+        .SetCell { at: c4_2, input: rt_formula("=MATCH(5,C1:C3,0)") },
+    ]))?
+    let st2: EngineState = EngineState.new(r2)
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, c4_2) == .Some(std.f64.to_bits(1.0)))
+    assert(rt_bits_of(st2, b4_2) == .Some(std.f64.to_bits(1.0)))
+}
+
+test "iter3_fix2_spill_gap_short_circuit_no_rewave" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Case A: fa_spill_gap_SUM
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let a2: calc_value.CellKey = rt_cell(s1, 2u32, 1u32)
+    let b2: calc_value.CellKey = rt_cell(s1, 2u32, 2u32)
+    let d1: calc_value.CellKey = rt_cell(s1, 1u32, 4u32)
+    let st1: EngineState = EngineState.new(r1)
+    r1 = rt_apply_edit(mut st1, move r1, [
+        .SetCell { at: b1, input: .Error { code: .Div0 } },
+        .SetCell { at: a2, input: rt_formula("=_xlfn.SEQUENCE(1,3)+D1") },
+        .SetCell { at: d1, input: rt_formula("=SUM(B1:B5)") },
+    ])?
+    let evs1: Vec<TraceEvent> = provide { RecalcTrace.Capture } {
+        assert(recalculate(mut st1, r1, mode) is .Ok(_))
+        RecalcTraceControl.take_events()
+    }
+    assert(rt_err_val(st1, d1) == .Some(.Div0))
+    assert(rt_err_val(st1, a2) == .Some(.Div0))
+    match st1.spills.covering(b2) {
+        .Some(sp) => assert(sp.value_at(b2).as_error() == .Some(.Div0))
+        .None => assert(false)
+    }
+    let waves1: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < evs1.len() {
+        if evs1[wi] is .Wave { .. } { waves1 = waves1 + 1u64 }
+        wi = wi + 1u64
+    }
+    assert(waves1 <= 1u64)
+
+    // Case B: fa_spill_gap_MATCH
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let b1_2: calc_value.CellKey = rt_cell(s2, 1u32, 2u32)
+    let a2_2: calc_value.CellKey = rt_cell(s2, 2u32, 1u32)
+    let b2_2: calc_value.CellKey = rt_cell(s2, 2u32, 2u32)
+    let d1_2: calc_value.CellKey = rt_cell(s2, 1u32, 4u32)
+    let st2: EngineState = EngineState.new(r2)
+    r2 = rt_apply_edit(mut st2, move r2, [
+        .SetCell { at: b1_2, input: rt_text("hit") },
+        .SetCell { at: a2_2, input: rt_formula("=_xlfn.SEQUENCE(1,3)+D1") },
+        .SetCell { at: d1_2, input: rt_formula("=MATCH(\"hit\",B1:B5,0)") },
+    ])?
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, d1_2) == .Some(std.f64.to_bits(1.0)))
+    assert(rt_bits_of(st2, a2_2) == .Some(std.f64.to_bits(2.0)))
+    match st2.spills.covering(b2_2) {
+        .Some(sp) => assert(sp.value_at(b2_2).as_number() == .Some(3.0))
+        .None => assert(false)
+    }
+
+    // Case C: fa_err_then_spill_gap_then_cyc_SUM (trailing pending cycle B3)
+    let (r3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let b1_3: calc_value.CellKey = rt_cell(s3, 1u32, 2u32)
+    let a2_3: calc_value.CellKey = rt_cell(s3, 2u32, 1u32)
+    let b2_3: calc_value.CellKey = rt_cell(s3, 2u32, 2u32)
+    let b3_3: calc_value.CellKey = rt_cell(s3, 3u32, 2u32)
+    let d1_3: calc_value.CellKey = rt_cell(s3, 1u32, 4u32)
+    let st3: EngineState = EngineState.new(r3)
+    r3 = rt_apply_edit(mut st3, move r3, [
+        .SetCell { at: b1_3, input: .Error { code: .Div0 } },
+        .SetCell { at: a2_3, input: rt_formula("=_xlfn.SEQUENCE(1,3)+D1") },
+        .SetCell { at: b3_3, input: rt_formula("=D1+1") },
+        .SetCell { at: d1_3, input: rt_formula("=SUM(B1:B5)") },
+    ])?
+    assert(rt_recalc(mut st3, r3, mode) is .Ok(_))
+    assert(rt_err_val(st3, d1_3) == .Some(.Div0))
+    assert(rt_err_val(st3, a2_3) == .Some(.Div0))
+    assert(rt_err_val(st3, b3_3) == .Some(.Div0))
+    match st3.spills.covering(b2_3) {
+        .Some(sp) => assert(sp.value_at(b2_3).as_error() == .Some(.Div0))
+        .None => assert(false)
+    }
+}
+
+test "iter3_fix3_skip_repeats_unsettled_dc_hsa5" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: a2, input: rt_formula("=IFERROR(SUM(Sheet1!D3#),-5)") },
+        .SetCell { at: c2, input: rt_formula("=IFERROR(TRANSPOSE(A1:D4),-10)") },
+        .SetCell { at: d1, input: rt_legacy_formula("=IFERROR(SUMPRODUCT(B2:D4),-14)") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    state.set_random_seed(83257636u64)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+
+    root = rt_apply_edit(mut state, move root, [
+        .SetIteration { settings: IterationSettings.new(false, 3u32, 0.5) },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-hsa5")
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter3_fix4_parallel_manual_prior_blank_read" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Serial baseline: Manual workbook + expanding spill A1 reading A2 + downstream C1..C4
+    let (r_ser, sh_ser): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let ss: calc_value.SheetId = sh_ser[0u64]
+    let a1s: calc_value.CellKey = rt_cell(ss, 1u32, 1u32)
+    let z1s: calc_value.CellKey = rt_cell(ss, 1u32, 26u32)
+    let c1s: calc_value.CellKey = rt_cell(ss, 1u32, 3u32)
+    let c2s: calc_value.CellKey = rt_cell(ss, 2u32, 3u32)
+    let c3s: calc_value.CellKey = rt_cell(ss, 3u32, 3u32)
+    let c4s: calc_value.CellKey = rt_cell(ss, 4u32, 3u32)
+    let st_ser: EngineState = EngineState.new(r_ser)
+    let facts_ser: WorkbookFactsSnapshot = WorkbookFactsSnapshot.empty()
+    facts_ser.calculation_mode = .Some(.Manual)
+    st_ser.set_workbook_facts(.Some(move facts_ser))
+    r_ser = rt_apply_edit(mut st_ser, move r_ser, [
+        .SetCell { at: z1s, input: rt_num(0.0) },
+        .SetCell { at: a1s, input: rt_formula("=IF(Z1=1,_xlfn.SEQUENCE(3)+N(A2),0)") },
+        .SetCell { at: c1s, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c2s, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c3s, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c4s, input: rt_legacy_formula("=A2+Z1") },
+    ])?
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+    r_ser = rt_apply_edit(mut st_ser, move r_ser, [.SetCell { at: z1s, input: rt_num(1.0) }])?
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+
+    // Parallel run with parallel_minimum = (2, 2) and threads = 4
+    let (r_par, sh_par): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let sp: calc_value.SheetId = sh_par[0u64]
+    let a1p: calc_value.CellKey = rt_cell(sp, 1u32, 1u32)
+    let z1p: calc_value.CellKey = rt_cell(sp, 1u32, 26u32)
+    let c1p: calc_value.CellKey = rt_cell(sp, 1u32, 3u32)
+    let c2p: calc_value.CellKey = rt_cell(sp, 2u32, 3u32)
+    let c3p: calc_value.CellKey = rt_cell(sp, 3u32, 3u32)
+    let c4p: calc_value.CellKey = rt_cell(sp, 4u32, 3u32)
+    let st_par: EngineState = EngineState.new(r_par)
+    st_par.set_threads(4u64)
+    st_par.set_parallel_minimum(2u64, 2u64)
+    let facts_par: WorkbookFactsSnapshot = WorkbookFactsSnapshot.empty()
+    facts_par.calculation_mode = .Some(.Manual)
+    st_par.set_workbook_facts(.Some(move facts_par))
+    r_par = rt_apply_edit(mut st_par, move r_par, [
+        .SetCell { at: z1p, input: rt_num(0.0) },
+        .SetCell { at: a1p, input: rt_formula("=IF(Z1=1,_xlfn.SEQUENCE(3)+N(A2),0)") },
+        .SetCell { at: c1p, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c2p, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c3p, input: rt_legacy_formula("=A2+Z1") },
+        .SetCell { at: c4p, input: rt_legacy_formula("=A2+Z1") },
+    ])?
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+    r_par = rt_apply_edit(mut st_par, move r_par, [.SetCell { at: z1p, input: rt_num(1.0) }])?
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+
+    let ser_cs: [calc_value.CellKey; 4] = [c1s, c2s, c3s, c4s]
+    let par_cs: [calc_value.CellKey; 4] = [c1p, c2p, c3p, c4p]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        assert(rt_bits_of(st_ser, ser_cs[ci]) == .Some(std.f64.to_bits(1.0)))
+        assert(rt_bits_of(st_par, par_cs[ci]) == .Some(std.f64.to_bits(1.0)))
+        match st_ser.result(ser_cs[ci]) {
+            .Some(.Calculated { calculation, .. }) => assert(calculation.held_by_circular_rule())
+            _ => assert(false)
+        }
+        match st_par.result(par_cs[ci]) {
+            .Some(.Calculated { calculation, .. }) => assert(calculation.held_by_circular_rule())
+            _ => assert(false)
+        }
+        ci = ci + 1u64
+    }
+}
+
+test "iter4_fix1_spill_reservation_producer_version" {
+    // Regression for iter4_bug1_spill_reservation_cold_4cell:
+    // SpillReservation must use reservation_producer_version_at (and empty blanks),
+    // matching Rust contract.rs:1793-1811 and recalc.rs:8879-8897.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let b2: calc_value.CellKey = rt_cell(s, 2u32, 2u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    let d2: calc_value.CellKey = rt_cell(s, 2u32, 4u32)
+    let a3b4: calc_value.GridArea = rt_area(s, 3u32, 1u32, 4u32, 2u32)
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetCell { at: b2, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+        .SetCell { at: c2, input: rt_legacy_formula("=IF(ISBLANK(D3),-2,C1+1)") },
+        .SetCell { at: d2, input: rt_formula("=IFERROR(OFFSET(C1,0,0,2,1),-12)") },
+        .SetArray {
+            array: ArrayFormula.new(a3b4, .Dynamic { collapsed: false }),
+            input: rt_legacy_formula("={1,2;3,4}"),
+        },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+
+    // s0: C2 unsettled spill sizing (dc-b1l), D2 unsettled certificate (dc-hsa5)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(c2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-b1l")
+        }
+        _ => assert(false)
+    }
+    match state.result(d2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-hsa5")
+        }
+        _ => assert(false)
+    }
+
+    // s1 (zero edits): B2 (#SPILL!) stays nonvolatile and A3's SpillReservation stays valid,
+    // so C2 is NOT spuriously dirtied; D2 reads C2's published NotModeled(dc-b1l) and returns
+    // MissingInput(R2C3), NOT stale dc-hsa5.
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(c2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-b1l")
+        }
+        _ => assert(false)
+    }
+    match state.result(d2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == c2)
+        }
+        _ => assert(false)
+    }
+
+    // s2 (zero edits): remains stably MissingInput(R2C3)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(d2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == c2)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter4_fix2_post_iteration_certificate_repair" {
+    // Regression for iter4_bug2_cert_repair_iter_3cell:
+    // queue_certificate_repairs must run once iterative passes finish (next_pass == false),
+    // matching Rust recalc.rs:8415-8444 & 2519-2525, so Wave-1 certificate repair updates
+    // R1C1 from Wave-0 MissingInput(R3C2) to Wave-1 MissingInput(R3C1).
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let a3: calc_value.CellKey = rt_cell(s, 3u32, 1u32)
+    let b3: calc_value.CellKey = rt_cell(s, 3u32, 2u32)
+    let a3b4: calc_value.GridArea = rt_area(s, 3u32, 1u32, 4u32, 2u32)
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: a1, input: rt_formula("=IFERROR(SUM(A3:C3),-13)") },
+        .SetCell { at: b1, input: rt_formula("=IFERROR(LARGE(D2:D4,1),-11)") },
+        .SetArray {
+            array: ArrayFormula.new(a3b4, .Dynamic { collapsed: false }),
+            input: rt_legacy_formula("=IFERROR(SUM(B1:B3)+{1,2;3,4},-6)"),
+        },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, b1) == .Some(std.f64.to_bits(-11.0)))
+    match state.result(a3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == b3)
+        }
+        _ => assert(false)
+    }
+    match state.result(a1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a3)
+        }
+        _ => assert(false)
+    }
+}
+
+priv fn rt_spill_bits_of(state: EngineState, at: calc_value.CellKey) -> Option<u64> {
+    match state.spill_covering(at) {
+        .Some(sp) => match sp.value_at(at).as_number() {
+            .Some(v) => .Some(std.f64.to_bits(v))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+test "iter5_fix1_not_modeled_result_stamp_cold" {
+    // Regression for path1_eval_fault_2cell_cold & nm_bug_offset_3cell_cascade:
+    // .NotModeled results must carry ResultStamp (completion: EngineRefusal, blank_reads: [])
+    // so queue_certificate_repairs repairs dynamic readers whose target spills later in Wave 0.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Case 1: INDIRECT("E2") + INFO("directory") -> repaired to 42.0
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let c1_1: calc_value.CellKey = rt_cell(s1, 1u32, 3u32)
+    let e1_1: calc_value.CellKey = rt_cell(s1, 1u32, 5u32)
+    let e2_1: calc_value.CellKey = rt_cell(s1, 2u32, 5u32)
+    r1 = r1.apply(OpBatch.new(r1.revision(), [
+        .SetCell { at: c1_1, input: rt_formula("=IF(ISBLANK(INDIRECT(\"E2\")),INFO(\"directory\"),42)") },
+        .SetCell { at: e1_1, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st1: EngineState = EngineState.new(r1)
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_bits_of(st1, c1_1) == .Some(std.f64.to_bits(42.0)))
+    assert(rt_spill_bits_of(st1, e2_1) == .Some(std.f64.to_bits(2.0)))
+
+    // Case 2: OFFSET(D1,1,1) + downstream =C1+10 cascade -> repaired to 42.0 and 52.0
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let c1_2: calc_value.CellKey = rt_cell(s2, 1u32, 3u32)
+    let d1_2: calc_value.CellKey = rt_cell(s2, 1u32, 4u32)
+    let e1_2: calc_value.CellKey = rt_cell(s2, 1u32, 5u32)
+    let e2_2: calc_value.CellKey = rt_cell(s2, 2u32, 5u32)
+    r2 = r2.apply(OpBatch.new(r2.revision(), [
+        .SetCell { at: c1_2, input: rt_formula("=IF(ISBLANK(OFFSET(D1,1,1)),INFO(\"directory\"),42)") },
+        .SetCell { at: d1_2, input: rt_formula("=C1+10") },
+        .SetCell { at: e1_2, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st2: EngineState = EngineState.new(r2)
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, c1_2) == .Some(std.f64.to_bits(42.0)))
+    assert(rt_bits_of(st2, d1_2) == .Some(std.f64.to_bits(52.0)))
+    assert(rt_spill_bits_of(st2, e2_2) == .Some(std.f64.to_bits(2.0)))
+}
+
+test "iter5_fix1_not_modeled_result_stamp_iteration" {
+    // Regression for path1_iter_unrelated_dyn_cycle_max1:
+    // With iteration=true and an unrelated dynamic cycle F2, Wave-0 non-iterating
+    // .NotModeled cell C1 is stamped and repaired after iterative passes finish.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let e1: calc_value.CellKey = rt_cell(s, 1u32, 5u32)
+    let e2: calc_value.CellKey = rt_cell(s, 2u32, 5u32)
+    let f2: calc_value.CellKey = rt_cell(s, 2u32, 6u32)
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: c1, input: rt_formula("=IF(ISBLANK(INDIRECT(\"E2\")),INFO(\"directory\"),42)") },
+        .SetCell { at: e1, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+        .SetCell { at: f2, input: rt_formula("=INDIRECT(\"F2\")+2") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, c1) == .Some(std.f64.to_bits(42.0)))
+    assert(rt_spill_bits_of(state, e2) == .Some(std.f64.to_bits(2.0)))
+    assert(rt_bits_of(state, f2) == .Some(std.f64.to_bits(2.0)))
+}
+
+test "iter5_fix1_not_modeled_result_stamp_parallel_legacy" {
+    // Verifies parallel worker .NotModeled stamping (recalc_parallel.blood) matches
+    // serial bit-for-bit when a LegacyCell dynamic reader runs inside a parallel Wave-0 level
+    // before a Dynamic spill barrier E1.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    let (r_ser, sh_ser): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let ss: calc_value.SheetId = sh_ser[0u64]
+    let c1s: calc_value.CellKey = rt_cell(ss, 1u32, 3u32)
+    let e1s: calc_value.CellKey = rt_cell(ss, 1u32, 5u32)
+    let e2s: calc_value.CellKey = rt_cell(ss, 2u32, 5u32)
+    r_ser = r_ser.apply(OpBatch.new(r_ser.revision(), [
+        .SetCell { at: rt_cell(ss, 1u32, 1u32), input: rt_legacy_formula("=1+1") },
+        .SetCell { at: rt_cell(ss, 2u32, 1u32), input: rt_legacy_formula("=2+2") },
+        .SetCell { at: rt_cell(ss, 3u32, 1u32), input: rt_legacy_formula("=3+3") },
+        .SetCell { at: rt_cell(ss, 4u32, 1u32), input: rt_legacy_formula("=4+4") },
+        .SetCell { at: rt_cell(ss, 1u32, 2u32), input: rt_legacy_formula("=5+5") },
+        .SetCell { at: rt_cell(ss, 2u32, 2u32), input: rt_legacy_formula("=6+6") },
+        .SetCell { at: c1s, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"E2\")),INFO(\"directory\"),42)") },
+        .SetCell { at: e1s, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st_ser: EngineState = EngineState.new(r_ser)
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+
+    let (r_par, sh_par): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let sp: calc_value.SheetId = sh_par[0u64]
+    let c1p: calc_value.CellKey = rt_cell(sp, 1u32, 3u32)
+    let e1p: calc_value.CellKey = rt_cell(sp, 1u32, 5u32)
+    let e2p: calc_value.CellKey = rt_cell(sp, 2u32, 5u32)
+    r_par = r_par.apply(OpBatch.new(r_par.revision(), [
+        .SetCell { at: rt_cell(sp, 1u32, 1u32), input: rt_legacy_formula("=1+1") },
+        .SetCell { at: rt_cell(sp, 2u32, 1u32), input: rt_legacy_formula("=2+2") },
+        .SetCell { at: rt_cell(sp, 3u32, 1u32), input: rt_legacy_formula("=3+3") },
+        .SetCell { at: rt_cell(sp, 4u32, 1u32), input: rt_legacy_formula("=4+4") },
+        .SetCell { at: rt_cell(sp, 1u32, 2u32), input: rt_legacy_formula("=5+5") },
+        .SetCell { at: rt_cell(sp, 2u32, 2u32), input: rt_legacy_formula("=6+6") },
+        .SetCell { at: c1p, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"E2\")),INFO(\"directory\"),42)") },
+        .SetCell { at: e1p, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st_par: EngineState = EngineState.new(r_par)
+    st_par.set_threads(4u64)
+    st_par.set_parallel_minimum(2u64, 2u64)
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+
+    assert(rt_bits_of(st_ser, c1s) == .Some(std.f64.to_bits(42.0)))
+    assert(rt_bits_of(st_par, c1p) == .Some(std.f64.to_bits(42.0)))
+    assert(rt_spill_bits_of(st_ser, e2s) == .Some(std.f64.to_bits(2.0)))
+    assert(rt_spill_bits_of(st_par, e2p) == .Some(std.f64.to_bits(2.0)))
+}
+
+test "iter5_fix2_grouped_readers_blankless_concrete_spill" {
+    // Regression for iter5_bug1_grouped_readers_blankless_3cell:
+    // grouped_readers_into must only filter by !reads_no_blank && reader_may_read_blank_in
+    // on unknown_shape_reach(anchor), NEVER on concrete published spills or arrays.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+    let d2: calc_value.CellKey = rt_cell(s, 2u32, 4u32)
+    let e3: calc_value.CellKey = rt_cell(s, 3u32, 5u32)
+
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+        .SetCell { at: c1, input: rt_formula("=D2+{0,0,0,0}") },
+        .SetCell { at: d2, input: rt_formula("=D2+E3") },
+        .SetCell { at: e3, input: rt_formula("=D1+1") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+
+    root = rt_apply_edit(mut state, move root, [
+        .SetIteration { settings: IterationSettings.new(false, 1u32, 0.5) },
+        .SetCell { at: d1, input: rt_num(5.0) },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, e3) == .Some(std.f64.to_bits(6.0)))
+    match state.result(c1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk 4 Iteration 7 Holistic Fix Regression Tests (Bugs #1-#6 + Entries #2/#5/#6)
+// ---------------------------------------------------------------------------
+
+test "iter7_fix1_notmodeled_untrimmed_fp_3cell_serial_and_parallel" {
+    // Regression for iter6_bug1_notmodeled_untrimmed_fp_3cell:
+    // B1 = SUM(A2:B2) stops at NotModeled A2 and MUST NOT stamp unread pending B2.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (r_ser, sh_s): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let ss: calc_value.SheetId = sh_s[0u64]
+    let a2s: calc_value.CellKey = rt_cell(ss, 2u32, 1u32)
+    let b1s: calc_value.CellKey = rt_cell(ss, 1u32, 2u32)
+    let b2s: calc_value.CellKey = rt_cell(ss, 2u32, 2u32)
+    let c1s: calc_value.CellKey = rt_cell(ss, 1u32, 3u32)
+    let c2s: calc_value.CellKey = rt_cell(ss, 2u32, 3u32)
+    r_ser = r_ser.apply(OpBatch.new(r_ser.revision(), [
+        .SetCell { at: a2s, input: rt_legacy_formula("=INFO(\"directory\")") },
+        .SetCell { at: b1s, input: rt_legacy_formula("=SUM(A2:B2)") },
+        .SetCell { at: b2s, input: rt_legacy_formula("=B1+10") },
+        .SetCell { at: c1s, input: rt_legacy_formula("=AVERAGE(A2:C2)") },
+        .SetCell { at: c2s, input: rt_legacy_formula("=C1+10") },
+    ]))?
+    let st_ser: EngineState = EngineState.new(r_ser)
+    assert(rt_recalc(mut st_ser, r_ser, mode) is .Ok(_))
+    match st_ser.result(b1s) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a2s)
+        }
+        _ => assert(false)
+    }
+    match st_ser.result(b2s) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == b1s)
+        }
+        _ => assert(false)
+    }
+    match st_ser.result(c1s) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a2s)
+        }
+        _ => assert(false)
+    }
+
+    // Parallel verification (4 threads)
+    let (r_par, sh_p): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let sp: calc_value.SheetId = sh_p[0u64]
+    let a2p: calc_value.CellKey = rt_cell(sp, 2u32, 1u32)
+    let b1p: calc_value.CellKey = rt_cell(sp, 1u32, 2u32)
+    let b2p: calc_value.CellKey = rt_cell(sp, 2u32, 2u32)
+    r_par = r_par.apply(OpBatch.new(r_par.revision(), [
+        .SetCell { at: a2p, input: rt_legacy_formula("=INFO(\"directory\")") },
+        .SetCell { at: b1p, input: rt_legacy_formula("=SUM(A2:B2)") },
+        .SetCell { at: b2p, input: rt_legacy_formula("=B1+10") },
+    ]))?
+    let st_par: EngineState = EngineState.new(r_par)
+    st_par.set_threads(4u64)
+    st_par.set_parallel_minimum(2u64, 2u64)
+    provide { std.tasks.PoolTasks, RecalcTrace.Null } {
+        assert(recalculate_parallel(mut st_par, r_par, mode) is .Ok(_))
+    }
+    match st_par.result(b1p) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a2p)
+        }
+        _ => assert(false)
+    }
+    match st_par.result(b2p) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == b1p)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter7_fix2_unscheduled_read_norand_blocked_spill_excluded" {
+    // Regression for iter6_bug2_unscheduled_read_norand:
+    // invalidation_areas_for_state must NOT include state.blocked_spills.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let j1: calc_value.CellKey = rt_cell(s, 1u32, 10u32)
+    let e3: calc_value.CellKey = rt_cell(s, 3u32, 5u32)
+    let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let e4: calc_value.CellKey = rt_cell(s, 4u32, 5u32)
+    let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+    let a3: calc_value.CellKey = rt_cell(s, 3u32, 1u32)
+    let d1: calc_value.CellKey = rt_cell(s, 1u32, 4u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 2u32, 0.5) },
+        .SetCell { at: j1, input: rt_num(1.0) },
+        .SetCell { at: e3, input: rt_formula("=IF(J1=1,_xlfn.SEQUENCE(2,1),E1)") },
+        .SetCell { at: a2, input: rt_formula("=E4+{0,1,2}") },
+        .SetCell { at: a1, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"A3\")),99,42)") },
+        .SetCell { at: e4, input: rt_num(4.0) },
+        .SetCell { at: c3, input: rt_formula("=IFERROR(OFFSET(E2,0,0,2,2),-12)") },
+        .SetCell { at: a3, input: rt_formula("=IFERROR(SUM(A1:C2),-5)") },
+        .SetCell { at: d1, input: rt_formula("=A1+{0,1,2}") },
+        .SetCell { at: c1, input: rt_formula("=COUNTBLANK(A2:C3)+D1") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, c1) == .Some(std.f64.to_bits(43.0)))
+    assert(rt_bits_of(state, a2) == .Some(std.f64.to_bits(4.0)))
+
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: j1, input: rt_num(0.0) },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, c1) == .Some(std.f64.to_bits(43.0)))
+    assert(rt_bits_of(state, a2) == .Some(std.f64.to_bits(4.0)))
+    assert(rt_bits_of(state, e3) == .Some(std.f64.to_bits(43.0)))
+}
+
+test "iter7_fix3_overlay_kept_discarded_match_3cell" {
+    // Regression for iter6_bug3_overlay_kept_discarded_match_3cell:
+    // live_overlay_at must return .Kept (not .Value) when the spill anchor is kept,
+    // so MATCH(2,D4:D4,0) holds 0.0 matching =D4 and =SUM(D4:D4), while early match
+    // strictly before D4 (C4=2 in MATCH(2,C4:D4,0)) still short-circuits to 1.0.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let b4: calc_value.CellKey = rt_cell(s, 4u32, 2u32)
+    let a4: calc_value.CellKey = rt_cell(s, 4u32, 1u32)
+    let a5: calc_value.CellKey = rt_cell(s, 5u32, 1u32)
+    let a6: calc_value.CellKey = rt_cell(s, 6u32, 1u32)
+    let c4: calc_value.CellKey = rt_cell(s, 4u32, 3u32)
+    let a7: calc_value.CellKey = rt_cell(s, 7u32, 1u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 5u32, 0.5) },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: b1, input: rt_formula("=B4+{0,0,0,0}") },
+        .SetCell { at: b4, input: rt_formula("=D1+{0,1,2}") },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+
+    root = rt_apply_edit(mut state, move root, [
+        .SetIteration { settings: IterationSettings.new(false, 2u32, 0.5) },
+        .SetCell { at: a4, input: rt_legacy_formula("=IFERROR(MATCH(2,D4:D4,0),-3)") },
+        .SetCell { at: a5, input: rt_legacy_formula("=SUM(D4:D4)") },
+        .SetCell { at: a6, input: rt_legacy_formula("=D4") },
+        .SetCell { at: a7, input: rt_legacy_formula("=IFERROR(MATCH(1,C4:D4,0),-3)") },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, a4) == .Some(std.f64.to_bits(0.0)))
+    assert(rt_bits_of(state, a5) == .Some(std.f64.to_bits(0.0)))
+    assert(rt_bits_of(state, a6) == .Some(std.f64.to_bits(0.0)))
+    // C4 is spilled by kept B4 too (value 1.0), so MATCH(1,C4:D4,0) also holds 0.0.
+    assert(rt_bits_of(state, a7) == .Some(std.f64.to_bits(0.0)))
+    let _unused_c4: calc_value.CellKey = c4
+}
+
+test "iter7_fix4_suspended_spill_recalc_and_step_match_excel" {
+    // Regression for Entry #6 (b4_rust_bug_proof_s0_s1 & iter6_bug4_iter_dyn_reader_stale_5cell):
+    // BOTH recalc() and finite-budget step() must drop stale suspended pre-spill operands
+    // on spill changes so A1 = 1.0 (not Rust's stale 2.0) and C3 = 2.0 (true Excel Wave-0).
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Part A: 4-cell b4_rust_bug_proof_s0_s1 under recalc() and step(evaluations(1))
+    let mode_i: u64 = 0u64
+    while mode_i < 2u64 {
+        let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+        let s: calc_value.SheetId = sheets[0u64]
+        let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+        let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+        let b2: calc_value.CellKey = rt_cell(s, 2u32, 2u32)
+        let d3: calc_value.CellKey = rt_cell(s, 3u32, 4u32)
+        root = root.apply(OpBatch.new(root.revision(), [
+            .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+            .SetCell { at: a1, input: rt_formula("=COUNTBLANK(C2:D2)+B2") },
+            .SetCell { at: c1, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+            .SetCell { at: b2, input: rt_formula("=D3*0") },
+            .SetCell { at: d3, input: rt_formula("=IF(ISBLANK(D4),1,D3)") },
+        ]))?
+        let state: EngineState = EngineState.new(root)
+        if mode_i == 0u64 {
+            assert(rt_recalc(mut state, root, mode) is .Ok(_))
+        } else {
+            provide { RecalcTrace.Null, calc_soft87.SoftAmdFpu } {
+                let w: RecalcWork = match begin_recalc(mut state, root, mode) {
+                    .Ok(wk) => wk
+                    .Err(_) => { assert(false); return }
+                }
+                let guard: u64 = 0u64
+                while guard < 1000u64 {
+                    let p: RecalcProgress = step(state, root, mut w, WorkBudget.evaluations(1u64))
+                    if p is .Complete { break }
+                    guard = guard + 1u64
+                }
+                assert(finish(mut state, root, move w) is .Ok(_))
+            }
+        }
+        assert(rt_bits_of(state, a1) == .Some(std.f64.to_bits(1.0)))
+        mode_i = mode_i + 1u64
+    }
+
+    // Part B: 5-cell iter6_bug4_iter_dyn_reader_stale_5cell under recalc() and step(evaluations(1))
+    let mode_j: u64 = 0u64
+    while mode_j < 2u64 {
+        let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+        let s: calc_value.SheetId = sheets[0u64]
+        let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+        let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+        let b2: calc_value.CellKey = rt_cell(s, 2u32, 2u32)
+        let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+        let d3: calc_value.CellKey = rt_cell(s, 3u32, 4u32)
+        root = root.apply(OpBatch.new(root.revision(), [
+            .SetIteration { settings: IterationSettings.new(true, 1u32, 0.5) },
+            .SetCell { at: a1, input: rt_formula("=COUNTBLANK(C2:D2)+B2") },
+            .SetCell { at: c1, input: rt_formula("=IFERROR(OFFSET(D1,0,0,2,1),-12)") },
+            .SetCell { at: b2, input: rt_formula("=D3+1") },
+            .SetCell { at: c3, input: rt_formula("=IF(ISBLANK(INDIRECT(\"A1\")),B1,INDIRECT(\"A1\")+1)") },
+            .SetCell { at: d3, input: rt_formula("=IF(ISBLANK(D4),_xlfn.SEQUENCE(2,1),D3)") },
+        ]))?
+        let state: EngineState = EngineState.new(root)
+        if mode_j == 0u64 {
+            assert(rt_recalc(mut state, root, mode) is .Ok(_))
+        } else {
+            provide { RecalcTrace.Null, calc_soft87.SoftAmdFpu } {
+                let w: RecalcWork = match begin_recalc(mut state, root, mode) {
+                    .Ok(wk) => wk
+                    .Err(_) => { assert(false); return }
+                }
+                let guard: u64 = 0u64
+                while guard < 1000u64 {
+                    let p: RecalcProgress = step(state, root, mut w, WorkBudget.evaluations(1u64))
+                    if p is .Complete { break }
+                    guard = guard + 1u64
+                }
+                assert(finish(mut state, root, move w) is .Ok(_))
+            }
+        }
+        assert(rt_bits_of(state, a1) == .Some(std.f64.to_bits(2.0)))
+        assert(rt_bits_of(state, c3) == .Some(std.f64.to_bits(2.0)))
+        mode_j = mode_j + 1u64
+    }
+}
+
+test "iter7_fix5_evaluate_streaming_or_suspend_offset_s0_and_s1" {
+    // Regression for iter6_bug5_read_area_eager_blank_past_missing_2cell:
+    // On s0 (B1 suspends on pending A3 and resumes at value_of(A3)), B1 returns MissingInput(A3).
+    // On s1 (A3 already NotModeled when OFFSET runs), B1 returns NotModelled(dc-hsa5).
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a3: calc_value.CellKey = rt_cell(s, 3u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 3u32, 1u32, 3u32, 1u32), .Dynamic { collapsed: false }),
+            input: rt_formula("=CELL(\"filename\",A1)"),
+        },
+        .SetCell { at: b1, input: rt_formula("=IFERROR(OFFSET(A2,0,0,2,2),-12)") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(b1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == a3)
+        }
+        _ => assert(false)
+    }
+
+    // s1 (2nd recalc, zero edits): A3 is already NotModeled -> blank B3 triggers dc-hsa5
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(b1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-hsa5")
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter7_fix6_set_iteration_schema_changed_2cell" {
+    // Regression for iter6_bug6_set_iteration_schema_changed_2cell:
+    // Any SetIteration op sets schema_changed = true even when settings match prior settings.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let a3: calc_value.CellKey = rt_cell(s, 3u32, 1u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(false, 2u32, 0.5) },
+        .SetCell { at: b1, input: rt_formula("=IF(ISBLANK(INDIRECT(\"B2\")),INFO(\"directory\"),42)") },
+        .SetCell { at: a3, input: rt_formula("=B2+B2") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-hsa5")
+        }
+        _ => assert(false)
+    }
+
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: b1, input: rt_num(3.0) },
+    ])?
+    root = rt_apply_edit(mut state, move root, [
+        .SetIteration { settings: IterationSettings.new(false, 2u32, 0.5) },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, a3) == .Some(std.f64.to_bits(0.0)))
+}
+
+test "iter7_entry2_killer_2cell_stale_activation_norand_and_entry5_s9e_0093" {
+    // Entry #2: 2-cell zero-RAND proof -> BloodCell produces exact Excel A1 = 10.0 on cold s0.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    r1 = r1.apply(OpBatch.new(r1.revision(), [
+        .SetCell { at: a1, input: rt_formula("=IF(ISBLANK(B2),A1,10)") },
+        .SetCell { at: b1, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st1: EngineState = EngineState.new(r1)
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_bits_of(st1, a1) == .Some(std.f64.to_bits(10.0)))
+
+    // Entry #5: s9e_0093 -> BloodCell stamps terminal MissingInput(A2) and repairs T1 to 52.0 on s0.
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let a1b: calc_value.CellKey = rt_cell(s2, 1u32, 1u32)
+    let a2b: calc_value.CellKey = rt_cell(s2, 2u32, 1u32)
+    let t1b: calc_value.CellKey = rt_cell(s2, 1u32, 20u32)
+    let aa1b: calc_value.CellKey = rt_cell(s2, 1u32, 27u32)
+    r2 = r2.apply(OpBatch.new(r2.revision(), [
+        .SetCell { at: a1b, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"AA2\")),CELL(\"filename\",A1),1+40)") },
+        .SetCell { at: a2b, input: rt_legacy_formula("=A1+10") },
+        .SetCell { at: t1b, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"A2\")),20,INDIRECT(\"A2\")+1)") },
+        .SetCell { at: aa1b, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ]))?
+    let st2: EngineState = EngineState.new(r2)
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, a1b) == .Some(std.f64.to_bits(41.0)))
+    assert(rt_bits_of(st2, a2b) == .Some(std.f64.to_bits(51.0)))
+    assert(rt_bits_of(st2, t1b) == .Some(std.f64.to_bits(52.0)))
+}
+
+test "iter8_fix1a_refuse_unsettled_corrupts_missing_4cell" {
+    // Regression for Iter-7 Bug #1 Repro 1A:
+    // walk_span must encode stamped .NotModeled with value_version=.None & refused+=1
+    // and refuse_unsettled must not overwrite already-.NotModeled readers with dc-hsa5.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a4: calc_value.CellKey = rt_cell(s, 4u32, 1u32)
+    let b3: calc_value.CellKey = rt_cell(s, 3u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let d2: calc_value.CellKey = rt_cell(s, 2u32, 4u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(false, 100u32, 0.001) },
+        .SetCell { at: a4, input: rt_formula("=INFO(\"directory\")") },
+        .SetCell { at: b3, input: rt_formula("=D3") },
+        .SetCell { at: c1, input: rt_formula("=COUNTBLANK(B2:C4)") },
+        .SetCell { at: d2, input: rt_formula("=C1+1") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    // s0: D2 must be MissingInput(R1C3), not dc-hsa5
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(d2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == c1)
+        }
+        _ => assert(false)
+    }
+    // s1 (zero-edit 2nd recalc): D2 remains MissingInput(R1C3)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(d2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == c1)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter8_fix1b_incr_notmodeled_churn_3cell" {
+    // Regression for Iter-7 Bug #1 Repro 1B:
+    // Incremental recalc after setting E2 must match cold control (A4 = MissingInput(R2C5),
+    // not dc-hsa5) on both s2 and zero-edit s3.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let a4: calc_value.CellKey = rt_cell(s, 4u32, 1u32)
+    let e2: calc_value.CellKey = rt_cell(s, 2u32, 5u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(true, 1u32, 10.0) },
+        .SetCell { at: a1, input: rt_formula("=IFERROR(OFFSET(B4,0,0,1,2),-12)") },
+        .SetCell { at: a4, input: rt_formula("=IF(ISBLANK(INDIRECT(\"E2\")),D2,INDIRECT(\"E2\")+1)") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+
+    // s1: set E2, s2: incremental recalc
+    root = rt_apply_edit(mut state, move root, [
+        .SetCell { at: e2, input: rt_legacy_formula("=IF(ISBLANK(INDIRECT(\"D2\")),INFO(\"directory\"),B1+1)") },
+    ])?
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a4) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == e2)
+        }
+        _ => assert(false)
+    }
+
+    // s3: zero-edit recalc stays MissingInput(R2C5)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a4) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == e2)
+        }
+        _ => assert(false)
+    }
+
+    // Cold control with identical workbook state also yields MissingInput(R2C5)
+    let cold_state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut cold_state, root, mode) is .Ok(_))
+    match cold_state.result(a4) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == e2)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter8_fix1c_legacy_countblank_corrupted_4cell" {
+    // Regression for Iter-7 Bug #1 Repro 1C:
+    // Legacy COUNTBLANK consumer C3 must stay MissingInput(R2C2) on s0, not dc-hsa5.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let c4: calc_value.CellKey = rt_cell(s, 4u32, 3u32)
+    let d2: calc_value.CellKey = rt_cell(s, 2u32, 4u32)
+    let b2: calc_value.CellKey = rt_cell(s, 2u32, 2u32)
+    let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetIteration { settings: IterationSettings.new(false, 100u32, 0.001) },
+        .SetCell { at: c4, input: rt_formula("=IF(ISBLANK(B1),CELL(\"filename\",B1),D3)") },
+        .SetCell { at: d2, input: rt_formula("=IF(ISBLANK(B4),1,A1+1)") },
+        .SetCell { at: b2, input: rt_formula("=COUNTBLANK(D1:D3)+C4") },
+        .SetCell { at: c3, input: rt_legacy_formula("=COUNTBLANK(B1:B2)+A3") },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(c3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == b2)
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter9_fix1_two_legacy_arrays_cycle_no_oscillation" {
+    // Regression for iter8_bug2a: two Legacy arrays in a cycle (A1:B1 <-> C2:D3).
+    // Scoped rewave_unkeep keeps A1 in work.kept on keep_circular(C2)'s spill-drop wave,
+    // stopping cleanly at s2: A1=1.0, B1=1.0, C2=0.0 and s3: A1=dc-y2o, B1=Empty, C2=0.0.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 1u32, 1u32, 1u32, 2u32), .Legacy),
+            input: rt_legacy_formula("=IF(ISBLANK(D2),1,9)"),
+        },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, a1) == .Some(std.f64.to_bits(1.0)))
+    match state.spills.covering(b1) {
+        .Some(sp) => assert(sp.value_at(b1).as_number() == .Some(1.0))
+        .None => assert(false)
+    }
+
+    // s1: enter second Legacy array C2:D3 = =B1+1
+    root = rt_apply_edit(mut state, move root, [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 2u32, 3u32, 3u32, 4u32), .Legacy),
+            input: rt_legacy_formula("=B1+1"),
+        },
+    ])?
+
+    // s2: A1=1.0, B1=1.0, C2=0.0 (no dc-b1l / dc-hsa5 period-3 oscillation)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, a1) == .Some(std.f64.to_bits(1.0)))
+    match state.spills.covering(b1) {
+        .Some(sp) => assert(sp.value_at(b1).as_number() == .Some(1.0))
+        .None => assert(false)
+    }
+    assert(rt_bits_of(state, c2) == .Some(std.f64.to_bits(0.0)))
+
+    // s3 (zero-edit 2nd recalc): A1=dc-y2o, B1=Empty, C2=0.0 (not dc-y2o)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+    assert(state.spills.covering(b1) is .None)
+    assert(rt_bits_of(state, c2) == .Some(std.f64.to_bits(0.0)))
+}
+
+test "iter9_fix2_legacy_plus_dynamic_array_no_s3_contradiction" {
+    // Regression for iter8_bug2b: Legacy A1:B1 + Dynamic set_array C2:D3 '=B1+1'.
+    // s2 settles at A1=1.0, B1=1.0, C2=0.0 and s3 stays consistent at A1=dc-y2o, B1=Empty, C2=0.0.
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let a1: calc_value.CellKey = rt_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 1u32, 1u32, 1u32, 2u32), .Legacy),
+            input: rt_legacy_formula("=IF(ISBLANK(D2),1,9)"),
+        },
+    ]))?
+    let state: EngineState = EngineState.new(root)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+
+    // s1: set_array C2:D3 Dynamic '=B1+1'
+    root = rt_apply_edit(mut state, move root, [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 2u32, 3u32, 3u32, 4u32), .Dynamic { collapsed: false }),
+            input: rt_legacy_formula("=B1+1"),
+        },
+    ])?
+
+    // s2: A1=1.0, B1=1.0, C2=0.0
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    assert(rt_bits_of(state, a1) == .Some(std.f64.to_bits(1.0)))
+    match state.spills.covering(b1) {
+        .Some(sp) => assert(sp.value_at(b1).as_number() == .Some(1.0))
+        .None => assert(false)
+    }
+    assert(rt_bits_of(state, c2) == .Some(std.f64.to_bits(0.0)))
+
+    // s3: A1=dc-y2o, B1=Empty, C2=0.0 (no contradiction C2=2.0)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(a1) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+    assert(state.spills.covering(b1) is .None)
+    assert(rt_bits_of(state, c2) == .Some(std.f64.to_bits(0.0)))
+}
+
+test "iter9_fix3_scalar_not_refused_dcy2o_on_s1" {
+    // Regression for iter8_bug3: 1-cell scalar B1 must stay kept as "" on both s0 and s1
+    // (never un-kept to MissingInput on s0 and refused dc-y2o on s1).
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+    let (root, sheets): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s: calc_value.SheetId = sheets[0u64]
+    let b1: calc_value.CellKey = rt_cell(s, 1u32, 2u32)
+    let c1: calc_value.CellKey = rt_cell(s, 1u32, 3u32)
+    let a2: calc_value.CellKey = rt_cell(s, 2u32, 1u32)
+    let c2: calc_value.CellKey = rt_cell(s, 2u32, 3u32)
+    let c3: calc_value.CellKey = rt_cell(s, 3u32, 3u32)
+    let c4: calc_value.CellKey = rt_cell(s, 4u32, 3u32)
+    let b4: calc_value.CellKey = rt_cell(s, 4u32, 2u32)
+    root = root.apply(OpBatch.new(root.revision(), [
+        .SetCell { at: b1, input: rt_formula("=IFERROR(_xlfn.XMATCH(2,A2:A2,0),-4)") },
+        .SetCell { at: c1, input: rt_formula("=INFO(\"directory\")") },
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 2u32, 1u32, 2u32, 2u32), .Dynamic { collapsed: false }),
+            input: rt_legacy_formula("={1,2;3,4}+C2"),
+        },
+        .SetCell { at: c2, input: rt_legacy_formula("=B4+C4") },
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s, 3u32, 3u32, 4u32, 3u32), .Legacy),
+            input: rt_legacy_formula("=_xlfn.SEQUENCE(2,2)+B2"),
+        },
+        .SetCell { at: b4, input: rt_legacy_formula("=_xlfn.SEQUENCE(2,2)+D2") },
+    ]))?
+    let fc_num: FiniteNumber = FiniteNumber.new(1.0) ?? FiniteNumber { value: 1.0 }
+    let fc: FileCached = FileCached.new(.Number { value: fc_num }, SourcePart.new("sheet1.xml", 0u32, 0u64))
+    let state: EngineState = match EngineState.with_file_caches(root, [(c2, move fc)]) {
+        .Ok(st) => st
+        .Err(_) => {
+            assert(false)
+            EngineState.new(root)
+        }
+    }
+
+    // s0: B1="", A2=dc-y2o, C2=MissingInput(C4), C3=dc-y2o
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(b1) {
+        .Some(.Calculated { value, .. }) => match value.as_text() {
+            .Some(t) => assert(t.to_owned() == calc_value.ExcelText.from_utf16_code_units([]))
+            .None => assert(false)
+        }
+        _ => assert(false)
+    }
+    match state.result(a2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+    match state.result(c2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .MissingInput { cell } }, .. }) => {
+            assert(cell == c4)
+        }
+        _ => assert(false)
+    }
+    match state.result(c3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+
+    // s1 (zero-edit 2nd recalc): B1 remains "" (NOT dc-y2o!)
+    assert(rt_recalc(mut state, root, mode) is .Ok(_))
+    match state.result(b1) {
+        .Some(.Calculated { value, .. }) => match value.as_text() {
+            .Some(t) => assert(t.to_owned() == calc_value.ExcelText.from_utf16_code_units([]))
+            .None => assert(false)
+        }
+        _ => assert(false)
+    }
+    match state.result(a2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+    match state.result(c2) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+    match state.result(c3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+}
+
+test "iter9_fix4_mixed_wave_isolation_and_entry2_downstream" {
+    let mode: calc_value.NumericMode = calc_value.NumericMode.default()
+
+    // Part A: Mixed-wave isolation on the same sheet —
+    // Component 1: iter8_bug2a (Legacy cycle A1:B1 <-> C2:D3, kept-triggered Wave 1 root A1).
+    // Component 2: unrelated Entry #2 false cycle (Y1 = IF(ISBLANK(Z2),Y1,100), Z1 = SEQUENCE(2,1)),
+    // where non-kept Z1 spills in Wave 0 and queues Y1 into rewave_unkeep!
+    // Mixed Wave 1 must un-keep Y1 (-> 100.0) WITHOUT un-keeping A1 (-> A1=1.0, B1=1.0, C2=0.0).
+    let (r1, sh1): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s1: calc_value.SheetId = sh1[0u64]
+    let a1: calc_value.CellKey = rt_cell(s1, 1u32, 1u32)
+    let b1: calc_value.CellKey = rt_cell(s1, 1u32, 2u32)
+    let c2: calc_value.CellKey = rt_cell(s1, 2u32, 3u32)
+    let y1: calc_value.CellKey = rt_cell(s1, 1u32, 25u32)
+    let z1: calc_value.CellKey = rt_cell(s1, 1u32, 26u32)
+    r1 = r1.apply(OpBatch.new(r1.revision(), [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s1, 1u32, 1u32, 1u32, 2u32), .Legacy),
+            input: rt_legacy_formula("=IF(ISBLANK(D2),1,9)"),
+        },
+    ]))?
+    let st1: EngineState = EngineState.new(r1)
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+
+    // s1: add C2:D3 Legacy cycle AND unrelated Y1/Z1 Entry #2 pair in the same recalc
+    r1 = rt_apply_edit(mut st1, move r1, [
+        .SetArray {
+            array: ArrayFormula.new(rt_area(s1, 2u32, 3u32, 3u32, 4u32), .Legacy),
+            input: rt_legacy_formula("=B1+1"),
+        },
+        .SetCell { at: y1, input: rt_formula("=IF(ISBLANK(Z2),Y1,100)") },
+        .SetCell { at: z1, input: rt_formula("=_xlfn.SEQUENCE(2,1)") },
+    ])?
+    assert(rt_recalc(mut st1, r1, mode) is .Ok(_))
+    assert(rt_bits_of(st1, a1) == .Some(std.f64.to_bits(1.0)))
+    match st1.spills.covering(b1) {
+        .Some(sp) => assert(sp.value_at(b1).as_number() == .Some(1.0))
+        .None => assert(false)
+    }
+    assert(rt_bits_of(st1, c2) == .Some(std.f64.to_bits(0.0)))
+    assert(rt_bits_of(st1, y1) == .Some(std.f64.to_bits(100.0)))
+    assert(rt_bits_of(st1, z1) == .Some(std.f64.to_bits(1.0)))
+
+    // Part B: Entry #2 downstream reader (dev2_4cell_E3_50 + D4 = =D3+1) -> D3=99, E3=50, D4=100
+    let (r2, sh2): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s2: calc_value.SheetId = sh2[0u64]
+    let b1_2: calc_value.CellKey = rt_cell(s2, 1u32, 2u32)
+    let d3_2: calc_value.CellKey = rt_cell(s2, 3u32, 4u32)
+    let e3_2: calc_value.CellKey = rt_cell(s2, 3u32, 5u32)
+    let d4_2: calc_value.CellKey = rt_cell(s2, 4u32, 4u32)
+    let e5_2: calc_value.CellKey = rt_cell(s2, 5u32, 5u32)
+    r2 = r2.apply(OpBatch.new(r2.revision(), [
+        .SetCell { at: b1_2, input: rt_formula("=IF(ISBLANK(E6),-1,10)") },
+        .SetCell { at: d3_2, input: rt_legacy_formula("=IF(B1>0,99,1000+E3)") },
+        .SetCell { at: e3_2, input: rt_legacy_formula("=IF(ISBLANK(E6),D3,50)") },
+        .SetCell { at: d4_2, input: rt_legacy_formula("=D3+1") },
+        .SetCell { at: e5_2, input: rt_formula("=_xlfn.SEQUENCE(2,1,1,1)") },
+    ]))?
+    let st2: EngineState = EngineState.new(r2)
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, d3_2) == .Some(std.f64.to_bits(99.0)))
+    assert(rt_bits_of(st2, e3_2) == .Some(std.f64.to_bits(50.0)))
+    assert(rt_bits_of(st2, d4_2) == .Some(std.f64.to_bits(100.0)))
+    // Zero-edit 2nd recalc stays 99, 50, 100
+    assert(rt_recalc(mut st2, r2, mode) is .Ok(_))
+    assert(rt_bits_of(st2, d3_2) == .Some(std.f64.to_bits(99.0)))
+    assert(rt_bits_of(st2, e3_2) == .Some(std.f64.to_bits(50.0)))
+    assert(rt_bits_of(st2, d4_2) == .Some(std.f64.to_bits(100.0)))
+
+    // Part C: scalar_prev_notmodeled_then_cycle preserves recalc.blood:3924 -> dc-y2o
+    let (r3, sh3): (ModelRoot, Vec<calc_value.SheetId>) = rt_make_workbook(["Sheet1"])?
+    let s3: calc_value.SheetId = sh3[0u64]
+    let a1_3: calc_value.CellKey = rt_cell(s3, 1u32, 1u32)
+    let b1_3: calc_value.CellKey = rt_cell(s3, 1u32, 2u32)
+    r3 = r3.apply(OpBatch.new(r3.revision(), [
+        .SetCell { at: a1_3, input: rt_num(1.0) },
+        .SetCell { at: b1_3, input: rt_formula("=IF(A1=1,INFO(\"directory\"),B1+1)") },
+    ]))?
+    let st3: EngineState = EngineState.new(r3)
+    assert(rt_recalc(mut st3, r3, mode) is .Ok(_))
+    match st3.result(b1_3) {
+        .Some(.NotModeled { .. }) => {}
+        _ => assert(false)
+    }
+    r3 = rt_apply_edit(mut st3, move r3, [.SetCell { at: a1_3, input: rt_num(2.0) }])?
+    assert(rt_recalc(mut st3, r3, mode) is .Ok(_))
+    match st3.result(b1_3) {
+        .Some(.NotModeled { refusal: .Evaluation { fault: .NotModelled { owner, .. } }, .. }) => {
+            assert(owner == "dc-y2o")
+        }
+        _ => assert(false)
+    }
+}
+
+

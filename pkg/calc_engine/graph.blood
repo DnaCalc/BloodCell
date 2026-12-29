@@ -1,0 +1,1747 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Dependency Graph Prerequisites & 8x8 Leveled Spatial ReverseIndex
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/graph.rs
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct GraphStop {}
+
+/// Whole rows or whole columns of one sheet: positions `first`..=`last` (1-based).
+@derive(Copy, Eq, Hash, Show)
+pub struct AxisInterval {
+    sheet: calc_value.SheetId
+    axis: Axis
+    first: u32
+    last: u32
+}
+
+pub fn AxisInterval.new(
+    sheet: calc_value.SheetId,
+    axis: Axis,
+    one: u32,
+    other: u32,
+) -> AxisInterval fails { calc_value.GridError } {
+    let first: u32 = if one < other { one } else { other }
+    let last: u32 = if one > other { one } else { other }
+    if first == 0u32 {
+        match axis {
+            .Rows => fail .RowOutOfRange { row: first }
+            .Columns => fail .ColumnOutOfRange { column: first }
+        }
+    }
+    if last > axis.size() {
+        match axis {
+            .Rows => fail .RowOutOfRange { row: last }
+            .Columns => fail .ColumnOutOfRange { column: last }
+        }
+    }
+    AxisInterval { sheet, axis, first, last }
+}
+
+pub fn AxisInterval.sheet(iv: AxisInterval) -> calc_value.SheetId { iv.sheet }
+pub fn AxisInterval.axis(iv: AxisInterval) -> Axis { iv.axis }
+pub fn AxisInterval.first(iv: AxisInterval) -> u32 { iv.first }
+pub fn AxisInterval.last(iv: AxisInterval) -> u32 { iv.last }
+
+pub fn AxisInterval.area(iv: AxisInterval) -> calc_value.GridArea {
+    let full: calc_value.GridArea = calc_value.GridArea.full_sheet(iv.sheet)
+    let top: u32 = match iv.axis { .Rows => iv.first, .Columns => 1u32 }
+    let left: u32 = match iv.axis { .Rows => 1u32, .Columns => iv.first }
+    let bottom: u32 = match iv.axis { .Rows => iv.last, .Columns => full.last().row() }
+    let right: u32 = match iv.axis { .Rows => full.last().column(), .Columns => iv.last }
+    match try_grid_area_coords(iv.sheet, top, left, bottom, right) {
+        .Some(a) => a
+        .None => full
+    }
+}
+
+/// Three-dimensional sheet span (`Jan:Mar!B2:C4`), resolved against workbook sheet order.
+@derive(Copy, Eq, Hash, Show)
+pub struct SheetSpan {
+    target: calc_value.GridArea
+    last: calc_value.SheetId
+}
+
+pub fn SheetSpan.new(target: calc_value.GridArea, last: calc_value.SheetId) -> SheetSpan {
+    SheetSpan { target, last }
+}
+
+pub fn SheetSpan.first(s: SheetSpan) -> calc_value.SheetId { s.target.sheet() }
+pub fn SheetSpan.last(s: SheetSpan) -> calc_value.SheetId { s.last }
+pub fn SheetSpan.target(s: SheetSpan) -> calc_value.GridArea { s.target }
+
+/// The sheets from `one` to `other` in `inputs` order (inclusive), or `.None` if either is absent.
+pub fn span_members(
+    inputs: ModelRoot,
+    one: calc_value.SheetId,
+    other: calc_value.SheetId,
+) -> Option<[SheetEntry]> {
+    let sheets: [SheetEntry] = inputs.sheets()
+    let first: Option<u64> = inputs.sheet_index(one)
+    let last: Option<u64> = inputs.sheet_index(other)
+    match (first, last) {
+        (.Some(a), .Some(b)) => {
+            let lo: u64 = if a < b { a } else { b }
+            let hi: u64 = if a > b { a } else { b }
+            .Some(sheets[lo..(hi + 1u64)])
+        }
+        _ => .None
+    }
+}
+
+pub fn SheetSpan.sheets(s: SheetSpan, inputs: ModelRoot) -> Option<[SheetEntry]> {
+    span_members(inputs, s.first(), s.last)
+}
+
+/// One static or dynamic dependency edge recorded for a formula node.
+@derive(Copy, Eq, Hash, Show)
+pub enum Prerequisite {
+    Name { id: calc_value.NameId }
+    Cell { at: calc_value.CellKey }
+    Area { area: calc_value.GridArea }
+    AxisValue { sheet: calc_value.SheetId, axis: Axis, first: u32, last: u32 }
+    SheetSpan { first: calc_value.SheetId, last: calc_value.SheetId, area: calc_value.GridArea }
+}
+
+pub fn Prerequisite.axis_interval(iv: AxisInterval) -> Prerequisite {
+    .AxisValue { sheet: iv.sheet, axis: iv.axis, first: iv.first, last: iv.last }
+}
+
+pub fn Prerequisite.sheet_span(span: SheetSpan) -> Prerequisite {
+    .SheetSpan { first: span.first(), last: span.last(), area: span.target() }
+}
+
+/// Whether `p` covers `at` (for `SheetSpan`, checks only endpoints as in Rust `graph.rs:140`).
+pub fn Prerequisite.covers(p: Prerequisite, at: calc_value.CellKey) -> bool {
+    match p {
+        .Name { .. } => false
+        .Cell { at: cell } => cell == at
+        .Area { area } => area.contains(at)
+        .AxisValue { sheet, axis, first, last } => {
+            let pos: u32 = match axis {
+                .Rows => at.row()
+                .Columns => at.column()
+            }
+            sheet == at.sheet() && pos >= first && pos <= last
+        }
+        .SheetSpan { first, last, area } => {
+            (first == at.sheet() || last == at.sheet())
+                && Rect.of(area).contains(at.row(), at.column())
+        }
+    }
+}
+
+/// Whether `p` intersects `area`.
+pub fn Prerequisite.meets_area(p: Prerequisite, area: calc_value.GridArea) -> bool {
+    let rect: Rect = Rect.of(area)
+    match p {
+        .Name { .. } => false
+        .Cell { at } => area.contains(at)
+        .Area { area: own } => own.sheet() == area.sheet() && Rect.of(own).intersects(rect)
+        .AxisValue { sheet, axis, first, last } => {
+            let lo: u32 = match axis { .Rows => rect.top, .Columns => rect.left }
+            let hi: u32 = match axis { .Rows => rect.bottom, .Columns => rect.right }
+            sheet == area.sheet() && lo <= last && first <= hi
+        }
+        .SheetSpan { first, last, area: target } => {
+            (first == area.sheet() || last == area.sheet())
+                && Rect.of(target).intersects(rect)
+        }
+    }
+}
+
+/// Whether `p` covers every cell of `area`.
+pub fn Prerequisite.contains_area(p: Prerequisite, area: calc_value.GridArea) -> bool {
+    match p {
+        .Name { .. } => false
+        .Cell { at } => area.cell_count() == 1u64 && area.first() == at
+        .Area { area: own } => own.contains(area.first()) && own.contains(area.last())
+        .AxisValue { .. } | .SheetSpan { .. } => {
+            p.covers(area.first()) && p.covers(area.last())
+        }
+    }
+}
+
+/// Shared `ReadGroup` for this prerequisite, or `.None` for `Name` / single `Cell`.
+pub fn Prerequisite.group(p: Prerequisite) -> Option<ReadGroup> {
+    match p {
+        .Name { .. } | .Cell { .. } => .None
+        .Area { area } => .Some(.Rect { sheet: area.sheet(), rect: Rect.of(area) })
+        .AxisValue { sheet, axis, first, last } => match axis {
+            .Rows => .Some(.Rows { sheet, first, last })
+            .Columns => .Some(.Columns { sheet, first, last })
+        }
+        .SheetSpan { first, last, area } => .Some(.Span { first, last, rect: Rect.of(area) })
+    }
+}
+
+/// The sheet IDs named directly by this prerequisite (0, 1, or 2).
+pub fn Prerequisite.sheets(p: Prerequisite) -> Vec<calc_value.SheetId> {
+    match p {
+        .Name { .. } => []
+        .Cell { at } => [at.sheet()]
+        .Area { area } => [area.sheet()]
+        .AxisValue { sheet, .. } => [sheet]
+        .SheetSpan { first, last, .. } => [first, last]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RectLine & Rect (ordered by (line, growth_end) for running-total compaction)
+// ---------------------------------------------------------------------------
+
+/// Shared prefix of a growing family of rectangles (e.g. `SUM($A$1:A1..A1000)`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RectLine {
+    pub top: u32
+    pub left: u32
+    pub wide: bool
+    pub fixed_side: u32
+}
+
+/// Sheetless rectangle ordered by `(rect.line(), rect.growth_end())` so running
+/// totals growing from the same origin lie contiguously in sorted order.
+@derive(Copy, Eq, Hash, Show)
+pub struct Rect {
+    pub top: u32
+    pub left: u32
+    pub bottom: u32
+    pub right: u32
+}
+
+pub fn Rect.new(top: u32, left: u32, bottom: u32, right: u32) -> Rect {
+    Rect { top, left, bottom, right }
+}
+
+pub fn Rect.of(area: calc_value.GridArea) -> Rect {
+    Rect {
+        top: area.first().row(),
+        left: area.first().column(),
+        bottom: area.last().row(),
+        right: area.last().column(),
+    }
+}
+
+/// Strictly wider than tall: grows right (`right`); otherwise grows down (`bottom`).
+pub fn Rect.wide(r: Rect) -> bool {
+    (r.right - r.left) > (r.bottom - r.top)
+}
+
+pub fn Rect.line(r: Rect) -> RectLine {
+    let w: bool = r.wide()
+    RectLine {
+        top: r.top,
+        left: r.left,
+        wide: w,
+        fixed_side: if w { r.bottom } else { r.right },
+    }
+}
+
+pub fn Rect.growth_end(r: Rect) -> u32 {
+    if r.wide() { r.right } else { r.bottom }
+}
+
+/// The rectangle on `r`'s line extended along its growth direction to `end`.
+pub fn Rect.grown_to(r: Rect, end: u32) -> Rect {
+    if r.wide() {
+        Rect { top: r.top, left: r.left, bottom: r.bottom, right: end }
+    } else {
+        Rect { top: r.top, left: r.left, bottom: end, right: r.right }
+    }
+}
+
+pub fn Rect.contains(r: Rect, row: u32, column: u32) -> bool {
+    row >= r.top && row <= r.bottom && column >= r.left && column <= r.right
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right
+}
+
+impl std.Ord for Rect {
+    fn cmp(a: Rect, b: Rect) -> Ordering {
+        let la: RectLine = a.line()
+        let lb: RectLine = b.line()
+        let c: Ordering = std.Ord.cmp(la, lb)
+        if c != .Equal {
+            return c
+        }
+        std.Ord.cmp(a.growth_end(), b.growth_end())
+    }
+    fn unordered(_v: Rect) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReadGroup & NodeSet
+// ---------------------------------------------------------------------------
+
+/// Shared read vertex used to collapse `M × N` shared-range edges into `M + N`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReadGroup {
+    Rect { sheet: calc_value.SheetId, rect: Rect }
+    Rows { sheet: calc_value.SheetId, first: u32, last: u32 }
+    Columns { sheet: calc_value.SheetId, first: u32, last: u32 }
+    Span { first: calc_value.SheetId, last: calc_value.SheetId, rect: Rect }
+}
+
+pub fn ReadGroup.placed_covers(g: ReadGroup, at: calc_value.CellKey) -> bool {
+    match g {
+        .Rect { .. } | .Rows { .. } | .Columns { .. } => true
+        .Span { first, last, .. } => first == at.sheet() || last == at.sheet()
+    }
+}
+
+pub fn ReadGroup.subject(g: ReadGroup) -> Option<calc_value.GridArea> {
+    match g {
+        .Rect { sheet, rect } => try_grid_area_coords(sheet, rect.top, rect.left, rect.bottom, rect.right)
+        .Rows { sheet, first, last } => {
+            try {
+                .Some(AxisInterval.new(sheet, .Rows, first, last)?.area())
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+        }
+        .Columns { sheet, first, last } => {
+            try {
+                .Some(AxisInterval.new(sheet, .Columns, first, last)?.area())
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+        }
+        .Span { .. } => .None
+    }
+}
+
+/// Compact sorted, deduplicated set of `NodeId` readers: zero heap allocation
+/// for 0 or 1 reader, sorted `Vec<NodeId>` for 2+.
+@derive(Eq, Show)
+pub enum NodeSet {
+    Empty
+    One { node: calc_value.NodeId }
+    Many { nodes: Vec<calc_value.NodeId> }
+}
+
+impl std.Default for NodeSet {
+    fn default() -> NodeSet {
+        .Empty
+    }
+}
+
+pub fn NodeSet.is_empty(s: NodeSet) -> bool {
+    s is .Empty
+}
+
+pub fn NodeSet.len(s: NodeSet) -> u64 {
+    match s {
+        .Empty => 0u64
+        .One { .. } => 1u64
+        .Many { nodes } => nodes.len()
+    }
+}
+
+pub fn NodeSet.insert(mut s: NodeSet, node: calc_value.NodeId) {
+    let cur: NodeSet = std.mem.replace(mut s, .Empty)
+    match move cur {
+        .Empty => s = .One { node }
+        .One { node: held } => {
+            if held == node {
+                s = .One { node: held }
+            } else if held < node {
+                s = .Many { nodes: [held, node] }
+            } else {
+                s = .Many { nodes: [node, held] }
+            }
+        }
+        .Many { nodes } => {
+            let pos: u64 = std.slice.partition_point(nodes.view_of()) { x => x < node }
+            if pos >= nodes.len() || nodes[pos] != node {
+                try {
+                    nodes.insert(pos, node)?
+                } catch {
+                    std.NotFound => nodes.push(node)
+                }
+            }
+            s = .Many { nodes }
+        }
+    }
+}
+
+pub fn NodeSet.remove(mut s: NodeSet, node: calc_value.NodeId) {
+    let cur: NodeSet = std.mem.replace(mut s, .Empty)
+    match move cur {
+        .Empty => s = .Empty
+        .One { node: held } => {
+            if held == node {
+                s = .Empty
+            } else {
+                s = .One { node: held }
+            }
+        }
+        .Many { nodes } => {
+            let pos: u64 = std.slice.partition_point(nodes.view_of()) { x => x < node }
+            if pos < nodes.len() && nodes[pos] == node {
+                let _removed: bool = try {
+                    let _rm: calc_value.NodeId = nodes.remove(pos)?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+            }
+            if nodes.is_empty() {
+                s = .Empty
+            } else if nodes.len() == 1u64 {
+                s = .One { node: nodes[0u64] }
+            } else {
+                s = .Many { nodes }
+            }
+        }
+    }
+}
+
+pub fn NodeSet.extend_vec(s: NodeSet, mut out: Vec<calc_value.NodeId>) {
+    match s {
+        .Empty => {}
+        .One { node } => out.push(node)
+        .Many { nodes } => {
+            let i: u64 = 0u64
+            let n: u64 = nodes.len()
+            while i < n {
+                out.push(nodes[i])
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+pub fn NodeSet.extend_set(s: NodeSet, mut out: std.BTreeSet<calc_value.NodeId>) {
+    match s {
+        .Empty => {}
+        .One { node } => {
+            let _ins: bool = out.insert(node)
+        }
+        .Many { nodes } => {
+            let i: u64 = 0u64
+            let n: u64 = nodes.len()
+            while i < n {
+                let _ins: bool = out.insert(nodes[i])
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+pub fn NodeSet.for_each<E>(s: NodeSet, f: calc_value.NodeId -> () fails E) fails E {
+    match s {
+        .Empty => {}
+        .One { node } => f(node)?
+        .Many { nodes } => {
+            let i: u64 = 0u64
+            let n: u64 = nodes.len()
+            while i < n {
+                f(nodes[i])?
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+pub fn NodeSet.to_vec(s: NodeSet) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(s.len())
+    s.extend_vec(mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 8x8 Leveled Spatial Block Index Helpers
+// ---------------------------------------------------------------------------
+
+/// 8 height levels × 8 width levels = 64 levels tracked in `std.BitSet64`.
+/// Block dimensions at `(h, w)`: `(16 << 2*h)` rows × `(4 << 2*w)` columns.
+pub const GRAPH_LEVELS: u32 = 8u32
+
+/// Block rect-count threshold above which a block promotes from flat sorted `Vec`
+/// to `std.BTreeMap<Rect, NodeSet>`.
+priv const BLOCK_PROMOTE_THRESHOLD: u64 = 64u64
+
+/// Max block probes in `readers_of_area` before switching to populated sheet edges.
+priv const AREA_BLOCK_PROBE_LIMIT: u64 = 64u64
+
+pub fn level_block(level: u32) -> (u32, u32) {
+    let h: u32 = level / GRAPH_LEVELS
+    let w: u32 = level % GRAPH_LEVELS
+    (16u32 << (2u32 * h), 4u32 << (2u32 * w))
+}
+
+pub fn level_of(rect: Rect) -> u32 {
+    let rows: u32 = rect.bottom - rect.top + 1u32
+    let cols: u32 = rect.right - rect.left + 1u32
+    let h: u32 = 0u32
+    while h + 1u32 < GRAPH_LEVELS {
+        if rows <= (16u32 << (2u32 * h)) {
+            break
+        }
+        h = h + 1u32
+    }
+    let w: u32 = 0u32
+    while w + 1u32 < GRAPH_LEVELS {
+        if cols <= (4u32 << (2u32 * w)) {
+            break
+        }
+        w = w + 1u32
+    }
+    h * GRAPH_LEVELS + w
+}
+
+/// Packs `(sheet_slot, level, block_row, block_col)` losslessly into a `u64`:
+/// - `block_col`: 12 bits (`0..=4095`, covers `16_384 / 4`)
+/// - `block_row`: 16 bits (`0..=65535`, covers `1_048_576 / 16`)
+/// - `level`:     6 bits  (`0..=63`)
+/// - `sheet_slot`: 30 bits (up to 1B distinct `SheetId`s per index)
+priv fn pack_block_key(sheet_slot: u32, level: u32, block_row: u32, block_col: u32) -> u64 {
+    (sheet_slot.to_u64() << 34u64)
+        | (level.to_u64() << 28u64)
+        | (block_row.to_u64() << 12u64)
+        | block_col.to_u64()
+}
+
+priv fn block_coords(level: u32, row: u32, column: u32) -> (u32, u32) {
+    let dims: (u32, u32) = level_block(level)
+    ((row - 1u32) / dims.0, (column - 1u32) / dims.1)
+}
+
+@derive(Eq, Show)
+priv struct RectEntry {
+    rect: Rect
+    nodes: NodeSet
+}
+
+/// Per-block rectangle storage: flat sorted `Vec<RectEntry>` up to 64 rects
+/// (O(log 64) search + O(1) adjacent `larger_group` scan), promoting to
+/// `std.BTreeMap<Rect, NodeSet>` only when a block exceeds 64 rects.
+priv enum RectBlock {
+    Small { entries: Vec<RectEntry> }
+    Large { entries: std.BTreeMap<Rect, NodeSet> }
+}
+
+priv fn RectBlock.new() -> RectBlock {
+    .Small { entries: [] }
+}
+
+priv fn RectBlock.is_empty(b: RectBlock) -> bool {
+    match b {
+        .Small { entries } => entries.is_empty()
+        .Large { entries } => entries.is_empty()
+    }
+}
+
+priv fn RectBlock.insert(mut b: RectBlock, rect: Rect, node: calc_value.NodeId) {
+    let cur: RectBlock = std.mem.replace(mut b, .Small { entries: [] })
+    match move cur {
+        .Small { entries } => {
+            let idx: u64 = std.slice.partition_point(entries.view_of()) { e => e.rect < rect }
+            if idx < entries.len() && entries[idx].rect == rect {
+                entries[idx].nodes.insert(node)
+            } else {
+                let entry: RectEntry = RectEntry { rect, nodes: .One { node } }
+                try {
+                    entries.insert(idx, move entry)?
+                } catch {
+                    std.NotFound => entries.push(RectEntry { rect, nodes: .One { node } })
+                }
+            }
+            if entries.len() > BLOCK_PROMOTE_THRESHOLD {
+                let tree: std.BTreeMap<Rect, NodeSet> = std.BTreeMap.new()
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    tree.insert(entries[i].rect, entries[i].nodes.clone())
+                    i = i + 1u64
+                }
+                b = .Large { entries: tree }
+            } else {
+                b = .Small { entries }
+            }
+        }
+        .Large { entries } => {
+            let set: NodeSet = match entries.remove(rect) {
+                .Some(existing) => existing
+                .None => .Empty
+            }
+            set.insert(node)
+            entries.insert(rect, move set)
+            b = .Large { entries }
+        }
+    }
+}
+
+priv fn RectBlock.remove(mut b: RectBlock, rect: Rect, node: calc_value.NodeId) {
+    let cur: RectBlock = std.mem.replace(mut b, .Small { entries: [] })
+    match move cur {
+        .Small { entries } => {
+            let idx: u64 = std.slice.partition_point(entries.view_of()) { e => e.rect < rect }
+            if idx < entries.len() && entries[idx].rect == rect {
+                entries[idx].nodes.remove(node)
+                if entries[idx].nodes.is_empty() {
+                    let _removed: bool = try {
+                        let _rm: RectEntry = entries.remove(idx)?
+                        true
+                    } catch {
+                        std.NotFound => false
+                    }
+                }
+            }
+            b = .Small { entries }
+        }
+        .Large { entries } => {
+            match entries.remove(rect) {
+                .Some(set) => {
+                    set.remove(node)
+                    if !set.is_empty() {
+                        entries.insert(rect, move set)
+                    }
+                }
+                .None => {}
+            }
+            b = .Large { entries }
+        }
+    }
+}
+
+priv fn RectBlock.extend_readers(b: RectBlock, rect: Rect, mut out: Vec<calc_value.NodeId>) {
+    match b {
+        .Small { entries } => {
+            let idx: u64 = std.slice.partition_point(entries.view_of()) { e => e.rect < rect }
+            if idx < entries.len() && entries[idx].rect == rect {
+                entries[idx].nodes.extend_vec(mut out)
+            }
+        }
+        .Large { entries } => {
+            match entries.get_view(rect) {
+                .Some(nodes) => nodes.extend_vec(mut out)
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn RectBlock.extend_containing(
+    b: RectBlock,
+    row: u32,
+    col: u32,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match b {
+        .Small { entries } => {
+            let i: u64 = 0u64
+            let n: u64 = entries.len()
+            while i < n {
+                let r: Rect = entries[i].rect
+                if r.top > row {
+                    break
+                }
+                if r.contains(row, col) {
+                    entries[i].nodes.extend_vec(mut out)
+                }
+                i = i + 1u64
+            }
+        }
+        .Large { entries } => {
+            let _stopped: bool = try {
+                entries.for_each { r, nodes =>
+                    if r.top > row {
+                        fail GraphStop {}
+                    }
+                    if r.contains(row, col) {
+                        nodes.extend_vec(mut out)
+                    }
+                }
+                false
+            } catch {
+                GraphStop {} => true
+            }
+        }
+    }
+}
+
+priv fn RectBlock.extend_intersecting(
+    b: RectBlock,
+    query: Rect,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match b {
+        .Small { entries } => {
+            let i: u64 = 0u64
+            let n: u64 = entries.len()
+            while i < n {
+                let r: Rect = entries[i].rect
+                if r.top > query.bottom {
+                    break
+                }
+                if r.intersects(query) {
+                    entries[i].nodes.extend_vec(mut out)
+                }
+                i = i + 1u64
+            }
+        }
+        .Large { entries } => {
+            let _stopped: bool = try {
+                entries.for_each { r, nodes =>
+                    if r.top > query.bottom {
+                        fail GraphStop {}
+                    }
+                    if r.intersects(query) {
+                        nodes.extend_vec(mut out)
+                    }
+                }
+                false
+            } catch {
+                GraphStop {} => true
+            }
+        }
+    }
+}
+
+priv fn btree_first_rect_from(
+    entries: std.BTreeMap<Rect, NodeSet>,
+    lo: std.Bound<Rect>,
+    hi: std.Bound<Rect>,
+) -> Option<Rect> {
+    let found: Option<Rect> = .None
+    let _hit: bool = try {
+        entries.for_each_range(lo, hi) { r, _nodes =>
+            found = .Some(r)
+            fail GraphStop {}
+        }
+        false
+    } catch {
+        GraphStop {} => true
+    }
+    found
+}
+
+priv fn RectBlock.groups_of_cell(
+    b: RectBlock,
+    sheet: calc_value.SheetId,
+    row: u32,
+    column: u32,
+    mut out: Vec<ReadGroup>,
+) {
+    match b {
+        .Small { entries } => {
+            let n: u64 = entries.len()
+            let idx: u64 = 0u64
+            while idx < n {
+                let rect: Rect = entries[idx].rect
+                if rect.top > row {
+                    break
+                }
+                let stays: bool = if rect.wide() {
+                    rect.left <= column && rect.bottom >= row
+                } else {
+                    column >= rect.left && column <= rect.right
+                }
+                let end: u32 = rect.growth_end()
+                let at: u32 = if rect.wide() { column } else { row }
+                if stays && end < at {
+                    let target: Rect = rect.grown_to(at)
+                    let rel: u64 = std.slice.partition_point(entries.view_of()[idx..n]) { e =>
+                        e.rect < target
+                    }
+                    idx = idx + rel
+                } else {
+                    if stays {
+                        out.push(.Rect { sheet, rect })
+                    }
+                    let line_end: Rect = rect.grown_to(std.u32.MAX)
+                    let rel: u64 = std.slice.partition_point(entries.view_of()[idx..n]) { e =>
+                        e.rect <= line_end
+                    }
+                    idx = idx + rel
+                }
+            }
+        }
+        .Large { entries } => {
+            let from: std.Bound<Rect> = .Unbounded
+            while true {
+                let .Some(rect) = btree_first_rect_from(entries, from, .Unbounded) else {
+                    break
+                }
+                if rect.top > row {
+                    break
+                }
+                let stays: bool = if rect.wide() {
+                    rect.left <= column && rect.bottom >= row
+                } else {
+                    column >= rect.left && column <= rect.right
+                }
+                let end: u32 = rect.growth_end()
+                let at: u32 = if rect.wide() { column } else { row }
+                if stays && end < at {
+                    from = .Included { value: rect.grown_to(at) }
+                } else {
+                    if stays {
+                        out.push(.Rect { sheet, rect })
+                    }
+                    from = .Excluded { value: rect.grown_to(std.u32.MAX) }
+                }
+            }
+        }
+    }
+}
+
+priv fn RectBlock.larger_group(
+    b: RectBlock,
+    sheet: calc_value.SheetId,
+    rect: Rect,
+) -> Option<ReadGroup> {
+    let line: RectLine = rect.line()
+    match b {
+        .Small { entries } => {
+            let next_idx: u64 = std.slice.partition_point(entries.view_of()) { e => e.rect <= rect }
+            if next_idx < entries.len() && entries[next_idx].rect.line() == line {
+                .Some(.Rect { sheet, rect: entries[next_idx].rect })
+            } else {
+                .None
+            }
+        }
+        .Large { entries } => {
+            let end: Rect = rect.grown_to(std.u32.MAX)
+            match btree_first_rect_from(entries, .Excluded { value: rect }, .Excluded { value: end }) {
+                .Some(next) => .Some(.Rect { sheet, rect: next })
+                .None => .None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stored Edge Records & ReverseIndex
+// ---------------------------------------------------------------------------
+
+priv const FIRST_NODE: calc_value.NodeId = calc_value.NodeId.from_parts(0u32, 0u32)
+priv const LAST_NODE: calc_value.NodeId = calc_value.NodeId.from_parts(std.u32.MAX, std.u32.MAX)
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct RectEdge {
+    node: calc_value.NodeId
+    rect: Rect
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct AxisEdge {
+    first: u32
+    last: u32
+    node: calc_value.NodeId
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SpanEdge {
+    node: calc_value.NodeId
+    first: calc_value.SheetId
+    last: calc_value.SheetId
+    rect: Rect
+}
+
+/// Workbook-wide reverse dependency index mapping cells, leveled spatial rectangle
+/// blocks, whole-row/column axis spans, 3-D sheet spans, defined-name IDs, and
+/// namespace probes to their dependent `NodeId`s.
+pub struct ReverseIndex {
+    cells: std.BTreeMap<calc_value.CellKey, NodeSet>
+    names: std.BTreeMap<calc_value.NameId, NodeSet>
+    namespaces: Map<calc_value.NameKey, NodeSet>
+    name_bindings: Map<calc_value.NodeId, Vec<calc_fml.NameBindingProof>>
+    name_edges: std.BTreeMap<(calc_value.NameId, calc_value.NameId), NodeSet>
+    sheet_slots: Map<calc_value.SheetId, u32>
+    next_sheet_slot: u32
+    rect_blocks: Map<u64, RectBlock>
+    rect_levels: std.BitSet64
+    sheet_rect_levels: Map<calc_value.SheetId, std.BitSet64>
+    epoch: u64
+    rects_by_sheet: Map<calc_value.SheetId, std.BTreeSet<RectEdge>>
+    row_values: Map<calc_value.SheetId, std.BTreeSet<AxisEdge>>
+    column_values: Map<calc_value.SheetId, std.BTreeSet<AxisEdge>>
+    spans: std.BTreeSet<SpanEdge>
+    empty_bindings: Vec<calc_fml.NameBindingProof>
+}
+
+pub fn ReverseIndex.new() -> ReverseIndex {
+    ReverseIndex {
+        cells: std.BTreeMap.new(),
+        names: std.BTreeMap.new(),
+        namespaces: Map.new(),
+        name_bindings: Map.new(),
+        name_edges: std.BTreeMap.new(),
+        sheet_slots: Map.new(),
+        next_sheet_slot: 0u32,
+        rect_blocks: Map.new(),
+        rect_levels: std.BitSet64.empty(),
+        sheet_rect_levels: Map.new(),
+        epoch: 0u64,
+        rects_by_sheet: Map.new(),
+        row_values: Map.new(),
+        column_values: Map.new(),
+        spans: std.BTreeSet.new(),
+        empty_bindings: [],
+    }
+}
+
+impl std.Default for ReverseIndex {
+    fn default() -> ReverseIndex {
+        ReverseIndex.new()
+    }
+}
+
+/// Clears every derived edge while bumping `epoch` so any cached readers invalidate.
+pub fn ReverseIndex.clear(mut idx: ReverseIndex) {
+    let next_epoch: u64 = idx.epoch + 1u64
+    idx = ReverseIndex.new()
+    idx.epoch = next_epoch
+}
+
+pub fn ReverseIndex.epoch(idx: ReverseIndex) -> u64 {
+    idx.epoch
+}
+
+priv fn btree_update_node_set<K: std.Ord + std.Copy>(
+    mut map: std.BTreeMap<K, NodeSet>,
+    key: K,
+    node: calc_value.NodeId,
+    insert: bool,
+) {
+    if insert {
+        let set: NodeSet = match map.remove(key) {
+            .Some(existing) => existing
+            .None => .Empty
+        }
+        set.insert(node)
+        let k_owned: K = key
+        map.insert(move k_owned, move set)
+    } else {
+        match map.remove(key) {
+            .Some(set) => {
+                set.remove(node)
+                if !set.is_empty() {
+                    let k_owned: K = key
+                    map.insert(move k_owned, move set)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn map_update_node_set<K: std.Eq + std.Hash>(
+    mut map: Map<K, NodeSet>,
+    move key: K,
+    node: calc_value.NodeId,
+    insert: bool,
+) {
+    if insert {
+        let existed: bool = map.modify(key) { mut set => set.insert(node) }
+        if !existed {
+            map.insert(move key, .One { node })
+        }
+    } else {
+        let became_empty: bool = false
+        let _existed: bool = map.modify(key) { mut set =>
+            set.remove(node)
+            if set.is_empty() {
+                became_empty = true
+            }
+        }
+        if became_empty {
+            let _old: Option<NodeSet> = map.remove(key)
+        }
+    }
+}
+
+priv fn map_update_btree_set<K: std.Eq + std.Hash + std.Copy, V: std.Ord + std.Copy>(
+    mut map: Map<K, std.BTreeSet<V>>,
+    key: K,
+    value: V,
+    insert: bool,
+) {
+    if insert {
+        let set: std.BTreeSet<V> = match map.remove(key) {
+            .Some(existing) => existing
+            .None => std.BTreeSet.new()
+        }
+        let v_owned: V = value
+        let _ins: bool = set.insert(move v_owned)
+        let k_owned: K = key
+        map.insert(move k_owned, move set)
+    } else {
+        match map.remove(key) {
+            .Some(set) => {
+                let _rm: bool = set.remove(value)
+                if !set.is_empty() {
+                    let k_owned: K = key
+                    map.insert(move k_owned, move set)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn ReverseIndex.ensure_sheet_slot(mut idx: ReverseIndex, sheet: calc_value.SheetId) -> u32 {
+    match idx.sheet_slots.get_cloned(sheet) {
+        .Some(slot) => slot
+        .None => {
+            let slot: u32 = idx.next_sheet_slot
+            idx.next_sheet_slot = idx.next_sheet_slot + 1u32
+            idx.sheet_slots.insert(sheet, slot)
+            slot
+        }
+    }
+}
+
+pub fn ReverseIndex.name_bindings(
+    idx: ReverseIndex,
+    node: calc_value.NodeId,
+) -> [calc_fml.NameBindingProof] {
+    match idx.name_bindings.get_view(node) {
+        .Some(proofs) => proofs.view_of()
+        .None => idx.empty_bindings.view_of()
+    }
+}
+
+pub fn ReverseIndex.set_name_bindings(
+    mut idx: ReverseIndex,
+    node: calc_value.NodeId,
+    move proofs: Vec<calc_fml.NameBindingProof>,
+) {
+    let unchanged: bool = match idx.name_bindings.get_view(node) {
+        .Some(old) => old == proofs
+        .None => proofs.is_empty()
+    }
+    if unchanged {
+        return
+    }
+    match idx.name_bindings.remove(node) {
+        .Some(old) => {
+            let i: u64 = 0u64
+            while i < old.len() {
+                let proof: view calc_fml.NameBindingProof = old[i]
+                let j: u64 = 0u64
+                while j < proof.probes.len() {
+                    map_update_node_set(mut idx.namespaces, proof.probes[j].key.clone(), node, false)
+                    j = j + 1u64
+                }
+                match (proof.parent, proof.resolved) {
+                    (.Some(parent), .Some(child)) => {
+                        btree_update_node_set(mut idx.name_edges, (parent, child.id), node, false)
+                    }
+                    _ => {}
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        let proof: view calc_fml.NameBindingProof = proofs[i]
+        let j: u64 = 0u64
+        while j < proof.probes.len() {
+            map_update_node_set(mut idx.namespaces, proof.probes[j].key.clone(), node, true)
+            j = j + 1u64
+        }
+        match (proof.parent, proof.resolved) {
+            (.Some(parent), .Some(child)) => {
+                btree_update_node_set(mut idx.name_edges, (parent, child.id), node, true)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    if !proofs.is_empty() {
+        idx.name_bindings.insert(node, move proofs)
+    }
+}
+
+pub fn ReverseIndex.dependents_of_name(
+    idx: ReverseIndex,
+    id: calc_value.NameId,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match idx.names.get_view(id) {
+        .Some(nodes) => nodes.extend_vec(mut out)
+        .None => {}
+    }
+}
+
+pub fn ReverseIndex.name_dependents(
+    idx: ReverseIndex,
+    id: calc_value.NameId,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    idx.dependents_of_name(id, mut out)
+}
+
+pub fn ReverseIndex.namespace_dependents(
+    idx: ReverseIndex,
+    key: calc_value.NameKey,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match idx.namespaces.get_view(key) {
+        .Some(nodes) => nodes.extend_vec(mut out)
+        .None => {}
+    }
+}
+
+pub fn ReverseIndex.name_children(
+    idx: ReverseIndex,
+    id: calc_value.NameId,
+) -> Vec<calc_value.NameId> {
+    let out: Vec<calc_value.NameId> = []
+    let lo: (calc_value.NameId, calc_value.NameId) = (id, calc_value.NameId.from_parts(0u32, 0u32))
+    let hi: (calc_value.NameId, calc_value.NameId) = (id, calc_value.NameId.from_parts(std.u32.MAX, std.u32.MAX))
+    idx.name_edges.for_each_range(.Included { value: lo }, .Included { value: hi }) { pair, _nodes =>
+        out.push(pair.1)
+    }
+    out
+}
+
+priv fn ReverseIndex.file(
+    mut idx: ReverseIndex,
+    node: calc_value.NodeId,
+    prerequisite: Prerequisite,
+    insert: bool,
+) {
+    idx.epoch = idx.epoch + 1u64
+    match prerequisite {
+        .Name { id } => btree_update_node_set(mut idx.names, id, node, insert)
+        .Cell { at } => btree_update_node_set(mut idx.cells, at, node, insert)
+        .Area { area } => {
+            let rect: Rect = Rect.of(area)
+            let sheet: calc_value.SheetId = area.sheet()
+            let edge: RectEdge = RectEdge { node, rect }
+            map_update_btree_set(mut idx.rects_by_sheet, sheet, edge, insert)
+            let level: u32 = level_of(rect)
+            let sheet_slot: u32 = idx.ensure_sheet_slot(sheet)
+            if insert {
+                let _was: bool = idx.rect_levels.set(level.to_u64())
+                let existed: bool = idx.sheet_rect_levels.modify(sheet) { mut mask =>
+                    let _m: bool = mask.set(level.to_u64())
+                }
+                if !existed {
+                    let mask: std.BitSet64 = std.BitSet64.empty()
+                    let _m: bool = mask.set(level.to_u64())
+                    idx.sheet_rect_levels.insert(sheet, mask)
+                }
+            }
+            let first: (u32, u32) = block_coords(level, rect.top, rect.left)
+            let last: (u32, u32) = block_coords(level, rect.bottom, rect.right)
+            let br: u32 = first.0
+            while br <= last.0 {
+                let bc: u32 = first.1
+                while bc <= last.1 {
+                    let key: u64 = pack_block_key(sheet_slot, level, br, bc)
+                    if insert {
+                        let existed: bool = idx.rect_blocks.modify(key) { mut block =>
+                            block.insert(rect, node)
+                        }
+                        if !existed {
+                            let block: RectBlock = RectBlock.new()
+                            block.insert(rect, node)
+                            idx.rect_blocks.insert(key, move block)
+                        }
+                    } else {
+                        let became_empty: bool = false
+                        let _existed: bool = idx.rect_blocks.modify(key) { mut block =>
+                            block.remove(rect, node)
+                            if block.is_empty() {
+                                became_empty = true
+                            }
+                        }
+                        if became_empty {
+                            let _old: Option<RectBlock> = idx.rect_blocks.remove(key)
+                        }
+                    }
+                    bc = bc + 1u32
+                }
+                br = br + 1u32
+            }
+        }
+        .AxisValue { sheet, axis, first, last } => {
+            let edge: AxisEdge = AxisEdge { first, last, node }
+            match axis {
+                .Rows => map_update_btree_set(mut idx.row_values, sheet, edge, insert)
+                .Columns => map_update_btree_set(mut idx.column_values, sheet, edge, insert)
+            }
+        }
+        .SheetSpan { first, last, area } => {
+            let edge: SpanEdge = SpanEdge { node, first, last, rect: Rect.of(area) }
+            if insert {
+                let _ins: bool = idx.spans.insert(edge)
+            } else {
+                let _rm: bool = idx.spans.remove(edge)
+            }
+        }
+    }
+}
+
+/// Files `node`'s prerequisites (leaves `epoch` untouched if `prerequisites` is empty).
+pub fn ReverseIndex.insert(
+    mut idx: ReverseIndex,
+    node: calc_value.NodeId,
+    prerequisites: [Prerequisite],
+) {
+    let i: u64 = 0u64
+    let n: u64 = prerequisites.len()
+    while i < n {
+        idx.file(node, prerequisites[i], true)
+        i = i + 1u64
+    }
+}
+
+/// Removes `node`'s prerequisites (leaves `epoch` untouched if `prerequisites` is empty).
+pub fn ReverseIndex.remove(
+    mut idx: ReverseIndex,
+    node: calc_value.NodeId,
+    prerequisites: [Prerequisite],
+) {
+    let i: u64 = 0u64
+    let n: u64 = prerequisites.len()
+    while i < n {
+        idx.file(node, prerequisites[i], false)
+        i = i + 1u64
+    }
+}
+
+priv fn span_covers_sheet(
+    inputs: ModelRoot,
+    first: calc_value.SheetId,
+    last: calc_value.SheetId,
+    sheet: calc_value.SheetId,
+) -> bool {
+    match span_members(inputs, first, last) {
+        .Some(members) => {
+            let i: u64 = 0u64
+            while i < members.len() {
+                if members[i].id == sheet {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Direct cell-edge dependents of `at` only.
+pub fn ReverseIndex.cell_dependents(
+    idx: ReverseIndex,
+    at: calc_value.CellKey,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match idx.cells.get_view(at) {
+        .Some(nodes) => nodes.extend_vec(mut out)
+        .None => {}
+    }
+}
+
+/// Every node with a value edge covering `at` (cell, leveled rect blocks, rows/cols, 3-D spans).
+pub fn ReverseIndex.dependents_of_cell(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    let sheet: calc_value.SheetId = at.sheet()
+    let row: u32 = at.row()
+    let col: u32 = at.column()
+    idx.cell_dependents(at, mut out)
+
+    if !idx.rect_blocks.is_empty() {
+        match (idx.sheet_slots.get_view(sheet), idx.sheet_rect_levels.get_view(sheet)) {
+            (.Some(sheet_slot), .Some(mask)) => {
+                mask.for_each_set { lv =>
+                    let level: u32 = lv.to_u32()
+                    let coords: (u32, u32) = block_coords(level, row, col)
+                    let key: u64 = pack_block_key(sheet_slot, level, coords.0, coords.1)
+                    match idx.rect_blocks.get_view(key) {
+                        .Some(block) => block.extend_containing(row, col, mut out)
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match idx.row_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if row >= edge.first && row <= edge.last {
+                    out.push(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    match idx.column_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if col >= edge.first && col <= edge.last {
+                    out.push(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    idx.spans.for_each { edge =>
+        if edge.rect.contains(row, col) && span_covers_sheet(inputs, edge.first, edge.last, sheet) {
+            out.push(edge.node)
+        }
+    }
+}
+
+priv fn btree_first_axis_edge_from(
+    edges: std.BTreeSet<AxisEdge>,
+    lo: std.Bound<AxisEdge>,
+) -> Option<AxisEdge> {
+    let found: Option<AxisEdge> = .None
+    let _hit: bool = try {
+        edges.for_each_range(lo, .Unbounded) { edge =>
+            found = .Some(edge)
+            fail GraphStop {}
+        }
+        false
+    } catch {
+        GraphStop {} => true
+    }
+    found
+}
+
+/// Shared read groups covering `at`: emits only the smallest covering rect per
+/// `(level, Rect.line())`; larger rects on that line follow via `larger_group`.
+pub fn ReverseIndex.groups_of_cell(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    mut out: Vec<ReadGroup>,
+) {
+    let sheet: calc_value.SheetId = at.sheet()
+    let row: u32 = at.row()
+    let col: u32 = at.column()
+
+    if !idx.rect_blocks.is_empty() {
+        match (idx.sheet_slots.get_view(sheet), idx.sheet_rect_levels.get_view(sheet)) {
+            (.Some(sheet_slot), .Some(mask)) => {
+                mask.for_each_set { lv =>
+                    let level: u32 = lv.to_u32()
+                    let coords: (u32, u32) = block_coords(level, row, col)
+                    let key: u64 = pack_block_key(sheet_slot, level, coords.0, coords.1)
+                    match idx.rect_blocks.get_view(key) {
+                        .Some(block) => block.groups_of_cell(sheet, row, col, mut out)
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match idx.row_values.get_view(sheet) {
+        .Some(edges) => {
+            let from: std.Bound<AxisEdge> = .Unbounded
+            while true {
+                let .Some(edge) = btree_first_axis_edge_from(edges, from) else { break }
+                if edge.first > row {
+                    break
+                }
+                if row <= edge.last {
+                    out.push(.Rows { sheet, first: edge.first, last: edge.last })
+                }
+                from = .Excluded { value: AxisEdge { first: edge.first, last: edge.last, node: LAST_NODE } }
+            }
+        }
+        .None => {}
+    }
+
+    match idx.column_values.get_view(sheet) {
+        .Some(edges) => {
+            let from: std.Bound<AxisEdge> = .Unbounded
+            while true {
+                let .Some(edge) = btree_first_axis_edge_from(edges, from) else { break }
+                if edge.first > col {
+                    break
+                }
+                if col <= edge.last {
+                    out.push(.Columns { sheet, first: edge.first, last: edge.last })
+                }
+                from = .Excluded { value: AxisEdge { first: edge.first, last: edge.last, node: LAST_NODE } }
+            }
+        }
+        .None => {}
+    }
+
+    idx.spans.for_each { edge =>
+        if edge.rect.contains(row, col) && span_covers_sheet(inputs, edge.first, edge.last, sheet) {
+            out.push(.Span { first: edge.first, last: edge.last, rect: edge.rect })
+        }
+    }
+}
+
+/// The next larger rectangle on the same `Rect.line()` and level as `group`.
+pub fn ReverseIndex.larger_group(idx: ReverseIndex, group: ReadGroup) -> Option<ReadGroup> {
+    match group {
+        .Rect { sheet, rect } => {
+            let .Some(sheet_slot) = idx.sheet_slots.get_view(sheet) else { return .None }
+            let level: u32 = level_of(rect)
+            let coords: (u32, u32) = block_coords(level, rect.top, rect.left)
+            let key: u64 = pack_block_key(sheet_slot, level, coords.0, coords.1)
+            let .Some(block) = idx.rect_blocks.get_view(key) else { return .None }
+            block.larger_group(sheet, rect)
+        }
+        _ => .None
+    }
+}
+
+/// All nodes reading `group`, in ascending `NodeId` order.
+pub fn ReverseIndex.group_readers(
+    idx: ReverseIndex,
+    group: ReadGroup,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    match group {
+        .Rect { sheet, rect } => {
+            match idx.sheet_slots.get_view(sheet) {
+                .Some(sheet_slot) => {
+                    let level: u32 = level_of(rect)
+                    let coords: (u32, u32) = block_coords(level, rect.top, rect.left)
+                    let key: u64 = pack_block_key(sheet_slot, level, coords.0, coords.1)
+                    match idx.rect_blocks.get_view(key) {
+                        .Some(block) => block.extend_readers(rect, mut out)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Rows { sheet, first, last } => {
+            match idx.row_values.get_view(sheet) {
+                .Some(edges) => {
+                    let lo: AxisEdge = AxisEdge { first, last, node: FIRST_NODE }
+                    let hi: AxisEdge = AxisEdge { first, last, node: LAST_NODE }
+                    edges.for_each_range(.Included { value: lo }, .Included { value: hi }) { edge =>
+                        out.push(edge.node)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Columns { sheet, first, last } => {
+            match idx.column_values.get_view(sheet) {
+                .Some(edges) => {
+                    let lo: AxisEdge = AxisEdge { first, last, node: FIRST_NODE }
+                    let hi: AxisEdge = AxisEdge { first, last, node: LAST_NODE }
+                    edges.for_each_range(.Included { value: lo }, .Included { value: hi }) { edge =>
+                        out.push(edge.node)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Span { first, last, rect } => {
+            idx.spans.for_each { edge =>
+                if edge.first == first && edge.last == last && edge.rect == rect {
+                    out.push(edge.node)
+                }
+            }
+        }
+    }
+}
+
+/// All nodes reading any 3-D sheet span whose member sheets include `sheet`
+/// (and whose target rectangle intersects `area`).
+pub fn ReverseIndex.dependents_of_sheet_span(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    let sheet: calc_value.SheetId = area.sheet()
+    let rect: Rect = Rect.of(area)
+    idx.spans.for_each { edge =>
+        if edge.rect.intersects(rect) && span_covers_sheet(inputs, edge.first, edge.last, sheet) {
+            out.push(edge.node)
+        }
+    }
+}
+
+/// Sub-linear block-indexed area reader query: visits only intersecting blocks
+/// per active level when the block span is small, falling back to populated sheet
+/// edges for huge/full-sheet queries.
+pub fn ReverseIndex.readers_of_area(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    idx.dependents_of_area(inputs, area, mut out)
+    out
+}
+
+/// Every node with a value edge covering at least one cell of `area`.
+pub fn ReverseIndex.dependents_of_area(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    mut out: Vec<calc_value.NodeId>,
+) {
+    if area.cell_count() == 1u64 {
+        idx.dependents_of_cell(inputs, area.first(), mut out)
+        return
+    }
+    let sheet: calc_value.SheetId = area.sheet()
+    let rect: Rect = Rect.of(area)
+
+    idx.cells.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at, nodes =>
+        if area.contains(at) {
+            nodes.extend_vec(mut out)
+        }
+    }
+
+    // Sub-linear block-indexed rectangle query per active level; fall back to
+    // `rects_by_sheet` if any active level would probe too many empty blocks.
+    let need_sheet_scan: bool = false
+    if !idx.rect_blocks.is_empty() {
+        match (idx.sheet_slots.get_view(sheet), idx.sheet_rect_levels.get_view(sheet)) {
+            (.Some(sheet_slot), .Some(mask)) => {
+                let total_probes: u64 = 0u64
+                mask.for_each_set { lv =>
+                    let level: u32 = lv.to_u32()
+                    let first: (u32, u32) = block_coords(level, rect.top, rect.left)
+                    let last: (u32, u32) = block_coords(level, rect.bottom, rect.right)
+                    let rows: u64 = (last.0 - first.0 + 1u32).to_u64()
+                    let cols: u64 = (last.1 - first.1 + 1u32).to_u64()
+                    total_probes = std.u64.saturating_add(total_probes, std.u64.saturating_mul(rows, cols))
+                }
+                if total_probes <= AREA_BLOCK_PROBE_LIMIT {
+                    mask.for_each_set { lv =>
+                        let level: u32 = lv.to_u32()
+                        let first: (u32, u32) = block_coords(level, rect.top, rect.left)
+                        let last: (u32, u32) = block_coords(level, rect.bottom, rect.right)
+                        let br: u32 = first.0
+                        while br <= last.0 {
+                            let bc: u32 = first.1
+                            while bc <= last.1 {
+                                let key: u64 = pack_block_key(sheet_slot, level, br, bc)
+                                match idx.rect_blocks.get_view(key) {
+                                    .Some(block) => block.extend_intersecting(rect, mut out)
+                                    .None => {}
+                                }
+                                bc = bc + 1u32
+                            }
+                            br = br + 1u32
+                        }
+                    }
+                } else {
+                    need_sheet_scan = true
+                }
+            }
+            _ => {}
+        }
+    }
+    if need_sheet_scan {
+        match idx.rects_by_sheet.get_view(sheet) {
+            .Some(edges) => {
+                edges.for_each { edge =>
+                    if edge.rect.intersects(rect) {
+                        out.push(edge.node)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    match idx.row_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if rect.top <= edge.last && edge.first <= rect.bottom {
+                    out.push(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    match idx.column_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if rect.left <= edge.last && edge.first <= rect.right {
+                    out.push(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    idx.dependents_of_sheet_span(inputs, area, mut out)
+}
+
+priv fn any_cell_in_rect(rect: Rect, cells: [calc_value.CellKey]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = cells.len()
+    while i < n {
+        let at: calc_value.CellKey = cells[i]
+        if rect.contains(at.row(), at.column()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn any_cell_in_axis_run(
+    first: u32,
+    last: u32,
+    rows: bool,
+    cells: [calc_value.CellKey],
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = cells.len()
+    while i < n {
+        let pos: u32 = if rows { cells[i].row() } else { cells[i].column() }
+        if pos >= first && pos <= last {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Every node covering at least one of `cells` (all assumed inside `area`),
+/// deduplicated into `out`.
+pub fn ReverseIndex.dependents_of_cells_in_area(
+    idx: ReverseIndex,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    cells: [calc_value.CellKey],
+    mut out: std.BTreeSet<calc_value.NodeId>,
+) {
+    let sheet: calc_value.SheetId = area.sheet()
+    let rect: Rect = Rect.of(area)
+    let i: u64 = 0u64
+    while i < cells.len() {
+        match idx.cells.get_view(cells[i]) {
+            .Some(nodes) => nodes.extend_set(mut out)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    match idx.rects_by_sheet.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if edge.rect.intersects(rect) && any_cell_in_rect(edge.rect, cells) {
+                    let _ins: bool = out.insert(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+    match idx.row_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if rect.top <= edge.last
+                    && edge.first <= rect.bottom
+                    && any_cell_in_axis_run(edge.first, edge.last, true, cells)
+                {
+                    let _ins: bool = out.insert(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+    match idx.column_values.get_view(sheet) {
+        .Some(edges) => {
+            edges.for_each { edge =>
+                if rect.left <= edge.last
+                    && edge.first <= rect.right
+                    && any_cell_in_axis_run(edge.first, edge.last, false, cells)
+                {
+                    let _ins: bool = out.insert(edge.node)
+                }
+            }
+        }
+        .None => {}
+    }
+    idx.spans.for_each { edge =>
+        if edge.rect.intersects(rect)
+            && any_cell_in_rect(edge.rect, cells)
+            && span_covers_sheet(inputs, edge.first, edge.last, sheet)
+        {
+            let _ins: bool = out.insert(edge.node)
+        }
+    }
+}
+
+priv fn rect_to_grid_area(sheet: calc_value.SheetId, rect: Rect) -> Option<calc_value.GridArea> {
+    try_grid_area_coords(sheet, rect.top, rect.left, rect.bottom, rect.right)
+}
+
+/// Returns every `(NodeId, Prerequisite)` pair currently indexed, for invariant
+/// verification (`ReverseIndex == placed ∪ dynamic`).
+pub fn ReverseIndex.all_prerequisites_for_verification(
+    idx: ReverseIndex,
+) -> Vec<(calc_value.NodeId, Prerequisite)> {
+    let out: Vec<(calc_value.NodeId, Prerequisite)> = []
+    idx.names.for_each { id, nodes =>
+        let ns: Vec<calc_value.NodeId> = nodes.to_vec()
+        let i: u64 = 0u64
+        while i < ns.len() {
+            out.push((ns[i], .Name { id }))
+            i = i + 1u64
+        }
+    }
+    idx.cells.for_each { at, nodes =>
+        let ns: Vec<calc_value.NodeId> = nodes.to_vec()
+        let i: u64 = 0u64
+        while i < ns.len() {
+            out.push((ns[i], .Cell { at }))
+            i = i + 1u64
+        }
+    }
+    idx.rects_by_sheet.for_each { sheet, edges =>
+        edges.for_each { edge =>
+            match rect_to_grid_area(sheet, edge.rect) {
+                .Some(area) => out.push((edge.node, .Area { area }))
+                .None => {}
+            }
+        }
+    }
+    idx.row_values.for_each { sheet, edges =>
+        edges.for_each { edge =>
+            out.push((edge.node, .AxisValue { sheet, axis: .Rows, first: edge.first, last: edge.last }))
+        }
+    }
+    idx.column_values.for_each { sheet, edges =>
+        edges.for_each { edge =>
+            out.push((edge.node, .AxisValue { sheet, axis: .Columns, first: edge.first, last: edge.last }))
+        }
+    }
+    idx.spans.for_each { edge =>
+        match rect_to_grid_area(edge.first, edge.rect) {
+            .Some(area) => out.push((edge.node, .SheetSpan { first: edge.first, last: edge.last, area }))
+            .None => {}
+        }
+    }
+    out
+}

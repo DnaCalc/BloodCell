@@ -41,6 +41,10 @@ fn encode_excel_text(text: &ExcelText) -> (String, Option<Vec<u16>>) {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize)]
 struct AreaJson {
     sheet: String,
@@ -141,6 +145,7 @@ enum ModelRecord {
         application: Option<ApplicationJson>,
         workbook_name: Option<String>,
         macro_enabled: bool,
+        calc_mode: String,
     },
     #[serde(rename = "sheet")]
     Sheet {
@@ -151,6 +156,7 @@ enum ModelRecord {
         visibility: String,
         sheet_kind: String,
         lotus_evaluation: bool,
+        rows_hidden_by_default: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         top_left_cell: Option<TopLeftCellJson>,
     },
@@ -236,6 +242,23 @@ enum ModelRecord {
         characters_bits: String,
         is_default: bool,
     },
+    #[serde(rename = "file_cached")]
+    FileCached {
+        sheet: String,
+        row: u32,
+        col: u32,
+        value: WireVal,
+        #[serde(skip_serializing_if = "is_false")]
+        array: bool,
+    },
+    #[serde(rename = "calc_chain")]
+    CalcChain {
+        cells: Vec<CellRefJson>,
+    },
+    #[serde(rename = "merge")]
+    Merge {
+        area: AreaJson,
+    },
     #[serde(rename = "target")]
     Target {
         sheet: String,
@@ -299,6 +322,9 @@ pub struct ExportStats {
     pub external_books: usize,
     pub cell_formats: usize,
     pub column_widths: usize,
+    pub file_cached: usize,
+    pub calc_chain_len: usize,
+    pub merges: usize,
     pub targets: usize,
     pub missing_fixture_targets: usize,
 }
@@ -383,6 +409,7 @@ fn export_host_and_capture(
         }),
         workbook_name: defs.workbook_name().map(str::to_owned),
         macro_enabled: defs.macro_enabled(),
+        calc_mode: format!("{:?}", host.calc_mode()),
     })?;
 
     // 2. Sheets
@@ -393,6 +420,7 @@ fn export_host_and_capture(
             row: k.row(),
             col: k.column(),
         });
+        let rows_hidden_by_default = defs.axis_layouts().rows_hidden_by_default(sid);
         sink.write_record(&ModelRecord::Sheet {
             index: idx + 1,
             name,
@@ -400,6 +428,7 @@ fn export_host_and_capture(
             visibility,
             sheet_kind,
             lotus_evaluation,
+            rows_hidden_by_default,
             top_left_cell,
         })?;
         stats.sheets += 1;
@@ -721,6 +750,70 @@ fn export_host_and_capture(
         }
     }
 
+    // 10d. Saved formula & array-child/data-table file caches (matches HostState::open_loaded)
+    for loaded_sheet in host.loaded().sheets() {
+        let sid = loaded_sheet.id();
+        let sname = resolve_sheet(sid);
+        for (row, col, record) in loaded_sheet.formulas() {
+            let Some(cache) = record.cache() else {
+                continue;
+            };
+            sink.write_record(&ModelRecord::FileCached {
+                sheet: sname.clone(),
+                row,
+                col,
+                value: WireVal::from_calc_value(&cache.value().to_value()),
+                array: false,
+            })?;
+            stats.file_cached += 1;
+        }
+        for (row, col, cache) in loaded_sheet.value_caches() {
+            let Ok(at) = CellKey::new(sid, row, col) else {
+                continue;
+            };
+            let is_dt_member =
+                defs.data_table_containing(at).is_some() && model.cell(at).is_none();
+            let is_array_child = !is_dt_member
+                && defs.array_containing(at).is_some()
+                && defs.unloaded(at).is_none();
+            if is_dt_member || is_array_child {
+                sink.write_record(&ModelRecord::FileCached {
+                    sheet: sname.clone(),
+                    row,
+                    col,
+                    value: WireVal::from_calc_value(&cache.value().to_value()),
+                    array: is_array_child,
+                })?;
+                stats.file_cached += 1;
+            }
+        }
+    }
+
+    // 10e. Saved calculation chain order (xl/calcChain.xml)
+    let calc_chain = host.loaded().calc_chain();
+    if !calc_chain.is_empty() {
+        let cells: Vec<CellRefJson> = calc_chain.into_iter().map(cell_ref).collect();
+        stats.calc_chain_len = cells.len();
+        sink.write_record(&ModelRecord::CalcChain { cells })?;
+    }
+
+    // 10f. Merged areas per sheet
+    for sheet in model.sheets() {
+        let sid = sheet.id();
+        for area in host.merged_areas(sid) {
+            sink.write_record(&ModelRecord::Merge {
+                area: AreaJson {
+                    sheet: resolve_sheet(area.sheet()),
+                    top: area.first().row(),
+                    left: area.first().column(),
+                    bottom: area.last().row(),
+                    right: area.last().column(),
+                },
+            })?;
+            stats.merges += 1;
+        }
+    }
+
     // 11. Target inventory cells + expected observations
     let obs_by_cell: HashMap<&CellAddress, &Observation> = capture
         .observations
@@ -841,7 +934,7 @@ pub fn run_single(
 
     let to_stderr = out_path.is_none() || out_path.is_some_and(|p| p.as_os_str() == "-");
     let msg = format!(
-        "export-model [{crate_name}/{rel_path}] ({topology_label}): sheets={} cells={} arrays={} data_tables={} names={} tables={} hidden_rows={} unloaded={} ext_books={} targets={} missing_fixture={} [{:.1} ms]",
+        "export-model [{crate_name}/{rel_path}] ({topology_label}): sheets={} cells={} arrays={} data_tables={} names={} tables={} hidden_rows={} unloaded={} ext_books={} file_cached={} calc_chain={} merges={} targets={} missing_fixture={} [{:.1} ms]",
         stats.sheets,
         stats.cells,
         stats.arrays,
@@ -851,6 +944,9 @@ pub fn run_single(
         stats.hidden_rows,
         stats.unloaded_cells,
         stats.external_books,
+        stats.file_cached,
+        stats.calc_chain_len,
+        stats.merges,
         stats.targets,
         stats.missing_fixture_targets,
         started.elapsed().as_secs_f64() * 1000.0

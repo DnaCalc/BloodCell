@@ -320,6 +320,83 @@ pub fn read_reference_entries(
     .Ok(out)
 }
 
+/// Reads the held cells of a single `GridArea` using `CellReader.read_area_prefix` when
+/// available, returning `(entries, stopped)` so callers that short-circuit (e.g. `SUM`,
+/// `AVERAGE`, `MIN`, `MAX`, `PRODUCT`) return before committing a later pending/kept stop.
+pub fn read_area_prefix_entries(
+    site: Site,
+    area: calc_value.GridArea,
+    index: u64,
+) -> Result<(Vec<CellEntry>, bool), Exit> needs { CellReader } {
+    match ensure_cell_reader(site, index) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let (entries, stopped): (Vec<CellEntry>, bool) = match CellReader.read_area_prefix(area) {
+        .Some(pref) => (pref.entries, pref.stopped)
+        .None => match CellReader.read_area(area) {
+            .Ok(es) => (es, false)
+            .Err(_) => {
+                return .Err(.Fault {
+                    fault: .ReferenceUnreadable { id: site.id(), index },
+                })
+            }
+        }
+    }
+    let k: u64 = 0u64
+    while k < entries.len() {
+        if !area.contains(entries[k].key) {
+            return .Err(.Fault {
+                fault: .ReferenceUnreadable { id: site.id(), index },
+            })
+        }
+        k = k + 1u64
+    }
+    .Ok((move entries, stopped))
+}
+
+/// Commits the deferred stop from `read_area_prefix_entries` when a loop finished without
+/// breaking early, returning `.Ok(.Some((entries, stopped)))` if a deferred spill-anchor
+/// boundary resumed with a continuation chunk for the same `area`.
+pub fn finish_area_prefix_stop(
+    site: Site,
+    area: calc_value.GridArea,
+    index: u64,
+    stopped: bool,
+) -> Result<Option<(Vec<CellEntry>, bool)>, Exit> needs { CellReader } {
+    if !stopped {
+        return .Ok(.None)
+    }
+    match CellReader.commit_area_stop() {
+        .Ok(.None) => .Ok(.None)
+        .Ok(.Some(pref)) => {
+            let entries: Vec<CellEntry> = pref.entries
+            let k: u64 = 0u64
+            while k < entries.len() {
+                if !area.contains(entries[k].key) {
+                    return .Err(.Fault {
+                        fault: .ReferenceUnreadable { id: site.id(), index },
+                    })
+                }
+                k = k + 1u64
+            }
+            .Ok(.Some((move entries, pref.stopped)))
+        }
+        .Err(_) => .Err(.Fault {
+            fault: .ReferenceUnreadable { id: site.id(), index },
+        })
+    }
+}
+
+/// Trims lookahead side effects from `read_area_prefix_entries` when a consumer
+/// breaks early at cell `last_consumed` inside `area`.
+pub fn trim_area_prefix_early(
+    area: calc_value.GridArea,
+    last_consumed: calc_value.CellKey,
+) needs { CellReader } {
+    CellReader.trim_area_prefix(area, last_consumed)
+}
+
 /// Visits the held cells of every area of `reference` in order.
 pub fn read_reference(
     site: Site,
@@ -335,27 +412,43 @@ pub fn read_reference(
     let a: u64 = 0u64
     while a < areas.len() {
         let area: calc_value.GridArea = areas[a]
-        let entries: Vec<CellEntry> = match CellReader.read_area(area) {
-            .Ok(es) => es
-            .Err(_) => {
-                return .Err(.Fault {
-                    fault: .ReferenceUnreadable { id: site.id(), index },
-                })
+        let (entries, stopped): (Vec<CellEntry>, bool) = match CellReader.read_area_prefix(area) {
+            .Some(pref) => (pref.entries, pref.stopped)
+            .None => match CellReader.read_area(area) {
+                .Ok(es) => (es, false)
+                .Err(_) => {
+                    return .Err(.Fault {
+                        fault: .ReferenceUnreadable { id: site.id(), index },
+                    })
+                }
             }
         }
-        let k: u64 = 0u64
-        while k < entries.len() {
-            let key: calc_value.CellKey = entries[k].key
-            if !area.contains(key) {
-                return .Err(.Fault {
-                    fault: .ReferenceUnreadable { id: site.id(), index },
-                })
+        while true {
+            let k: u64 = 0u64
+            while k < entries.len() {
+                let key: calc_value.CellKey = entries[k].key
+                if !area.contains(key) {
+                    return .Err(.Fault {
+                        fault: .ReferenceUnreadable { id: site.id(), index },
+                    })
+                }
+                match visit(area, key, entries[k].value.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        trim_area_prefix_early(area, key)
+                        return .Err(e)
+                    }
+                }
+                k = k + 1u64
             }
-            match visit(area, key, entries[k].value.clone()) {
-                .Ok(()) => {}
+            match finish_area_prefix_stop(site, area, index, stopped) {
+                .Ok(.Some((next_es, next_st))) => {
+                    entries = move next_es
+                    stopped = next_st
+                }
+                .Ok(.None) => break
                 .Err(e) => return .Err(e)
             }
-            k = k + 1u64
         }
         a = a + 1u64
     }
@@ -581,24 +674,42 @@ pub fn each_number_collect(
                     }
                 }
                 if !did_single {
-                    let entries: Vec<(calc_value.GridArea, CellEntry)> =
-                        match read_reference_entries(site, ref_val, i) {
-                            .Ok(es) => es
-                            .Err(e) => return .Err(e.clone())
-                        }
-                    let k: u64 = 0u64
-                    while k < entries.len() {
-                        let cell_val: calc_value.CalcValue = entries[k].1.value.clone()
-                        if is_held_array(.Held, cell_val) {
-                            held_array = true
-                        } else {
-                            match number_of(site, held, i, .Held, cell_val) {
-                                .Ok(.Some(x)) => out.push(x)
-                                .Ok(.None) => {}
+                    let areas: [calc_value.GridArea] = ref_val.areas()
+                    let ai: u64 = 0u64
+                    while ai < areas.len() {
+                        let (entries, stopped): (Vec<CellEntry>, bool) =
+                            match read_area_prefix_entries(site, areas[ai], i) {
+                                .Ok(pair) => pair
+                                .Err(e) => return .Err(e.clone())
+                            }
+                        while true {
+                            let k: u64 = 0u64
+                            while k < entries.len() {
+                                let cell_val: calc_value.CalcValue = entries[k].value.clone()
+                                if is_held_array(.Held, cell_val) {
+                                    held_array = true
+                                } else {
+                                    match number_of(site, held, i, .Held, cell_val) {
+                                        .Ok(.Some(x)) => out.push(x)
+                                        .Ok(.None) => {}
+                                        .Err(e) => {
+                                            trim_area_prefix_early(areas[ai], entries[k].key)
+                                            return .Err(e.clone())
+                                        }
+                                    }
+                                }
+                                k = k + 1u64
+                            }
+                            match finish_area_prefix_stop(site, areas[ai], i, stopped) {
+                                .Ok(.Some((next_es, next_st))) => {
+                                    entries = move next_es
+                                    stopped = next_st
+                                }
+                                .Ok(.None) => break
                                 .Err(e) => return .Err(e.clone())
                             }
                         }
-                        k = k + 1u64
+                        ai = ai + 1u64
                     }
                 }
             }

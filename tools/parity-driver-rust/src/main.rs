@@ -4,7 +4,9 @@
 //! and evaluates all 5 Excel/Rust oracle corpora plus exports canonical `ModelRoot` JSONL snapshots.
 
 mod batch;
+mod bench_engine;
 mod captures;
+mod eval_dag;
 mod eval_fml;
 mod export_model;
 mod parse;
@@ -13,6 +15,7 @@ mod witnesses;
 mod x87;
 
 use batch::IntelProcessorMode;
+use bench_engine::{BenchWorkload, parse_workload};
 use captures::CaptureCrate;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -57,6 +60,15 @@ SUBCOMMANDS:
                   --input <PATH>               (input JSONL path or '-'; default: stdin)
                   --out <PATH>                 (output JSONL path or '-'; default: stdout)
                   --limit <N>                  (optional max case count)
+  eval-dag      Evaluate synthetic DAG JSONL scenarios via calc_engine and emit WireVal JSONL
+                  --input <PATH>               (input JSONL path or '-'; default: stdin)
+                  --out <PATH>                 (output JSONL path or '-'; default: stdout)
+                  --threads <N>                (optional engine worker thread count)
+                  --limit <N>                  (optional max scenario count)
+  bench-engine  Run ENGINE_INVARIANTS.md scale benchmarks B1/B2/B3 in live Rust calc_engine
+                  --workload <b1|b2|b3|all>    (benchmark workload; default: all)
+                  --threads <N>                (optional engine worker thread count)
+                  --timing                     (emit per-phase wall timings on stderr only)
 
 COMMON OPTIONS:
   --dnacalc-root <PATH>   Path to read-only DnaCalc repo (default: $DNACALC_ROOT or ../DnaCalc)
@@ -143,6 +155,9 @@ fn run_cli() -> Result<bool, String> {
     let mut include_lex = false;
     let mut use_captures = false;
     let mut dedup = false;
+    let mut workload: Option<BenchWorkload> = None;
+    let mut threads: Option<usize> = None;
+    let mut timing = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -205,6 +220,23 @@ fn run_cli() -> Result<bool, String> {
             "--dedup" => {
                 dedup = true;
             }
+            "--workload" => {
+                let v = take_arg(&args, &mut i, "--workload")?;
+                workload = Some(parse_workload(&v)?);
+            }
+            "--threads" => {
+                let v = take_arg(&args, &mut i, "--threads")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --threads {v:?}: {e}"))?;
+                if n == 0 {
+                    return Err("--threads must be >= 1".to_owned());
+                }
+                threads = Some(n);
+            }
+            "--timing" => {
+                timing = true;
+            }
             other => {
                 return Err(format!("unknown argument {other:?} (try --help)"));
             }
@@ -212,7 +244,8 @@ fn run_cli() -> Result<bool, String> {
         i += 1;
     }
 
-    let needs_dnacalc_root = !matches!(subcmd, "parse" | "eval-fml") || use_captures;
+    let needs_dnacalc_root =
+        !matches!(subcmd, "parse" | "eval-fml" | "eval-dag" | "bench-engine") || use_captures;
     if needs_dnacalc_root && !dnacalc_root.is_dir() {
         return Err(format!(
             "dnacalc-root does not exist or is not a directory: {}",
@@ -321,6 +354,22 @@ fn run_cli() -> Result<bool, String> {
                     summary_json.as_deref(),
                 )
             })
+        }
+        "eval-dag" => {
+            let effective_out = out_path.or(emit_jsonl);
+            run_on_deep_stack(move || {
+                eval_dag::run(
+                    input_path.as_deref(),
+                    effective_out.as_deref(),
+                    threads,
+                    limit,
+                    summary_json.as_deref(),
+                )
+            })
+        }
+        "bench-engine" => {
+            let wl = workload.unwrap_or(BenchWorkload::All);
+            run_on_deep_stack(move || bench_engine::run(wl, threads, timing))
         }
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
     }

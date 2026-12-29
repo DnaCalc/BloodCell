@@ -1,0 +1,483 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Per-Recalc Exact Lookup LineIndex Cache & Exact-Area RunningSum Cache
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/lines.rs
+// ---------------------------------------------------------------------------
+
+/// Maximum total indexed cells across all `Lines` exact-lookup indexes per recalc.
+pub const MOST_CELLS: u64 = 1u64 << 22u64
+
+/// Maximum distinct `(GridArea, Option<NodeId>)` lines or exact-area sums tracked.
+pub const MOST_LINES: u64 = 1u64 << 16u64
+
+/// Lines/areas with at most this many cells bypass `Lines` lookup & shared `SUM` caches.
+pub const SHORT: u64 = 16u64
+
+/// Maximum blank runs in a cached `AreaSum`.
+pub const MOST_BLANKS: u64 = 32u64
+
+/// Key identifying one searched line, optionally private to a caller formula.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinePlace {
+    pub area: calc_value.GridArea
+    pub reader: Option<calc_value.NodeId>
+}
+
+/// One searched line as far as its exact lookups have read it, from its first cell.
+pub struct Line {
+    index: calc_func.LineIndex
+    /// Cumulative cell count at the end of each run reported by the reader.
+    ends: Vec<u64>
+    blanks: Vec<BlankRun>
+    /// True when the line encountered a value an index cannot answer for.
+    closed: bool
+}
+
+pub fn Line.new() -> Line {
+    Line {
+        index: calc_func.LineIndex.new(),
+        ends: [],
+        blanks: [],
+        closed: false,
+    }
+}
+
+impl std.Default for Line {
+    fn default() -> Line {
+        Line.new()
+    }
+}
+
+/// How many cells of the line, from its first, have been read.
+pub fn Line.covered(l: Line) -> u64 {
+    if l.ends.is_empty() {
+        0u64
+    } else {
+        l.ends[l.ends.len() - 1u64]
+    }
+}
+
+pub fn Line.is_closed(l: Line) -> bool {
+    l.closed
+}
+
+pub fn Line.held(l: Line) -> u64 {
+    l.index.held()
+}
+
+pub fn Line.close(mut l: Line) {
+    l.index = calc_func.LineIndex.new()
+    l.ends.clear()
+    l.blanks.clear()
+    l.closed = true
+}
+
+/// Adds a run of values and reports where the forward search for `key` ends in it.
+pub fn Line.values(
+    mut l: Line,
+    values: [calc_value.CalcValue],
+    site: calc_func.Site,
+    target: calc_func.LookupTarget,
+    key: calc_func.ExactLookupKey,
+) -> calc_func.Indexed needs { calc_soft87.Fpu, calc_func.Collation } {
+    let is_plain_text: bool = key is .PlainText { .. }
+    let from: u64 = l.covered()
+    let found: calc_func.Indexed = .Absent
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        let at: u64 = from + i
+        let others_before: u64 = l.index.others.len()
+        match l.index.push(at, values[i].clone(), site, target, key) {
+            .Undecided => return .Undecided
+            .At { position } => {
+                // If this cell was non-ASCII (appended to `others`), `.PlainText` cannot tell
+                // whether caller uses `.Pattern` (MATCH/VLOOKUP/HLOOKUP) or `.Value` (XMATCH/XLOOKUP).
+                if is_plain_text && l.index.others.len() > others_before {
+                    // Keep indexing the run, let `Line.find` return `.Undecided` for this query.
+                } else if found == .Absent {
+                    found = .At { position }
+                }
+            }
+            .Absent => {}
+        }
+        i = i + 1u64
+    }
+    l.ends.push(from + n)
+    if is_plain_text && !l.index.others.is_empty() {
+        match found {
+            .At { position } => {
+                if l.index.others[0u64].0 <= position {
+                    return .Absent
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Records a contiguous run of `len` blank cells at the current end of `l`.
+pub fn Line.blank(mut l: Line, len: u64) {
+    let offset: u64 = l.covered()
+    l.blanks.push(BlankRun { offset, len })
+    l.ends.push(offset + len)
+}
+
+/// Searches cells already indexed in `l` for `key`.
+pub fn Line.find(
+    l: Line,
+    site: calc_func.Site,
+    target: calc_func.LookupTarget,
+    key: calc_func.ExactLookupKey,
+    from_end: bool,
+) -> calc_func.Indexed needs { calc_soft87.Fpu, calc_func.Collation } {
+    if (key is .PlainText { .. }) && !l.index.others.is_empty() {
+        let found_pair: Option<(u64, u64)> = try {
+            .Some(l.index.places.get(key)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if !from_end {
+            match found_pair {
+                .Some((first, _last)) => {
+                    if l.index.others[0u64].0 > first {
+                        return .At { position: first }
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .Undecided
+    }
+    l.index.find(site, target, key, from_end)
+}
+
+priv fn partition_point_blanks(xs: [BlankRun], read: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) / 2u64)
+        if xs[mid].offset < read {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// How many cells a search ending at `at` has read, plus the blank runs among them.
+pub fn Line.read_to_slice(l: Line, at: Option<u64>) -> (u64, [BlankRun]) {
+    let read: u64 = match at {
+        .Some(pos) => {
+            let need: u64 = pos + 1u64
+            let cov: u64 = l.covered()
+            if need < cov { need } else { cov }
+        }
+        .None => l.covered()
+    }
+    let count: u64 = partition_point_blanks(l.blanks.view_of(), read)
+    (read, l.blanks.view_of()[0u64..count])
+}
+
+/// Owned copy variant of `Line.read_to_slice`.
+pub fn Line.read_to(l: Line, at: Option<u64>) -> (u64, Vec<BlankRun>) {
+    let res: (u64, [BlankRun]) = l.read_to_slice(at)
+    let out: Vec<BlankRun> = Vec.with_capacity(res.1.len())
+    let i: u64 = 0u64
+    while i < res.1.len() {
+        out.push(res.1[i])
+        i = i + 1u64
+    }
+    (res.0, out)
+}
+
+priv fn clone_area_sum(a: calc_fml.AreaSum) -> calc_fml.AreaSum {
+    let blanks: Vec<(u64, u64)> = Vec.with_capacity(a.blanks.len())
+    let i: u64 = 0u64
+    while i < a.blanks.len() {
+        blanks.push(a.blanks[i])
+        i = i + 1u64
+    }
+    calc_fml.AreaSum { sum: a.sum, blanks: move blanks }
+}
+
+/// Inner per-recalc exact lookup & exact-area `SUM` cache state (affine, discardable).
+pub struct LinesInner {
+    /// `.None` for a line searched once (activates on the 2nd search).
+    lines: Map<LinePlace, Option<u64>>
+    entries: Vec<Line>
+    held: u64
+    sums: Map<calc_value.GridArea, calc_fml.AreaSum>
+}
+
+pub fn LinesInner.new() -> LinesInner {
+    LinesInner {
+        lines: Map.new(),
+        entries: [],
+        held: 0u64,
+        sums: Map.new(),
+    }
+}
+
+impl std.Default for LinesInner {
+    fn default() -> LinesInner {
+        LinesInner.new()
+    }
+}
+
+pub fn LinesInner.held(inner: LinesInner) -> u64 { inner.held }
+pub fn LinesInner.line_count(inner: LinesInner) -> u64 { inner.lines.len() }
+pub fn LinesInner.allocated_lines(inner: LinesInner) -> u64 { inner.entries.len() }
+pub fn LinesInner.sum_count(inner: LinesInner) -> u64 { inner.sums.len() }
+
+/// Cached exact-area `RunningSum` for `area`, or `.None` if short or absent.
+/// Keyed strictly by exact `GridArea` (NEVER prefix subtraction).
+pub fn LinesInner.sum(inner: LinesInner, area: calc_value.GridArea) -> Option<calc_fml.AreaSum> {
+    if area.cell_count() <= SHORT {
+        return .None
+    }
+    match inner.sums.get_view(area) {
+        .Some(s) => .Some(clone_area_sum(s))
+        .None => .None
+    }
+}
+
+/// Caches `sum` under exact `area` when `area.cell_count() > SHORT`,
+/// `sum.blanks.len() <= MOST_BLANKS`, and `sums.len() < MOST_LINES`.
+pub fn LinesInner.keep_sum(
+    mut inner: LinesInner,
+    area: calc_value.GridArea,
+    move sum: calc_fml.AreaSum,
+) {
+    if area.cell_count() <= SHORT || sum.blanks.len() > MOST_BLANKS {
+        return
+    }
+    if inner.sums.contains(area) || inner.sums.len() < MOST_LINES {
+        inner.sums.insert(area, move sum)
+    }
+}
+
+/// Second-search activation: returns `.None` on the 1st search (recording `.None` if
+/// `< MOST_LINES`), and returns `.Some(line_id)` from the 2nd search onward.
+pub fn LinesInner.searched(
+    mut inner: LinesInner,
+    area: calc_value.GridArea,
+    reader: Option<calc_value.NodeId>,
+) -> Option<u64> {
+    if area.cell_count() <= SHORT {
+        return .None
+    }
+    let place: LinePlace = LinePlace { area, reader }
+    let existing: Option<Option<u64>> = inner.lines.get_cloned(place)
+    match existing {
+        .Some(.Some(id)) => .Some(id)
+        .Some(.None) => {
+            let id: u64 = inner.entries.len()
+            inner.entries.push(Line.new())
+            inner.lines.insert(place, .Some(id))
+            .Some(id)
+        }
+        .None => {
+            if inner.lines.len() < MOST_LINES {
+                inner.lines.insert(place, .None)
+            }
+            .None
+        }
+    }
+}
+
+/// Whether `more` values may be added within `MOST_CELLS`, reserving them if admitted.
+pub fn LinesInner.admit(mut inner: LinesInner, more: u64) -> bool {
+    let next: u64 = try {
+        std.u64.checked_add(inner.held, more)?
+    } catch {
+        std.Overflow => return false
+    }
+    if next > MOST_CELLS {
+        return false
+    }
+    inner.held = next
+    true
+}
+
+/// Drops every cached line and sum (called on `schedule`, re-`stage`, `exclude`, or spill change).
+pub fn LinesInner.forget(mut inner: LinesInner) {
+    if !inner.lines.is_empty() {
+        inner.lines.clear()
+        inner.entries.clear()
+        inner.held = 0u64
+    }
+    inner.sums.clear()
+}
+
+pub fn LinesInner.line_view(inner: LinesInner, id: u64) -> Option<view Line> {
+    inner.entries.get_view(id)
+}
+
+pub fn LinesInner.with_line<R>(
+    mut inner: LinesInner,
+    id: u64,
+    body: (mut Line) -> R,
+) -> R fails { std.NotFound } {
+    let line: Line = std.Vec.replace(mut inner.entries, id, Line.new())?
+    let out: R = body(mut line)
+    let _discard: Line = std.Vec.replace(mut inner.entries, id, move line)?
+    out
+}
+
+/// Thread-safe per-recalc `Lines` handle backed by `Shared<Mutex<LinesInner>>`
+/// so `PoolTasks` parallel workers can safely share exact lookup & `SUM` caches.
+pub linear struct Lines {
+    inner: std.sync.Shared<std.sync.Mutex<LinesInner>>
+}
+
+pub fn Lines.new() -> Lines {
+    Lines {
+        inner: std.sync.Shared.new_mutex<LinesInner>(LinesInner.new()),
+    }
+}
+
+pub fn Lines.from_inner(move inner: LinesInner) -> Lines {
+    Lines {
+        inner: std.sync.Shared.new_mutex<LinesInner>(move inner),
+    }
+}
+
+pub fn Lines.take_inner(l: Lines) -> LinesInner {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        std.mem.take<LinesInner>(mut inner)
+    }
+}
+
+pub fn Lines.put_inner(l: Lines, move next: LinesInner) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        inner = move next
+    }
+}
+
+pub fn Lines.into_inner(move l: Lines) -> LinesInner {
+    let taken: LinesInner = std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        std.mem.take<LinesInner>(mut inner)
+    }
+    Lines.release(move l)
+    taken
+}
+
+pub fn Lines.share(l: Lines) -> Lines {
+    Lines { inner: l.inner.share() }
+}
+
+pub fn Lines.release(move l: Lines) {
+    let Lines { inner } = l
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn Lines.sum(l: Lines, area: calc_value.GridArea) -> Option<calc_fml.AreaSum> {
+    if area.cell_count() <= SHORT {
+        return .None
+    }
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.sum(area) }
+}
+
+pub fn Lines.keep_sum(l: Lines, area: calc_value.GridArea, move sum: calc_fml.AreaSum) {
+    if area.cell_count() <= SHORT || sum.blanks.len() > MOST_BLANKS {
+        return
+    }
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.keep_sum(area, move sum) }
+}
+
+pub fn Lines.searched(
+    l: Lines,
+    area: calc_value.GridArea,
+    reader: Option<calc_value.NodeId>,
+) -> Option<u64> {
+    if area.cell_count() <= SHORT {
+        return .None
+    }
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.searched(area, reader) }
+}
+
+pub fn Lines.admit(l: Lines, more: u64) -> bool {
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.admit(more) }
+}
+
+pub fn Lines.forget(l: Lines) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.forget() }
+}
+
+pub fn Lines.held(l: Lines) -> u64 {
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.held() }
+}
+
+pub fn Lines.line_count(l: Lines) -> u64 {
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.line_count() }
+}
+
+pub fn Lines.sum_count(l: Lines) -> u64 {
+    std.sync.Shared.with_mutex(l.inner) { mut inner => inner.sum_count() }
+}
+
+pub fn Lines.line_covered(l: Lines, id: u64) -> u64 {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        match inner.entries.get_view(id) {
+            .Some(ln) => ln.covered()
+            .None => 0u64
+        }
+    }
+}
+
+pub fn Lines.line_is_closed(l: Lines, id: u64) -> bool {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        match inner.entries.get_view(id) {
+            .Some(ln) => ln.is_closed()
+            .None => true
+        }
+    }
+}
+
+pub fn Lines.line_close(l: Lines, id: u64) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        if id < inner.entries.len() {
+            let ln: Line = Line.new()
+            ln.close()
+            vec_set<Line>(mut inner.entries, id, move ln)
+        }
+    }
+}
+
+pub fn Lines.line_blank(l: Lines, id: u64, len: u64) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        if id < inner.entries.len() {
+            let ln: Line = match vec_replace_opt<Line>(mut inner.entries, id, Line.new()) {
+                .Some(existing) => existing
+                .None => Line.new()
+            }
+            ln.blank(len)
+            vec_set<Line>(mut inner.entries, id, move ln)
+        }
+    }
+}
+
+pub fn Lines.line_read_to(l: Lines, id: u64, at: Option<u64>) -> (u64, Vec<BlankRun>) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        match inner.entries.get_view(id) {
+            .Some(ln) => ln.read_to(at)
+            .None => (0u64, [])
+        }
+    }
+}
+
+pub fn Lines.take_line(l: Lines, id: u64) -> Option<Line> {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        vec_replace_opt<Line>(mut inner.entries, id, Line.new())
+    }
+}
+
+pub fn Lines.put_line(l: Lines, id: u64, move line: Line) {
+    std.sync.Shared.with_mutex(l.inner) { mut inner =>
+        vec_set<Line>(mut inner.entries, id, move line)
+    }
+}

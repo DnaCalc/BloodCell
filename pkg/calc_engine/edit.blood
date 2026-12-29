@@ -1,0 +1,1522 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Two-Phase Staged Engine Edits: prepare_edit / commit_edit / abort_edit
+// Uses Blood `linear struct PreparedEngineChange` (compile-time linearity
+// replacing Rust `Drop` ID release, Audit B2-3 / B3-4).
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/edit.rs
+// ---------------------------------------------------------------------------
+
+/// A change to the graph's formula nodes staged by an edit.
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeChange {
+    /// A formula enters a cell that held none; its `NodeId` is reserved at `prepare_edit`.
+    Added { node: calc_value.NodeId, at: calc_value.CellKey }
+    /// The cell's formula is replaced; the node keeps its `NodeId` and unbinds on commit.
+    Replaced { node: calc_value.NodeId, at: calc_value.CellKey }
+    /// The cell no longer holds a formula; the node & ID retire on commit.
+    Removed { node: calc_value.NodeId, at: calc_value.CellKey }
+}
+
+pub fn NodeChange.anchor(c: NodeChange) -> calc_value.CellKey {
+    match c {
+        .Added { at, .. } | .Replaced { at, .. } | .Removed { at, .. } => at
+    }
+}
+
+/// An authored input changed by the batch and its direct graph dependents in ID order.
+@derive(Eq, Show)
+pub enum InputSeed {
+    /// A scoped defined-name edit and its bound or missing-name users.
+    Name { key: calc_value.NameKey, dependents: Vec<calc_value.NodeId> }
+    /// A cell whose input differs from the base snapshot.
+    Cell {
+        at: calc_value.CellKey
+        before: Option<CellInput>
+        dependents: Vec<calc_value.NodeId>
+    }
+    /// A cell set to the same literal it already holds in the base snapshot (`edit.rs:543-547`).
+    Rewrite { at: calc_value.CellKey, dependents: Vec<calc_value.NodeId> }
+    /// A cleared or authored array/table area and its affected readers.
+    Area { area: calc_value.GridArea, dependents: Vec<calc_value.NodeId> }
+    /// A published spill affected by removal or merge changes.
+    Spill {
+        anchor: calc_value.CellKey
+        area: calc_value.GridArea
+        dependents: Vec<calc_value.NodeId>
+    }
+}
+
+/// Why `prepare_edit` refused a batch (nothing is staged or reserved on error).
+@derive(Copy, Eq, Hash, Show)
+pub enum PrepareError {
+    StaleBase {
+        batch: AuthoredRevision
+        engine: AuthoredRevision
+        inputs: AuthoredRevision
+    }
+    RevisionExhausted
+    PivotRefresh { operation: u64 }
+    UnknownSheet { operation: u64, sheet: calc_value.SheetId }
+    StructuralEdit { operation: u64 }
+    InvalidOp { operation: u64 }
+}
+
+/// Summary of what `commit_edit` applied to the graph.
+@derive(Eq, Show)
+pub struct CommitReceipt {
+    revision: AuthoredRevision
+    added: Vec<(calc_value.CellKey, calc_value.NodeId)>
+    replaced: Vec<calc_value.NodeId>
+    removed: Vec<calc_value.NodeId>
+}
+
+pub fn CommitReceipt.revision(r: CommitReceipt) -> AuthoredRevision { r.revision }
+pub fn CommitReceipt.added(r: CommitReceipt) -> [(calc_value.CellKey, calc_value.NodeId)] { r.added.view_of() }
+pub fn CommitReceipt.replaced(r: CommitReceipt) -> [calc_value.NodeId] { r.replaced.view_of() }
+pub fn CommitReceipt.removed(r: CommitReceipt) -> [calc_value.NodeId] { r.removed.view_of() }
+
+/// Linear staged engine edit: MUST be consumed by either `commit_edit(mut state, move prepared)`
+/// or `abort_edit(mut state, move prepared)` (releasing reserved `NodeId`s on abort).
+pub linear struct PreparedEngineChange {
+    invalidated: Vec<calc_value.NodeId>
+    downstream: Vec<calc_value.NodeId>
+    reached: Vec<calc_value.NodeId>
+    areas: Option<Vec<calc_value.GridArea>>
+    regions: Vec<calc_value.GridArea>
+    certificate_candidates: std.BTreeSet<calc_value.NodeId>
+    schema_changed: bool
+    base: AuthoredRevision
+    next: AuthoredRevision
+    node_changes: Vec<NodeChange>
+    added_table_cells: std.BTreeSet<calc_value.CellKey>
+    seeds: Vec<InputSeed>
+    moves: Option<Vec<(calc_value.NodeId, Option<calc_value.CellKey>)>>
+    names_rebind: Vec<calc_value.NodeId>
+    names_changed: bool
+    relinked_books: Vec<(u32, LinkTarget)>
+    formats_changed: bool
+    tables_changed: bool
+    iteration_changed: bool
+    dimensions_pending: Option<std.BTreeSet<calc_value.NodeId>>
+    rounded_again: Vec<calc_value.NodeId>
+    pivot_results: Option<PivotResults>
+}
+
+pub fn PreparedEngineChange.base(p: PreparedEngineChange) -> AuthoredRevision { p.base }
+pub fn PreparedEngineChange.next(p: PreparedEngineChange) -> AuthoredRevision { p.next }
+
+pub fn PreparedEngineChange.moves(
+    p: PreparedEngineChange,
+) -> Option<[(calc_value.NodeId, Option<calc_value.CellKey>)]> {
+    match p.moves {
+        .Some(ms) => .Some(ms.view_of())
+        .None => .None
+    }
+}
+
+pub fn PreparedEngineChange.node_changes(p: PreparedEngineChange) -> [NodeChange] {
+    p.node_changes.view_of()
+}
+
+pub fn PreparedEngineChange.seeds(p: PreparedEngineChange) -> [InputSeed] {
+    p.seeds.view_of()
+}
+
+priv fn require_sheet(
+    inputs: ModelRoot,
+    operation: u64,
+    sheet: calc_value.SheetId,
+) -> Result<(), PrepareError> {
+    match inputs.sheet_by_id(sheet) {
+        .Some(_) => .Ok(())
+        .None => .Err(.UnknownSheet { operation, sheet })
+    }
+}
+
+priv fn op_is_structural(op: WorkbookOp) -> bool {
+    match op {
+        .EditAxis { .. } => true
+        .EditSheet { edit } => match edit {
+            .Insert { .. }
+            | .InsertChartSheet { .. }
+            | .Rename { .. }
+            | .Move { .. }
+            | .Remove { .. } => true
+            .SetVisibility { .. } => false
+        }
+        _ => false
+    }
+}
+
+priv fn op_is_non_structural_conflict(op: WorkbookOp) -> bool {
+    match op {
+        .EditAxis { .. } => false
+        .EditSheet { .. } => false
+        _ => true
+    }
+}
+
+priv fn deleted_area_of_op(op: WorkbookOp) -> Option<calc_value.GridArea> {
+    match op {
+        .EditAxis { edit } => {
+            if edit.change() != .Delete {
+                return .None
+            }
+            match edit.axis() {
+                .Rows => try_grid_area_coords(
+                    edit.sheet(),
+                    edit.first(),
+                    1u32,
+                    edit.last(),
+                    calc_value.MAX_COLUMNS,
+                )
+                .Columns => try_grid_area_coords(
+                    edit.sheet(),
+                    1u32,
+                    edit.first(),
+                    calc_value.MAX_ROWS,
+                    edit.last(),
+                )
+            }
+        }
+        .EditSheet { edit: .Remove { sheet } } => .Some(calc_value.GridArea.full_sheet(sheet))
+        _ => .None
+    }
+}
+
+priv fn moved_pivot_results_for_batch(
+    results: PivotResults,
+    change: OpBatch,
+) -> Option<PivotResults> {
+    if results.cells.is_empty() && results.number_formats.is_empty() {
+        return .None
+    }
+    let out: PivotResults = PivotResults.new()
+    out.issues = results.issues.clone()
+    results.cells.for_each { at, pair =>
+        let cur: Option<calc_value.CellKey> = .Some(at)
+        let i: u64 = 0u64
+        while i < change.operations.len() {
+            let .Some(cell) = cur else { break }
+            cur = match change.operations[i] {
+                .EditAxis { edit } => moved_cell(edit, cell)
+                .EditSheet { edit: .Remove { sheet } } => {
+                    if cell.sheet() == sheet { .None } else { .Some(cell) }
+                }
+                _ => .Some(cell)
+            }
+            i = i + 1u64
+        }
+        match cur {
+            .Some(dest) => out.cells.insert(dest, (pair.0.clone(), pair.1.clone_calc()))
+            .None => {}
+        }
+    }
+    results.number_formats.for_each { at, fmt =>
+        let cur: Option<calc_value.CellKey> = .Some(at)
+        let i: u64 = 0u64
+        while i < change.operations.len() {
+            let .Some(cell) = cur else { break }
+            cur = match change.operations[i] {
+                .EditAxis { edit } => moved_cell(edit, cell)
+                .EditSheet { edit: .Remove { sheet } } => {
+                    if cell.sheet() == sheet { .None } else { .Some(cell) }
+                }
+                _ => .Some(cell)
+            }
+            i = i + 1u64
+        }
+        match cur {
+            .Some(dest) => out.number_formats.insert(dest, fmt)
+            .None => {}
+        }
+    }
+    .Some(move out)
+}
+
+priv fn structural_moves(
+    state: EngineState,
+    inputs: ModelRoot,
+    change: OpBatch,
+) -> Result<Option<Vec<(calc_value.NodeId, Option<calc_value.CellKey>)>>, PrepareError> {
+    let first_structural: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < change.operations.len() {
+        if op_is_structural(change.operations[i]) {
+            first_structural = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(struct_op) = first_structural else { return .Ok(.None) }
+    let j: u64 = 0u64
+    while j < change.operations.len() {
+        if op_is_non_structural_conflict(change.operations[j]) {
+            return .Err(.StructuralEdit { operation: struct_op })
+        }
+        j = j + 1u64
+    }
+    let moves: Vec<(calc_value.NodeId, Option<calc_value.CellKey>)> = Vec.with_capacity(state.by_anchor.len())
+    state.by_anchor.for_each { at, node =>
+        moves.push((node, .Some(at)))
+    }
+    let tables: Vec<DataTable> = []
+    let dt_view: [DataTable] = inputs.definitions.data_tables_view()
+    let ti: u64 = 0u64
+    while ti < dt_view.len() {
+        tables.push(dt_view[ti])
+        ti = ti + 1u64
+    }
+    let op_idx: u64 = 0u64
+    while op_idx < change.operations.len() {
+        match change.operations[op_idx] {
+            .EditAxis { edit } => {
+                match require_sheet(inputs, op_idx, edit.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                let next_tables: Vec<DataTable> = []
+                let k: u64 = 0u64
+                while k < tables.len() {
+                    let tbl: DataTable = tables[k]
+                    let moved_opt: Option<DataTable> = tbl.moved(
+                        { a => moved_area(edit, a) },
+                        { c => moved_cell(edit, c) },
+                    )
+                    match moved_opt {
+                        .Some(mt) => next_tables.push(mt)
+                        .None => {
+                            let m: u64 = 0u64
+                            while m < moves.len() {
+                                match moves[m].1 {
+                                    .Some(at) => {
+                                        if tbl.area().contains(at) {
+                                            vec_set(mut moves, m, (moves[m].0, .None))
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                m = m + 1u64
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+                tables = move next_tables
+                let m: u64 = 0u64
+                while m < moves.len() {
+                    match moves[m].1 {
+                        .Some(at) => {
+                            let dest: Option<calc_value.CellKey> = moved_cell(edit, at)
+                            vec_set(mut moves, m, (moves[m].0, dest))
+                        }
+                        .None => {}
+                    }
+                    m = m + 1u64
+                }
+            }
+            .EditSheet { edit: .Remove { sheet } } => {
+                match require_sheet(inputs, op_idx, sheet) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                let m: u64 = 0u64
+                while m < moves.len() {
+                    match moves[m].1 {
+                        .Some(at) => {
+                            if at.sheet() == sheet {
+                                vec_set(mut moves, m, (moves[m].0, .None))
+                            }
+                        }
+                        .None => {}
+                    }
+                    m = m + 1u64
+                }
+            }
+            .EditSheet { edit: .Rename { sheet, .. } }
+            | .EditSheet { edit: .Move { sheet, .. } }
+            | .EditSheet { edit: .SetVisibility { sheet, .. } } => {
+                match require_sheet(inputs, op_idx, sheet) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            _ => {}
+        }
+        op_idx = op_idx + 1u64
+    }
+    .Ok(.Some(move moves))
+}
+
+priv fn clear_area_in_after(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    mut after: std.BTreeMap<calc_value.CellKey, Option<CellInput>>,
+) {
+    let cells: Vec<(calc_value.CellKey, CellInput)> = inputs.cells(area) ?? []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        after.insert(cells[i].0, .None)
+        i = i + 1u64
+    }
+    let anchors: Vec<calc_value.CellKey> = state.anchors_in(area)
+    let j: u64 = 0u64
+    while j < anchors.len() {
+        after.insert(anchors[j], .None)
+        j = j + 1u64
+    }
+    let to_clear: Vec<calc_value.CellKey> = []
+    after.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at, _inp =>
+        if area.contains(at) {
+            to_clear.push(at)
+        }
+    }
+    let k: u64 = 0u64
+    while k < to_clear.len() {
+        after.insert(to_clear[k], .None)
+        k = k + 1u64
+    }
+}
+
+priv fn sort_node_changes_by_anchor(mut changes: Vec<NodeChange>) {
+    let n: u64 = changes.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && changes[j - 1u64].anchor() > changes[j].anchor() {
+            changes.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn areas_vec_contains(xs: [calc_value.GridArea], target: calc_value.GridArea) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn rounded_again_nodes(
+    state: EngineState,
+    inputs: ModelRoot,
+    change: OpBatch,
+    leaving: std.BTreeSet<calc_value.NodeId>,
+) -> Vec<calc_value.NodeId> {
+    if !state.displayed_precision {
+        return []
+    }
+    let formats_after: std.BTreeMap<calc_value.CellKey, Option<u32>> = std.BTreeMap.new()
+    let i: u64 = 0u64
+    while i < change.operations.len() {
+        match change.operations[i] {
+            .SetFormat { at, format } => formats_after.insert(at, format)
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    if formats_after.is_empty() {
+        return []
+    }
+    let out: Vec<calc_value.NodeId> = []
+    formats_after.for_each { at, after_fmt =>
+        match state.node_at(at) {
+            .Some(node) => {
+                if !leaving.contains(node) {
+                    let before_fmt: Option<u32> = inputs.definitions.cell_format(at)
+                    if before_fmt != after_fmt {
+                        out.push(node)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Stages an authored `OpBatch` against `state` and `inputs`, reserving new `NodeId`s
+/// only after all validation passes. Returns a linear `PreparedEngineChange` that MUST
+/// be passed to `commit_edit` or `abort_edit`.
+pub fn prepare_edit(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    change: OpBatch,
+) -> Result<PreparedEngineChange, PrepareError> {
+    let engine_rev: AuthoredRevision = state.revision()
+    if change.base != engine_rev || inputs.revision() != engine_rev {
+        return .Err(.StaleBase {
+            batch: change.base,
+            engine: engine_rev,
+            inputs: inputs.revision(),
+        })
+    }
+    let .Some(next) = change.base.checked_next() else {
+        return .Err(.RevisionExhausted)
+    }
+
+    // 1. Structural batch path (`EditAxis` / `EditSheet` Insert, Rename, Move, Remove)
+    let moves_res: Option<Vec<(calc_value.NodeId, Option<calc_value.CellKey>)>> = match structural_moves(state, inputs, change) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    match moves_res {
+        .Some(moves) => {
+            let invalidated: Vec<calc_value.NodeId> = state.nodes_in_order()
+            let readers_vec: Vec<calc_value.NodeId> = []
+            let deletes: bool = false
+            let i: u64 = 0u64
+            while i < change.operations.len() {
+                match deleted_area_of_op(change.operations[i]) {
+                    .Some(area) => {
+                        deletes = true
+                        state.index.dependents_of_area(inputs, area, mut readers_vec)
+                    }
+                    .None => {}
+                }
+                i = i + 1u64
+            }
+            let reached: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, readers_vec.view_of())
+            let areas: Option<Vec<calc_value.GridArea>> = if deletes {
+                .None
+            } else {
+                let moved_early: Vec<calc_value.GridArea> = state.early_edits.clone()
+                let k: u64 = 0u64
+                while k < change.operations.len() {
+                    match change.operations[k] {
+                        .EditAxis { edit } => {
+                            let next_early: Vec<calc_value.GridArea> = []
+                            let e: u64 = 0u64
+                            while e < moved_early.len() {
+                                match moved_area(edit, moved_early[e]) {
+                                    .Some(ma) => next_early.push(ma)
+                                    .None => {}
+                                }
+                                e = e + 1u64
+                            }
+                            moved_early = move next_early
+                        }
+                        _ => {}
+                    }
+                    k = k + 1u64
+                }
+                .Some(move moved_early)
+            }
+            let pivot_res: Option<PivotResults> = moved_pivot_results_for_batch(state.pivot_results, change)
+            return .Ok(PreparedEngineChange {
+                invalidated: move invalidated,
+                downstream: [],
+                reached: move reached,
+                areas: move areas,
+                regions: [],
+                certificate_candidates: std.BTreeSet.new(),
+                schema_changed: true,
+                base: change.base,
+                next,
+                node_changes: [],
+                added_table_cells: std.BTreeSet.new(),
+                seeds: [],
+                moves: .Some(move moves),
+                names_rebind: [],
+                names_changed: false,
+                relinked_books: [],
+                formats_changed: false,
+                tables_changed: false,
+                iteration_changed: false,
+                dimensions_pending: .None,
+                rounded_again: [],
+                pivot_results: move pivot_res,
+            })
+        }
+        .None => {}
+    }
+
+    // 2. Non-structural batch path
+    let after: std.BTreeMap<calc_value.CellKey, Option<CellInput>> = std.BTreeMap.new()
+    let cleared: Vec<calc_value.GridArea> = []
+    let authored: Vec<calc_value.GridArea> = []
+    let tables: Vec<DataTable> = []
+    let cleared_data_tables: Vec<calc_value.GridArea> = []
+    let has_pivot_edit: bool = false
+    let updated_pivots: Vec<(calc_value.SheetId, Vec<CollapsedPivot>)> = []
+
+    let op_i: u64 = 0u64
+    while op_i < change.operations.len() {
+        match change.operations[op_i] {
+            .SetCell { at, input } => {
+                match require_sheet(inputs, op_i, at.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                after.insert(at, .Some(input.clone()))
+                let kept_t: Vec<DataTable> = []
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    if !tables[ti].area().contains(at) {
+                        kept_t.push(tables[ti])
+                    }
+                    ti = ti + 1u64
+                }
+                tables = move kept_t
+            }
+            .Clear { area } => {
+                match require_sheet(inputs, op_i, area.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                clear_area_in_after(state, inputs, area, mut after)
+                cleared.push(area)
+                let kept_t: Vec<DataTable> = []
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    if !areas_meet(tables[ti].area(), area) {
+                        kept_t.push(tables[ti])
+                    }
+                    ti = ti + 1u64
+                }
+                tables = move kept_t
+            }
+            .SetArray { array, input } => {
+                let area: calc_value.GridArea = inputs.array_entered(array).area()
+                match require_sheet(inputs, op_i, area.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                clear_area_in_after(state, inputs, area, mut after)
+                cleared.push(area)
+                after.insert(array.anchor(), .Some(input.clone()))
+                authored.push(area)
+                let kept_t: Vec<DataTable> = []
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    if !areas_meet(tables[ti].area(), area) {
+                        kept_t.push(tables[ti])
+                    }
+                    ti = ti + 1u64
+                }
+                tables = move kept_t
+            }
+            .ClearArray { anchor } => {
+                match require_sheet(inputs, op_i, anchor.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                match inputs.definitions.array(anchor) {
+                    .Some(arr) => {
+                        clear_area_in_after(state, inputs, arr.area(), mut after)
+                        cleared.push(arr.area())
+                    }
+                    .None => {}
+                }
+            }
+            .SetDataTable { table } => {
+                let area: calc_value.GridArea = table.area()
+                match require_sheet(inputs, op_i, area.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                clear_area_in_after(state, inputs, area, mut after)
+                let cells: Vec<calc_value.CellKey> = table.cells()
+                let ci: u64 = 0u64
+                while ci < cells.len() {
+                    after.insert(cells[ci], .None)
+                    ci = ci + 1u64
+                }
+                cleared.push(area)
+                authored.push(area)
+                let kept_t: Vec<DataTable> = []
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    if !areas_meet(tables[ti].area(), area) {
+                        kept_t.push(tables[ti])
+                    }
+                    ti = ti + 1u64
+                }
+                tables = move kept_t
+                tables.push(table)
+            }
+            .ClearDataTable { area } => {
+                match require_sheet(inputs, op_i, area.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                clear_area_in_after(state, inputs, area, mut after)
+                cleared.push(area)
+                cleared_data_tables.push(area)
+                let kept_t: Vec<DataTable> = []
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    if !areas_meet(tables[ti].area(), area) {
+                        kept_t.push(tables[ti])
+                    }
+                    ti = ti + 1u64
+                }
+                tables = move kept_t
+            }
+            .EditSheet { edit: .SetVisibility { sheet, .. } }
+            | .SetMerges { sheet, .. }
+            | .SetRowsHiddenByDefault { sheet, .. }
+            | .SetListedRows { sheet, .. }
+            | .SetConditionalRules { sheet, .. }
+            | .SetValidations { sheet, .. }
+            | .SetLotusEvaluation { sheet, .. } => {
+                match require_sheet(inputs, op_i, sheet) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .SetCollapsedPivots { sheet, pivots } => {
+                match require_sheet(inputs, op_i, sheet) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                has_pivot_edit = true
+                updated_pivots.push((sheet, pivots.clone()))
+            }
+            .SetFormat { at, .. } => {
+                match require_sheet(inputs, op_i, at.sheet()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .SetNameFormula { .. }
+            | .RemoveName { .. }
+            | .RestoreNames { .. }
+            | .SetTables { .. }
+            | .SetIteration { .. }
+            | .SetHiddenRows { .. }
+            | .SetExternalBooks { .. }
+            | .SetUnloadedCells { .. } => {}
+            .EditAxis { .. } | .EditSheet { .. } => {
+                return .Err(.StructuralEdit { operation: op_i })
+            }
+        }
+        op_i = op_i + 1u64
+    }
+
+    // Recompute collapsed pivot outputs if `SetCollapsedPivots` occurred
+    let pivot_res: Option<PivotResults> = if has_pivot_edit {
+        let pr: PivotResults = PivotResults.new()
+        let tick: CalcTick = CalcTick.new(state.allocate_tick())
+        // Copy untouched sheets' collapsed pivots, then apply updated_pivots
+        let existing: Vec<(calc_value.SheetId, CollapsedPivot)> = inputs.definitions.all_collapsed_pivots()
+        let ei: u64 = 0u64
+        while ei < existing.len() {
+            let sh: calc_value.SheetId = existing[ei].0
+            let overridden: bool = false
+            let ui: u64 = 0u64
+            while ui < updated_pivots.len() {
+                if updated_pivots[ui].0 == sh {
+                    overridden = true
+                    break
+                }
+                ui = ui + 1u64
+            }
+            if !overridden && existing[ei].1.collapsed {
+                let calc: Calculation = Calculation.new(next, tick, calc_value.NumericMode.default())
+                pr.cells.insert(existing[ei].1.area.first(), (calc_value.CalcValue.error(.Spill), move calc))
+            }
+            ei = ei + 1u64
+        }
+        let ui: u64 = 0u64
+        while ui < updated_pivots.len() {
+            let pv: view Vec<CollapsedPivot> = updated_pivots[ui].1
+            let pi: u64 = 0u64
+            while pi < pv.len() {
+                if pv[pi].collapsed {
+                    let calc: Calculation = Calculation.new(next, tick, calc_value.NumericMode.default())
+                    pr.cells.insert(pv[pi].area.first(), (calc_value.CalcValue.error(.Spill), move calc))
+                }
+                pi = pi + 1u64
+            }
+            ui = ui + 1u64
+        }
+        .Some(move pr)
+    } else {
+        .None
+    }
+
+    // Classify cells into adding, replaced, removed, set_cells, rewritten, emptied
+    let adding: Vec<calc_value.CellKey> = []
+    let added_table_cells: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let kept: Vec<NodeChange> = []
+    let leaving: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let set_cells: Vec<(calc_value.CellKey, Option<CellInput>)> = []
+    let rewritten: Vec<calc_value.CellKey> = []
+    let emptied: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+
+    let after_entries: Vec<(calc_value.CellKey, Option<CellInput>)> = after.entries_cloned()
+    let ai: u64 = 0u64
+    while ai < after_entries.len() {
+        let at: calc_value.CellKey = after_entries[ai].0
+        let input_opt: Option<CellInput> = after_entries[ai].1.clone()
+        let before_opt: Option<CellInput> = match inputs.cell(at) {
+            .Some(b) => .Some(b.to_owned())
+            .None => .None
+        }
+        let is_dt_cell: bool = false
+        let ti: u64 = 0u64
+        while ti < tables.len() {
+            if tables[ti].area().contains(at) {
+                is_dt_cell = true
+                break
+            }
+            ti = ti + 1u64
+        }
+        let is_formula: bool = match input_opt {
+            .Some(inp) => inp.is_formula() || is_dt_cell
+            .None => is_dt_cell
+        }
+        match (state.node_at(at), is_formula) {
+            (.None, true) => {
+                adding.push(at)
+                if is_dt_cell {
+                    let _ins: bool = added_table_cells.insert(at)
+                }
+            }
+            (.Some(node), true) => {
+                let _ins: bool = leaving.insert(node)
+                kept.push(.Replaced { node, at })
+            }
+            (.Some(node), false) => {
+                let _ins: bool = leaving.insert(node)
+                kept.push(.Removed { node, at })
+            }
+            (.None, false) => {}
+        }
+        if before_opt != input_opt {
+            match input_opt {
+                .Some(_) => set_cells.push((at, move before_opt))
+                .None => {
+                    let _ins: bool = emptied.insert(at)
+                }
+            }
+        } else if input_opt is .Some(_) && !is_formula {
+            // Same literal written over same literal (`edit.rs:543-547`) — still seeds Rewrite!
+            rewritten.push(at)
+        }
+        ai = ai + 1u64
+    }
+
+    let seeds: Vec<InputSeed> = []
+    let sci: u64 = 0u64
+    while sci < set_cells.len() {
+        let at: calc_value.CellKey = set_cells[sci].0
+        let before: Option<CellInput> = set_cells[sci].1.clone()
+        let deps: Vec<calc_value.NodeId> = state.dependents_of_cell(inputs, at, leaving)
+        seeds.push(.Cell { at, before: move before, dependents: move deps })
+        sci = sci + 1u64
+    }
+    let rwi: u64 = 0u64
+    while rwi < rewritten.len() {
+        let at: calc_value.CellKey = rewritten[rwi]
+        let deps: Vec<calc_value.NodeId> = state.dependents_of_cell(inputs, at, leaving)
+        seeds.push(.Rewrite { at, dependents: move deps })
+        rwi = rwi + 1u64
+    }
+    let cli: u64 = 0u64
+    while cli < cleared.len() {
+        let area: calc_value.GridArea = cleared[cli]
+        let empties: Vec<calc_value.CellKey> = []
+        emptied.for_each_range(
+            .Included { value: area.first() },
+            .Included { value: area.last() },
+        ) { at =>
+            if area.contains(at) {
+                empties.push(at)
+            }
+        }
+        if !empties.is_empty() {
+            let deps: Vec<calc_value.NodeId> = state.dependents_of_emptied(
+                inputs,
+                area,
+                empties.view_of(),
+                leaving,
+            )
+            seeds.push(.Area { area, dependents: move deps })
+        }
+        cli = cli + 1u64
+    }
+
+    // Removed array formulas with published spills outside their declared array area
+    let ki: u64 = 0u64
+    while ki < kept.len() {
+        match kept[ki] {
+            .Removed { node, at } => {
+                match state.spills.get(at) {
+                    .Some(sp) => {
+                        let area: calc_value.GridArea = sp.area()
+                        let matches_decl: bool = match inputs.definitions.array(at) {
+                            .Some(decl) => decl.area() == area
+                            .None => false
+                        }
+                        if !matches_decl {
+                            let raw: Vec<calc_value.NodeId> = []
+                            state.index.dependents_of_area(inputs, area, mut raw)
+                            let deps: Vec<calc_value.NodeId> = []
+                            let r: u64 = 0u64
+                            while r < raw.len() {
+                                let dep: calc_value.NodeId = raw[r]
+                                if dep != node && !leaving.contains(dep) {
+                                    deps.push(dep)
+                                }
+                                r = r + 1u64
+                            }
+                            deps.sort_unstable()
+                            deps.dedup()
+                            if !deps.is_empty() {
+                                seeds.push(.Spill { anchor: at, area, dependents: move deps })
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        ki = ki + 1u64
+    }
+
+    // Existing array formulas whose anchor is overwritten/cleared
+    let existing_arrs: Vec<ArrayFormula> = inputs.definitions.arrays_all()
+    let eai: u64 = 0u64
+    while eai < existing_arrs.len() {
+        let arr: ArrayFormula = existing_arrs[eai]
+        if after.contains(arr.anchor()) && arr.area().cell_count() > 1u64 {
+            let deps: Vec<calc_value.NodeId> = state.dependents_of_area(inputs, arr.area(), leaving)
+            seeds.push(.Area { area: arr.area(), dependents: move deps })
+        }
+        eai = eai + 1u64
+    }
+
+    // Merge changes blocking or unblocking existing/blocked spills
+    let mi: u64 = 0u64
+    while mi < change.operations.len() {
+        match change.operations[mi] {
+            .SetMerges { sheet, areas } => {
+                let before_merges: Vec<calc_value.GridArea> = match inputs.definitions.merges(sheet) {
+                    .Some(ms) => {
+                        let v: Vec<calc_value.GridArea> = Vec.with_capacity(ms.len())
+                        let x: u64 = 0u64
+                        while x < ms.len() { v.push(ms[x]); x = x + 1u64 }
+                        v
+                    }
+                    .None => []
+                }
+                let changed_merges: Vec<calc_value.GridArea> = []
+                let b: u64 = 0u64
+                while b < before_merges.len() {
+                    if !areas_vec_contains(areas.view_of(), before_merges[b]) {
+                        changed_merges.push(before_merges[b])
+                    }
+                    b = b + 1u64
+                }
+                let a: u64 = 0u64
+                while a < areas.len() {
+                    if !areas_vec_contains(before_merges.view_of(), areas[a]) {
+                        changed_merges.push(areas[a])
+                    }
+                    a = a + 1u64
+                }
+                let all_sp: Vec<Spill> = state.spills.all_spills()
+                let si: u64 = 0u64
+                while si < all_sp.len() {
+                    let anc: calc_value.CellKey = all_sp[si].anchor()
+                    let sp_area: calc_value.GridArea = all_sp[si].area()
+                    if sp_area.sheet() == sheet && merge_blocks(sp_area, changed_merges.view_of()) {
+                        match state.node_at(anc) {
+                            .Some(node) => {
+                                if !leaving.contains(node) {
+                                    seeds.push(.Spill { anchor: anc, area: sp_area, dependents: [node] })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    si = si + 1u64
+                }
+                state.blocked_spills.for_each { anc, ext =>
+                    if ext.sheet() == sheet && merge_blocks(ext, changed_merges.view_of()) {
+                        match state.node_at(anc) {
+                            .Some(node) => {
+                                if !leaving.contains(node) {
+                                    seeds.push(.Spill { anchor: anc, area: ext, dependents: [node] })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        mi = mi + 1u64
+    }
+
+    // Authored arrays and data tables
+    let aui: u64 = 0u64
+    while aui < authored.len() {
+        let area: calc_value.GridArea = authored[aui]
+        let is_dt_area: bool = false
+        let ti: u64 = 0u64
+        while ti < tables.len() {
+            if tables[ti].area() == area {
+                is_dt_area = true
+                break
+            }
+            ti = ti + 1u64
+        }
+        if area.cell_count() > 1u64 || is_dt_area {
+            let deps: Vec<calc_value.NodeId> = state.dependents_of_area(inputs, area, leaving)
+            seeds.push(.Area { area, dependents: move deps })
+        }
+        aui = aui + 1u64
+    }
+
+    // All validation passed: NOW reserve fresh NodeIds for `adding` in ascending anchor order!
+    let node_changes: Vec<NodeChange> = Vec.with_capacity(adding.len() + kept.len())
+    let adi: u64 = 0u64
+    while adi < adding.len() {
+        let at: calc_value.CellKey = adding[adi]
+        let node: calc_value.NodeId = issue_node_id(mut state)
+        node_changes.push(.Added { node, at })
+        adi = adi + 1u64
+    }
+    let kpi: u64 = 0u64
+    while kpi < kept.len() {
+        node_changes.push(kept[kpi])
+        kpi = kpi + 1u64
+    }
+    sort_node_changes_by_anchor(mut node_changes)
+
+    // Dimensions, tables, links, iteration, format & defined-name tracking
+    let dims_hit: bool = false
+    let tables_changed: bool = false
+    let formats_changed: bool = false
+    let iteration_changed: bool = false
+    let has_set_iteration: bool = false
+    let names_changed: bool = false
+    let relinked_books: Vec<(u32, LinkTarget)> = []
+    let name_after: Map<calc_value.NameKey, Option<str>> = Map.new()
+    let name_keys: Set<calc_value.NameKey> = Set.new()
+
+    let oi: u64 = 0u64
+    while oi < change.operations.len() {
+        match change.operations[oi] {
+            .SetHiddenRows { .. }
+            | .SetRowsHiddenByDefault { .. }
+            | .SetListedRows { .. }
+            | .SetLotusEvaluation { .. } => {
+                dims_hit = true
+            }
+            .SetTables { tables: next_tables } => {
+                tables_changed = !same_table_bindings(inputs.definitions.tables_view(), next_tables.view_of())
+            }
+            .SetExternalBooks { books } => {
+                let bi: u64 = 0u64
+                while bi < books.len() {
+                    let num: u32 = (bi + 1u64).to_u32()
+                    match books[bi] {
+                        .Some(bk) => {
+                            let lt: LinkTarget = link_target(bk)
+                            if state.link_targets.get_cloned(num) != .Some(lt.clone()) {
+                                relinked_books.push((num, move lt))
+                            }
+                        }
+                        .None => {}
+                    }
+                    bi = bi + 1u64
+                }
+            }
+            .SetFormat { .. } => {
+                formats_changed = true
+            }
+            .SetIteration { settings } => {
+                has_set_iteration = true
+                if settings != inputs.definitions.iteration {
+                    iteration_changed = true
+                }
+            }
+            .SetNameFormula { name, scope, formula } => {
+                names_changed = true
+                let key: calc_value.NameKey = calc_value.NameKey.new(scope, name)
+                let before_f: Option<str> = match name_after.get_cloned(key.clone()) {
+                    .Some(prev) => prev
+                    .None => match inputs.definitions.name_table().lookup_key(key.clone()) {
+                        .Some(node) => .Some(node.definition.formula.clone())
+                        .None => .None
+                    }
+                }
+                if before_f != formula {
+                    let _ins: bool = name_keys.insert(key.clone())
+                }
+                name_after.insert(move key, formula.clone())
+            }
+            .RemoveName { name, scope } => {
+                names_changed = true
+                let key: calc_value.NameKey = calc_value.NameKey.new(scope, name)
+                let before_f: Option<str> = match name_after.get_cloned(key.clone()) {
+                    .Some(prev) => prev
+                    .None => match inputs.definitions.name_table().lookup_key(key.clone()) {
+                        .Some(node) => .Some(node.definition.formula.clone())
+                        .None => .None
+                    }
+                }
+                if before_f is .Some(_) {
+                    let _ins: bool = name_keys.insert(key.clone())
+                }
+                name_after.insert(move key, .None)
+            }
+            .RestoreNames { snapshots } => {
+                names_changed = true
+                let si: u64 = 0u64
+                while si < snapshots.len() {
+                    let snap: view NameRestoration = snapshots[si]
+                    let key: calc_value.NameKey = snap.key.clone()
+                    let next_f: Option<str> = if snap.records.is_empty() {
+                        .None
+                    } else {
+                        .Some(snap.records[0u64].definition.formula.clone())
+                    }
+                    let _ins: bool = name_keys.insert(key.clone())
+                    name_after.insert(move key, move next_f)
+                    si = si + 1u64
+                }
+            }
+            _ => {}
+        }
+        oi = oi + 1u64
+    }
+
+    let dimensions_pending: Option<std.BTreeSet<calc_value.NodeId>> = if dims_hit {
+        let all_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        let all_ns: Vec<calc_value.NodeId> = state.nodes_in_order()
+        let x: u64 = 0u64
+        while x < all_ns.len() {
+            let _ins: bool = all_set.insert(all_ns[x])
+            x = x + 1u64
+        }
+        .Some(move all_set)
+    } else {
+        .None
+    }
+
+    let schema_changed: bool = tables_changed
+        || !relinked_books.is_empty()
+        || has_set_iteration
+        || has_pivot_edit
+
+    let names_rebind_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let nk_items: [calc_value.NameKey] = name_keys.items_view()
+    let nki: u64 = 0u64
+    while nki < nk_items.len() {
+        let key: calc_value.NameKey = nk_items[nki].clone()
+        let raw: Vec<calc_value.NodeId> = []
+        state.index.namespace_dependents(key.clone(), mut raw)
+        match inputs.definitions.name_table().lookup_key(key) {
+            .Some(node) => state.index.name_dependents(node.id, mut raw)
+            .None => {}
+        }
+        let deps: Vec<calc_value.NodeId> = filter_out_leaving(raw.view_of(), leaving)
+        let di: u64 = 0u64
+        while di < deps.len() {
+            let _ins: bool = names_rebind_set.insert(deps[di])
+            di = di + 1u64
+        }
+        seeds.push(.Name { key: move key, dependents: move deps })
+        nki = nki + 1u64
+    }
+    if tables_changed || !relinked_books.is_empty() {
+        let all_ns: Vec<calc_value.NodeId> = state.nodes_in_order()
+        let x: u64 = 0u64
+        while x < all_ns.len() {
+            let _ins: bool = names_rebind_set.insert(all_ns[x])
+            x = x + 1u64
+        }
+    }
+
+    let regions: Vec<calc_value.GridArea> = []
+    let ri: u64 = 0u64
+    while ri < change.operations.len() {
+        match change.operations[ri] {
+            .SetCell { at, .. } | .SetFormat { at, .. } => regions.push(calc_value.GridArea.cell(at))
+            .Clear { area } | .ClearDataTable { area } => regions.push(area)
+            .SetArray { array, .. } => regions.push(array.area())
+            .ClearArray { anchor } => match inputs.definitions.array(anchor) {
+                .Some(arr) => regions.push(arr.area())
+                .None => {}
+            }
+            .SetDataTable { table } => regions.push(table.area())
+            _ => {}
+        }
+        ri = ri + 1u64
+    }
+    if has_pivot_edit {
+        let p_areas: Vec<calc_value.GridArea> = []
+        let existing: Vec<(calc_value.SheetId, CollapsedPivot)> = inputs.definitions.all_collapsed_pivots()
+        let e: u64 = 0u64
+        while e < existing.len() {
+            p_areas.push(existing[e].1.area)
+            e = e + 1u64
+        }
+        let u: u64 = 0u64
+        while u < updated_pivots.len() {
+            let pv: view Vec<CollapsedPivot> = updated_pivots[u].1
+            let p: u64 = 0u64
+            while p < pv.len() {
+                p_areas.push(pv[p].area)
+                p = p + 1u64
+            }
+            u = u + 1u64
+        }
+        let pa: u64 = 0u64
+        while pa < p_areas.len() {
+            let area: calc_value.GridArea = p_areas[pa]
+            let deps: Vec<calc_value.NodeId> = state.dependents_of_area(inputs, area, leaving)
+            seeds.push(.Area { area, dependents: move deps })
+            regions.push(area)
+            pa = pa + 1u64
+        }
+    }
+
+    let certificate_candidates: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let rgi: u64 = 0u64
+    while rgi < regions.len() {
+        let deps: Vec<calc_value.NodeId> = []
+        state.index.dependents_of_area(inputs, regions[rgi], mut deps)
+        let di: u64 = 0u64
+        while di < deps.len() {
+            let _ins: bool = certificate_candidates.insert(deps[di])
+            di = di + 1u64
+        }
+        rgi = rgi + 1u64
+    }
+
+    let roots_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let sdi: u64 = 0u64
+    while sdi < seeds.len() {
+        let dep_slice: [calc_value.NodeId] = match seeds[sdi] {
+            .Cell { dependents, .. }
+            | .Rewrite { dependents, .. }
+            | .Area { dependents, .. }
+            | .Spill { dependents, .. }
+            | .Name { dependents, .. } => dependents.view_of()
+        }
+        let di: u64 = 0u64
+        while di < dep_slice.len() {
+            let _ins: bool = roots_set.insert(dep_slice[di])
+            di = di + 1u64
+        }
+        sdi = sdi + 1u64
+    }
+    let nci: u64 = 0u64
+    while nci < node_changes.len() {
+        match node_changes[nci] {
+            .Replaced { node, .. } | .Removed { node, .. } => {
+                let _ins: bool = roots_set.insert(node)
+            }
+            .Added { .. } => {}
+        }
+        nci = nci + 1u64
+    }
+    let rounded: Vec<calc_value.NodeId> = rounded_again_nodes(state, inputs, change, leaving)
+    let rdi: u64 = 0u64
+    while rdi < rounded.len() {
+        let _ins: bool = roots_set.insert(rounded[rdi])
+        rdi = rdi + 1u64
+    }
+
+    let areas_opt: Option<Vec<calc_value.GridArea>> = if name_after.is_empty() {
+        let changed: Vec<calc_value.GridArea> = []
+        let k: u64 = 0u64
+        while k < change.operations.len() {
+            match change.operations[k] {
+                .SetCell { at, .. } => changed.push(calc_value.GridArea.cell(at))
+                .Clear { area } | .ClearDataTable { area } => changed.push(area)
+                .SetArray { array, .. } => changed.push(array.area())
+                .ClearArray { anchor } => match inputs.definitions.array(anchor) {
+                    .Some(arr) => changed.push(arr.area())
+                    .None => {}
+                }
+                .SetDataTable { table } => changed.push(table.area())
+                _ => {}
+            }
+            k = k + 1u64
+        }
+        .Some(move changed)
+    } else {
+        .None
+    }
+
+    let everything: bool = schema_changed || (dimensions_pending is .Some(_))
+    let base_roots: Vec<calc_value.NodeId> = roots_set.to_vec_cloned()
+    let reached_before: Vec<calc_value.NodeId> = if !relinked_books.is_empty() {
+        state.nodes_in_order()
+    } else if everything && !base_roots.is_empty() {
+        dirty_closure_nodes(state, inputs, base_roots.view_of())
+    } else {
+        []
+    }
+    if everything {
+        let all_ns: Vec<calc_value.NodeId> = state.nodes_in_order()
+        let x: u64 = 0u64
+        while x < all_ns.len() {
+            let _ins: bool = roots_set.insert(all_ns[x])
+            x = x + 1u64
+        }
+    }
+    let all_roots: Vec<calc_value.NodeId> = roots_set.to_vec_cloned()
+    let members: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, all_roots.view_of())
+    let reached: Vec<calc_value.NodeId> = if everything { move reached_before } else { members.clone() }
+    let invalidated: Vec<calc_value.NodeId> = []
+    let downstream: Vec<calc_value.NodeId> = []
+    let mbi: u64 = 0u64
+    while mbi < members.len() {
+        let node: calc_value.NodeId = members[mbi]
+        if roots_set.contains(node) {
+            invalidated.push(node)
+        } else {
+            downstream.push(node)
+        }
+        mbi = mbi + 1u64
+    }
+    let nci2: u64 = 0u64
+    while nci2 < node_changes.len() {
+        match node_changes[nci2] {
+            .Added { node, .. } => invalidated.push(node)
+            _ => {}
+        }
+        nci2 = nci2 + 1u64
+    }
+    let _unused_cdt: u64 = cleared_data_tables.len()
+    .Ok(PreparedEngineChange {
+        invalidated: move invalidated,
+        downstream: move downstream,
+        reached: move reached,
+        areas: move areas_opt,
+        regions: move regions,
+        certificate_candidates: move certificate_candidates,
+        schema_changed,
+        base: change.base,
+        next,
+        node_changes: move node_changes,
+        added_table_cells: move added_table_cells,
+        seeds: move seeds,
+        moves: .None,
+        names_rebind: names_rebind_set.to_vec_cloned(),
+        names_changed,
+        relinked_books: move relinked_books,
+        formats_changed,
+        tables_changed,
+        iteration_changed,
+        dimensions_pending: move dimensions_pending,
+        rounded_again: move rounded,
+        pivot_results: move pivot_res,
+    })
+}
+
+/// Consumes a linear `PreparedEngineChange` and applies it infallibly to `state`.
+pub fn commit_edit(
+    mut state: EngineState,
+    move prepared: PreparedEngineChange,
+) -> CommitReceipt {
+    let PreparedEngineChange {
+        invalidated,
+        downstream,
+        reached,
+        areas,
+        regions,
+        certificate_candidates,
+        schema_changed,
+        base: _base,
+        next,
+        node_changes,
+        added_table_cells,
+        seeds,
+        moves,
+        names_rebind,
+        names_changed,
+        relinked_books,
+        formats_changed,
+        tables_changed,
+        iteration_changed,
+        dimensions_pending,
+        rounded_again,
+        pivot_results,
+    } = prepared
+
+    match pivot_results {
+        .Some(pr) => {
+            state.pivot_results = move pr
+            state.advance_view()
+        }
+        .None => {}
+    }
+    certificate_candidates.for_each { id =>
+        let _ins: bool = state.certificate_candidates.insert(id)
+    }
+    let epoch: u64 = state.contract.advance()
+    let is_structural: bool = moves is .Some(_)
+    if is_structural {
+        match areas {
+            .Some(moved_areas) => {
+                state.early_edits = move moved_areas
+                state.inputs_changed(reached.view_of(), .Some([]))
+            }
+            .None => {
+                state.inputs_changed(reached.view_of(), .None)
+            }
+        }
+    } else {
+        state.inputs_changed(reached.view_of(), areas)
+    }
+    state.contract.require_at(invalidated.view_of(), epoch)
+    state.contract.reach_at(downstream.view_of(), epoch)
+    let rgi: u64 = 0u64
+    while rgi < regions.len() {
+        state.contract.write(regions[rgi], epoch)
+        rgi = rgi + 1u64
+    }
+    if schema_changed {
+        state.contract.bindings = epoch
+    }
+    if names_changed {
+        state.name_templates_dirty = true
+    }
+    match dimensions_pending {
+        .Some(pend) => {
+            let p_vec: Vec<calc_value.NodeId> = pend.to_vec_cloned()
+            state.contract.invalidate(p_vec.view_of())
+            state.pending = move pend
+        }
+        .None => {}
+    }
+    let rdi: u64 = 0u64
+    while rdi < rounded_again.len() {
+        let _ins: bool = state.pending.insert(rounded_again[rdi])
+        rdi = rdi + 1u64
+    }
+    if formats_changed {
+        state.format_edits = state.format_edits + 1u64
+    }
+    let nri: u64 = 0u64
+    while nri < names_rebind.len() {
+        state.rebind_names(names_rebind[nri])
+        nri = nri + 1u64
+    }
+    if tables_changed || !relinked_books.is_empty() {
+        state.clear_templates()
+        let _ev: u64 = state.plans.evict_expired()
+        for pair in move relinked_books {
+            state.set_linked_workbook(pair.0, .None)
+            state.link_targets.insert(pair.0, move pair.1)
+        }
+    }
+    if iteration_changed {
+        let cycs: Vec<calc_value.NodeId> = state.cycle_members.to_vec_cloned()
+        let ci: u64 = 0u64
+        while ci < cycs.len() {
+            let _ins: bool = state.pending.insert(cycs[ci])
+            ci = ci + 1u64
+        }
+    }
+    match moves {
+        .Some(mv) => {
+            let removed: Vec<calc_value.NodeId> = state.apply_moves(mv.view_of())
+            state.set_revision(next)
+            return CommitReceipt {
+                revision: next,
+                added: [],
+                replaced: [],
+                removed: move removed,
+            }
+        }
+        .None => {}
+    }
+
+    let added: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
+    let replaced: Vec<calc_value.NodeId> = []
+    let removed: Vec<calc_value.NodeId> = []
+    let nci: u64 = 0u64
+    while nci < node_changes.len() {
+        match node_changes[nci] {
+            .Added { node, at } => {
+                state.calc_chain = .None
+                state.entry_log.push(at)
+                let is_tbl: bool = added_table_cells.contains(at)
+                state.add_node(node, at, is_tbl)
+                let _p: bool = state.pending.insert(node)
+                let _e: bool = state.entered.insert(node)
+                state.sync_node_meta(node)
+                added.push((at, node))
+            }
+            .Replaced { node, at } => {
+                state.calc_chain = .None
+                state.entry_log.push(at)
+                state.unbind_node(node)
+                let _e: bool = state.entered.insert(node)
+                state.sync_node_meta(node)
+                replaced.push(node)
+            }
+            .Removed { node, .. } => {
+                state.calc_chain = .None
+                state.remove_node(node)
+                removed.push(node)
+            }
+        }
+        nci = nci + 1u64
+    }
+    let sdi: u64 = 0u64
+    while sdi < seeds.len() {
+        let deps: [calc_value.NodeId] = match seeds[sdi] {
+            .Cell { dependents, .. }
+            | .Rewrite { dependents, .. }
+            | .Area { dependents, .. }
+            | .Spill { dependents, .. }
+            | .Name { dependents, .. } => dependents.view_of()
+        }
+        let di: u64 = 0u64
+        while di < deps.len() {
+            let _ins: bool = state.pending.insert(deps[di])
+            di = di + 1u64
+        }
+        sdi = sdi + 1u64
+    }
+    state.set_revision(next)
+    CommitReceipt {
+        revision: next,
+        added: move added,
+        replaced: move replaced,
+        removed: move removed,
+    }
+}
+
+/// Consumes a linear `PreparedEngineChange` without committing it, releasing all
+/// reserved `NodeId`s back to `state.id_allocator` (preserving exact LIFO generation
+/// increments on next reservation, `acceptance.rs:1025-1044`).
+pub fn abort_edit(
+    mut state: EngineState,
+    move prepared: PreparedEngineChange,
+) {
+    let PreparedEngineChange { node_changes, .. } = prepared
+    let i: u64 = 0u64
+    while i < node_changes.len() {
+        match node_changes[i] {
+            .Added { node, .. } => {
+                let _rel: bool = release_node_id(mut state, node)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}

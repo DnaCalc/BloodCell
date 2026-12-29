@@ -1,0 +1,1091 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Published Formula Results, Calculation Provenance, Deltas & Dense Storage
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/{result.rs, results.rs}
+// ---------------------------------------------------------------------------
+
+/// Maximum retained changes in `ResultDifferences.changes`.
+pub const RESULT_DIFFERENCES_CAP: u64 = 100u64
+
+/// Maximum spill follower cells inspected per publication by `SpillDifferences`.
+pub const SPILL_DIFFERENCES_LIMIT: u64 = 65_536u64
+
+/// Package-internal safe `Vec` slot replacement helpers (handling `std.NotFound`).
+pub fn vec_replace_opt<T: std.Storable>(mut v: Vec<T>, idx: u64, move val: T) -> Option<T> {
+    try {
+        .Some(std.Vec.replace(mut v, idx, move val)?)
+    } catch {
+        std.NotFound => .None
+    }
+}
+
+pub fn vec_set<T: std.Storable>(mut v: Vec<T>, idx: u64, move val: T) {
+    let _old: Option<T> = vec_replace_opt<T>(mut v, idx, move val)
+}
+
+/// Monotonic identity of one recalculation (1-based; failed/refused recalcs still consume a tick).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CalcTick {
+    value: u64
+}
+
+pub fn CalcTick.new(value: u64) -> CalcTick {
+    CalcTick { value }
+}
+
+pub fn CalcTick.get(t: CalcTick) -> u64 {
+    t.value
+}
+
+priv fn rtd_read_eq(a: calc_func.RtdRead, b: calc_func.RtdRead) -> bool {
+    a.topic == b.topic && a.lease == b.lease && a.sequence == b.sequence
+}
+
+priv fn rtd_reads_eq(a: [calc_func.RtdRead], b: [calc_func.RtdRead]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if !rtd_read_eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn clone_rtd_read(r: calc_func.RtdRead) -> calc_func.RtdRead {
+    calc_func.RtdRead {
+        topic: r.topic.clone(),
+        lease: r.lease,
+        sequence: r.sequence,
+    }
+}
+
+priv fn clone_rtd_reads(xs: [calc_func.RtdRead]) -> Vec<calc_func.RtdRead> {
+    let out: Vec<calc_func.RtdRead> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(clone_rtd_read(xs[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+/// How a formula result was calculated: authored revision, tick, numeric mode,
+/// circular/link/cache provenance flags, optional SliceV1 `ResultStamp`, and
+/// uncertified RTD reads (for iterative results).
+pub struct Calculation {
+    revision: AuthoredRevision
+    tick: CalcTick
+    mode: calc_value.NumericMode
+    pub pass: u32
+    pub evaluation: u64
+    pub volatile: bool
+    external_links: bool
+    circular_rule: bool
+    evaluated_hold: bool
+    pub boundary_cache: bool
+    pub imported_cache: bool
+    pub external_cache: bool
+    pub rounded_display: bool
+    pub random_draws: Option<RandomDrawEvidence>
+    stamp: Option<ResultStamp>
+    uncertified_rtd_reads: Vec<calc_func.RtdRead>
+}
+
+impl std.Eq for Calculation {
+    fn eq(a: Calculation, b: Calculation) -> bool {
+        a.revision == b.revision
+            && a.tick == b.tick
+            && a.mode == b.mode
+            && a.pass == b.pass
+            && a.evaluation == b.evaluation
+            && a.volatile == b.volatile
+            && a.external_links == b.external_links
+            && a.circular_rule == b.circular_rule
+            && a.evaluated_hold == b.evaluated_hold
+            && a.boundary_cache == b.boundary_cache
+            && a.imported_cache == b.imported_cache
+            && a.external_cache == b.external_cache
+            && a.rounded_display == b.rounded_display
+            && a.random_draws == b.random_draws
+            && a.stamp == b.stamp
+            && rtd_reads_eq(a.uncertified_rtd_reads.view_of(), b.uncertified_rtd_reads.view_of())
+    }
+}
+
+impl std.Show for Calculation {
+    fn show(c: Calculation, mut s: str) {
+        s.push("Calculation { rev: ")
+        std.Show.show(c.revision.get(), mut s)
+        s.push(", tick: ")
+        std.Show.show(c.tick.get(), mut s)
+        if c.circular_rule {
+            s.push(", circular")
+        }
+        if c.external_links {
+            s.push(", ext_links")
+        }
+        s.push(" }")
+    }
+}
+
+pub fn Calculation.new(
+    revision: AuthoredRevision,
+    tick: CalcTick,
+    mode: calc_value.NumericMode,
+) -> Calculation {
+    Calculation {
+        revision,
+        tick,
+        mode: mode.clone(),
+        pass: 0u32,
+        evaluation: 0u64,
+        volatile: false,
+        external_links: false,
+        circular_rule: false,
+        evaluated_hold: false,
+        boundary_cache: false,
+        imported_cache: false,
+        external_cache: false,
+        rounded_display: false,
+        random_draws: .None,
+        stamp: .None,
+        uncertified_rtd_reads: [],
+    }
+}
+
+pub fn Calculation.clone_calc(c: Calculation) -> Calculation {
+    let st: Option<ResultStamp> = match c.stamp {
+        .Some(s) => .Some(s.clone_stamp())
+        .None => .None
+    }
+    Calculation {
+        revision: c.revision,
+        tick: c.tick,
+        mode: c.mode.clone(),
+        pass: c.pass,
+        evaluation: c.evaluation,
+        volatile: c.volatile,
+        external_links: c.external_links,
+        circular_rule: c.circular_rule,
+        evaluated_hold: c.evaluated_hold,
+        boundary_cache: c.boundary_cache,
+        imported_cache: c.imported_cache,
+        external_cache: c.external_cache,
+        rounded_display: c.rounded_display,
+        random_draws: c.random_draws.clone(),
+        stamp: move st,
+        uncertified_rtd_reads: clone_rtd_reads(c.uncertified_rtd_reads.view_of()),
+    }
+}
+
+pub fn Calculation.stamp(c: Calculation) -> Option<view ResultStamp> {
+    match c.stamp {
+        .Some(s) => .Some(s)
+        .None => .None
+    }
+}
+
+pub fn Calculation.set_stamp(mut c: Calculation, move stamp: ResultStamp) {
+    c.boundary_cache = stamp.reads.uses_boundary_cache
+    c.imported_cache = stamp.reads.uses_imported_cache
+    c.external_cache = stamp.reads.external_cache
+    c.stamp = .Some(move stamp)
+}
+
+pub fn Calculation.with_circular_rule(move c: Calculation) -> Calculation {
+    c.circular_rule = true
+    c
+}
+
+pub fn Calculation.with_evaluated_hold(move c: Calculation) -> Calculation {
+    c.circular_rule = true
+    c.evaluated_hold = true
+    c
+}
+
+pub fn Calculation.holds_an_evaluation(c: Calculation) -> bool { c.evaluated_hold }
+pub fn Calculation.held_by_circular_rule(c: Calculation) -> bool { c.circular_rule }
+
+pub fn Calculation.with_external_links(move c: Calculation) -> Calculation {
+    c.external_links = true
+    c
+}
+
+pub fn Calculation.reads_external_links(c: Calculation) -> bool { c.external_links }
+pub fn Calculation.revision(c: Calculation) -> AuthoredRevision { c.revision }
+pub fn Calculation.tick(c: Calculation) -> CalcTick { c.tick }
+pub fn Calculation.mode(c: Calculation) -> view calc_value.NumericMode { c.mode }
+pub fn Calculation.target(c: Calculation) -> Option<view calc_value.NumericTargetId> { c.mode.target() }
+
+/// Why a formula's result is not modelled (typed refusal — never silently fabricated).
+@derive(Eq, Show)
+pub enum NotModeled {
+    /// The formula's text holds an unpaired UTF-16 surrogate.
+    FormulaText
+    /// `calc_fml` refused to compile the formula.
+    Compile { error: calc_fml.CompileError }
+    /// `calc_fml` evaluation returned a typed refusal (`EvalFault`).
+    Evaluation { fault: calc_fml.EvalFault }
+    /// Evaluation returned a value a cell cannot hold as calculated (unqualified
+    /// NaN/Inf, Empty, Missing, Array, or Reference).
+    Result { value: calc_value.CalcValue }
+    /// A circular spill/array formula could not be held under the circular-reference rule.
+    Circular
+    /// A spill/array formula exceeded engine spill bounds.
+    Spill
+}
+
+/// Validates whether `value` is publishable into a worksheet cell (`result.rs:161-182`):
+/// projects callables via `shown`, admits finite numbers AND qualified `is_excel_overflow()`
+/// NaN payloads (`eng14-raw-nonfinite`, `eng15-overflow`), texts, logicals, and errors,
+/// and rejects unqualified NaN/Inf, Empty, Missing, Array, and Reference.
+pub fn NotModeled.publishable(
+    move value: calc_value.CalcValue,
+) -> Result<calc_value.CalcValue, NotModeled> {
+    match publishable_cell_value(move value) {
+        .Ok(v) => .Ok(v)
+        .Err(bad) => .Err(.Result { value: bad })
+    }
+}
+
+/// A formula cell's published result (strictly separating calculated, file-cached, and refused).
+pub enum FormulaResult {
+    /// Value calculated by this engine through `calc_fml`.
+    Calculated {
+        value: calc_value.CalcValue
+        calculation: Calculation
+    }
+    /// Result stored in the opened file (`<v>`). Never counts as calculated.
+    FileCached {
+        cache: FileCached
+    }
+    /// Typed refusal returned by calculation; the cell has no calculated value.
+    NotModeled {
+        refusal: NotModeled
+        calculation: Calculation
+    }
+}
+
+impl std.Eq for FormulaResult {
+    fn eq(a: FormulaResult, b: FormulaResult) -> bool {
+        match (a, b) {
+            (.Calculated { value: va, calculation: ca }, .Calculated { value: vb, calculation: cb }) => {
+                va == vb && ca == cb
+            }
+            (.FileCached { cache: ca }, .FileCached { cache: cb }) => ca == cb
+            (.NotModeled { refusal: ra, calculation: ca }, .NotModeled { refusal: rb, calculation: cb }) => {
+                ra == rb && ca == cb
+            }
+            _ => false
+        }
+    }
+}
+
+impl std.Show for FormulaResult {
+    fn show(r: FormulaResult, mut s: str) {
+        match r {
+            .Calculated { value, calculation } => {
+                s.push("Calculated { value: ")
+                std.Show.show(value, mut s)
+                s.push(", ")
+                std.Show.show(calculation, mut s)
+                s.push(" }")
+            }
+            .FileCached { cache } => {
+                s.push("FileCached { ")
+                std.Show.show(cache, mut s)
+                s.push(" }")
+            }
+            .NotModeled { refusal, calculation } => {
+                s.push("NotModeled { refusal: ")
+                std.Show.show(refusal, mut s)
+                s.push(", ")
+                std.Show.show(calculation, mut s)
+                s.push(" }")
+            }
+        }
+    }
+}
+
+pub fn FormulaResult.clone_result(r: FormulaResult) -> FormulaResult {
+    match r {
+        .Calculated { value, calculation } => {
+            .Calculated { value: value.clone(), calculation: calculation.clone_calc() }
+        }
+        .FileCached { cache } => .FileCached { cache: cache.clone() }
+        .NotModeled { refusal, calculation } => {
+            .NotModeled { refusal: refusal.clone(), calculation: calculation.clone_calc() }
+        }
+    }
+}
+
+/// Strips the reusable read certificate and uncertified RTD reads (for held historical displays).
+pub fn FormulaResult.without_stamp(move r: FormulaResult) -> FormulaResult {
+    match r {
+        .Calculated { value, calculation } => {
+            calculation.stamp = .None
+            calculation.uncertified_rtd_reads.clear()
+            .Calculated { value, calculation }
+        }
+        .NotModeled { refusal, calculation } => {
+            calculation.stamp = .None
+            calculation.uncertified_rtd_reads.clear()
+            .NotModeled { refusal, calculation }
+        }
+        .FileCached { cache } => .FileCached { cache }
+    }
+}
+
+pub fn FormulaResult.stamp(r: FormulaResult) -> Option<view ResultStamp> {
+    match r {
+        .Calculated { calculation, .. } | .NotModeled { calculation, .. } => {
+            match calculation.stamp {
+                .Some(st) => .Some(st)
+                .None => .None
+            }
+        }
+        .FileCached { .. } => .None
+    }
+}
+
+pub fn FormulaResult.set_stamp(mut r: FormulaResult, move stamp: ResultStamp) {
+    match r {
+        .Calculated { value, calculation } => {
+            let v: calc_value.CalcValue = value.clone()
+            let c: Calculation = calculation.clone_calc()
+            c.set_stamp(move stamp)
+            r = .Calculated { value: move v, calculation: move c }
+        }
+        .NotModeled { refusal, calculation } => {
+            let rf: NotModeled = refusal.clone()
+            let c: Calculation = calculation.clone_calc()
+            c.set_stamp(move stamp)
+            r = .NotModeled { refusal: move rf, calculation: move c }
+        }
+        .FileCached { .. } => {}
+    }
+}
+
+pub fn FormulaResult.rtd_reads_cloned(r: FormulaResult) -> Vec<calc_func.RtdRead> {
+    match r {
+        .Calculated { calculation, .. } | .NotModeled { calculation, .. } => {
+            match calculation.stamp {
+                .Some(s) => clone_rtd_reads(s.reads.details.external_inputs.view_of())
+                .None => clone_rtd_reads(calculation.uncertified_rtd_reads.view_of())
+            }
+        }
+        .FileCached { .. } => []
+    }
+}
+
+pub fn FormulaResult.retain_uncertified_rtd_reads(
+    mut r: FormulaResult,
+    reads: [calc_func.RtdRead],
+) {
+    if reads.is_empty() {
+        return
+    }
+    match r {
+        .Calculated { value, calculation } => {
+            let v: calc_value.CalcValue = value.clone()
+            let c: Calculation = calculation.clone_calc()
+            c.uncertified_rtd_reads = clone_rtd_reads(reads)
+            r = .Calculated { value: move v, calculation: move c }
+        }
+        .NotModeled { refusal, calculation } => {
+            let rf: NotModeled = refusal.clone()
+            let c: Calculation = calculation.clone_calc()
+            c.uncertified_rtd_reads = clone_rtd_reads(reads)
+            r = .NotModeled { refusal: move rf, calculation: move c }
+        }
+        .FileCached { .. } => {}
+    }
+}
+
+/// Rebases absence-proof occupancy versions against the final published producer cut.
+pub fn FormulaResult.rebase_occupancy(
+    mut r: FormulaResult,
+    occupancy: calc_value.GridArea -> u64,
+) {
+    match r {
+        .Calculated { value, calculation } => {
+            let v: calc_value.CalcValue = value.clone()
+            let c: Calculation = calculation.clone_calc()
+            match c.stamp {
+                .Some(st_ref) => {
+                    let st: ResultStamp = st_ref.clone_stamp()
+                    let i: u64 = 0u64
+                    while i < st.reads.details.absences.len() {
+                        let proof: AbsenceProof = st.reads.details.absences[i].clone()
+                        proof.occupancy = occupancy(proof.area)
+                        if proof.cached is .None {
+                            proof.pending_producers = 0u64
+                        }
+                        vec_set(mut st.reads.details.absences, i, move proof)
+                        i = i + 1u64
+                    }
+                    c.stamp = .Some(move st)
+                }
+                .None => {}
+            }
+            r = .Calculated { value: move v, calculation: move c }
+        }
+        .NotModeled { refusal, calculation } => {
+            let rf: NotModeled = refusal.clone()
+            let c: Calculation = calculation.clone_calc()
+            match c.stamp {
+                .Some(st_ref) => {
+                    let st: ResultStamp = st_ref.clone_stamp()
+                    let i: u64 = 0u64
+                    while i < st.reads.details.absences.len() {
+                        let proof: AbsenceProof = st.reads.details.absences[i].clone()
+                        proof.occupancy = occupancy(proof.area)
+                        if proof.cached is .None {
+                            proof.pending_producers = 0u64
+                        }
+                        vec_set(mut st.reads.details.absences, i, move proof)
+                        i = i + 1u64
+                    }
+                    c.stamp = .Some(move st)
+                }
+                .None => {}
+            }
+            r = .NotModeled { refusal: move rf, calculation: move c }
+        }
+        .FileCached { .. } => {}
+    }
+}
+
+pub fn FormulaResult.is_calculated(r: FormulaResult) -> bool {
+    r is .Calculated { .. }
+}
+
+pub fn FormulaResult.is_file_cached(r: FormulaResult) -> bool {
+    r is .FileCached { .. }
+}
+
+pub fn FormulaResult.is_not_modeled(r: FormulaResult) -> bool {
+    r is .NotModeled { .. }
+}
+
+pub fn FormulaResult.calculated_value(r: FormulaResult) -> Option<view calc_value.CalcValue> {
+    match r {
+        .Calculated { value, .. } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn FormulaResult.calculated_info(r: FormulaResult) -> Option<view Calculation> {
+    match r {
+        .Calculated { calculation, .. } => .Some(calculation)
+        _ => .None
+    }
+}
+
+pub fn FormulaResult.file_cached(r: FormulaResult) -> Option<view FileCached> {
+    match r {
+        .FileCached { cache } => .Some(cache)
+        _ => .None
+    }
+}
+
+pub fn FormulaResult.not_modeled_refusal(r: FormulaResult) -> Option<view NotModeled> {
+    match r {
+        .NotModeled { refusal, .. } => .Some(refusal)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ValueChange, SpillChange, ResultDifferences, SpillDifferences, ValueDelta
+// ---------------------------------------------------------------------------
+
+/// One change a finished recalculation published at a formula cell.
+@derive(Copy, Eq, Hash, Show)
+pub enum ValueChange {
+    Published { at: calc_value.CellKey, node: calc_value.NodeId }
+    Removed { at: calc_value.CellKey, node: calc_value.NodeId }
+}
+
+/// Change to the spill footprint of an array formula published by a recalculation.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpillChange {
+    pub anchor: calc_value.CellKey
+    pub before: Option<calc_value.GridArea>
+    pub after: Option<calc_value.GridArea>
+}
+
+/// Two consecutive published states of one cell.
+@derive(Eq, Show)
+pub struct ResultDifference {
+    pub at: calc_value.CellKey
+    pub spill_anchor: Option<calc_value.CellKey>
+    pub before: Option<FormulaResult>
+    pub after: Option<FormulaResult>
+}
+
+/// Bounded evidence captured at publication (`changes` capped at `100`), with total count.
+@derive(Eq, Default, Show)
+pub struct ResultDifferences {
+    pub total: u64
+    pub changes: Vec<ResultDifference>
+    pub followers_limited: bool
+}
+
+priv fn displayed_value_of(result: Option<view FormulaResult>) -> Option<calc_value.CalcValue> {
+    match result {
+        .Some(.Calculated { value, .. }) => .Some(value.clone())
+        .Some(.FileCached { cache }) => .Some(cache.to_value())
+        .Some(.NotModeled { .. }) | .None => .None
+    }
+}
+
+priv fn values_display_same(a: calc_value.CalcValue, b: calc_value.CalcValue) -> bool {
+    match (a.core(), b.core()) {
+        (.Number { value: x }, .Number { value: y }) => {
+            std.f64.to_bits(x) == std.f64.to_bits(y)
+        }
+        _ => a == b
+    }
+}
+
+pub fn ResultDifferences.record(
+    mut d: ResultDifferences,
+    at: calc_value.CellKey,
+    before: Option<view FormulaResult>,
+    after: Option<view FormulaResult>,
+) {
+    let old_val: Option<calc_value.CalcValue> = displayed_value_of(before)
+    let new_val: Option<calc_value.CalcValue> = displayed_value_of(after)
+    let same: bool = match (old_val, new_val) {
+        (.Some(a), .Some(b)) => values_display_same(a, b)
+        (.None, .None) => (before is .None) == (after is .None)
+        _ => false
+    }
+    if same {
+        return
+    }
+    d.total = d.total + 1u64
+    if d.changes.len() < RESULT_DIFFERENCES_CAP {
+        let before_clean: Option<FormulaResult> = match before {
+            .Some(r) => .Some(r.to_owned().without_stamp())
+            .None => .None
+        }
+        let after_clean: Option<FormulaResult> = match after {
+            .Some(r) => .Some(r.to_owned().without_stamp())
+            .None => .None
+        }
+        d.changes.push(ResultDifference {
+            at,
+            spill_anchor: .None,
+            before: move before_clean,
+            after: move after_clean,
+        })
+    }
+}
+
+/// Previous spills and changed anchors in a single publication.
+pub struct SpillDifferences {
+    previous: SpillIndex
+    calculations: std.BTreeMap<calc_value.CellKey, Calculation>
+    installed: Vec<calc_value.CellKey>
+}
+
+pub fn SpillDifferences.new() -> SpillDifferences {
+    SpillDifferences {
+        previous: SpillIndex.new(),
+        calculations: std.BTreeMap.new(),
+        installed: [],
+    }
+}
+
+impl std.Default for SpillDifferences {
+    fn default() -> SpillDifferences {
+        SpillDifferences.new()
+    }
+}
+
+pub fn SpillDifferences.stage(
+    mut sd: SpillDifferences,
+    move previous: Option<Spill>,
+    result: Option<view FormulaResult>,
+    installed: Option<calc_value.GridArea>,
+) {
+    match previous {
+        .Some(prev) => {
+            match result {
+                .Some(.Calculated { calculation, .. }) => {
+                    sd.calculations.insert(prev.anchor(), calculation.clone_calc())
+                    sd.previous.insert(move prev)
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    match installed {
+        .Some(area) => sd.installed.push(area.first())
+        .None => {}
+    }
+}
+
+pub fn SpillDifferences.record(
+    move sd: SpillDifferences,
+    mut differences: ResultDifferences,
+    engine: EngineState,
+    inputs: ModelRoot,
+) {
+    let seen: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let all_spills: Vec<Spill> = sd.previous.all_spills()
+    let k: u64 = 0u64
+    while k < sd.installed.len() {
+        match engine.spills.get(sd.installed[k]) {
+            .Some(sp) => all_spills.push(sp.to_owned())
+            .None => {}
+        }
+        k = k + 1u64
+    }
+    let idx: u64 = 0u64
+    while idx < all_spills.len() {
+        let sp: view Spill = all_spills[idx]
+        let area: calc_value.GridArea = sp.area()
+        let r: u32 = area.first().row()
+        let end_r: u32 = area.last().row()
+        while r <= end_r {
+            let c: u32 = area.first().column()
+            let end_c: u32 = area.last().column()
+            while c <= end_c {
+                let at: calc_value.CellKey = match try_cell_key(area.sheet(), r, c) {
+                    .Some(cell) => cell
+                    .None => {
+                        c = c + 1u32
+                        continue
+                    }
+                }
+                if at == sp.anchor() || inputs.cell(at) is .Some(_) {
+                    c = c + 1u32
+                    continue
+                }
+                if seen.contains(at) {
+                    c = c + 1u32
+                    continue
+                }
+                if seen.len() == SPILL_DIFFERENCES_LIMIT {
+                    differences.followers_limited = true
+                    return
+                }
+                let _ins: bool = seen.insert(at)
+                let before_anchor: Option<calc_value.CellKey> = match sd.previous.covering(at) {
+                    .Some(prev_sp) => .Some(prev_sp.anchor())
+                    .None => .None
+                }
+                let old_res: Option<FormulaResult> = match sd.previous.covering(at) {
+                    .Some(prev_sp) => match sd.calculations.get_view(prev_sp.anchor()) {
+                        .Some(calc) => .Some(.Calculated {
+                            value: prev_sp.value_at(at),
+                            calculation: calc.clone_calc(),
+                        })
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let after_anchor: Option<calc_value.CellKey> = match engine.spills.covering(at) {
+                    .Some(cur_sp) => .Some(cur_sp.anchor())
+                    .None => .None
+                }
+                let new_res: Option<FormulaResult> = match engine.spills.covering(at) {
+                    .Some(cur_sp) => match engine.result(cur_sp.anchor()) {
+                        .Some(.Calculated { calculation, .. }) => .Some(.Calculated {
+                            value: cur_sp.value_at(at),
+                            calculation: calculation.clone_calc(),
+                        })
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                let retained: u64 = differences.changes.len()
+                let old_v: Option<view FormulaResult> = match old_res {
+                    .Some(x) => .Some(x)
+                    .None => .None
+                }
+                let new_v: Option<view FormulaResult> = match new_res {
+                    .Some(x) => .Some(x)
+                    .None => .None
+                }
+                differences.record(at, old_v, new_v)
+                if retained < differences.changes.len() {
+                    let chosen: Option<calc_value.CellKey> = match after_anchor {
+                        .Some(a) => .Some(a)
+                        .None => before_anchor
+                    }
+                    let diff: ResultDifference = differences.changes[retained].clone()
+                    diff.spill_anchor = chosen
+                    vec_set(mut differences.changes, retained, move diff)
+                }
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        idx = idx + 1u64
+    }
+}
+
+/// What one finished recalculation published, in cell order.
+@derive(Eq, Show)
+pub struct ValueDelta {
+    revision: AuthoredRevision
+    tick: CalcTick
+    changes: Vec<ValueChange>
+    spill_changes: Vec<SpillChange>
+    completion: Option<CompletionReceipt>
+    events: Vec<CalcEvent>
+    differences: Option<ResultDifferences>
+}
+
+pub fn ValueDelta.new(
+    revision: AuthoredRevision,
+    tick: CalcTick,
+    move changes: Vec<ValueChange>,
+) -> ValueDelta {
+    ValueDelta {
+        revision,
+        tick,
+        changes,
+        spill_changes: [],
+        completion: .None,
+        events: [],
+        differences: .None,
+    }
+}
+
+pub fn ValueDelta.with_events(move d: ValueDelta, move events: Vec<CalcEvent>) -> ValueDelta {
+    d.events = events
+    d
+}
+
+pub fn ValueDelta.events(d: ValueDelta) -> [CalcEvent] { d.events.view_of() }
+
+pub fn ValueDelta.with_completion(move d: ValueDelta, move completion: CompletionReceipt) -> ValueDelta {
+    d.completion = .Some(move completion)
+    d
+}
+
+pub fn ValueDelta.completion(d: ValueDelta) -> Option<view CompletionReceipt> {
+    match d.completion {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+}
+
+pub fn ValueDelta.publication(d: ValueDelta) -> Option<PublicationUnitId> {
+    let i: u64 = 0u64
+    while i < d.events.len() {
+        match d.events[i] {
+            .Published { unit } => return .Some(unit)
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ValueDelta.with_spill_changes(
+    move d: ValueDelta,
+    move spill_changes: Vec<SpillChange>,
+) -> ValueDelta {
+    d.spill_changes = spill_changes
+    d
+}
+
+pub fn ValueDelta.spill_changes(d: ValueDelta) -> [SpillChange] { d.spill_changes.view_of() }
+pub fn ValueDelta.revision(d: ValueDelta) -> AuthoredRevision { d.revision }
+pub fn ValueDelta.tick(d: ValueDelta) -> CalcTick { d.tick }
+pub fn ValueDelta.changes(d: ValueDelta) -> [ValueChange] { d.changes.view_of() }
+
+pub fn ValueDelta.with_differences(
+    move d: ValueDelta,
+    move differences: Option<ResultDifferences>,
+) -> ValueDelta {
+    match differences {
+        .Some(ev) => {
+            // Sort retained changes by cell key (insertion sort — len <= 100).
+            let n: u64 = ev.changes.len()
+            let i: u64 = 1u64
+            while i < n {
+                let j: u64 = i
+                while j > 0u64 && ev.changes[j - 1u64].at > ev.changes[j].at {
+                    ev.changes.swap(j - 1u64, j)
+                    j = j - 1u64
+                }
+                i = i + 1u64
+            }
+            d.differences = .Some(move ev)
+        }
+        .None => {
+            d.differences = .None
+        }
+    }
+    d
+}
+
+pub fn ValueDelta.differences(d: ValueDelta) -> Option<view ResultDifferences> {
+    match d.differences {
+        .Some(diff) => .Some(diff)
+        .None => .None
+    }
+}
+
+/// `EngineState.with_file_caches` received a cached result for a cell holding no formula.
+@derive(Copy, Eq, Hash, Show)
+pub struct CacheWithoutFormula {
+    pub at: calc_value.CellKey
+}
+
+// ---------------------------------------------------------------------------
+// Dense Slot-Indexed Results Storage (Audit B3-3: replaces Weak<CompiledPlan> columns)
+// ---------------------------------------------------------------------------
+
+/// Observable physical result storage statistics.
+@derive(Copy, Eq, Default, Show)
+pub struct ResultStorageStats {
+    pub grouped_columns: u64
+    pub grouped_members: u64
+    pub individual_members: u64
+    pub allocated_slots: u64
+    pub vacant_slots: u64
+    pub reserved_slots: u64
+    pub orphan_results: u64
+    pub slot_index_entries: u64
+}
+
+/// Dense slot-indexed published `FormulaResult` table aligned with `NodeId.slot()`,
+/// plus an `orphans` map holding removed nodes' published results until the next publication.
+pub struct Results {
+    by_slot: Vec<Option<(calc_value.NodeId, FormulaResult)>>
+    live_count: u64
+    orphans: Map<calc_value.CellKey, (calc_value.NodeId, FormulaResult)>
+}
+
+pub fn Results.new() -> Results {
+    Results {
+        by_slot: [],
+        live_count: 0u64,
+        orphans: Map.new(),
+    }
+}
+
+impl std.Default for Results {
+    fn default() -> Results {
+        Results.new()
+    }
+}
+
+pub fn Results.clone_results(r: Results) -> Results {
+    let slots: Vec<Option<(calc_value.NodeId, FormulaResult)>> = Vec.with_capacity(r.by_slot.len())
+    let i: u64 = 0u64
+    while i < r.by_slot.len() {
+        match r.by_slot[i] {
+            .Some((id, res)) => slots.push(.Some((id, res.clone_result())))
+            .None => slots.push(.None)
+        }
+        i = i + 1u64
+    }
+    let orphs: Map<calc_value.CellKey, (calc_value.NodeId, FormulaResult)> = Map.with_capacity(r.orphans.len())
+    let ks: [calc_value.CellKey] = r.orphans.keys_view()
+    let vs: [(calc_value.NodeId, FormulaResult)] = r.orphans.values_view()
+    let j: u64 = 0u64
+    while j < ks.len() {
+        orphs.insert(ks[j], (vs[j].0, vs[j].1.clone_result()))
+        j = j + 1u64
+    }
+    Results {
+        by_slot: move slots,
+        live_count: r.live_count,
+        orphans: move orphs,
+    }
+}
+
+pub fn Results.of(r: Results, node: calc_value.NodeId) -> Option<view FormulaResult> {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= r.by_slot.len() {
+        return .None
+    }
+    match r.by_slot[slot] {
+        .Some((held, res)) => {
+            if held == node { .Some(res) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+pub fn Results.of_cloned(r: Results, node: calc_value.NodeId) -> Option<FormulaResult> {
+    match r.of(node) {
+        .Some(res) => .Some(res.to_owned())
+        .None => .None
+    }
+}
+
+pub fn Results.update(
+    mut r: Results,
+    node: calc_value.NodeId,
+    f: (mut FormulaResult) -> (),
+) -> bool {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= r.by_slot.len() {
+        return false
+    }
+    let matches_node: bool = match r.by_slot[slot] {
+        .Some((held, _)) => held == node
+        .None => false
+    }
+    if !matches_node {
+        return false
+    }
+    let taken: Option<(calc_value.NodeId, FormulaResult)> = match vec_replace_opt(mut r.by_slot, slot, .None) {
+        .Some(inner) => inner
+        .None => .None
+    }
+    match taken {
+        .Some((held, res)) => {
+            f(mut res)
+            vec_set(mut r.by_slot, slot, .Some((held, move res)))
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Results.orphan(r: Results, at: calc_value.CellKey) -> Option<view FormulaResult> {
+    match r.orphans.get_view(at) {
+        .Some(pair) => .Some(pair.1)
+        .None => .None
+    }
+}
+
+pub fn Results.publish(
+    mut r: Results,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+    move result: FormulaResult,
+) {
+    let slot: u64 = node.slot().to_u64()
+    let need: u64 = slot + 1u64
+    if r.by_slot.len() < need {
+        r.by_slot.reserve(need - r.by_slot.len())
+        while r.by_slot.len() < need {
+            r.by_slot.push(.None)
+        }
+    }
+    let was_occupied: bool = r.by_slot[slot] is .Some(_)
+    vec_set(mut r.by_slot, slot, .Some((node, move result)))
+    if !was_occupied {
+        r.live_count = r.live_count + 1u64
+    }
+    let _rm: Option<(calc_value.NodeId, FormulaResult)> = r.orphans.remove(at)
+}
+
+pub fn Results.retire(mut r: Results, node: calc_value.NodeId, at: calc_value.CellKey) {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= r.by_slot.len() {
+        return
+    }
+    let matches_node: bool = match r.by_slot[slot] {
+        .Some((held, _)) => held == node
+        .None => false
+    }
+    if !matches_node {
+        return
+    }
+    let taken: Option<(calc_value.NodeId, FormulaResult)> = match vec_replace_opt(mut r.by_slot, slot, .None) {
+        .Some(inner) => inner
+        .None => .None
+    }
+    r.live_count = r.live_count - 1u64
+    match taken {
+        .Some((held, res)) => {
+            r.orphans.insert(at, (held, move res))
+        }
+        .None => {}
+    }
+}
+
+pub fn Results.take_orphan(
+    mut r: Results,
+    at: calc_value.CellKey,
+) -> Option<(calc_value.NodeId, FormulaResult)> {
+    r.orphans.remove(at)
+}
+
+pub fn Results.clear_orphans(mut r: Results) {
+    r.orphans.clear()
+}
+
+pub fn Results.live_entries(r: Results) -> Vec<(calc_value.NodeId, FormulaResult)> {
+    let out: Vec<(calc_value.NodeId, FormulaResult)> = Vec.with_capacity(r.live_count)
+    let i: u64 = 0u64
+    while i < r.by_slot.len() {
+        match r.by_slot[i] {
+            .Some((node, res)) => out.push((node, res.clone_result()))
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Results.orphan_entries(r: Results) -> Vec<(calc_value.CellKey, FormulaResult)> {
+    let out: Vec<(calc_value.CellKey, FormulaResult)> = Vec.with_capacity(r.orphans.len())
+    let ks: [calc_value.CellKey] = r.orphans.keys_view()
+    let vs: [(calc_value.NodeId, FormulaResult)] = r.orphans.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        out.push((ks[i], vs[i].1.clone_result()))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Results.stats(r: Results) -> ResultStorageStats {
+    let total_slots: u64 = r.by_slot.len()
+    let vacant: u64 = if total_slots >= r.live_count { total_slots - r.live_count } else { 0u64 }
+    ResultStorageStats {
+        grouped_columns: 0u64,
+        grouped_members: 0u64,
+        individual_members: r.live_count,
+        allocated_slots: total_slots,
+        vacant_slots: vacant,
+        reserved_slots: total_slots,
+        orphan_results: r.orphans.len(),
+        slot_index_entries: total_slots,
+    }
+}
+
+pub fn Results.can_compact(r: Results, anchors: u64, budget: u64) -> bool {
+    let cost: u64 = std.u64.saturating_add(r.by_slot.len(), anchors)
+    cost <= budget
+}
+
+/// Trims trailing vacant slots while preserving live slot positions.
+pub fn Results.compact(mut r: Results) {
+    while !r.by_slot.is_empty() {
+        let last: u64 = r.by_slot.len() - 1u64
+        if r.by_slot[last] is .None {
+            let popped: bool = try {
+                let _p: Option<(calc_value.NodeId, FormulaResult)> = r.by_slot.pop()?
+                true
+            } catch {
+                std.NotFound => false
+            }
+            if !popped {
+                break
+            }
+        } else {
+            break
+        }
+    }
+}

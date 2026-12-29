@@ -1,0 +1,454 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Scale Microbenchmarks (B1-B3) & @budget(max_heap_allocs: 0) Hot-Path Gates
+// (Chunk 4 Wave B2 Worker 3)
+//
+// Statistical microbenchmarks (zero `needs`/`fails`/`requires` in signature):
+//   - bench_b1_static_10k_root_edit
+//   - bench_b1_static_10k_leaf_edit
+//   - bench_b2_indirect_500_warm
+//   - bench_b3_running_total_1000_a1000
+//   - bench_b3_running_total_1000_a1
+//
+// Steady-state zero-allocation hot-path `@budget(max_heap_allocs: 0)` wrappers
+// (strictly on `priv fn` test probes called after warmup, never production fns):
+//   - Steady-state no-op recalc check (`needs_recalc`, `pending.is_empty`, `result`)
+//   - Steady-state `ReverseIndex` `epoch` fast-path (`set_dynamic` unchanged)
+//   - Steady-state `AnchorIndex` & `SpillIndex` point queries
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Internal Builders (Pure, `caps: []`)
+// ---------------------------------------------------------------------------
+
+priv fn b_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet).first()
+        }
+    }
+}
+
+priv fn b_num(v: f64) -> CellInput {
+    let fn_val: FiniteNumber = FiniteNumber.new(v) ?? FiniteNumber { value: 0.0 }
+    .Number { value: fn_val }
+}
+
+priv fn b_formula(text: str) -> CellInput {
+    let ft: FormulaText = try {
+        FormulaText.from_str_with_form(text, .Dynamic)?
+    } catch {
+        FormulaTextError.Empty => FormulaText {
+            text: calc_value.ExcelText.from_interop_assignment("=0"),
+            form: .Dynamic,
+            explicit_form: false,
+            unbound_sheets: [],
+            block: .None,
+        }
+    }
+    .Formula { value: move ft }
+}
+
+priv fn b_u32_str(n: u32) -> str {
+    let s: str = ""
+    std.Show.show(n, mut s)
+    s
+}
+
+priv fn b_make_sheet1() -> (ModelRoot, calc_value.SheetId) {
+    let root: ModelRoot = ModelRoot.empty()
+    let sheet: calc_value.SheetId = try {
+        root.add_sheet("Sheet1")?
+    } catch {
+        SheetNameError.Empty
+        | SheetNameError.TooLong { .. }
+        | SheetNameError.ForbiddenCharacter { .. }
+        | SheetNameError.BoundaryApostrophe
+        | calc_value.IdError.Exhausted
+        | calc_value.IdError.NotLive => calc_value.SheetId.from_parts(0u32, 0u32)
+    }
+    (move root, sheet)
+}
+
+priv fn b_apply_ops(
+    mut state: EngineState,
+    move root: ModelRoot,
+    ops: Vec<WorkbookOp>,
+) -> ModelRoot {
+    let batch: OpBatch = OpBatch.new(root.revision(), ops.clone())
+    let prep: PreparedEngineChange = match prepare_edit(mut state, root, batch) {
+        .Ok(p) => p
+        .Err(_) => return root
+    }
+    let next_root: ModelRoot = try {
+        root.apply(batch)?
+    } catch {
+        ApplyError.StaleBase { .. }
+        | ApplyError.RevisionExhausted
+        | ApplyError.UnknownSheet { .. }
+        | ApplyError.AxisEdit { .. }
+        | ApplyError.SheetEdit { .. }
+        | ApplyError.ArrayInput { .. }
+        | ApplyError.ArrayOverlap { .. }
+        | ApplyError.ForeignRoot
+        | ApplyError.UnknownName { .. }
+        | ApplyError.InvalidNameRestoration { .. }
+        | ApplyError.SheetIdExhausted => {
+            abort_edit(mut state, move prep)
+            return root
+        }
+    }
+    let _receipt: CommitReceipt = commit_edit(mut state, move prep)
+    next_root
+}
+
+priv fn b_recalc_amd(mut state: EngineState, root: ModelRoot) -> bool {
+    let res: Result<ValueDelta, RecalcFailure> = provide { RecalcTrace.Null } {
+        recalculate(mut state, root, .Model { model: .Amd })
+    }
+    res is .Ok(_)
+}
+
+priv fn b_result_bits(state: EngineState, at: calc_value.CellKey) -> u64 {
+    match state.result(at) {
+        .Some(.Calculated { value, .. }) => match value.as_number() {
+            .Some(n) => std.f64.to_bits(n)
+            .None => 0u64
+        }
+        _ => 0u64
+    }
+}
+
+/// Builds and warms the B1 10,000-cell static DAG:
+/// 2,000-row chain (`A1` input, `A2..A2000 = A{r-1}+1`) + 4 fan-out columns (`B..E`).
+priv fn build_b1_static_10k() -> (EngineState, ModelRoot, calc_value.SheetId) {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let ops: Vec<WorkbookOp> = Vec.with_capacity(10_000u64)
+    ops.push(.SetCell { at: b_cell(s, 1u32, 1u32), input: b_num(1.0) })
+    let r: u32 = 1u32
+    while r <= 2000u32 {
+        let rs: str = b_u32_str(r)
+        if r > 1u32 {
+            let fa: str = "=A"
+            fa.push(b_u32_str(r - 1u32))
+            fa.push("+1")
+            ops.push(.SetCell { at: b_cell(s, r, 1u32), input: b_formula(fa) })
+        }
+        let fb: str = "=A"
+        fb.push(rs)
+        fb.push("*2")
+        ops.push(.SetCell { at: b_cell(s, r, 2u32), input: b_formula(fb) })
+
+        let fc: str = "=B"
+        fc.push(rs)
+        fc.push("+1")
+        ops.push(.SetCell { at: b_cell(s, r, 3u32), input: b_formula(fc) })
+
+        let fd: str = "=C"
+        fd.push(rs)
+        fd.push("+1")
+        ops.push(.SetCell { at: b_cell(s, r, 4u32), input: b_formula(fd) })
+
+        let fe: str = "=D"
+        fe.push(rs)
+        fe.push("+1")
+        ops.push(.SetCell { at: b_cell(s, r, 5u32), input: b_formula(fe) })
+
+        r = r + 1u32
+    }
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, ops)
+    let _ok: bool = b_recalc_amd(mut state, root)
+    (move state, move root, s)
+}
+
+/// Builds and warms the B2 500-INDIRECT workload:
+/// For rows `1..=500`: `E{r}` input -> `D{r} = E{r}+1` -> `A{r} = D{r}*2` -> `B{r} = INDIRECT("A"&"{r}")`.
+priv fn build_b2_indirect_500() -> (EngineState, ModelRoot, calc_value.SheetId) {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let ops: Vec<WorkbookOp> = Vec.with_capacity(2000u64)
+    let r: u32 = 1u32
+    while r <= 500u32 {
+        let rs: str = b_u32_str(r)
+        ops.push(.SetCell { at: b_cell(s, r, 5u32), input: b_num(r.to_f64()) })
+
+        let fd: str = "=E"
+        fd.push(rs)
+        fd.push("+1")
+        ops.push(.SetCell { at: b_cell(s, r, 4u32), input: b_formula(fd) })
+
+        let fa: str = "=D"
+        fa.push(rs)
+        fa.push("*2")
+        ops.push(.SetCell { at: b_cell(s, r, 1u32), input: b_formula(fa) })
+
+        let fb: str = "=INDIRECT(\"A\"&\""
+        fb.push(rs)
+        fb.push("\")")
+        ops.push(.SetCell { at: b_cell(s, r, 2u32), input: b_formula(fb) })
+
+        r = r + 1u32
+    }
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, ops)
+    // Warm recalc commits all 500 dynamic edges so subsequent edits run at 0 waits!
+    let _ok: bool = b_recalc_amd(mut state, root)
+    (move state, move root, s)
+}
+
+/// Builds and warms the B3 1,000 running-total workload:
+/// `A1..A1000` inputs, `B{r} = SUM($A$1:A{r})`.
+priv fn build_b3_running_total_1000() -> (EngineState, ModelRoot, calc_value.SheetId) {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let ops: Vec<WorkbookOp> = Vec.with_capacity(2000u64)
+    let r: u32 = 1u32
+    while r <= 1000u32 {
+        ops.push(.SetCell { at: b_cell(s, r, 1u32), input: b_num(r.to_f64()) })
+        let fb: str = "=SUM($$A$$1:A"
+        fb.push(b_u32_str(r))
+        fb.push(")")
+        ops.push(.SetCell { at: b_cell(s, r, 2u32), input: b_formula(fb) })
+        r = r + 1u32
+    }
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, ops)
+    let _ok: bool = b_recalc_amd(mut state, root)
+    (move state, move root, s)
+}
+
+// ---------------------------------------------------------------------------
+// A. Statistical Microbenchmarks (`blood bench pkg/calc_engine --save chunk4`)
+// ---------------------------------------------------------------------------
+
+/// B1 root edit (`A1`): invalidates & recalculates all 9,999 downstream formulas.
+pub fn bench_b1_static_10k_root_edit(mut b: std.perf.Bencher) -> u64 {
+    let (state, root, s): (EngineState, ModelRoot, calc_value.SheetId) = build_b1_static_10k()
+    let a1: calc_value.CellKey = b_cell(s, 1u32, 1u32)
+    let e2000: calc_value.CellKey = b_cell(s, 2000u32, 5u32)
+    let acc: u64 = 0u64
+    let step_n: u64 = 2u64
+    while b.step() {
+        root = b_apply_ops(mut state, move root, [
+            .SetCell { at: a1, input: b_num(step_n.to_f64()) },
+        ])
+        let _ok: bool = b_recalc_amd(mut state, root)
+        acc = std.u64.wrapping_add(acc, b_result_bits(state, e2000))
+        step_n = std.u64.wrapping_add(step_n, 1u64)
+    }
+    acc
+}
+
+/// B1 leaf edit (`E2000`): invalidates & recalculates only 1 leaf formula out of 10,000.
+pub fn bench_b1_static_10k_leaf_edit(mut b: std.perf.Bencher) -> u64 {
+    let (state, root, s): (EngineState, ModelRoot, calc_value.SheetId) = build_b1_static_10k()
+    let e2000: calc_value.CellKey = b_cell(s, 2000u32, 5u32)
+    let acc: u64 = 0u64
+    let flip: bool = false
+    while b.step() {
+        let expr: str = if flip { "=D2000+1" } else { "=D2000+2" }
+        flip = !flip
+        root = b_apply_ops(mut state, move root, [
+            .SetCell { at: e2000, input: b_formula(expr) },
+        ])
+        let _ok: bool = b_recalc_amd(mut state, root)
+        acc = std.u64.wrapping_add(acc, b_result_bits(state, e2000))
+    }
+    acc
+}
+
+/// B2 warm `INDIRECT` (500 chains): root edit `E1` recalculates with 0 waits & warm `index.epoch`.
+pub fn bench_b2_indirect_500_warm(mut b: std.perf.Bencher) -> u64 {
+    let (state, root, s): (EngineState, ModelRoot, calc_value.SheetId) = build_b2_indirect_500()
+    let e1: calc_value.CellKey = b_cell(s, 1u32, 5u32)
+    let b1: calc_value.CellKey = b_cell(s, 1u32, 2u32)
+    let b500: calc_value.CellKey = b_cell(s, 500u32, 2u32)
+    let acc: u64 = 0u64
+    let step_n: u64 = 2u64
+    while b.step() {
+        root = b_apply_ops(mut state, move root, [
+            .SetCell { at: e1, input: b_num(step_n.to_f64()) },
+        ])
+        let _ok: bool = b_recalc_amd(mut state, root)
+        acc = std.u64.wrapping_add(acc, b_result_bits(state, b1) ^ b_result_bits(state, b500))
+        step_n = std.u64.wrapping_add(step_n, 1u64)
+    }
+    acc
+}
+
+/// B3 running totals (1,000 `SUM($A$1:A_i)`): edit `A1000` (only 1 formula `B1000` recalculated!).
+pub fn bench_b3_running_total_1000_a1000(mut b: std.perf.Bencher) -> u64 {
+    let (state, root, s): (EngineState, ModelRoot, calc_value.SheetId) = build_b3_running_total_1000()
+    let a1000: calc_value.CellKey = b_cell(s, 1000u32, 1u32)
+    let b1000: calc_value.CellKey = b_cell(s, 1000u32, 2u32)
+    let acc: u64 = 0u64
+    let step_n: u64 = 1001u64
+    while b.step() {
+        root = b_apply_ops(mut state, move root, [
+            .SetCell { at: a1000, input: b_num(step_n.to_f64()) },
+        ])
+        let _ok: bool = b_recalc_amd(mut state, root)
+        acc = std.u64.wrapping_add(acc, b_result_bits(state, b1000))
+        step_n = std.u64.wrapping_add(step_n, 1u64)
+    }
+    acc
+}
+
+/// B3 running totals (1,000 `SUM($A$1:A_i)`): edit `A1` (all 1,000 running-total formulas recalculated).
+pub fn bench_b3_running_total_1000_a1(mut b: std.perf.Bencher) -> u64 {
+    let (state, root, s): (EngineState, ModelRoot, calc_value.SheetId) = build_b3_running_total_1000()
+    let a1: calc_value.CellKey = b_cell(s, 1u32, 1u32)
+    let b1000: calc_value.CellKey = b_cell(s, 1000u32, 2u32)
+    let acc: u64 = 0u64
+    let step_n: u64 = 2u64
+    while b.step() {
+        root = b_apply_ops(mut state, move root, [
+            .SetCell { at: a1, input: b_num(step_n.to_f64()) },
+        ])
+        let _ok: bool = b_recalc_amd(mut state, root)
+        acc = std.u64.wrapping_add(acc, b_result_bits(state, b1000))
+        step_n = std.u64.wrapping_add(step_n, 1u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// B. `@budget(max_heap_allocs: 0)` Steady-State Hot-Path Test Wrappers
+//    (Strictly on `priv fn` test probes called AFTER warmup!)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_probe_noop_recalc_and_lookup(
+    state: EngineState,
+    root: ModelRoot,
+    probe_cells: [calc_value.CellKey],
+) -> u64 {
+    let dirty: bool = state.needs_recalc(root)
+    let empty_pend: bool = state.pending.is_empty()
+    let acc: u64 = if !dirty && empty_pend { 1u64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < probe_cells.len() {
+        match state.result(probe_cells[i]) {
+            .Some(.Calculated { value, .. }) => match value.as_number() {
+                .Some(n) => acc = std.u64.wrapping_add(acc, std.f64.to_bits(n))
+                .None => {}
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_probe_set_dynamic_epoch_fastpath(
+    mut state: EngineState,
+    node: calc_value.NodeId,
+    move same_edges: Vec<Prerequisite>,
+) -> u64 {
+    state.set_dynamic(node, move same_edges)
+    state.index.epoch()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_probe_anchor_and_spill_queries(
+    state: EngineState,
+    anchors: [calc_value.CellKey],
+    spill_anchor: calc_value.CellKey,
+    spill_member: calc_value.CellKey,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        match state.anchor_index.get(anchors[i]) {
+            .Some(nid) => acc = std.u64.wrapping_add(acc, nid.slot().to_u64() + 1u64)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    match state.spill(spill_anchor) {
+        .Some(sp) => acc = std.u64.wrapping_add(acc, sp.area().cell_count())
+        .None => {}
+    }
+    match state.spill_covering(spill_member) {
+        .Some(sp) => acc = std.u64.wrapping_add(acc, sp.anchor().row().to_u64())
+        .None => {}
+    }
+    acc
+}
+
+test "budget: steady-state no-op recalc check and result lookup on warmed 100-cell DAG allocates 0 heap bytes" {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let ops: Vec<WorkbookOp> = Vec.with_capacity(100u64)
+    let probes: Vec<calc_value.CellKey> = Vec.with_capacity(99u64)
+    ops.push(.SetCell { at: b_cell(s, 1u32, 1u32), input: b_num(10.0) })
+    let r: u32 = 2u32
+    while r <= 100u32 {
+        let cell: calc_value.CellKey = b_cell(s, r, 1u32)
+        let f: str = "=A"
+        f.push(b_u32_str(r - 1u32))
+        f.push("+1")
+        ops.push(.SetCell { at: cell, input: b_formula(f) })
+        probes.push(cell)
+        r = r + 1u32
+    }
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, ops)
+    assert(b_recalc_amd(mut state, root))
+
+    // Steady state after warmup: 0 heap allocations allowed!
+    let checksum: u64 = budget_probe_noop_recalc_and_lookup(state, root, probes.view_of())
+    assert(checksum != 0u64)
+    assert(!state.needs_recalc(root))
+    assert(state.pending.is_empty())
+}
+
+test "budget: steady-state ReverseIndex set_dynamic epoch fast-path allocates 0 heap bytes" {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let a1: calc_value.CellKey = b_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = b_cell(s, 1u32, 2u32)
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, [
+        .SetCell { at: a1, input: b_num(42.0) },
+        .SetCell { at: b1, input: b_formula("=INDIRECT(\"A1\")") },
+    ])
+    assert(b_recalc_amd(mut state, root))
+
+    let .Some(b1_node) = state.node_at(b1) else {
+        assert(false)
+        return
+    }
+    let epoch_before: u64 = state.index.epoch()
+    // Pre-build identical dynamic edge list OUTSIDE the zero-alloc budget wrapper!
+    let same_edges: Vec<Prerequisite> = [.Cell { at: a1 }]
+    let epoch_after: u64 = budget_probe_set_dynamic_epoch_fastpath(
+        mut state,
+        b1_node,
+        move same_edges,
+    )
+    assert(epoch_after == epoch_before)
+}
+
+test "budget: steady-state AnchorIndex and SpillIndex point queries allocate 0 heap bytes" {
+    let (root, s): (ModelRoot, calc_value.SheetId) = b_make_sheet1()
+    let k1: calc_value.CellKey = b_cell(s, 1u32, 3u32)
+    let s1: calc_value.CellKey = b_cell(s, 1u32, 1u32)
+    let s3: calc_value.CellKey = b_cell(s, 3u32, 1u32)
+    let r1: calc_value.CellKey = b_cell(s, 1u32, 2u32)
+    let state: EngineState = EngineState.new(root)
+    root = b_apply_ops(mut state, move root, [
+        .SetCell { at: k1, input: b_num(4.0) },
+        .SetCell { at: s1, input: b_formula("=_xlfn.SEQUENCE(C1)") },
+        .SetCell { at: r1, input: b_formula("=SUM(A1#)") },
+    ])
+    assert(b_recalc_amd(mut state, root))
+
+    let anchors: Vec<calc_value.CellKey> = [s1, r1]
+    let sum_hits: u64 = budget_probe_anchor_and_spill_queries(state, anchors.view_of(), s1, s3)
+    // Expect non-zero hits from both AnchorIndex.get + SpillIndex.get + SpillIndex.covering!
+    assert(sum_hits >= 6u64)
+}

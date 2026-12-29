@@ -1,0 +1,2879 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Recalculation Planning: Binding, Static Prerequisites, std.Worklist Closure,
+// Iterative Tarjan SCC, Topological Ordering & Canonical Sweep Ordering
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/recalc.rs (L4000-6385)
+// ---------------------------------------------------------------------------
+
+/// Cap on per-recalc fast source-to-plan deduplication entries for identical
+/// position-independent formulas on the same sheet.
+pub const REPEATED_SOURCES_CAP: u64 = 4096u64
+
+/// Area cell-count cap in `may_read_blank_in` above which blank presence is assumed.
+pub const COUNTED_BLANK_CAP: u64 = 1u64 << 16u64
+
+/// Sentinel for the end of a `larger_group` running-total chain.
+pub const NO_GROUP: u32 = std.u32.MAX
+
+/// Marker error when a dependency closure exceeds `closure_edge_limit`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ClosureTooLarge {}
+
+/// Returns the anchor cell of live `node` (fallback to `CellKey` at (1,1) on sheet 0 if absent).
+pub fn live_anchor(state: EngineState, node: calc_value.NodeId) -> calc_value.CellKey {
+    match state.node_anchor(node) {
+        .Some(at) => at
+        .None => calc_value.GridArea.full_sheet(calc_value.SheetId.from_parts(0u32, 0u32)).first()
+    }
+}
+
+/// The table holding the formula at `at` as a template-key suffix (`"\u{0002}r1,c1:r2,c2"` or `"\u{0002}"`).
+pub fn own_table_key(inputs: ModelRoot, at: calc_value.CellKey) -> str {
+    let tables: [Table] = inputs.definitions.tables_view()
+    let out: str = "\u{0002}"
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].area.contains(at) {
+            let first: calc_value.CellKey = tables[i].area.first()
+            let last: calc_value.CellKey = tables[i].area.last()
+            std.Show.show(first.row(), mut out)
+            out.push(",")
+            std.Show.show(first.column(), mut out)
+            out.push(":")
+            std.Show.show(last.row(), mut out)
+            out.push(",")
+            std.Show.show(last.column(), mut out)
+            break
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Areas beside `node`'s anchor whose readers observe `node`'s result: published spill
+/// and any multi-cell file array formula area not yet calculated.
+pub fn published_areas(
+    state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+) -> Vec<calc_value.GridArea> {
+    let at: calc_value.CellKey = live_anchor(state, node)
+    let areas: Vec<calc_value.GridArea> = []
+    match state.spills.get(at) {
+        .Some(sp) => areas.push(sp.area())
+        .None => {}
+    }
+    match inputs.definitions.array(at) {
+        .Some(arr) => {
+            if arr.area().cell_count() > 1u64 {
+                let seen: bool = false
+                let i: u64 = 0u64
+                while i < areas.len() {
+                    if areas[i] == arr.area() {
+                        seen = true
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if !seen {
+                    areas.push(arr.area())
+                }
+            }
+        }
+        .None => {}
+    }
+    areas
+}
+
+/// One cell's prerequisite or a multi-cell rectangle's.
+pub fn area_prerequisite(area: calc_value.GridArea) -> Prerequisite {
+    if area.cell_count() == 1u64 {
+        .Cell { at: area.first() }
+    } else {
+        .Area { area }
+    }
+}
+
+priv fn axis_of_area(area: calc_value.GridArea, axis: Axis) -> AxisInterval {
+    let (first, last): (u32, u32) = match axis {
+        .Rows => (area.first().row(), area.last().row())
+        .Columns => (area.first().column(), area.last().column())
+    }
+    try {
+        AxisInterval.new(area.sheet(), axis, first, last)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            try {
+                AxisInterval.new(area.sheet(), axis, 1u32, 1u32)?
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => {
+                    // Unreachable: 1..=1 is always valid.
+                    AxisInterval.new(area.sheet(), .Rows, 1u32, 1u32) ?? AxisInterval {
+                        sheet: area.sheet(),
+                        axis: .Rows,
+                        first: 1u32,
+                        last: 1u32,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a formula reads through one placed reference operand.
+pub fn shaped_prerequisite(
+    shape: calc_fml.ReferenceShape,
+    area: calc_value.GridArea,
+) -> Prerequisite {
+    match shape {
+        .Rows { .. } => Prerequisite.axis_interval(axis_of_area(area, .Rows))
+        .Columns { .. } => Prerequisite.axis_interval(axis_of_area(area, .Columns))
+        .Cell { .. } | .Area { .. } | .Deleted => area_prerequisite(area)
+    }
+}
+
+/// Whether `area` is all data rows of one or more columns of a structured table.
+pub fn is_table_data(inputs: ModelRoot, area: calc_value.GridArea) -> bool {
+    let tables: [Table] = inputs.definitions.tables_view()
+    let i: u64 = 0u64
+    while i < tables.len() {
+        let t: view Table = tables[i]
+        if t.sheet == area.sheet()
+            && (t.area.first().row() + t.header_rows) == area.first().row()
+            && (t.area.last().row() - t.totals_rows) == area.last().row()
+            && area.first().column() >= t.area.first().column()
+            && area.first().column() <= t.area.last().column()
+            && area.last().column() <= t.area.last().column()
+        {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The cells of `area` in `row`.
+pub fn own_row_of(area: calc_value.GridArea, row: u32) -> calc_value.GridArea {
+    match try_grid_area_coords(
+        area.sheet(),
+        row,
+        area.first().column(),
+        row,
+        area.last().column(),
+    ) {
+        .Some(a) => a
+        .None => area
+    }
+}
+
+/// Whether `plan` holds a call to a function not resolved in `callables`.
+pub fn calls_unknown(plan: calc_fml.CompiledPlan) -> bool {
+    let proofs: [calc_fml.CallableBindingProof] = plan.callable_bindings()
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        if proofs[i].bound is .None {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn push_unique_prereq(mut out: Vec<Prerequisite>, edge: Prerequisite) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == edge {
+            return
+        }
+        i = i + 1u64
+    }
+    out.push(edge)
+}
+
+priv fn contains_u64(xs: [u64], needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Extracts distinct static (`placed`) prerequisites of a bound `FormulaInstance`.
+/// Table own-row references (`[@Qty]`) scope to `own_row_of(area, anchor.row)` to
+/// prevent false intra-table circular references.
+pub fn extract_prerequisites(
+    instance: calc_fml.FormulaInstance,
+    is_table: calc_value.GridArea -> bool,
+) -> Vec<Prerequisite> {
+    let plan: view calc_fml.CompiledPlan = instance.plan_view()
+    let own_row: Vec<u64> = plan.own_row_references()
+    let row: u32 = instance.anchor_of().row
+    let areas: [Result<calc_value.GridArea, calc_fml.PlacementError>] = instance.areas_view()
+    let refs: [calc_fml.ReferenceOperand] = plan.references()
+    let out: Vec<Prerequisite> = Vec.with_capacity(areas.len())
+
+    let nbs: [calc_fml.NameBindingProof] = plan.name_bindings()
+    let ni: u64 = 0u64
+    while ni < nbs.len() {
+        match nbs[ni].resolved {
+            .Some(bound) => push_unique_prereq(mut out, .Name { id: bound.id })
+            .None => {}
+        }
+        ni = ni + 1u64
+    }
+
+    let count: u64 = if refs.len() < areas.len() { refs.len() } else { areas.len() }
+    let idx: u64 = 0u64
+    while idx < count {
+        match areas[idx] {
+            .Ok(area) => {
+                let op: calc_fml.ReferenceOperand = refs[idx]
+                let edge: Prerequisite = match op.sheet {
+                    .Span { first, last } => {
+                        .SheetSpan { first, last, area }
+                    }
+                    _ => {
+                        let own: bool = contains_u64(own_row.view_of(), idx)
+                            && row >= area.first().row()
+                            && row <= area.last().row()
+                            && is_table(area)
+                        if own {
+                            area_prerequisite(own_row_of(area, row))
+                        } else {
+                            shaped_prerequisite(op.shape, area)
+                        }
+                    }
+                }
+                push_unique_prereq(mut out, edge)
+            }
+            .Err(_) => {}
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+/// Those of `node`'s `placed` prerequisites that evaluation can actually read:
+/// excludes cells named only in arguments of an unknown function call (`dc-6c98a`).
+pub fn read_prerequisites(
+    state: EngineState,
+    node: calc_value.NodeId,
+    placed: [Prerequisite],
+) -> Vec<Prerequisite> {
+    match state.bindings.get_view(node) {
+        .Some(.Placed { instance, .. }) => {
+            if calls_unknown(instance.plan_view()) {
+                return extract_prerequisites(instance) { area =>
+                    let p: Prerequisite = area_prerequisite(area)
+                    let found: bool = false
+                    let i: u64 = 0u64
+                    while i < placed.len() {
+                        if placed[i] == p {
+                            found = true
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                    !found
+                }
+            }
+        }
+        _ => {}
+    }
+    let out: Vec<Prerequisite> = Vec.with_capacity(placed.len())
+    let i: u64 = 0u64
+    while i < placed.len() {
+        out.push(placed[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Cells named in `source`'s text (placed at `anchor`), used for unknown calls and compile refusals.
+pub fn written_prerequisites(
+    inputs: ModelRoot,
+    text: FormulaText,
+    source: calc_value.ExcelText,
+    source_anchor: calc_fml.FormulaAnchor,
+    anchor: calc_fml.FormulaAnchor,
+) -> Vec<Prerequisite> {
+    let s: str = source.to_string_lossy()
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(s)
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.for_formula(text))
+    let sites: Vec<calc_fml.ReferenceSite> = provide { SnapshotCatalogWith(inputs, cat_mtx) } {
+        calc_fml.bind_references(tree, .A1, source_anchor)
+    }
+    let _done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let out: Vec<Prerequisite> = []
+    let row: u32 = anchor.row
+    let i: u64 = 0u64
+    while i < sites.len() {
+        match sites[i].binding {
+            .Ok(op) => {
+                match op.instantiate(anchor) {
+                    .Ok(area) => {
+                        let edge: Prerequisite = match op.sheet {
+                            .Span { first, last } => .SheetSpan { first, last, area }
+                            _ => {
+                                if sites[i].this_row
+                                    && row >= area.first().row()
+                                    && row <= area.last().row()
+                                {
+                                    area_prerequisite(own_row_of(area, row))
+                                } else {
+                                    shaped_prerequisite(op.shape, area)
+                                }
+                            }
+                        }
+                        push_unique_prereq(mut out, edge)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Formula & Data-Table Binding (PlanCache + Template Dedup + Risk R3 Instance Cache)
+// ---------------------------------------------------------------------------
+
+priv fn decode_utf16_scalars(units: [u16]) -> Option<(Vec<u32>, str)> {
+    let text: str = try {
+        std.utf16.utf16_to_utf8_strict(units)?
+    } catch {
+        std.Malformed => return .None
+    }
+    let chars: Vec<u32> = Vec.with_capacity(units.len())
+    let pos: u64 = 0u64
+    let n: u64 = text.len()
+    while pos < n {
+        let d: std.text.Decoded = std.text.decode_char(text, pos)
+        let cp: u32 = d.c
+        chars.push(cp)
+        pos = pos + d.len
+    }
+    .Some((move chars, move text))
+}
+
+priv fn plan_callables_valid(plan: calc_fml.CompiledPlan, callables: calc_fml.CallableBindings) -> bool {
+    let proofs: [calc_fml.CallableBindingProof] = plan.callable_bindings()
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        if !callables.validates(proofs[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn plan_has_subtotal(plan: calc_fml.CompiledPlan) -> bool {
+    let calls: Vec<calc_func.FunctionCallTarget> = plan.calls()
+    let i: u64 = 0u64
+    while i < calls.len() {
+        if calls[i].traits().is_subtotal {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Key for per-batch fast deduplication of identical position-independent formulas.
+@derive(Eq, Hash)
+pub struct RepeatedSourceKey {
+    pub sheet: calc_value.SheetId
+    pub form: calc_syntax.FormulaForm
+    pub source: calc_value.ExcelText
+}
+
+/// Entry cached in `repeated_sources`.
+pub struct RepeatedSourceEntry {
+    pub plan: calc_fml.CompiledPlan
+    pub plan_id: Option<calc_fml.PlanId>
+}
+
+/// Compiles and binds formula `node` at `at`, caching its `FormulaInstance` ONCE
+/// in `FormulaNode.cached_instance` (Risk R3) and filing static `placed` prerequisites.
+pub fn bind_node(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+    text: FormulaText,
+    mut repeated_sources: Map<RepeatedSourceKey, RepeatedSourceEntry>,
+) needs { calc_soft87.Fpu } {
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let (form, role): (calc_syntax.FormulaForm, ArrayRole) = match inputs.definitions.array(at) {
+        .None => (
+            text.form(),
+            match text.form() {
+                .Legacy => .Cell
+                .Dynamic => .Spill
+            },
+        )
+        .Some(array) => match array.kind() {
+            .Legacy => {
+                if array.area().cell_count() == 1u64 {
+                    (.Dynamic, .LegacyCell)
+                } else {
+                    (.Dynamic, .LegacyFill { area: array.area() })
+                }
+            }
+            .Dynamic => (.Dynamic, .Spill)
+        }
+    }
+
+    let source: calc_value.ExcelText = text.text().to_owned()
+    let source_anchor: calc_fml.FormulaAnchor = anchor
+    match text.block() {
+        .Some(bref) => {
+            if bref.at == at {
+                match inputs.definitions.formula_block(bref.id) {
+                    .Some(blk) => {
+                        source = blk.source.clone()
+                        source_anchor = calc_fml.FormulaAnchor.from_cell(blk.anchor)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let unbound: bool = !text.unbound_sheets().is_empty()
+    let rep_key: RepeatedSourceKey = RepeatedSourceKey {
+        sheet: at.sheet(),
+        form,
+        source: source.clone(),
+    }
+    let name_trace: Vec<calc_fml.NameBindingProof> = []
+    let binding_opt: Option<Binding> = .None
+
+    if !unbound && !state.trace_nodes {
+        match repeated_sources.get_view(rep_key) {
+            .Some(entry) => {
+                match entry.plan_id {
+                    .Some(pid) => state.plans.retain_plan(pid)
+                    .None => {}
+                }
+                let inst: calc_fml.FormulaInstance = match entry.plan_id {
+                    .Some(pid) => calc_fml.instantiate_plan(entry.plan.clone(), pid, anchor)
+                    .None => calc_fml.instantiate(entry.plan.clone(), anchor)
+                }
+                binding_opt = .Some(.Placed {
+                    instance: move inst,
+                    plan_id: entry.plan_id,
+                    role,
+                })
+            }
+            .None => {}
+        }
+    }
+
+    let binding: Binding = match binding_opt {
+        .Some(b) => b
+        .None => {
+            match decode_utf16_scalars(source.utf16_code_units()) {
+                .None => .Refused { refusal: .FormulaText }
+                .Some((chars, decoded_str)) => {
+                    let pos_indep: bool = false
+                    let tmpl_key: Option<(calc_value.SheetId, calc_syntax.SemanticTemplateKey)> =
+                        match calc_fml.formula_template(chars.view_of(), source_anchor) {
+                            .Some(tmpl) => {
+                                pos_indep = tmpl.position_independent && !tmpl.reads_own_table
+                                let norm: str = tmpl.key.clone()
+                                if tmpl.reads_own_table {
+                                    norm.push(own_table_key(inputs, source_anchor.cell()))
+                                }
+                                .Some((
+                                    at.sheet(),
+                                    calc_syntax.SemanticTemplateKey {
+                                        normalized_ir: move norm,
+                                        placement: .Cell,
+                                        evaluation: form,
+                                    },
+                                ))
+                            }
+                            .None => .None
+                        }
+
+                    let cached_hit: Option<(calc_fml.CompiledPlan, calc_fml.PlanId)> =
+                        if !unbound && !state.trace_nodes {
+                            match tmpl_key {
+                                .Some(tk) => match state.templates.get_cloned(tk) {
+                                    .Some(pid) => match state.plans.get_view(pid) {
+                                        .Some(pl) => {
+                                            if name_bindings_valid(inputs, pl.name_bindings())
+                                                && plan_callables_valid(pl, state.callables)
+                                            {
+                                                .Some((pl.to_owned(), pid))
+                                            } else {
+                                                .None
+                                            }
+                                        }
+                                        .None => .None
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                        } else {
+                            .None
+                        }
+
+                    match cached_hit {
+                        .Some((pl, pid)) => {
+                            state.plans.retain_plan(pid)
+                            if pos_indep && !unbound && repeated_sources.len() < REPEATED_SOURCES_CAP {
+                                repeated_sources.insert(
+                                    rep_key.clone(),
+                                    RepeatedSourceEntry {
+                                        plan: pl.clone(),
+                                        plan_id: .Some(pid),
+                                    },
+                                )
+                            }
+                            let inst: calc_fml.FormulaInstance =
+                                calc_fml.instantiate_plan(pl, pid, anchor)
+                            .Placed { instance: move inst, plan_id: .Some(pid), role }
+                        }
+                        .None => {
+                            let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+                                std.sync.Mutex.new(SnapshotCatalogState.traced_for_formula(text))
+                            let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(decoded_str)
+                            let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> =
+                                provide { SnapshotCatalogWith(inputs, cat_mtx) } {
+                                    if state.trace_nodes {
+                                        calc_fml.compile_loaded_traced_with_bindings(
+                                            tree,
+                                            .A1,
+                                            source_anchor,
+                                            form,
+                                            state.callables,
+                                        )
+                                    } else {
+                                        calc_fml.compile_with_bindings(
+                                            tree,
+                                            .A1,
+                                            source_anchor,
+                                            form,
+                                            true,
+                                            state.callables,
+                                        )
+                                    }
+                                }
+                            let cat_final: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+                            name_trace = move cat_final.name_proofs
+
+                            match compiled {
+                                .Ok(plan) => {
+                                    let pid_opt: Option<calc_fml.PlanId> = if !state.trace_nodes {
+                                        let pid: calc_fml.PlanId = state.plans.share(plan.clone())
+                                        if !unbound {
+                                            match tmpl_key {
+                                                .Some(tk) => {
+                                                    match state.templates.get_cloned(tk.clone()) {
+                                                        .Some(old_tpid) => state.plans.release_plan(old_tpid)
+                                                        .None => {}
+                                                    }
+                                                    state.plans.retain_plan(pid)
+                                                    state.templates.insert(move tk, pid)
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                        .Some(pid)
+                                    } else {
+                                        .None
+                                    }
+                                    if pos_indep && !unbound && !state.trace_nodes
+                                        && repeated_sources.len() < REPEATED_SOURCES_CAP
+                                    {
+                                        repeated_sources.insert(
+                                            rep_key.clone(),
+                                            RepeatedSourceEntry {
+                                                plan: plan.clone(),
+                                                plan_id: pid_opt,
+                                            },
+                                        )
+                                    }
+                                    let inst: calc_fml.FormulaInstance = match pid_opt {
+                                        .Some(pid) => calc_fml.instantiate_plan(plan, pid, anchor)
+                                        .None => calc_fml.instantiate(plan, anchor)
+                                    }
+                                    .Placed { instance: move inst, plan_id: pid_opt, role }
+                                }
+                                .Err(error) => .Refused { refusal: .Compile { error } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let prereqs: Vec<Prerequisite> = []
+    let proofs: Vec<calc_fml.NameBindingProof> = []
+    let callable_proofs: Vec<calc_fml.CallableBindingProof> = []
+    match binding {
+        .Placed { instance, .. } => {
+            let plan: view calc_fml.CompiledPlan = instance.plan_view()
+            if plan.reads_volatile_inputs() {
+                let _ins: bool = state.volatile.insert(node)
+            }
+            if plan_has_subtotal(plan) {
+                let _ins: bool = state.subtotal_cells.insert(at)
+            }
+            let placed: Vec<Prerequisite> = extract_prerequisites(instance) { area =>
+                is_table_data(inputs, area)
+            }
+            let pi: u64 = 0u64
+            while pi < placed.len() {
+                push_unique_prereq(mut prereqs, placed[pi])
+                pi = pi + 1u64
+            }
+            if calls_unknown(plan) {
+                let written: Vec<Prerequisite> =
+                    written_prerequisites(inputs, text, source, source_anchor, anchor)
+                let wi: u64 = 0u64
+                while wi < written.len() {
+                    push_unique_prereq(mut prereqs, written[wi])
+                    wi = wi + 1u64
+                }
+            }
+            let nbs: [calc_fml.NameBindingProof] = plan.name_bindings()
+            let ni: u64 = 0u64
+            while ni < nbs.len() {
+                proofs.push(nbs[ni].clone())
+                ni = ni + 1u64
+            }
+            let cbs: [calc_fml.CallableBindingProof] = plan.callable_bindings()
+            let ci: u64 = 0u64
+            while ci < cbs.len() {
+                callable_proofs.push(cbs[ci].clone())
+                ci = ci + 1u64
+            }
+        }
+        .Refused { refusal: .Compile { .. } } => {
+            let written: Vec<Prerequisite> =
+                written_prerequisites(inputs, text, source, source_anchor, anchor)
+            let wi: u64 = 0u64
+            while wi < written.len() {
+                push_unique_prereq(mut prereqs, written[wi])
+                wi = wi + 1u64
+            }
+            proofs = move name_trace
+        }
+        _ => {
+            proofs = move name_trace
+        }
+    }
+
+    let pfi: u64 = 0u64
+    while pfi < proofs.len() {
+        match proofs[pfi].resolved {
+            .Some(bound) => push_unique_prereq(mut prereqs, .Name { id: bound.id })
+            .None => {}
+        }
+        pfi = pfi + 1u64
+    }
+
+    let _ok: Result<(), PrerequisiteError> = state.set_prerequisites(inputs, node, move prereqs)
+    state.set_node_binding(node, move binding, move proofs, move callable_proofs)
+}
+
+/// Binds a what-if data-table cell `node` at `at`.
+pub fn bind_table_cell(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+) {
+    let .Some(table) = inputs.definitions.data_table_containing(at) else { return }
+    let prereqs: Vec<Prerequisite> = []
+    match table.what_if(at) {
+        .Some((formula, pairs)) => {
+            push_unique_prereq(mut prereqs, .Cell { at: formula })
+            let i: u64 = 0u64
+            while i < pairs.len() {
+                push_unique_prereq(mut prereqs, .Cell { at: pairs[i].0 })
+                push_unique_prereq(mut prereqs, .Cell { at: pairs[i].1 })
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let _ok: Result<(), PrerequisiteError> = state.set_prerequisites(inputs, node, move prereqs)
+    state.set_node_binding(node, .DataTable { table }, [], [])
+}
+
+/// Binds every unbound pending node in `state`, returning `.Err(StartError.ForeignInputs)`
+/// if any pending node no longer matches a formula or data-table cell in `inputs`.
+pub fn bind_unbound(
+    mut state: EngineState,
+    inputs: ModelRoot,
+) -> Result<(), StartError> needs { calc_soft87.Fpu } {
+    let pending_list: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    let unbound: Vec<(calc_value.NodeId, calc_value.CellKey, Option<FormulaText>)> = []
+    let i: u64 = 0u64
+    while i < pending_list.len() {
+        let node: calc_value.NodeId = pending_list[i]
+        if !state.bindings.contains_key(node) {
+            let at: calc_value.CellKey = live_anchor(state, node)
+            match inputs.cell(at) {
+                .Some(.Formula { value }) => unbound.push((node, at, .Some(value.clone())))
+                .None => {
+                    if is_table_cell(inputs, at) {
+                        unbound.push((node, at, .None))
+                    } else {
+                        return .Err(.ForeignInputs { node, at })
+                    }
+                }
+                _ => return .Err(.ForeignInputs { node, at })
+            }
+        }
+        i = i + 1u64
+    }
+    let repeated_sources: Map<RepeatedSourceKey, RepeatedSourceEntry> = Map.new()
+    let j: u64 = 0u64
+    while j < unbound.len() {
+        let node: calc_value.NodeId = unbound[j].0
+        let at: calc_value.CellKey = unbound[j].1
+        match unbound[j].2 {
+            .Some(text) => bind_node(mut state, inputs, node, at, text, mut repeated_sources)
+            .None => bind_table_cell(mut state, inputs, node, at)
+        }
+        j = j + 1u64
+    }
+    .Ok(())
+}
+
+/// Returns a save-snapshot copy of `state` with every live node bound.
+pub fn bound_copy(
+    state: EngineState,
+    inputs: ModelRoot,
+) -> EngineState needs { calc_soft87.Fpu } {
+    let copy: EngineState = state.snapshot_for_save(CommandId { client_session: 0u64, sequence: 0u64 })
+    let repeated_sources: Map<RepeatedSourceKey, RepeatedSourceEntry> = Map.new()
+    let pairs: Vec<(calc_value.CellKey, calc_value.NodeId)> = copy.by_anchor.entries_cloned()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let at: calc_value.CellKey = pairs[i].0
+        let node: calc_value.NodeId = pairs[i].1
+        if !copy.bindings.contains_key(node) {
+            match inputs.cell(at) {
+                .Some(.Formula { value }) => {
+                    bind_node(mut copy, inputs, node, at, value, mut repeated_sources)
+                }
+                _ => {
+                    if is_table_cell(inputs, at) {
+                        bind_table_cell(mut copy, inputs, node, at)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    copy
+}
+
+// ---------------------------------------------------------------------------
+// Closure, Grouped Edges, ReadersCache, std.Worklist & X4/X7 Unread-Ref Filter
+// ---------------------------------------------------------------------------
+
+/// Slice offsets into `Closure.{edges, member_groups}` for one closure member.
+@derive(Copy, Eq, Hash, Show)
+pub struct MemberEdges {
+    pub start: u32
+    pub count: u32
+    pub groups_start: u32
+    pub groups_count: u32
+}
+
+/// Compact grouped dependency closure preserving shared `ReadGroup` vertices
+/// and `larger_group` running-total chains so $M \times N$ collapses to $M + N$.
+pub struct Closure {
+    pub slots: u64
+    pub members: Vec<calc_value.NodeId>
+    pub readers: Slots<MemberEdges>
+    pub edges: Vec<calc_value.NodeId>
+    pub member_groups: Vec<u32>
+    pub groups: Vec<(u32, u32)>
+    pub group_keys: Vec<ReadGroup>
+    pub larger: Vec<u32>
+    pub group_edges: Vec<calc_value.NodeId>
+}
+
+pub fn Closure.members_view(c: Closure) -> [calc_value.NodeId] {
+    c.members.view_of()
+}
+
+pub fn Closure.edges_of(c: Closure, node: calc_value.NodeId) -> MemberEdges {
+    match c.readers.get_view(node.slot()) {
+        .Some(me) => me.to_owned()
+        .None => MemberEdges { start: 0u32, count: 0u32, groups_start: 0u32, groups_count: 0u32 }
+    }
+}
+
+pub fn Closure.readers_of(c: Closure, node: calc_value.NodeId) -> [calc_value.NodeId] {
+    let me: MemberEdges = c.edges_of(node)
+    let lo: u64 = me.start.to_u64()
+    let hi: u64 = lo + me.count.to_u64()
+    c.edges.view_of()[lo..hi]
+}
+
+pub fn Closure.groups_of(c: Closure, node: calc_value.NodeId) -> [u32] {
+    let me: MemberEdges = c.edges_of(node)
+    let lo: u64 = me.groups_start.to_u64()
+    let hi: u64 = lo + me.groups_count.to_u64()
+    c.member_groups.view_of()[lo..hi]
+}
+
+pub fn Closure.group_readers(c: Closure, group: u32) -> [calc_value.NodeId] {
+    let (start, count): (u32, u32) = c.groups[group.to_u64()]
+    let lo: u64 = start.to_u64()
+    let hi: u64 = lo + count.to_u64()
+    c.group_edges.view_of()[lo..hi]
+}
+
+pub fn Closure.every_group_of(c: Closure, node: calc_value.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let gs: [u32] = c.groups_of(node)
+    let i: u64 = 0u64
+    while i < gs.len() {
+        let cur: u32 = gs[i]
+        while cur != NO_GROUP {
+            out.push(cur)
+            cur = c.larger[cur.to_u64()]
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Closure.all_readers(c: Closure, node: calc_value.NodeId) -> Vec<calc_value.NodeId> {
+    let direct: [calc_value.NodeId] = c.readers_of(node)
+    let gs: [u32] = c.groups_of(node)
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(direct.len())
+    let i: u64 = 0u64
+    while i < direct.len() {
+        out.push(direct[i])
+        i = i + 1u64
+    }
+    if gs.is_empty() {
+        return out
+    }
+    let all_gs: Vec<u32> = c.every_group_of(node)
+    let gi: u64 = 0u64
+    while gi < all_gs.len() {
+        let rs: [calc_value.NodeId] = c.group_readers(all_gs[gi])
+        let ri: u64 = 0u64
+        while ri < rs.len() {
+            out.push(rs[ri])
+            ri = ri + 1u64
+        }
+        gi = gi + 1u64
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+pub fn Closure.entry_count(c: Closure) -> u64 {
+    c.edges.len() + c.member_groups.len() + c.group_edges.len()
+}
+
+priv fn may_read_blank_in(inputs: ModelRoot, area: calc_value.GridArea) -> bool {
+    let count: u64 = area.cell_count()
+    if count > COUNTED_BLANK_CAP {
+        return true
+    }
+    match inputs.cells(area) {
+        .Some(cells) => cells.len() < count
+        .None => true
+    }
+}
+
+priv fn reads_no_blank(state: EngineState, inputs: ModelRoot, reader: calc_value.NodeId) -> bool {
+    let .Some(rec) = state.node_view(reader) else { return false }
+    if !rec.dynamic.is_empty() {
+        return false
+    }
+    let .Some(placed) = rec.prerequisites() else { return false }
+    let i: u64 = 0u64
+    while i < placed.len() {
+        match placed[i] {
+            .Cell { at } => {
+                if inputs.cell(at) is .None {
+                    return false
+                }
+            }
+            .Area { area } => {
+                if may_read_blank_in(inputs, area) {
+                    return false
+                }
+            }
+            .AxisValue { .. } | .SheetSpan { .. } => return false
+            .Name { .. } => {}
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn area_contains_area(outer: calc_value.GridArea, inner: calc_value.GridArea) -> bool {
+    outer.contains(inner.first()) && outer.contains(inner.last())
+}
+
+/// Excel X4/X7: whether `reader` depends on `producer` ONLY through bare cell
+/// references passed to unread UDF reference parameters (never dirtied by volatile cones).
+pub fn reads_unread_only(
+    state: EngineState,
+    inputs: ModelRoot,
+    producer: calc_value.NodeId,
+    reader: calc_value.NodeId,
+) -> bool {
+    let .Some(.Placed { instance, .. }) = state.bindings.get_view(reader) else { return false }
+    let plan: view calc_fml.CompiledPlan = instance.plan_view()
+    if !plan.has_user_calls() || plan.has_names() {
+        return false
+    }
+    let unread: Vec<u64> = plan.unread_reference_arguments(state.callables)
+    if unread.is_empty() {
+        return false
+    }
+    let anchor: calc_value.CellKey = live_anchor(state, producer)
+    let areas: Vec<calc_value.GridArea> = published_areas(state, inputs, producer)
+    match state.node_view(reader) {
+        .Some(rec) => {
+            let di: u64 = 0u64
+            while di < rec.dynamic.len() {
+                let p: Prerequisite = rec.dynamic[di]
+                if p.covers(anchor) {
+                    return false
+                }
+                let ai: u64 = 0u64
+                while ai < areas.len() {
+                    if p.meets_area(areas[ai]) {
+                        return false
+                    }
+                    ai = ai + 1u64
+                }
+                di = di + 1u64
+            }
+        }
+        .None => {}
+    }
+    let inst_areas: [Result<calc_value.GridArea, calc_fml.PlacementError>] = instance.areas_view()
+    let saw_unread: bool = false
+    let idx: u64 = 0u64
+    while idx < inst_areas.len() {
+        match inst_areas[idx] {
+            .Ok(area) => {
+                let hits: bool = area.contains(anchor)
+                if !hits {
+                    let ai: u64 = 0u64
+                    while ai < areas.len() {
+                        if areas_meet(area, areas[ai]) {
+                            hits = true
+                            break
+                        }
+                        ai = ai + 1u64
+                    }
+                }
+                if hits {
+                    if area.cell_count() > 1u64 || !contains_u64(unread.view_of(), idx) {
+                        return false
+                    }
+                    saw_unread = true
+                }
+            }
+            .Err(_) => {}
+        }
+        idx = idx + 1u64
+    }
+    saw_unread
+}
+
+/// Whether no reach filter can hold `reader` back from any producer covered by `group`.
+pub fn always_reached_through(
+    state: EngineState,
+    group: ReadGroup,
+    reader: calc_value.NodeId,
+) -> bool {
+    let .Some(.Placed { instance, .. }) = state.bindings.get_view(reader) else { return true }
+    let plan: view calc_fml.CompiledPlan = instance.plan_view()
+    if !plan.has_user_calls()
+        || plan.has_names()
+        || plan.unread_reference_arguments(state.callables).is_empty()
+    {
+        return true
+    }
+    let .Some(subject) = group.subject() else { return false }
+    match state.node_view(reader) {
+        .Some(rec) => {
+            let i: u64 = 0u64
+            while i < rec.dynamic.len() {
+                if rec.dynamic[i].contains_area(subject) {
+                    return true
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let areas: [Result<calc_value.GridArea, calc_fml.PlacementError>] = instance.areas_view()
+    let j: u64 = 0u64
+    while j < areas.len() {
+        match areas[j] {
+            .Ok(area) => {
+                if area.cell_count() > 1u64 && area_contains_area(area, subject) {
+                    return true
+                }
+            }
+            .Err(_) => {}
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn filter_readers_in_place(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut out: Vec<calc_value.NodeId>,
+    drop_self: Option<calc_value.NodeId>,
+) {
+    out.sort_unstable()
+    out.dedup()
+    if !state.tables_deferred && drop_self is .None {
+        return
+    }
+    let kept: Vec<calc_value.NodeId> = Vec.with_capacity(out.len())
+    let i: u64 = 0u64
+    while i < out.len() {
+        let n: calc_value.NodeId = out[i]
+        let is_self: bool = match drop_self {
+            .Some(me) => me == n
+            .None => false
+        }
+        let skip_tbl: bool = state.tables_deferred && is_table_cell(inputs, live_anchor(state, n))
+        if !is_self && !skip_tbl {
+            kept.push(n)
+        }
+        i = i + 1u64
+    }
+    out = move kept
+}
+
+priv fn grouped_readers_into(
+    state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    areas: [calc_value.GridArea],
+    mut direct: Vec<calc_value.NodeId>,
+    mut groups: Vec<ReadGroup>,
+    mut blankless: Map<calc_value.NodeId, bool>,
+) {
+    direct.clear()
+    groups.clear()
+    let anchor: calc_value.CellKey = live_anchor(state, node)
+    let reach: calc_value.GridArea = unknown_shape_reach(anchor)
+    let ai: u64 = 0u64
+    while ai < areas.len() {
+        let area: calc_value.GridArea = areas[ai]
+        if area == reach {
+            let reached: Vec<calc_value.NodeId> = []
+            state.index.dependents_of_area(inputs, area, mut reached)
+            reached.sort_unstable()
+            reached.dedup()
+            let ri: u64 = 0u64
+            while ri < reached.len() {
+                let r: calc_value.NodeId = reached[ri]
+                let no_blk: bool = match blankless.get_cloned(r) {
+                    .Some(b) => b
+                    .None => {
+                        let b: bool = reads_no_blank(state, inputs, r)
+                        blankless.insert(r, b)
+                        b
+                    }
+                }
+                if !no_blk && reader_may_read_blank_in(state, inputs, r, area) {
+                    direct.push(r)
+                }
+                ri = ri + 1u64
+            }
+        } else {
+            state.index.dependents_of_area(inputs, area, mut direct)
+        }
+        ai = ai + 1u64
+    }
+    // Drop self strictly on area-discovered readers BEFORE cell_dependents(anchor)
+    // (matching Rust recalc.rs:4478-4479).
+    if !direct.is_empty() {
+        let kept: Vec<calc_value.NodeId> = Vec.with_capacity(direct.len())
+        let di: u64 = 0u64
+        while di < direct.len() {
+            let r: calc_value.NodeId = direct[di]
+            if r != node {
+                kept.push(r)
+            }
+            di = di + 1u64
+        }
+        direct = move kept
+    }
+    state.index.cell_dependents(anchor, mut direct)
+    filter_readers_in_place(state, inputs, mut direct, .None)
+    state.index.groups_of_cell(inputs, anchor, mut groups)
+    groups.sort_unstable()
+    groups.dedup()
+}
+
+priv fn with_larger_groups(state: EngineState, mut groups: Vec<ReadGroup>) {
+    let i: u64 = 0u64
+    let initial: u64 = groups.len()
+    while i < initial {
+        let cur: Option<ReadGroup> = state.index.larger_group(groups[i])
+        while true {
+            match cur {
+                .Some(g) => {
+                    groups.push(g)
+                    cur = state.index.larger_group(g)
+                }
+                .None => break
+            }
+        }
+        i = i + 1u64
+    }
+    groups.sort_unstable()
+    groups.dedup()
+}
+
+priv fn member_readers_cached(
+    state: EngineState,
+    inputs: ModelRoot,
+    move cache: Option<ReadersCache>,
+    node: calc_value.NodeId,
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+    mut direct: Vec<calc_value.NodeId>,
+    mut groups: Vec<ReadGroup>,
+    mut blankless: Map<calc_value.NodeId, bool>,
+) -> Option<ReadersCache> {
+    let anchor: calc_value.CellKey = live_anchor(state, node)
+    match move cache {
+        .Some(rc) => {
+            match rc.get(node, anchor) {
+                .Some(hit) => {
+                    direct.clear()
+                    let di: u64 = 0u64
+                    while di < hit.direct.len() {
+                        direct.push(hit.direct[di])
+                        di = di + 1u64
+                    }
+                    groups.clear()
+                    let gi: u64 = 0u64
+                    while gi < hit.groups.len() {
+                        groups.push(hit.groups[gi])
+                        gi = gi + 1u64
+                    }
+                    return .Some(move rc)
+                }
+                .None => {
+                    let filled: Vec<calc_value.GridArea> = areas(node)
+                    grouped_readers_into(
+                        state,
+                        inputs,
+                        node,
+                        filled.view_of(),
+                        mut direct,
+                        mut groups,
+                        mut blankless,
+                    )
+                    rc.insert(node, anchor, direct.clone(), groups.clone())
+                    return .Some(move rc)
+                }
+            }
+        }
+        .None => {
+            let filled: Vec<calc_value.GridArea> = areas(node)
+            grouped_readers_into(
+                state,
+                inputs,
+                node,
+                filled.view_of(),
+                mut direct,
+                mut groups,
+                mut blankless,
+            )
+            .None
+        }
+    }
+}
+
+priv fn group_readers_cached(
+    state: EngineState,
+    inputs: ModelRoot,
+    move cache: Option<ReadersCache>,
+    group: ReadGroup,
+    mut out: Vec<calc_value.NodeId>,
+) -> Option<ReadersCache> {
+    out.clear()
+    match move cache {
+        .Some(rc) => {
+            match rc.group(group) {
+                .Some(hit) => {
+                    let i: u64 = 0u64
+                    while i < hit.len() {
+                        out.push(hit[i])
+                        i = i + 1u64
+                    }
+                    return .Some(move rc)
+                }
+                .None => {
+                    state.index.group_readers(group, mut out)
+                    filter_readers_in_place(state, inputs, mut out, .None)
+                    rc.insert_group(group, out.clone())
+                    return .Some(move rc)
+                }
+            }
+        }
+        .None => {
+            state.index.group_readers(group, mut out)
+            filter_readers_in_place(state, inputs, mut out, .None)
+            .None
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GroupSlot {
+    Kept { index: u32 }
+    Expanded { index: u32 }
+}
+
+/// Bounded grouped dependency closure built via `std.Worklist` + `std.BitSet`.
+/// Respects `tables_deferred`, optional X4/X7 reach filter, `ReadersCache`,
+/// `larger_group` running-total chains, and `limit` (`ClosureTooLarge`).
+pub fn bounded_closure(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+    move cache_in: Option<ReadersCache>,
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+    has_reach: bool,
+    reach: (calc_value.NodeId, calc_value.NodeId) -> bool,
+    limit: Option<u64>,
+) -> Result<(Closure, Option<ReadersCache>), (ClosureTooLarge, Option<ReadersCache>)> {
+    let slots: u64 = state.slot_to_key.len()
+    let work: std.Worklist = std.Worklist.with_capacity(roots.len())
+    let member_bits: std.BitSet = std.BitSet.with_capacity(slots)
+    let slot_to_node: Map<u64, calc_value.NodeId> = Map.with_capacity(roots.len())
+    let readers: Slots<MemberEdges> = Slots.new<MemberEdges>(slots, roots.len())
+    let edges: Vec<calc_value.NodeId> = []
+    let member_groups: Vec<u32> = []
+    let group_index: Map<ReadGroup, GroupSlot> = Map.new()
+    let expanded_groups: Vec<Vec<calc_value.NodeId>> = []
+    let groups: Vec<(u32, u32)> = []
+    let group_keys: Vec<ReadGroup> = []
+    let group_edges: Vec<calc_value.NodeId> = []
+    let larger: Vec<u32> = []
+    let members: Vec<calc_value.NodeId> = Vec.with_capacity(roots.len())
+
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let node: calc_value.NodeId = roots[ri]
+        if state.node_view(node) is .Some(_) {
+            let sid: u64 = node.slot().to_u64()
+            if work.push(sid) {
+                let _s: bool = member_bits.set(sid)
+                slot_to_node.insert(sid, node)
+                members.push(node)
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    let cache: Option<ReadersCache> = move cache_in
+    let found: Vec<calc_value.NodeId> = []
+    let keys: Vec<ReadGroup> = []
+    let group_found: Vec<calc_value.NodeId> = []
+    let held_back: bool = false
+    let blankless: Map<calc_value.NodeId, bool> = Map.new()
+
+    while true {
+        let .Some(sid) = work.pop() else { break }
+        let .Some(node) = slot_to_node.get_cloned(sid) else { continue }
+        cache = member_readers_cached(
+            state,
+            inputs,
+            move cache,
+            node,
+            areas,
+            mut found,
+            mut keys,
+            mut blankless,
+        )
+        if has_reach {
+            with_larger_groups(state, mut keys)
+        }
+        let groups_start: u64 = member_groups.len()
+        let expanded: bool = false
+
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let first_slot: Option<GroupSlot> = .None
+            let follows: Option<u32> = .None
+            let next_grp: Option<ReadGroup> = .Some(keys[ki])
+            while true {
+                let .Some(gkey) = next_grp else { break }
+                let known: Option<GroupSlot> = group_index.get_cloned(gkey)
+                let cur_slot: GroupSlot = match known {
+                    .Some(gs) => gs
+                    .None => {
+                        cache = group_readers_cached(state, inputs, move cache, gkey, mut group_found)
+                        let keep_group: bool = true
+                        if has_reach {
+                            let gi: u64 = 0u64
+                            while gi < group_found.len() {
+                                if !always_reached_through(state, gkey, group_found[gi]) {
+                                    keep_group = false
+                                    break
+                                }
+                                gi = gi + 1u64
+                            }
+                        }
+                        let new_slot: GroupSlot = if keep_group {
+                            let gi: u64 = 0u64
+                            while gi < group_found.len() {
+                                let r: calc_value.NodeId = group_found[gi]
+                                let r_sid: u64 = r.slot().to_u64()
+                                if !member_bits.get(r_sid) {
+                                    let _s: bool = member_bits.set(r_sid)
+                                    let _p: bool = work.push(r_sid)
+                                    slot_to_node.insert(r_sid, r)
+                                    members.push(r)
+                                }
+                                gi = gi + 1u64
+                            }
+                            let idx: u32 = groups.len().to_u32()
+                            let gstart: u32 = group_edges.len().to_u32()
+                            let gcount: u32 = group_found.len().to_u32()
+                            groups.push((gstart, gcount))
+                            group_keys.push(gkey)
+                            larger.push(NO_GROUP)
+                            let ej: u64 = 0u64
+                            while ej < group_found.len() {
+                                group_edges.push(group_found[ej])
+                                ej = ej + 1u64
+                            }
+                            .Kept { index: idx }
+                        } else {
+                            let idx: u32 = expanded_groups.len().to_u32()
+                            expanded_groups.push(group_found.clone())
+                            .Expanded { index: idx }
+                        }
+                        group_index.insert(gkey, new_slot)
+                        new_slot
+                    }
+                }
+                if first_slot is .None {
+                    first_slot = .Some(cur_slot)
+                }
+                match cur_slot {
+                    .Kept { index } => {
+                        match follows {
+                            .Some(smaller) => vec_set<u32>(mut larger, smaller.to_u64(), index)
+                            .None => {}
+                        }
+                        if (known is .Some(_)) || has_reach {
+                            break
+                        }
+                        follows = .Some(index)
+                        next_grp = state.index.larger_group(gkey)
+                    }
+                    .Expanded { .. } => break
+                }
+            }
+            match first_slot {
+                .Some(.Kept { index }) => member_groups.push(index)
+                .Some(.Expanded { index }) => {
+                    let exp: Vec<calc_value.NodeId> = expanded_groups[index.to_u64()].clone()
+                    let ei: u64 = 0u64
+                    while ei < exp.len() {
+                        found.push(exp[ei])
+                        ei = ei + 1u64
+                    }
+                    expanded = true
+                }
+                .None => {}
+            }
+            ki = ki + 1u64
+        }
+
+        if expanded {
+            found.sort_unstable()
+            found.dedup()
+        }
+
+        let fi: u64 = 0u64
+        while fi < found.len() {
+            let r: calc_value.NodeId = found[fi]
+            let r_sid: u64 = r.slot().to_u64()
+            if !member_bits.get(r_sid) {
+                if has_reach && !reach(node, r) {
+                    held_back = true
+                    fi = fi + 1u64
+                    continue
+                }
+                let _s: bool = member_bits.set(r_sid)
+                let _p: bool = work.push(r_sid)
+                slot_to_node.insert(r_sid, r)
+                members.push(r)
+            }
+            fi = fi + 1u64
+        }
+
+        match limit {
+            .Some(lim) => {
+                let total_entries: u64 =
+                    edges.len() + found.len() + member_groups.len() + group_edges.len()
+                if total_entries > lim {
+                    return .Err((ClosureTooLarge {}, move cache))
+                }
+            }
+            .None => {}
+        }
+
+        let e_start: u32 = edges.len().to_u32()
+        let e_count: u32 = found.len().to_u32()
+        let g_start: u32 = groups_start.to_u32()
+        let g_count: u32 = (member_groups.len() - groups_start).to_u32()
+        readers.insert(
+            node.slot(),
+            MemberEdges {
+                start: e_start,
+                count: e_count,
+                groups_start: g_start,
+                groups_count: g_count,
+            },
+        )
+        let ef: u64 = 0u64
+        while ef < found.len() {
+            edges.push(found[ef])
+            ef = ef + 1u64
+        }
+    }
+
+    if held_back {
+        let kept_edges: Vec<calc_value.NodeId> = Vec.with_capacity(edges.len())
+        let mi: u64 = 0u64
+        while mi < members.len() {
+            let node: calc_value.NodeId = members[mi]
+            let held: MemberEdges = match readers.get_view(node.slot()) {
+                .Some(me) => me.to_owned()
+                .None => MemberEdges { start: 0u32, count: 0u32, groups_start: 0u32, groups_count: 0u32 }
+            }
+            let first: u32 = kept_edges.len().to_u32()
+            let lo: u64 = held.start.to_u64()
+            let hi: u64 = lo + held.count.to_u64()
+            let ei: u64 = lo
+            while ei < hi {
+                let r: calc_value.NodeId = edges[ei]
+                if member_bits.get(r.slot().to_u64()) {
+                    kept_edges.push(r)
+                }
+                ei = ei + 1u64
+            }
+            let cnt: u32 = kept_edges.len().to_u32() - first
+            readers.insert(
+                node.slot(),
+                MemberEdges {
+                    start: first,
+                    count: cnt,
+                    groups_start: held.groups_start,
+                    groups_count: held.groups_count,
+                },
+            )
+            mi = mi + 1u64
+        }
+        edges = move kept_edges
+    }
+
+    members.sort_unstable()
+    let closure: Closure = Closure {
+        slots,
+        members: move members,
+        readers: move readers,
+        edges: move edges,
+        member_groups: move member_groups,
+        groups: move groups,
+        group_keys: move group_keys,
+        larger: move larger,
+        group_edges: move group_edges,
+    }
+    .Ok((move closure, move cache))
+}
+
+/// Unbounded dirty closure over `roots` using `areas` for spill/array extents.
+pub fn dirty_closure(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+) -> Closure {
+    match bounded_closure(
+        state,
+        inputs,
+        roots,
+        .None,
+        areas,
+        false,
+        { _a, _b => true },
+        .None,
+    ) {
+        .Ok((c, _)) => c
+        .Err(_) => Closure {
+            slots: 0u64,
+            members: [],
+            readers: Slots.new<MemberEdges>(0u64, 0u64),
+            edges: [],
+            member_groups: [],
+            groups: [],
+            group_keys: [],
+            larger: [],
+            group_edges: [],
+        }
+    }
+}
+
+/// Volatile/facility cone closure respecting Excel's X4/X7 `reads_unread_only` exclusion.
+pub fn cone_closure(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+) -> Closure {
+    let unread: bool = state.callables.any_unread_references()
+    match bounded_closure(
+        state,
+        inputs,
+        roots,
+        .None,
+        { node => published_areas(state, inputs, node) },
+        unread,
+        { producer, reader => !reads_unread_only(state, inputs, producer, reader) },
+        .None,
+    ) {
+        .Ok((c, _)) => c
+        .Err(_) => Closure {
+            slots: 0u64,
+            members: [],
+            readers: Slots.new<MemberEdges>(0u64, 0u64),
+            edges: [],
+            member_groups: [],
+            groups: [],
+            group_keys: [],
+            larger: [],
+            group_edges: [],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Topological Order, Placed Closure, Iterative Tarjan SCC & Canonical Sweep
+// ---------------------------------------------------------------------------
+
+/// Scheduled order, cyclic SCC members, and (when iterating) downstream swept members.
+pub struct Scheduled {
+    pub order: Vec<calc_value.NodeId>
+    pub cyclic: std.BTreeSet<calc_value.NodeId>
+    pub swept: std.BTreeSet<calc_value.NodeId>
+}
+
+@derive(Copy, Eq, Ord)
+priv struct RankedNode {
+    rank: u32
+    node: calc_value.NodeId
+}
+
+@derive(Copy, Eq, Ord)
+priv struct AnchoredNode {
+    anchor: calc_value.CellKey
+    node: calc_value.NodeId
+}
+
+@derive(Copy, Eq, Ord)
+priv struct AnchoredComp {
+    anchor: calc_value.CellKey
+    comp: u64
+}
+
+/// Kahn topological order of `closure` using integer `rank_of` keys (from `ReadersCache`)
+/// and `provide { std.mem.Arena }` for wave-scoped `group_waiting` scratch.
+pub fn topo_order_by_rank(
+    closure: Closure,
+    rank_of: calc_value.NodeId -> u32,
+    anchor_of: calc_value.NodeId -> calc_value.CellKey,
+) -> Result<Vec<calc_value.NodeId>, Vec<calc_value.CellKey>> {
+    if closure.edges.is_empty() && closure.member_groups.is_empty() {
+        let items: Vec<RankedNode> = Vec.with_capacity(closure.members.len())
+        let i: u64 = 0u64
+        while i < closure.members.len() {
+            let n: calc_value.NodeId = closure.members[i]
+            items.push(RankedNode { rank: rank_of(n), node: n })
+            i = i + 1u64
+        }
+        items.sort_unstable()
+        let out: Vec<calc_value.NodeId> = Vec.with_capacity(items.len())
+        let j: u64 = 0u64
+        while j < items.len() {
+            out.push(items[j].node)
+            j = j + 1u64
+        }
+        return .Ok(move out)
+    }
+
+    provide { std.mem.Arena } {
+        let waiting: Slots<u32> = Slots.new<u32>(closure.slots, closure.members.len())
+        let mi: u64 = 0u64
+        while mi < closure.members.len() {
+            waiting.insert(closure.members[mi].slot(), 0u32)
+            mi = mi + 1u64
+        }
+        let group_waiting: [u32] = std.slice.new<u32>(closure.groups.len(), 0u32)
+
+        let ci: u64 = 0u64
+        while ci < closure.members.len() {
+            let node: calc_value.NodeId = closure.members[ci]
+            let rs: [calc_value.NodeId] = closure.readers_of(node)
+            let ri: u64 = 0u64
+            while ri < rs.len() {
+                let sl: u32 = rs[ri].slot()
+                let prev: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 0u32 }
+                waiting.insert(sl, prev + 1u32)
+                ri = ri + 1u64
+            }
+            let gs: [u32] = closure.groups_of(node)
+            let gi: u64 = 0u64
+            while gi < gs.len() {
+                let gidx: u64 = gs[gi].to_u64()
+                group_waiting[gidx] = group_waiting[gidx] + 1u32
+                gi = gi + 1u64
+            }
+            ci = ci + 1u64
+        }
+        let gei: u64 = 0u64
+        while gei < closure.group_edges.len() {
+            let sl: u32 = closure.group_edges[gei].slot()
+            let prev: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 0u32 }
+            waiting.insert(sl, prev + 1u32)
+            gei = gei + 1u64
+        }
+        let li: u64 = 0u64
+        while li < closure.larger.len() {
+            let nxt: u32 = closure.larger[li]
+            if nxt != NO_GROUP {
+                let nidx: u64 = nxt.to_u64()
+                group_waiting[nidx] = group_waiting[nidx] + 1u32
+            }
+            li = li + 1u64
+        }
+
+        let ready: std.BinaryHeap<std.Reverse<RankedNode>> = std.BinaryHeap.new()
+        let si: u64 = 0u64
+        while si < closure.members.len() {
+            let node: calc_value.NodeId = closure.members[si]
+            let cnt: u32 = match waiting.get_view(node.slot()) { .Some(v) => v.to_owned(), .None => 0u32 }
+            if cnt == 0u32 {
+                ready.push(std.Reverse.new(RankedNode { rank: rank_of(node), node }))
+            }
+            si = si + 1u64
+        }
+
+        let out: Vec<calc_value.NodeId> = Vec.with_capacity(closure.members.len())
+        while true {
+            let .Some(rev) = ready.pop() else { break }
+            let node: calc_value.NodeId = rev.into_inner().node
+            out.push(node)
+            let rs: [calc_value.NodeId] = closure.readers_of(node)
+            let ri: u64 = 0u64
+            while ri < rs.len() {
+                let r: calc_value.NodeId = rs[ri]
+                let sl: u32 = r.slot()
+                let cnt: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 1u32 }
+                let next_cnt: u32 = cnt - 1u32
+                waiting.insert(sl, next_cnt)
+                if next_cnt == 0u32 {
+                    ready.push(std.Reverse.new(RankedNode { rank: rank_of(r), node: r }))
+                }
+                ri = ri + 1u64
+            }
+            let gs: [u32] = closure.groups_of(node)
+            let gi: u64 = 0u64
+            while gi < gs.len() {
+                let done_g: u32 = gs[gi]
+                while done_g != NO_GROUP {
+                    let gidx: u64 = done_g.to_u64()
+                    group_waiting[gidx] = group_waiting[gidx] - 1u32
+                    if group_waiting[gidx] > 0u32 {
+                        break
+                    }
+                    let grs: [calc_value.NodeId] = closure.group_readers(done_g)
+                    let gri: u64 = 0u64
+                    while gri < grs.len() {
+                        let r: calc_value.NodeId = grs[gri]
+                        let sl: u32 = r.slot()
+                        let cnt: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 1u32 }
+                        let next_cnt: u32 = cnt - 1u32
+                        waiting.insert(sl, next_cnt)
+                        if next_cnt == 0u32 {
+                            ready.push(std.Reverse.new(RankedNode { rank: rank_of(r), node: r }))
+                        }
+                        gri = gri + 1u64
+                    }
+                    done_g = closure.larger[gidx]
+                }
+                gi = gi + 1u64
+            }
+        }
+
+        if out.len() < closure.members.len() {
+            let cells: Vec<calc_value.CellKey> = []
+            let ui: u64 = 0u64
+            while ui < closure.members.len() {
+                let node: calc_value.NodeId = closure.members[ui]
+                let cnt: u32 = match waiting.get_view(node.slot()) { .Some(v) => v.to_owned(), .None => 0u32 }
+                if cnt > 0u32 {
+                    cells.push(anchor_of(node))
+                }
+                ui = ui + 1u64
+            }
+            cells.sort_unstable()
+            return .Err(move cells)
+        }
+        .Ok(move out)
+    }
+}
+
+/// Kahn topological order of `closure` ordered by `anchor_of` (`CellKey`) using `Arena` scratch.
+pub fn topo_order_by_anchor(
+    closure: Closure,
+    anchor_of: calc_value.NodeId -> calc_value.CellKey,
+) -> Result<Vec<calc_value.NodeId>, Vec<calc_value.CellKey>> {
+    if closure.edges.is_empty() && closure.member_groups.is_empty() {
+        let items: Vec<AnchoredNode> = Vec.with_capacity(closure.members.len())
+        let i: u64 = 0u64
+        while i < closure.members.len() {
+            let n: calc_value.NodeId = closure.members[i]
+            items.push(AnchoredNode { anchor: anchor_of(n), node: n })
+            i = i + 1u64
+        }
+        items.sort_unstable()
+        let out: Vec<calc_value.NodeId> = Vec.with_capacity(items.len())
+        let j: u64 = 0u64
+        while j < items.len() {
+            out.push(items[j].node)
+            j = j + 1u64
+        }
+        return .Ok(move out)
+    }
+
+    provide { std.mem.Arena } {
+        let waiting: Slots<u32> = Slots.new<u32>(closure.slots, closure.members.len())
+        let mi: u64 = 0u64
+        while mi < closure.members.len() {
+            waiting.insert(closure.members[mi].slot(), 0u32)
+            mi = mi + 1u64
+        }
+        let group_waiting: [u32] = std.slice.new<u32>(closure.groups.len(), 0u32)
+
+        let ci: u64 = 0u64
+        while ci < closure.members.len() {
+            let node: calc_value.NodeId = closure.members[ci]
+            let rs: [calc_value.NodeId] = closure.readers_of(node)
+            let ri: u64 = 0u64
+            while ri < rs.len() {
+                let sl: u32 = rs[ri].slot()
+                let prev: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 0u32 }
+                waiting.insert(sl, prev + 1u32)
+                ri = ri + 1u64
+            }
+            let gs: [u32] = closure.groups_of(node)
+            let gi: u64 = 0u64
+            while gi < gs.len() {
+                let gidx: u64 = gs[gi].to_u64()
+                group_waiting[gidx] = group_waiting[gidx] + 1u32
+                gi = gi + 1u64
+            }
+            ci = ci + 1u64
+        }
+        let gei: u64 = 0u64
+        while gei < closure.group_edges.len() {
+            let sl: u32 = closure.group_edges[gei].slot()
+            let prev: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 0u32 }
+            waiting.insert(sl, prev + 1u32)
+            gei = gei + 1u64
+        }
+        let li: u64 = 0u64
+        while li < closure.larger.len() {
+            let nxt: u32 = closure.larger[li]
+            if nxt != NO_GROUP {
+                let nidx: u64 = nxt.to_u64()
+                group_waiting[nidx] = group_waiting[nidx] + 1u32
+            }
+            li = li + 1u64
+        }
+
+        let ready: std.BinaryHeap<std.Reverse<AnchoredNode>> = std.BinaryHeap.new()
+        let si: u64 = 0u64
+        while si < closure.members.len() {
+            let node: calc_value.NodeId = closure.members[si]
+            let cnt: u32 = match waiting.get_view(node.slot()) { .Some(v) => v.to_owned(), .None => 0u32 }
+            if cnt == 0u32 {
+                ready.push(std.Reverse.new(AnchoredNode { anchor: anchor_of(node), node }))
+            }
+            si = si + 1u64
+        }
+
+        let out: Vec<calc_value.NodeId> = Vec.with_capacity(closure.members.len())
+        while true {
+            let .Some(rev) = ready.pop() else { break }
+            let node: calc_value.NodeId = rev.into_inner().node
+            out.push(node)
+            let rs: [calc_value.NodeId] = closure.readers_of(node)
+            let ri: u64 = 0u64
+            while ri < rs.len() {
+                let r: calc_value.NodeId = rs[ri]
+                let sl: u32 = r.slot()
+                let cnt: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 1u32 }
+                let next_cnt: u32 = cnt - 1u32
+                waiting.insert(sl, next_cnt)
+                if next_cnt == 0u32 {
+                    ready.push(std.Reverse.new(AnchoredNode { anchor: anchor_of(r), node: r }))
+                }
+                ri = ri + 1u64
+            }
+            let gs: [u32] = closure.groups_of(node)
+            let gi: u64 = 0u64
+            while gi < gs.len() {
+                let done_g: u32 = gs[gi]
+                while done_g != NO_GROUP {
+                    let gidx: u64 = done_g.to_u64()
+                    group_waiting[gidx] = group_waiting[gidx] - 1u32
+                    if group_waiting[gidx] > 0u32 {
+                        break
+                    }
+                    let grs: [calc_value.NodeId] = closure.group_readers(done_g)
+                    let gri: u64 = 0u64
+                    while gri < grs.len() {
+                        let r: calc_value.NodeId = grs[gri]
+                        let sl: u32 = r.slot()
+                        let cnt: u32 = match waiting.get_view(sl) { .Some(v) => v.to_owned(), .None => 1u32 }
+                        let next_cnt: u32 = cnt - 1u32
+                        waiting.insert(sl, next_cnt)
+                        if next_cnt == 0u32 {
+                            ready.push(std.Reverse.new(AnchoredNode { anchor: anchor_of(r), node: r }))
+                        }
+                        gri = gri + 1u64
+                    }
+                    done_g = closure.larger[gidx]
+                }
+                gi = gi + 1u64
+            }
+        }
+
+        if out.len() < closure.members.len() {
+            let cells: Vec<calc_value.CellKey> = []
+            let ui: u64 = 0u64
+            while ui < closure.members.len() {
+                let node: calc_value.NodeId = closure.members[ui]
+                let cnt: u32 = match waiting.get_view(node.slot()) { .Some(v) => v.to_owned(), .None => 0u32 }
+                if cnt > 0u32 {
+                    cells.push(anchor_of(node))
+                }
+                ui = ui + 1u64
+            }
+            cells.sort_unstable()
+            return .Err(move cells)
+        }
+        .Ok(move out)
+    }
+}
+
+priv fn placed_reads(
+    state: EngineState,
+    reader: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+    areas: [calc_value.GridArea],
+) -> bool {
+    let .Some(rec) = state.node_view(reader) else { return false }
+    let .Some(placed) = rec.prerequisites() else { return false }
+    let eff: Vec<Prerequisite> = read_prerequisites(state, reader, placed)
+    let i: u64 = 0u64
+    while i < eff.len() {
+        let p: Prerequisite = eff[i]
+        if p.covers(anchor) {
+            return true
+        }
+        let ai: u64 = 0u64
+        while ai < areas.len() {
+            if p.meets_area(areas[ai]) {
+                return true
+            }
+            ai = ai + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn reads_only_placed(state: EngineState, reader: calc_value.NodeId) -> bool {
+    let .Some(rec) = state.node_view(reader) else { return false }
+    if !rec.dynamic.is_empty() {
+        return false
+    }
+    let .Some(placed) = rec.prerequisites() else { return false }
+    let i: u64 = 0u64
+    while i < placed.len() {
+        if placed[i] is .SheetSpan { .. } {
+            return false
+        }
+        i = i + 1u64
+    }
+    match state.bindings.get_view(reader) {
+        .Some(.Placed { instance, .. }) => !calls_unknown(instance.plan_view())
+        _ => true
+    }
+}
+
+/// Strips dynamic edges from `closure`, keeping only `placed` static edges so stale
+/// dynamic edges never cause phantom cycles.
+pub fn placed_closure(
+    state: EngineState,
+    closure: Closure,
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+) -> Closure {
+    let only_placed: Slots<bool> = Slots.new<bool>(closure.slots, closure.members.len())
+    let mi: u64 = 0u64
+    while mi < closure.members.len() {
+        let n: calc_value.NodeId = closure.members[mi]
+        only_placed.insert(n.slot(), reads_only_placed(state, n))
+        mi = mi + 1u64
+    }
+
+    let groups: Vec<(u32, u32)> = Vec.with_capacity(closure.groups.len())
+    let group_edges: Vec<calc_value.NodeId> = Vec.with_capacity(closure.group_edges.len())
+    let left_out: Vec<Vec<calc_value.NodeId>> = Vec.with_capacity(closure.groups.len())
+
+    let gi: u64 = 0u64
+    while gi < closure.group_keys.len() {
+        let gkey: ReadGroup = closure.group_keys[gi]
+        let start: u32 = group_edges.len().to_u32()
+        let out_vec: Vec<calc_value.NodeId> = []
+        let grs: [calc_value.NodeId] = closure.group_readers(gi.to_u32())
+        let ri: u64 = 0u64
+        while ri < grs.len() {
+            let reader: calc_value.NodeId = grs[ri]
+            let is_steady: bool = match only_placed.get_view(reader.slot()) {
+                .Some(b) => b.to_owned()
+                .None => false
+            }
+            let reads: bool = if is_steady {
+                true
+            } else {
+                match state.node_view(reader) {
+                    .Some(rec) => match rec.prerequisites() {
+                        .Some(pl) => {
+                            let eff: Vec<Prerequisite> = read_prerequisites(state, reader, pl)
+                            let hit: bool = false
+                            let ei: u64 = 0u64
+                            while ei < eff.len() {
+                                if eff[ei].group() == .Some(gkey) {
+                                    hit = true
+                                    break
+                                }
+                                ei = ei + 1u64
+                            }
+                            hit
+                        }
+                        .None => false
+                    }
+                    .None => false
+                }
+            }
+            if reads {
+                group_edges.push(reader)
+            } else {
+                out_vec.push(reader)
+            }
+            ri = ri + 1u64
+        }
+        groups.push((start, group_edges.len().to_u32() - start))
+        left_out.push(move out_vec)
+        gi = gi + 1u64
+    }
+
+    let readers: Slots<MemberEdges> = Slots.new<MemberEdges>(closure.slots, closure.members.len())
+    let edges: Vec<calc_value.NodeId> = Vec.with_capacity(closure.edges.len())
+    let member_groups: Vec<u32> = Vec.with_capacity(closure.member_groups.len())
+
+    let ni: u64 = 0u64
+    while ni < closure.members.len() {
+        let node: calc_value.NodeId = closure.members[ni]
+        let anchor: calc_value.CellKey = live_anchor(state, node)
+        let filled: Vec<calc_value.GridArea> = areas(node)
+        let start: u64 = edges.len()
+        let gstart: u64 = member_groups.len()
+
+        let rs: [calc_value.NodeId] = closure.readers_of(node)
+        let ri: u64 = 0u64
+        while ri < rs.len() {
+            let r: calc_value.NodeId = rs[ri]
+            let is_steady: bool = match only_placed.get_view(r.slot()) {
+                .Some(b) => b.to_owned()
+                .None => false
+            }
+            if is_steady || placed_reads(state, r, anchor, filled.view_of()) {
+                edges.push(r)
+            }
+            ri = ri + 1u64
+        }
+
+        let gs: [u32] = closure.groups_of(node)
+        let gki: u64 = 0u64
+        while gki < gs.len() {
+            let grp: u32 = gs[gki]
+            let gidx: u64 = grp.to_u64()
+            let covered: bool = closure.group_keys[gidx].placed_covers(anchor)
+            if covered && (groups[gidx].1 > 0u32 || closure.larger[gidx] != NO_GROUP) {
+                member_groups.push(grp)
+            }
+            gki = gki + 1u64
+        }
+
+        if !filled.is_empty() {
+            let all_gs: Vec<u32> = closure.every_group_of(node)
+            let agi: u64 = 0u64
+            while agi < all_gs.len() {
+                let grp: u32 = all_gs[agi]
+                let gidx: u64 = grp.to_u64()
+                let covered: bool = closure.group_keys[gidx].placed_covers(anchor)
+                let untested: [calc_value.NodeId] = if covered {
+                    left_out[gidx].view_of()
+                } else {
+                    closure.group_readers(grp)
+                }
+                let ui: u64 = 0u64
+                while ui < untested.len() {
+                    let r: calc_value.NodeId = untested[ui]
+                    if placed_reads(state, r, anchor, filled.view_of()) {
+                        edges.push(r)
+                    }
+                    ui = ui + 1u64
+                }
+                agi = agi + 1u64
+            }
+            if edges.len() > start {
+                let slice_part: Vec<calc_value.NodeId> = Vec.with_capacity(edges.len() - start)
+                let si: u64 = start
+                while si < edges.len() {
+                    slice_part.push(edges[si])
+                    si = si + 1u64
+                }
+                slice_part.sort_unstable()
+                slice_part.dedup()
+                edges.truncate(start)
+                let sj: u64 = 0u64
+                while sj < slice_part.len() {
+                    edges.push(slice_part[sj])
+                    sj = sj + 1u64
+                }
+            }
+        }
+
+        readers.insert(
+            node.slot(),
+            MemberEdges {
+                start: start.to_u32(),
+                count: (edges.len() - start).to_u32(),
+                groups_start: gstart.to_u32(),
+                groups_count: (member_groups.len() - gstart).to_u32(),
+            },
+        )
+        ni = ni + 1u64
+    }
+
+    Closure {
+        slots: closure.slots,
+        members: closure.members.clone(),
+        readers: move readers,
+        edges: move edges,
+        member_groups: move member_groups,
+        groups: move groups,
+        group_keys: closure.group_keys.clone(),
+        larger: closure.larger.clone(),
+        group_edges: move group_edges,
+    }
+}
+
+/// Compact CSR graph over `closure` vertices (`0..members` = formula nodes, `members..` = ReadGroups).
+pub struct GraphVertices {
+    pub members: u64
+    pub starts: Vec<u32>
+    pub targets: Vec<u32>
+}
+
+pub fn GraphVertices.len(g: GraphVertices) -> u64 {
+    if g.starts.is_empty() { 0u64 } else { g.starts.len() - 1u64 }
+}
+
+pub fn GraphVertices.reached(g: GraphVertices, vertex: u64) -> [u32] {
+    let lo: u64 = g.starts[vertex].to_u64()
+    let hi: u64 = g.starts[vertex + 1u64].to_u64()
+    g.targets.view_of()[lo..hi]
+}
+
+pub fn GraphVertices.of(
+    closure: Closure,
+    awaited: Option<(calc_value.NodeId, calc_value.NodeId)>,
+) -> GraphVertices {
+    let mcount: u64 = closure.members.len()
+    let place: Slots<u32> = Slots.new<u32>(closure.slots, mcount)
+    let i: u64 = 0u64
+    while i < mcount {
+        place.insert(closure.members[i].slot(), i.to_u32())
+        i = i + 1u64
+    }
+    let first_group: u32 = mcount.to_u32()
+    let starts: Vec<u32> = Vec.with_capacity(mcount + closure.groups.len() + 1u64)
+    let targets: Vec<u32> = Vec.with_capacity(
+        closure.edges.len() + closure.member_groups.len() + closure.group_edges.len() + 1u64,
+    )
+    let mi: u64 = 0u64
+    while mi < mcount {
+        let node: calc_value.NodeId = closure.members[mi]
+        starts.push(targets.len().to_u32())
+        let rs: [calc_value.NodeId] = closure.readers_of(node)
+        let ri: u64 = 0u64
+        while ri < rs.len() {
+            match place.get_view(rs[ri].slot()) {
+                .Some(p) => targets.push(p.to_owned())
+                .None => {}
+            }
+            ri = ri + 1u64
+        }
+        let gs: [u32] = closure.groups_of(node)
+        let gi: u64 = 0u64
+        while gi < gs.len() {
+            targets.push(first_group + gs[gi])
+            gi = gi + 1u64
+        }
+        match awaited {
+            .Some((from, to)) => {
+                if from == node {
+                    match place.get_view(to.slot()) {
+                        .Some(p) => targets.push(p.to_owned())
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        mi = mi + 1u64
+    }
+
+    let gi: u64 = 0u64
+    while gi < closure.groups.len() {
+        starts.push(targets.len().to_u32())
+        let grs: [calc_value.NodeId] = closure.group_readers(gi.to_u32())
+        let ri: u64 = 0u64
+        while ri < grs.len() {
+            match place.get_view(grs[ri].slot()) {
+                .Some(p) => targets.push(p.to_owned())
+                .None => {}
+            }
+            ri = ri + 1u64
+        }
+        let nxt: u32 = closure.larger[gi]
+        if nxt != NO_GROUP {
+            targets.push(first_group + nxt)
+        }
+        gi = gi + 1u64
+    }
+    starts.push(targets.len().to_u32())
+    GraphVertices {
+        members: mcount,
+        starts: move starts,
+        targets: move targets,
+    }
+}
+
+/// Iterative explicit-stack Tarjan's strongly connected components over `graph`,
+/// returning each vertex's 0-based SCC id.
+pub fn tarjan_scc(graph: GraphVertices) -> Vec<u64> {
+    let unseen: u64 = std.u64.MAX
+    let n: u64 = graph.len()
+    let index: Vec<u64> = Vec.with_capacity(n)
+    let low: Vec<u64> = Vec.with_capacity(n)
+    let on_stack: Vec<bool> = Vec.with_capacity(n)
+    let component: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        index.push(unseen)
+        low.push(0u64)
+        on_stack.push(false)
+        component.push(unseen)
+        i = i + 1u64
+    }
+    let stack: Vec<u64> = []
+    let frames_v: Vec<u64> = []
+    let frames_e: Vec<u64> = []
+    let next_index: u64 = 0u64
+    let next_comp: u64 = 0u64
+
+    let root: u64 = 0u64
+    while root < n {
+        if index[root] != unseen {
+            root = root + 1u64
+            continue
+        }
+        vec_set<u64>(mut index, root, next_index)
+        vec_set<u64>(mut low, root, next_index)
+        next_index = next_index + 1u64
+        stack.push(root)
+        vec_set<bool>(mut on_stack, root, true)
+        frames_v.push(root)
+        frames_e.push(0u64)
+
+        while !frames_v.is_empty() {
+            let top: u64 = frames_v.len() - 1u64
+            let vertex: u64 = frames_v[top]
+            let edge_pos: u64 = frames_e[top]
+            let adj: [u32] = graph.reached(vertex)
+            if edge_pos < adj.len() {
+                let to: u64 = adj[edge_pos].to_u64()
+                vec_set<u64>(mut frames_e, top, edge_pos + 1u64)
+                if index[to] == unseen {
+                    vec_set<u64>(mut index, to, next_index)
+                    vec_set<u64>(mut low, to, next_index)
+                    next_index = next_index + 1u64
+                    stack.push(to)
+                    vec_set<bool>(mut on_stack, to, true)
+                    frames_v.push(to)
+                    frames_e.push(0u64)
+                } else if on_stack[to] {
+                    if index[to] < low[vertex] {
+                        vec_set<u64>(mut low, vertex, index[to])
+                    }
+                }
+                continue
+            }
+            let _pv: Option<u64> = try { .Some(frames_v.pop()?) } catch { std.NotFound => .None }
+            let _pe: Option<u64> = try { .Some(frames_e.pop()?) } catch { std.NotFound => .None }
+            if !frames_v.is_empty() {
+                let parent: u64 = frames_v[frames_v.len() - 1u64]
+                if low[vertex] < low[parent] {
+                    vec_set<u64>(mut low, parent, low[vertex])
+                }
+            }
+            if low[vertex] == index[vertex] {
+                while true {
+                    let .Some(member) = (try { .Some(stack.pop()?) } catch { std.NotFound => .None }) else {
+                        break
+                    }
+                    vec_set<bool>(mut on_stack, member, false)
+                    vec_set<u64>(mut component, member, next_comp)
+                    if member == vertex {
+                        break
+                    }
+                }
+                next_comp = next_comp + 1u64
+            }
+        }
+        root = root + 1u64
+    }
+    component
+}
+
+@derive(Copy, Eq, Ord)
+priv struct CanonicalPlace {
+    sheet_rank: u32
+    row: u32
+    col: u32
+    node: calc_value.NodeId
+}
+
+priv fn canonical_place_of(
+    ranks: Map<calc_value.SheetId, u32>,
+    at: calc_value.CellKey,
+    node: calc_value.NodeId,
+) -> CanonicalPlace {
+    let sr: u32 = match ranks.get_cloned(at.sheet()) {
+        .Some(r) => r
+        .None => std.u32.MAX
+    }
+    CanonicalPlace {
+        sheet_rank: sr,
+        row: at.row(),
+        col: at.column(),
+        node,
+    }
+}
+
+/// Sorts `members` into Excel's canonical cycle/sweep order (`dc_86f`):
+/// case-insensitive sheet name (`fold_workbook_name`, tab tie-breaker) -> row -> column.
+pub fn sort_members_canonical(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut members: Vec<calc_value.NodeId>,
+) {
+    if members.len() <= 1u64 {
+        return
+    }
+    let ranks: Map<calc_value.SheetId, u32> = build_canonical_sheet_ranks(inputs)
+    let keyed: Vec<CanonicalPlace> = Vec.with_capacity(members.len())
+    let i: u64 = 0u64
+    while i < members.len() {
+        let n: calc_value.NodeId = members[i]
+        keyed.push(canonical_place_of(ranks, live_anchor(state, n), n))
+        i = i + 1u64
+    }
+    keyed.sort_unstable()
+    let j: u64 = 0u64
+    while j < keyed.len() {
+        vec_set<calc_value.NodeId>(mut members, j, keyed[j].node)
+        j = j + 1u64
+    }
+}
+
+priv fn binary_search_node(xs: [calc_value.NodeId], target: calc_value.NodeId) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) / 2u64)
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else if xs[mid] > target {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+/// Unified Gauss-Seidel sweep order for iterative recalculation:
+/// upstream non-swept nodes stay in topological order; all cyclic nodes and all
+/// downstream (`below`) nodes join one canonical sheet->row->col sweep.
+pub fn sweep_in_cell_order(
+    state: EngineState,
+    inputs: ModelRoot,
+    closure: Closure,
+    graph: GraphVertices,
+    cyclic: std.BTreeSet<calc_value.NodeId>,
+) -> (Vec<calc_value.NodeId>, std.BTreeSet<calc_value.NodeId>) {
+    let mcount: u64 = graph.members
+    let total: u64 = graph.len()
+    let below: Vec<bool> = Vec.with_capacity(total)
+    let bi: u64 = 0u64
+    while bi < total {
+        below.push(false)
+        bi = bi + 1u64
+    }
+    let stack: Vec<u64> = []
+    let vi: u64 = 0u64
+    while vi < mcount {
+        if cyclic.contains(closure.members[vi]) {
+            vec_set<bool>(mut below, vi, true)
+            stack.push(vi)
+        }
+        vi = vi + 1u64
+    }
+    while !stack.is_empty() {
+        let .Some(v) = (try { .Some(stack.pop()?) } catch { std.NotFound => .None }) else { break }
+        let adj: [u32] = graph.reached(v)
+        let ai: u64 = 0u64
+        while ai < adj.len() {
+            let to: u64 = adj[ai].to_u64()
+            if !below[to] {
+                vec_set<bool>(mut below, to, true)
+                stack.push(to)
+            }
+            ai = ai + 1u64
+        }
+    }
+
+    let cells_nodes: Vec<calc_value.NodeId> = closure.members.clone()
+    sort_members_canonical(state, inputs, mut cells_nodes)
+    let cells: Vec<u64> = Vec.with_capacity(mcount)
+    let place: Vec<u64> = Vec.with_capacity(mcount)
+    let pi: u64 = 0u64
+    while pi < mcount {
+        place.push(0u64)
+        pi = pi + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < cells_nodes.len() {
+        match binary_search_node(closure.members.view_of(), cells_nodes[ci]) {
+            .Some(v) => {
+                vec_set<u64>(mut place, v, ci)
+                cells.push(v)
+            }
+            .None => {}
+        }
+        ci = ci + 1u64
+    }
+
+    let sweep: Vec<u64> = []
+    let si: u64 = 0u64
+    while si < cells.len() {
+        if below[cells[si]] {
+            sweep.push(cells[si])
+        }
+        si = si + 1u64
+    }
+
+    let waiting: Vec<u32> = Vec.with_capacity(total)
+    let wi: u64 = 0u64
+    while wi < total {
+        waiting.push(0u32)
+        wi = wi + 1u64
+    }
+    let v0: u64 = 0u64
+    while v0 < total {
+        let is_swept: bool = v0 < mcount && below[v0]
+        if !is_swept {
+            let adj: [u32] = graph.reached(v0)
+            let ai: u64 = 0u64
+            while ai < adj.len() {
+                let to: u64 = adj[ai].to_u64()
+                vec_set<u32>(mut waiting, to, waiting[to] + 1u32)
+                ai = ai + 1u64
+            }
+        }
+        v0 = v0 + 1u64
+    }
+
+    let after: Vec<Option<u64>> = Vec.with_capacity(mcount)
+    let afi: u64 = 0u64
+    while afi < mcount {
+        after.push(.None)
+        afi = afi + 1u64
+    }
+    let swi: u64 = 0u64
+    while swi + 1u64 < sweep.len() {
+        let cur_v: u64 = sweep[swi]
+        let nxt_v: u64 = sweep[swi + 1u64]
+        vec_set<Option<u64>>(mut after, cur_v, .Some(nxt_v))
+        vec_set<u32>(mut waiting, nxt_v, waiting[nxt_v] + 1u32)
+        swi = swi + 1u64
+    }
+
+    let done: Vec<u64> = []
+    let g0: u64 = mcount
+    while g0 < total {
+        if waiting[g0] == 0u32 {
+            done.push(g0)
+        }
+        g0 = g0 + 1u64
+    }
+
+    let ready: std.BinaryHeap<std.Reverse<u64>> = std.BinaryHeap.new()
+    let r0: u64 = 0u64
+    while r0 < mcount {
+        if waiting[r0] == 0u32 {
+            ready.push(std.Reverse.new(place[r0]))
+        }
+        r0 = r0 + 1u64
+    }
+
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(mcount)
+    while true {
+        while !done.is_empty() {
+            let .Some(v) = (try { .Some(done.pop()?) } catch { std.NotFound => .None }) else { break }
+            let is_swept: bool = v < mcount && below[v]
+            if !is_swept {
+                let adj: [u32] = graph.reached(v)
+                let ai: u64 = 0u64
+                while ai < adj.len() {
+                    let to: u64 = adj[ai].to_u64()
+                    let nc: u32 = waiting[to] - 1u32
+                    vec_set<u32>(mut waiting, to, nc)
+                    if nc == 0u32 {
+                        if to < mcount {
+                            ready.push(std.Reverse.new(place[to]))
+                        } else {
+                            done.push(to)
+                        }
+                    }
+                    ai = ai + 1u64
+                }
+            }
+            if v < mcount {
+                match after[v] {
+                    .Some(nxt_v) => {
+                        let nc: u32 = waiting[nxt_v] - 1u32
+                        vec_set<u32>(mut waiting, nxt_v, nc)
+                        if nc == 0u32 {
+                            ready.push(std.Reverse.new(place[nxt_v]))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let .Some(rev) = ready.pop() else { break }
+        let at_pos: u64 = rev.into_inner()
+        let vert: u64 = cells[at_pos]
+        out.push(closure.members[vert])
+        done.push(vert)
+    }
+
+    let swept_below: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let sbi: u64 = 0u64
+    while sbi < sweep.len() {
+        let node: calc_value.NodeId = closure.members[sweep[sbi]]
+        if !cyclic.contains(node) {
+            let _ins: bool = swept_below.insert(node)
+        }
+        sbi = sbi + 1u64
+    }
+    (move out, move swept_below)
+}
+
+/// Orders a cyclic `closure` via iterative Tarjan SCC condensation (or canonical
+/// Gauss-Seidel sweep when `iterating` is true).
+pub fn order_with_cycles(
+    state: EngineState,
+    inputs: ModelRoot,
+    closure: Closure,
+    iterating: bool,
+) -> Scheduled {
+    let graph: GraphVertices = GraphVertices.of(closure, .None)
+    let component: Vec<u64> = tarjan_scc(graph)
+    let count: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < component.len() {
+        if component[ci] + 1u64 > count {
+            count = component[ci] + 1u64
+        }
+        ci = ci + 1u64
+    }
+
+    let held_members: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let held_all: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let hi: u64 = 0u64
+    while hi < count {
+        held_members.push([])
+        held_all.push([])
+        hi = hi + 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < component.len() {
+        let comp: u64 = component[vi]
+        // Push into held_all and (if member) held_members via replace-modify-restore
+        let ha: Vec<u64> = match vec_replace_opt<Vec<u64>>(mut held_all, comp, []) {
+            .Some(v) => v
+            .None => []
+        }
+        ha.push(vi)
+        vec_set<Vec<u64>>(mut held_all, comp, move ha)
+        if vi < graph.members {
+            let hm: Vec<u64> = match vec_replace_opt<Vec<u64>>(mut held_members, comp, []) {
+                .Some(v) => v
+                .None => []
+            }
+            hm.push(vi)
+            vec_set<Vec<u64>>(mut held_members, comp, move hm)
+        }
+        vi = vi + 1u64
+    }
+
+    let cyclic: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let c0: u64 = 0u64
+    while c0 < count {
+        let mlen: u64 = held_members[c0].len()
+        let self_loop: bool = if mlen == 1u64 {
+            if held_all[c0].len() > 1u64 {
+                true
+            } else {
+                let m0: u64 = held_members[c0][0u64]
+                let adj: [u32] = graph.reached(m0)
+                let hit: bool = false
+                let ai: u64 = 0u64
+                while ai < adj.len() {
+                    if adj[ai].to_u64() == m0 {
+                        hit = true
+                        break
+                    }
+                    ai = ai + 1u64
+                }
+                hit
+            }
+        } else {
+            false
+        }
+        if mlen > 1u64 || self_loop {
+            let mi: u64 = 0u64
+            while mi < mlen {
+                let _ins: bool = cyclic.insert(closure.members[held_members[c0][mi]])
+                mi = mi + 1u64
+            }
+        }
+        c0 = c0 + 1u64
+    }
+
+    if iterating {
+        let (ord, swept): (Vec<calc_value.NodeId>, std.BTreeSet<calc_value.NodeId>) =
+            sweep_in_cell_order(state, inputs, closure, graph, cyclic)
+        return Scheduled { order: move ord, cyclic: move cyclic, swept: move swept }
+    }
+
+    let waiting: Vec<u32> = Vec.with_capacity(count)
+    let wi: u64 = 0u64
+    while wi < count {
+        waiting.push(0u32)
+        wi = wi + 1u64
+    }
+    let v0: u64 = 0u64
+    while v0 < graph.len() {
+        let from_c: u64 = component[v0]
+        let adj: [u32] = graph.reached(v0)
+        let ai: u64 = 0u64
+        while ai < adj.len() {
+            let to_c: u64 = component[adj[ai].to_u64()]
+            if to_c != from_c {
+                vec_set<u32>(mut waiting, to_c, waiting[to_c] + 1u32)
+            }
+            ai = ai + 1u64
+        }
+        v0 = v0 + 1u64
+    }
+
+    let first_anchor_of: Vec<Option<calc_value.CellKey>> = Vec.with_capacity(count)
+    let fi: u64 = 0u64
+    while fi < count {
+        let best: Option<calc_value.CellKey> = .None
+        let mi: u64 = 0u64
+        while mi < held_members[fi].len() {
+            let anc: calc_value.CellKey = live_anchor(state, closure.members[held_members[fi][mi]])
+            best = match best {
+                .Some(b) => if anc < b { .Some(anc) } else { .Some(b) }
+                .None => .Some(anc)
+            }
+            mi = mi + 1u64
+        }
+        first_anchor_of.push(best)
+        fi = fi + 1u64
+    }
+
+    let ready: std.BinaryHeap<std.Reverse<AnchoredComp>> = std.BinaryHeap.new()
+    let done: Vec<u64> = []
+    let c1: u64 = 0u64
+    while c1 < count {
+        if waiting[c1] == 0u32 {
+            match first_anchor_of[c1] {
+                .Some(anc) => ready.push(std.Reverse.new(AnchoredComp { anchor: anc, comp: c1 }))
+                .None => done.push(c1)
+            }
+        }
+        c1 = c1 + 1u64
+    }
+
+    let ord: Vec<calc_value.NodeId> = Vec.with_capacity(closure.members.len())
+    while true {
+        while !done.is_empty() {
+            let .Some(comp) = (try { .Some(done.pop()?) } catch { std.NotFound => .None }) else { break }
+            let hlen: u64 = held_all[comp].len()
+            let hi2: u64 = 0u64
+            while hi2 < hlen {
+                let v: u64 = held_all[comp][hi2]
+                let adj: [u32] = graph.reached(v)
+                let ai: u64 = 0u64
+                while ai < adj.len() {
+                    let to_c: u64 = component[adj[ai].to_u64()]
+                    if to_c != comp {
+                        let nc: u32 = waiting[to_c] - 1u32
+                        vec_set<u32>(mut waiting, to_c, nc)
+                        if nc == 0u32 {
+                            match first_anchor_of[to_c] {
+                                .Some(anc) => ready.push(
+                                    std.Reverse.new(AnchoredComp { anchor: anc, comp: to_c }),
+                                )
+                                .None => done.push(to_c)
+                            }
+                        }
+                    }
+                    ai = ai + 1u64
+                }
+                hi2 = hi2 + 1u64
+            }
+        }
+        let .Some(rev) = ready.pop() else { break }
+        let comp: u64 = rev.into_inner().comp
+        let mlen: u64 = held_members[comp].len()
+        let nodes: Vec<calc_value.NodeId> = Vec.with_capacity(mlen)
+        let mi: u64 = 0u64
+        while mi < mlen {
+            nodes.push(closure.members[held_members[comp][mi]])
+            mi = mi + 1u64
+        }
+        if nodes.len() > 1u64 {
+            sort_members_canonical(state, inputs, mut nodes)
+        }
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            ord.push(nodes[ni])
+            ni = ni + 1u64
+        }
+        done.push(comp)
+    }
+
+    Scheduled {
+        order: move ord,
+        cyclic: move cyclic,
+        swept: std.BTreeSet.new(),
+    }
+}
+
+/// Full scheduler entry: tries Kahn topological order over `placed ∪ dynamic`
+/// (with `ReadersCache.full_order` fast-path), retries over `placed_closure` if cyclic
+/// to avoid phantom cycles from stale dynamic edges, and finally runs iterative
+/// Tarjan SCC + canonical sweep ordering.
+priv fn schedule_order_fallback(
+    state: EngineState,
+    inputs: ModelRoot,
+    closure: Closure,
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+    sweeps: bool,
+) -> Scheduled {
+    let placed: Closure = placed_closure(state, closure, { node => areas(node) })
+    match topo_order_by_anchor(placed, { node => live_anchor(state, node) }) {
+        .Ok(ord_ok) => Scheduled {
+            order: ord_ok.clone(),
+            cyclic: std.BTreeSet.new(),
+            swept: std.BTreeSet.new(),
+        }
+        .Err(_) => order_with_cycles(state, inputs, placed, sweeps)
+    }
+}
+
+priv fn schedule_order(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+    move cache_in: Option<ReadersCache>,
+    areas: calc_value.NodeId -> Vec<calc_value.GridArea>,
+    has_reach: bool,
+    reach: (calc_value.NodeId, calc_value.NodeId) -> bool,
+    limit: Option<u64>,
+    sweeps: bool,
+) -> Result<(Scheduled, Option<ReadersCache>), (ClosureTooLarge, Option<ReadersCache>)> {
+    let every: bool = roots.len() == state.node_count() && !has_reach
+    let cache_work: Option<ReadersCache> = match move cache_in {
+        .Some(rc) => {
+            if every {
+                match rc.full_order {
+                    .Some(kept) => {
+                        let sched: Scheduled = Scheduled {
+                            order: kept.clone(),
+                            cyclic: std.BTreeSet.new(),
+                            swept: std.BTreeSet.new(),
+                        }
+                        return .Ok((move sched, .Some(move rc)))
+                    }
+                    .None => {}
+                }
+            }
+            .Some(move rc)
+        }
+        .None => .None
+    }
+
+    let (closure, cache_mid): (Closure, Option<ReadersCache>) =
+        match bounded_closure(
+            state,
+            inputs,
+            roots,
+            move cache_work,
+            { node => areas(node) },
+            has_reach,
+            { a, b => reach(a, b) },
+            limit,
+        ) {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+
+    match move cache_mid {
+        .Some(rc2) => {
+            let res: Result<Vec<calc_value.NodeId>, Vec<calc_value.CellKey>> =
+                topo_order_by_rank(
+                    closure,
+                    { node => rc2.rank(node) },
+                    { node => live_anchor(state, node) },
+                )
+            match res {
+                .Ok(ord_ok) => {
+                    if every {
+                        rc2.full_order = .Some(ord_ok.clone())
+                        rc2.full_levels = .None
+                    }
+                    .Ok((
+                        Scheduled {
+                            order: ord_ok.clone(),
+                            cyclic: std.BTreeSet.new(),
+                            swept: std.BTreeSet.new(),
+                        },
+                        .Some(move rc2),
+                    ))
+                }
+                .Err(_) => {
+                    let sched: Scheduled = schedule_order_fallback(
+                        state,
+                        inputs,
+                        closure,
+                        { node => areas(node) },
+                        sweeps,
+                    )
+                    .Ok((move sched, .Some(move rc2)))
+                }
+            }
+        }
+        .None => {
+            match topo_order_by_anchor(closure, { node => live_anchor(state, node) }) {
+                .Ok(ord_ok) => .Ok((
+                    Scheduled {
+                        order: ord_ok.clone(),
+                        cyclic: std.BTreeSet.new(),
+                        swept: std.BTreeSet.new(),
+                    },
+                    .None,
+                ))
+                .Err(_) => {
+                    let sched: Scheduled = schedule_order_fallback(
+                        state,
+                        inputs,
+                        closure,
+                        { node => areas(node) },
+                        sweeps,
+                    )
+                    .Ok((move sched, .None))
+                }
+            }
+        }
+    }
+}

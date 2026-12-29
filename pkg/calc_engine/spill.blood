@@ -1,0 +1,716 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Dynamic-Array Spills, Legacy CSE Array Fills, Merge Blocking & AreaIndex
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/spill.rs
+// ---------------------------------------------------------------------------
+
+/// Maximum cells a legacy CSE array formula may fill (`1 << 24`).
+pub const FILL_LIMIT: u64 = 1u64 << 24u64
+
+/// Spatial block height for `AreaIndex<K>`.
+pub const ROW_BLOCK: u32 = 64u32
+
+/// Spatial block width for `AreaIndex<K>`.
+pub const COLUMN_BLOCK: u32 = 4u32
+
+/// Block-count threshold above which an `AreaIndex<K>` entry lives in per-sheet `wide`.
+pub const MAX_BLOCKS: u64 = 64u64
+
+/// How a cell of a spill shows `value`: blank/missing -> `0.0`, nested array or
+/// reference -> `#VALUE!`, callable -> its worksheet core (`#CALC!`).
+pub fn shown(value: calc_value.CalcValue) -> calc_value.CalcValue {
+    value.shown_as_spill_cell()
+}
+
+/// Validates whether a single cell value is publishable (`result.rs:161-182`):
+/// projects callables to their worksheet face, admits finite numbers AND
+/// qualified `is_excel_overflow()` NaN payloads, text, logicals, and errors,
+/// and rejects unqualified NaN/Inf, Empty, Missing, Array, and Reference.
+pub fn publishable_cell_value(
+    move value: calc_value.CalcValue,
+) -> Result<calc_value.CalcValue, calc_value.CalcValue> {
+    let v: calc_value.CalcValue = if value.is_callable() {
+        shown(value)
+    } else {
+        value
+    }
+    if v.is_callable() {
+        return .Err(v)
+    }
+    let ok: bool = match v.core() {
+        .Number { value: n } => std.f64.is_finite(n) || v.is_excel_overflow()
+        .Text { .. } | .Logical { .. } | .Error { .. } => true
+        .Empty | .Missing | .Array { .. } | .Reference { .. } => false
+    }
+    if ok { .Ok(v) } else { .Err(v) }
+}
+
+/// Whether two `GridArea`s share at least one cell on the same sheet.
+pub fn areas_meet(a: calc_value.GridArea, b: calc_value.GridArea) -> bool {
+    let a1: calc_value.CellKey = a.first()
+    let a2: calc_value.CellKey = a.last()
+    let b1: calc_value.CellKey = b.first()
+    let b2: calc_value.CellKey = b.last()
+    a.sheet() == b.sheet()
+        && a1.row() <= b2.row()
+        && b1.row() <= a2.row()
+        && a1.column() <= b2.column()
+        && b1.column() <= a2.column()
+}
+
+/// A placed spill or legacy CSE fill: its rectangle, row-major values, and whether fixed.
+@derive(Eq, Show)
+pub struct Spill {
+    area: calc_value.GridArea
+    values: calc_value.CalcArray
+    fixed: bool
+}
+
+pub fn Spill.area(s: Spill) -> calc_value.GridArea { s.area }
+pub fn Spill.anchor(s: Spill) -> calc_value.CellKey { s.area.first() }
+pub fn Spill.is_fixed(s: Spill) -> bool { s.fixed }
+pub fn Spill.values(s: Spill) -> view calc_value.CalcArray { s.values }
+
+/// Moves the spill to anchor `at`, or `.None` if it would leave the grid.
+pub fn Spill.moved_to(s: Spill, at: calc_value.CellKey) -> Option<Spill> {
+    let row: u32 = try {
+        std.u32.checked_add(at.row(), s.area.row_count() - 1u32)?
+    } catch {
+        std.Overflow => return .None
+    }
+    let col: u32 = try {
+        std.u32.checked_add(at.column(), s.area.column_count() - 1u32)?
+    } catch {
+        std.Overflow => return .None
+    }
+    let .Some(area) = try_grid_area_coords(at.sheet(), at.row(), at.column(), row, col) else {
+        return .None
+    }
+    .Some(Spill { area, values: s.values.clone(), fixed: s.fixed })
+}
+
+/// Applies `round` to every cell of the spill (precision-as-displayed).
+pub fn Spill.rounded<E>(
+    move s: Spill,
+    round: (calc_value.CellKey, calc_value.CalcValue) -> calc_value.CalcValue fails E,
+) -> Spill fails E {
+    let shape: calc_value.ArrayShape = s.values.shape()
+    let first: calc_value.CellKey = s.area.first()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(shape.rows * shape.cols)
+    let r: u64 = 0u64
+    while r < shape.rows {
+        let c: u64 = 0u64
+        while c < shape.cols {
+            let at: calc_value.CellKey = match try_cell_key(
+                first.sheet(),
+                first.row() + r.to_u32(),
+                first.column() + c.to_u32(),
+            ) {
+                .Some(k) => k
+                .None => first
+            }
+            let val: calc_value.CalcValue = match s.values.get(r, c) {
+                .Some(v) => v.to_owned()
+                .None => calc_value.CalcValue.empty()
+            }
+            cells.push(round(at, val)?)
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let new_values: calc_value.CalcArray = match calc_value.CalcArray.new(shape, move cells) {
+        .Some(arr) => arr
+        .None => s.values
+    }
+    Spill { area: s.area, values: move new_values, fixed: s.fixed }
+}
+
+/// The value shown at `at` (which must lie inside `s.area`).
+pub fn Spill.value_at(s: Spill, at: calc_value.CellKey) -> calc_value.CalcValue {
+    let row: u64 = (at.row() - s.area.first().row()).to_u64()
+    let col: u64 = (at.column() - s.area.first().column()).to_u64()
+    match s.values.get(row, col) {
+        .Some(v) => v.to_owned()
+        .None => calc_value.CalcValue.empty()
+    }
+}
+
+/// What an array evaluation produces at its anchor.
+@derive(Eq, Show)
+pub enum SpillOutcome {
+    Scalar { value: calc_value.CalcValue }
+    Fills { spill: Spill }
+    Blocked { extent: calc_value.GridArea }
+}
+
+pub fn SpillOutcome.anchor_value(o: SpillOutcome) -> calc_value.CalcValue {
+    match o {
+        .Scalar { value } => value.clone()
+        .Fills { spill } => spill.value_at(spill.anchor())
+        .Blocked { .. } => calc_value.CalcValue.error(.Spill)
+    }
+}
+
+pub fn SpillOutcome.extent(o: SpillOutcome) -> Option<calc_value.GridArea> {
+    match o {
+        .Scalar { .. } => .None
+        .Fills { spill } => .Some(spill.area)
+        .Blocked { extent } => .Some(extent)
+    }
+}
+
+/// Validates every cell of a spill image plus its anchor before publication.
+pub fn SpillOutcome.publishable_cell_value(
+    o: SpillOutcome,
+) -> Result<calc_value.CalcValue, calc_value.CalcValue> {
+    match o {
+        .Fills { spill } => {
+            let cells: [calc_value.CalcValue] = spill.values.cells_view()
+            let i: u64 = 0u64
+            let n: u64 = cells.len()
+            while i < n {
+                match publishable_cell_value(cells[i].clone()) {
+                    .Ok(_) => {}
+                    .Err(bad) => return .Err(bad)
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    publishable_cell_value(o.anchor_value())
+}
+
+/// The area a `rows × cols` result covers from `anchor`, clipped to the grid,
+/// plus whether it fits without clipping (`rows >= 1`, `cols >= 1`).
+pub fn extent_of(
+    anchor: calc_value.CellKey,
+    rows: u64,
+    cols: u64,
+) -> (calc_value.GridArea, bool) {
+    let max_r: u64 = calc_value.MAX_ROWS.to_u64()
+    let max_c: u64 = calc_value.MAX_COLUMNS.to_u64()
+    let r_span: u64 = if rows == 0u64 { 0u64 } else { rows - 1u64 }
+    let c_span: u64 = if cols == 0u64 { 0u64 } else { cols - 1u64 }
+    let bottom: u64 = std.u64.saturating_add(anchor.row().to_u64(), r_span)
+    let right: u64 = std.u64.saturating_add(anchor.column().to_u64(), c_span)
+    let fits: bool = bottom <= max_r && right <= max_c
+    let clipped_b: u32 = if bottom < max_r { bottom.to_u32() } else { calc_value.MAX_ROWS }
+    let clipped_r: u32 = if right < max_c { right.to_u32() } else { calc_value.MAX_COLUMNS }
+    let area: calc_value.GridArea = match try_grid_area_coords(
+        anchor.sheet(),
+        anchor.row(),
+        anchor.column(),
+        clipped_b,
+        clipped_r,
+    ) {
+        .Some(a) => a
+        .None => calc_value.GridArea.cell(anchor)
+    }
+    (area, fits)
+}
+
+pub fn extent_of_shape(
+    anchor: calc_value.CellKey,
+    shape: calc_value.ArrayShape,
+) -> (calc_value.GridArea, bool) {
+    extent_of(anchor, shape.rows, shape.cols)
+}
+
+/// Builds a dynamic spill of `array` over `area`, projecting every cell with `shown`.
+pub fn spill_of(area: calc_value.GridArea, array: calc_value.CalcArray) -> Spill {
+    Spill {
+        area,
+        values: array.shown_as_spill(),
+        fixed: false,
+    }
+}
+
+/// Builds a pre-validated imported/cached array image.
+pub fn cached_spill(
+    area: calc_value.GridArea,
+    move values: calc_value.CalcArray,
+    fixed: bool,
+) -> Spill {
+    Spill { area, values, fixed }
+}
+
+/// Fits a legacy CSE array formula result to its fixed `area`: broadcasts scalar,
+/// 1-row, or 1-column results, pads out-of-bounds cells with `#N/A`, and refuses
+/// areas exceeding `FILL_LIMIT` (`1 << 24`).
+pub fn fill_of(
+    area: calc_value.GridArea,
+    value: calc_value.CalcValue,
+) -> Spill fails { calc_fml.EvalFault } {
+    if area.cell_count() > FILL_LIMIT {
+        fail .NotModelled {
+            construct: "an array formula over more than 2^24 cells",
+            owner: "dc-b1l",
+        }
+    }
+    let rows: u64 = area.row_count().to_u64()
+    let cols: u64 = area.column_count().to_u64()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(rows * cols)
+    let is_arr: bool = (value.as_array() is .Some(_)) && !value.is_callable()
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let elem: calc_value.CalcValue = if is_arr {
+                match value.as_array() {
+                    .Some(arr) => {
+                        let sh: calc_value.ArrayShape = arr.shape()
+                        let sr: u64 = if sh.rows == 1u64 { 0u64 } else { r }
+                        let sc: u64 = if sh.cols == 1u64 { 0u64 } else { c }
+                        match arr.get(sr, sc) {
+                            .Some(v) => shown(v)
+                            .None => calc_value.CalcValue.error(.NA)
+                        }
+                    }
+                    .None => shown(value)
+                }
+            } else {
+                shown(value)
+            }
+            cells.push(move elem)
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let values: calc_value.CalcArray = match calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows, cols },
+        move cells,
+    ) {
+        .Some(arr) => arr
+        .None => calc_value.CalcArray.from_scalar(calc_value.CalcValue.error(.NA))
+    }
+    Spill { area, values: move values, fixed: true }
+}
+
+/// Cells of `extent` other than its anchor, as at most 2 disjoint rectangles:
+/// the rest of the top row right of the anchor, and the rows below it.
+pub fn beside_anchor(extent: calc_value.GridArea) -> Vec<calc_value.GridArea> {
+    let first: calc_value.CellKey = extent.first()
+    let last: calc_value.CellKey = extent.last()
+    let sheet: calc_value.SheetId = first.sheet()
+    let out: Vec<calc_value.GridArea> = []
+    if last.column() > first.column() {
+        match try_grid_area_coords(sheet, first.row(), first.column() + 1u32, first.row(), last.column()) {
+            .Some(a) => out.push(a)
+            .None => {}
+        }
+    }
+    if last.row() > first.row() {
+        match try_grid_area_coords(sheet, first.row() + 1u32, first.column(), last.row(), last.column()) {
+            .Some(a) => out.push(a)
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Whether one merged area blocks a spill over `extent`: multi-cell spills are
+/// blocked by ANY intersecting merge (including covering the anchor); 1-cell
+/// results are never blocked by merges.
+pub fn merge_blocks_one(extent: calc_value.GridArea, merge: calc_value.GridArea) -> bool {
+    extent.first() != extent.last() && areas_meet(extent, merge)
+}
+
+/// Whether any merged area in `merges` blocks a spill over `extent`.
+pub fn merge_blocks(extent: calc_value.GridArea, merges: [calc_value.GridArea]) -> bool {
+    if extent.first() == extent.last() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = merges.len()
+    while i < n {
+        if areas_meet(extent, merges[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// AreaIndex<K>, SpillIndex & Footprints (64x4 blocks + per-sheet wide list)
+// ---------------------------------------------------------------------------
+
+priv fn spill_blocks(area: calc_value.GridArea) -> (u32, u32, u32, u32) {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    (
+        (first.row() - 1u32) / ROW_BLOCK,
+        (last.row() - 1u32) / ROW_BLOCK,
+        (first.column() - 1u32) / COLUMN_BLOCK,
+        (last.column() - 1u32) / COLUMN_BLOCK,
+    )
+}
+
+priv fn spill_block_count(area: calc_value.GridArea) -> u64 {
+    let b: (u32, u32, u32, u32) = spill_blocks(area)
+    (b.1 - b.0 + 1u32).to_u64() * (b.3 - b.2 + 1u32).to_u64()
+}
+
+@derive(Copy)
+priv struct AreaStop {}
+
+/// Spatial area index keyed by `K`, partitioning into 64×4 blocks and placing
+/// areas spanning `> MAX_BLOCKS` (`64`) blocks in a per-sheet `wide` set.
+pub struct AreaIndex<K> {
+    sheets: std.BTreeMap<calc_value.SheetId, std.BTreeMap<K, calc_value.GridArea>>
+    blocks: std.BTreeMap<(calc_value.SheetId, u32, u32), std.BTreeMap<K, calc_value.GridArea>>
+    wide: std.BTreeMap<calc_value.SheetId, std.BTreeSet<K>>
+}
+
+pub fn AreaIndex.new<K>() -> AreaIndex<K> {
+    AreaIndex {
+        sheets: std.BTreeMap.new(),
+        blocks: std.BTreeMap.new(),
+        wide: std.BTreeMap.new(),
+    }
+}
+
+impl<K> std.Default for AreaIndex<K> {
+    fn default() -> AreaIndex<K> {
+        AreaIndex.new<K>()
+    }
+}
+
+pub fn AreaIndex.insert<K: std.Copy + std.Ord>(
+    mut idx: AreaIndex<K>,
+    key: K,
+    area: calc_value.GridArea,
+) {
+    let sheet: calc_value.SheetId = area.sheet()
+    let sheet_map: std.BTreeMap<K, calc_value.GridArea> = match idx.sheets.remove(sheet) {
+        .Some(m) => m
+        .None => std.BTreeMap.new()
+    }
+    let k0: K = key
+    sheet_map.insert(move k0, area)
+    idx.sheets.insert(sheet, move sheet_map)
+
+    if spill_block_count(area) > MAX_BLOCKS {
+        let wide_set: std.BTreeSet<K> = match idx.wide.remove(sheet) {
+            .Some(s) => s
+            .None => std.BTreeSet.new()
+        }
+        let kw: K = key
+        let _ins: bool = wide_set.insert(move kw)
+        idx.wide.insert(sheet, move wide_set)
+        return
+    }
+    let b: (u32, u32, u32, u32) = spill_blocks(area)
+    let r: u32 = b.0
+    while r <= b.1 {
+        let c: u32 = b.2
+        while c <= b.3 {
+            let blk: (calc_value.SheetId, u32, u32) = (sheet, c, r)
+            let held: std.BTreeMap<K, calc_value.GridArea> = match idx.blocks.remove(blk) {
+                .Some(m) => m
+                .None => std.BTreeMap.new()
+            }
+            let kb: K = key
+            held.insert(move kb, area)
+            idx.blocks.insert(blk, move held)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+}
+
+pub fn AreaIndex.remove<K: std.Copy + std.Ord>(
+    mut idx: AreaIndex<K>,
+    key: K,
+    area: calc_value.GridArea,
+) {
+    let sheet: calc_value.SheetId = area.sheet()
+    match idx.sheets.remove(sheet) {
+        .Some(sheet_map) => {
+            let _rm: Option<calc_value.GridArea> = sheet_map.remove(key)
+            if !sheet_map.is_empty() {
+                idx.sheets.insert(sheet, move sheet_map)
+            }
+        }
+        .None => {}
+    }
+
+    if spill_block_count(area) > MAX_BLOCKS {
+        match idx.wide.remove(sheet) {
+            .Some(wide_set) => {
+                let _rm: bool = wide_set.remove(key)
+                if !wide_set.is_empty() {
+                    idx.wide.insert(sheet, move wide_set)
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+
+    let b: (u32, u32, u32, u32) = spill_blocks(area)
+    let r: u32 = b.0
+    while r <= b.1 {
+        let c: u32 = b.2
+        while c <= b.3 {
+            let blk: (calc_value.SheetId, u32, u32) = (sheet, c, r)
+            match idx.blocks.remove(blk) {
+                .Some(held) => {
+                    let _rm: Option<calc_value.GridArea> = held.remove(key)
+                    if !held.is_empty() {
+                        idx.blocks.insert(blk, move held)
+                    }
+                }
+                .None => {}
+            }
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+}
+
+/// First key whose area contains `at`, or `.None`.
+pub fn AreaIndex.covering<K: std.Copy + std.Ord>(
+    idx: AreaIndex<K>,
+    at: calc_value.CellKey,
+) -> Option<K> {
+    let sheet: calc_value.SheetId = at.sheet()
+    let .Some(areas) = idx.sheets.get_view(sheet) else { return .None }
+    let blk: (calc_value.SheetId, u32, u32) = (
+        sheet,
+        (at.column() - 1u32) / COLUMN_BLOCK,
+        (at.row() - 1u32) / ROW_BLOCK,
+    )
+    let found: Option<K> = .None
+    match idx.blocks.get_view(blk) {
+        .Some(held) => {
+            let _hit: bool = try {
+                held.for_each { k, area =>
+                    if area.contains(at) {
+                        found = .Some(k)
+                        fail AreaStop {}
+                    }
+                }
+                false
+            } catch {
+                AreaStop {} => true
+            }
+        }
+        .None => {}
+    }
+    if found is .Some(_) {
+        return found
+    }
+    match idx.wide.get_view(sheet) {
+        .Some(wide_set) => {
+            let _hit: bool = try {
+                wide_set.for_each { k =>
+                    match areas.get_view(k) {
+                        .Some(area) => {
+                            if area.contains(at) {
+                                found = .Some(k)
+                                fail AreaStop {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                false
+            } catch {
+                AreaStop {} => true
+            }
+        }
+        .None => {}
+    }
+    found
+}
+
+/// All keys whose areas intersect `area`, each once in ascending `K` order.
+pub fn AreaIndex.meeting<K: std.Copy + std.Ord + std.Eq + std.Clone>(
+    idx: AreaIndex<K>,
+    area: calc_value.GridArea,
+) -> Vec<K> {
+    let sheet: calc_value.SheetId = area.sheet()
+    let area_count: u64 = 0u64
+    let has_sheet: bool = false
+    idx.sheets.for_each_range(.Included { value: sheet }, .Included { value: sheet }) { _s, areas =>
+        has_sheet = true
+        area_count = areas.len()
+    }
+    if !has_sheet {
+        return []
+    }
+    let b: (u32, u32, u32, u32) = spill_blocks(area)
+    let col_span: u64 = (b.3 - b.2 + 1u32).to_u64()
+    if col_span >= area_count {
+        let out: Vec<K> = []
+        idx.sheets.for_each_range(.Included { value: sheet }, .Included { value: sheet }) { _s, areas =>
+            areas.for_each { k, held =>
+                if areas_meet(held, area) {
+                    out.push(k.clone())
+                }
+            }
+        }
+        return out
+    }
+    let found: Vec<K> = []
+    let c: u32 = b.2
+    while c <= b.3 {
+        let lo: (calc_value.SheetId, u32, u32) = (sheet, c, b.0)
+        let hi: (calc_value.SheetId, u32, u32) = (sheet, c, b.1)
+        idx.blocks.for_each_range(.Included { value: lo }, .Included { value: hi }) { _blk, held =>
+            held.for_each { k, held_area =>
+                if areas_meet(held_area, area) {
+                    found.push(k.clone())
+                }
+            }
+        }
+        c = c + 1u32
+    }
+    idx.wide.for_each_range(.Included { value: sheet }, .Included { value: sheet }) { _s, wide_set =>
+        idx.sheets.for_each_range(.Included { value: sheet }, .Included { value: sheet }) { _s2, areas =>
+            wide_set.for_each { k =>
+                match areas.get_cloned(k) {
+                    .Some(held_area) => {
+                        if areas_meet(held_area, area) {
+                            found.push(k.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    found.sort_unstable()
+    found.dedup()
+    found
+}
+
+/// Spills indexed by anchor `CellKey`, with spatial `covering` and `meeting` queries.
+pub struct SpillIndex {
+    by_anchor: std.BTreeMap<calc_value.CellKey, Spill>
+    areas: AreaIndex<calc_value.CellKey>
+}
+
+pub fn SpillIndex.new() -> SpillIndex {
+    SpillIndex {
+        by_anchor: std.BTreeMap.new(),
+        areas: AreaIndex.new<calc_value.CellKey>(),
+    }
+}
+
+impl std.Default for SpillIndex {
+    fn default() -> SpillIndex {
+        SpillIndex.new()
+    }
+}
+
+pub fn SpillIndex.is_empty(s: SpillIndex) -> bool { s.by_anchor.is_empty() }
+pub fn SpillIndex.len(s: SpillIndex) -> u64 { s.by_anchor.len() }
+
+pub fn SpillIndex.get(s: SpillIndex, anchor: calc_value.CellKey) -> Option<view Spill> {
+    s.by_anchor.get_view(anchor)
+}
+
+pub fn SpillIndex.all_spills(s: SpillIndex) -> Vec<Spill> {
+    let out: Vec<Spill> = Vec.with_capacity(s.by_anchor.len())
+    s.by_anchor.for_each { _k, sp => out.push(sp.clone()) }
+    out
+}
+
+pub fn SpillIndex.insert(mut s: SpillIndex, move spill: Spill) {
+    let anchor: calc_value.CellKey = spill.anchor()
+    let area: calc_value.GridArea = spill.area
+    let _old: Option<Spill> = s.remove(anchor)
+    s.areas.insert(anchor, area)
+    s.by_anchor.insert(anchor, move spill)
+}
+
+pub fn SpillIndex.remove(mut s: SpillIndex, anchor: calc_value.CellKey) -> Option<Spill> {
+    let .Some(spill) = s.by_anchor.remove(anchor) else { return .None }
+    s.areas.remove(anchor, spill.area)
+    .Some(spill)
+}
+
+pub fn SpillIndex.covering(s: SpillIndex, at: calc_value.CellKey) -> Option<view Spill> {
+    let .Some(anchor) = s.areas.covering(at) else { return .None }
+    s.by_anchor.get_view(anchor)
+}
+
+pub fn SpillIndex.meeting_anchors(
+    s: SpillIndex,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.CellKey> {
+    s.areas.meeting(area)
+}
+
+pub fn SpillIndex.meeting(s: SpillIndex, area: calc_value.GridArea) -> Vec<Spill> {
+    let anchors: Vec<calc_value.CellKey> = s.areas.meeting(area)
+    let out: Vec<Spill> = Vec.with_capacity(anchors.len())
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        match s.by_anchor.get_view(anchors[i]) {
+            .Some(sp) => out.push(sp.to_owned())
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Active recalculation array footprints indexed by `NodeId`.
+pub struct Footprints {
+    by_node: std.BTreeMap<calc_value.NodeId, calc_value.GridArea>
+    areas: AreaIndex<calc_value.NodeId>
+}
+
+pub fn Footprints.new() -> Footprints {
+    Footprints {
+        by_node: std.BTreeMap.new(),
+        areas: AreaIndex.new<calc_value.NodeId>(),
+    }
+}
+
+impl std.Default for Footprints {
+    fn default() -> Footprints {
+        Footprints.new()
+    }
+}
+
+pub fn Footprints.is_empty(f: Footprints) -> bool { f.by_node.is_empty() }
+pub fn Footprints.len(f: Footprints) -> u64 { f.by_node.len() }
+
+pub fn Footprints.get(f: Footprints, node: calc_value.NodeId) -> Option<calc_value.GridArea> {
+    f.by_node.get_cloned(node)
+}
+
+pub fn Footprints.insert(mut f: Footprints, node: calc_value.NodeId, area: calc_value.GridArea) {
+    let _old: Option<calc_value.GridArea> = f.remove(node)
+    f.areas.insert(node, area)
+    f.by_node.insert(node, area)
+}
+
+pub fn Footprints.remove(mut f: Footprints, node: calc_value.NodeId) -> Option<calc_value.GridArea> {
+    let .Some(area) = f.by_node.remove(node) else { return .None }
+    f.areas.remove(node, area)
+    .Some(area)
+}
+
+pub fn Footprints.meeting(
+    f: Footprints,
+    area: calc_value.GridArea,
+) -> Vec<(calc_value.NodeId, calc_value.GridArea)> {
+    let nodes: Vec<calc_value.NodeId> = f.areas.meeting(area)
+    let out: Vec<(calc_value.NodeId, calc_value.GridArea)> = Vec.with_capacity(nodes.len())
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match f.by_node.get_cloned(nodes[i]) {
+            .Some(a) => out.push((nodes[i], a))
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}

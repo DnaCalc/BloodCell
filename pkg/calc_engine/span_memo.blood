@@ -1,0 +1,302 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Settled Certificate Span Summary Cache (SpanMemo)
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/span_memo.rs
+// ---------------------------------------------------------------------------
+
+/// Minimum cells in an area to cache in `SpanMemo`.
+pub const SHARED_CELLS: u64 = 32u64
+
+/// Minimum formula/spill visits to cache an area in `SpanMemo`.
+pub const SHARED_VISITS: u64 = 16u64
+
+/// Column piece height for `pieced_span`.
+pub const PIECE_ROWS: u32 = 32u32
+
+/// Maximum cached column pieces before reset.
+pub const MOST_PIECES: u64 = 1u64 << 14u64
+
+/// Maximum cached areas before reset.
+pub const MOST: u64 = 1024u64
+
+/// Configurable `SpanMemo` thresholds (default production vs. tighter test thresholds).
+@derive(Copy, Eq, Hash, Show)
+pub struct SpanThresholds {
+    pub shared_cells: u64
+    pub shared_visits: u64
+    pub piece_rows: u32
+}
+
+pub fn SpanThresholds.production() -> SpanThresholds {
+    SpanThresholds {
+        shared_cells: SHARED_CELLS,
+        shared_visits: SHARED_VISITS,
+        piece_rows: PIECE_ROWS,
+    }
+}
+
+pub fn SpanThresholds.for_tests() -> SpanThresholds {
+    SpanThresholds {
+        shared_cells: 2u64,
+        shared_visits: 1u64,
+        piece_rows: 2u32,
+    }
+}
+
+impl std.Default for SpanThresholds {
+    fn default() -> SpanThresholds {
+        SpanThresholds.production()
+    }
+}
+
+/// What a walk of an area's formulas finds, independent of reader.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpanSummary {
+    pub versions: SpanVersions
+    /// Whether any formula in the area holds a `CachedObservation`.
+    pub observed: bool
+}
+
+priv fn sm_u64_max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn sm_opt_pass_max(a: Option<CalcPassId>, b: Option<CalcPassId>) -> Option<CalcPassId> {
+    match (a, b) {
+        (.None, x) => x
+        (x, .None) => x
+        (.Some(x), .Some(y)) => if x > y { .Some(x) } else { .Some(y) }
+    }
+}
+
+/// Disjoint composition of two `SpanSummary` values (when no producer appears in both).
+pub fn SpanSummary.with(a: SpanSummary, b: SpanSummary) -> SpanSummary {
+    let av: SpanVersions = a.versions
+    let bv: SpanVersions = b.versions
+    SpanSummary {
+        versions: SpanVersions {
+            authored: sm_u64_max(av.authored, bv.authored),
+            value: sm_opt_pass_max(av.value, bv.value),
+            required: sm_u64_max(av.required, bv.required),
+            satisfied: sm_u64_max(av.satisfied, bv.satisfied),
+            formulas: av.formulas + bv.formulas,
+            pending: av.pending + bv.pending,
+            uncertified: av.uncertified + bv.uncertified,
+            legacy_tick: sm_u64_max(av.legacy_tick, bv.legacy_tick),
+            boundary_cache: av.boundary_cache + bv.boundary_cache,
+            imported_cache: av.imported_cache + bv.imported_cache,
+            refused: av.refused + bv.refused,
+        },
+        observed: a.observed || b.observed,
+    }
+}
+
+/// The state/epoch/requirement-cut view under which cached `SpanSummary` values stand.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpanView {
+    pub generation: u64
+    pub epoch: u64
+    /// Identity of the requirement cut read, or `0` for the state's own live requirements.
+    pub cut: u64
+}
+
+pub fn SpanView.new(generation: u64, epoch: u64, cut: u64) -> SpanView {
+    SpanView { generation, epoch, cut }
+}
+
+pub fn SpanView.of(state: EngineState, cut: Option<view RequirementCut>) -> SpanView {
+    let cut_id: u64 = match cut {
+        .Some(c) => c.identity()
+        .None => 0u64
+    }
+    SpanView {
+        generation: state.generation,
+        epoch: state.contract.epoch(),
+        cut: cut_id,
+    }
+}
+
+/// Pure settled-only (`versions.pending == 0`) memo of `SpanSummary` values for areas and
+/// column pieces under one `SpanView`.
+pub struct SpanMemo {
+    view: Option<SpanView>
+    areas: Map<calc_value.GridArea, SpanSummary>
+    pieces: Map<calc_value.GridArea, SpanSummary>
+    pub thresholds: SpanThresholds
+    pub enabled: bool
+    pub areas_given: u64
+    pub pieces_given: u64
+}
+
+pub fn SpanMemo.new() -> SpanMemo {
+    SpanMemo {
+        view: .None,
+        areas: Map.new(),
+        pieces: Map.new(),
+        thresholds: SpanThresholds.production(),
+        enabled: true,
+        areas_given: 0u64,
+        pieces_given: 0u64,
+    }
+}
+
+pub fn SpanMemo.with_thresholds(thresholds: SpanThresholds) -> SpanMemo {
+    SpanMemo {
+        view: .None,
+        areas: Map.new(),
+        pieces: Map.new(),
+        thresholds,
+        enabled: true,
+        areas_given: 0u64,
+        pieces_given: 0u64,
+    }
+}
+
+impl std.Default for SpanMemo {
+    fn default() -> SpanMemo {
+        SpanMemo.new()
+    }
+}
+
+/// Switches the active view, clearing cached areas and pieces if `view` changed.
+pub fn SpanMemo.begin(mut m: SpanMemo, view: SpanView) {
+    match m.view {
+        .Some(v) => {
+            if v == view {
+                return
+            }
+        }
+        .None => {}
+    }
+    m.areas.clear()
+    m.pieces.clear()
+    m.view = .Some(view)
+}
+
+/// Begins a recalc step, clearing everything held from prior steps.
+pub fn SpanMemo.begin_step(mut m: SpanMemo) {
+    m.clear()
+}
+
+/// Clears all cached areas, pieces, and view identity.
+pub fn SpanMemo.clear(mut m: SpanMemo) {
+    m.areas.clear()
+    m.pieces.clear()
+    m.view = .None
+}
+
+/// Looks up a cached area summary under `view`.
+pub fn SpanMemo.get_area(mut m: SpanMemo, view: SpanView, area: calc_value.GridArea) -> Option<SpanSummary> {
+    if !m.enabled {
+        return .None
+    }
+    match m.view {
+        .Some(v) => {
+            if v != view {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let hit: Option<SpanSummary> = m.areas.get_cloned(area)
+    if hit is .Some(_) {
+        m.areas_given = m.areas_given + 1u64
+    }
+    hit
+}
+
+/// Read-only lookup without bumping hit counter (for inspection/tests).
+pub fn SpanMemo.peek_area(m: SpanMemo, view: SpanView, area: calc_value.GridArea) -> Option<SpanSummary> {
+    if !m.enabled {
+        return .None
+    }
+    match m.view {
+        .Some(v) => {
+            if v != view {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    m.areas.get_cloned(area)
+}
+
+/// Caches a settled area summary (`found.versions.pending == 0`). Ignores unsettled summaries.
+/// Resets the area cache when reaching `MOST` (`1024`).
+pub fn SpanMemo.put_area(
+    mut m: SpanMemo,
+    view: SpanView,
+    area: calc_value.GridArea,
+    found: SpanSummary,
+) {
+    if !m.enabled || found.versions.pending != 0u64 {
+        return
+    }
+    m.begin(view)
+    if m.areas.len() >= MOST {
+        m.areas.clear()
+    }
+    m.areas.insert(area, found)
+}
+
+/// Looks up a cached column-piece summary under `view`.
+pub fn SpanMemo.get_piece(mut m: SpanMemo, view: SpanView, piece: calc_value.GridArea) -> Option<SpanSummary> {
+    if !m.enabled {
+        return .None
+    }
+    match m.view {
+        .Some(v) => {
+            if v != view {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let hit: Option<SpanSummary> = m.pieces.get_cloned(piece)
+    if hit is .Some(_) {
+        m.pieces_given = m.pieces_given + 1u64
+    }
+    hit
+}
+
+/// Caches a settled column-piece summary (`found.versions.pending == 0`). Ignores unsettled
+/// summaries and resets the piece cache when reaching `MOST_PIECES` (`1 << 14`).
+pub fn SpanMemo.put_piece(
+    mut m: SpanMemo,
+    view: SpanView,
+    piece: calc_value.GridArea,
+    found: SpanSummary,
+) {
+    if !m.enabled || found.versions.pending != 0u64 {
+        return
+    }
+    m.begin(view)
+    if m.pieces.len() >= MOST_PIECES {
+        m.pieces.clear()
+    }
+    m.pieces.insert(piece, found)
+}
+
+/// Drops every cached area intersecting `filled` (called when a staged spill footprint lands).
+pub fn SpanMemo.drop_meeting(mut m: SpanMemo, filled: calc_value.GridArea) {
+    let to_drop: Vec<calc_value.GridArea> = []
+    let ks: [calc_value.GridArea] = m.areas.keys_view()
+    let i: u64 = 0u64
+    let n: u64 = ks.len()
+    while i < n {
+        if areas_meet(ks[i], filled) {
+            to_drop.push(ks[i])
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < to_drop.len() {
+        let _rm: Option<SpanSummary> = m.areas.remove(to_drop[j])
+        j = j + 1u64
+    }
+}
+
+pub fn SpanMemo.len(m: SpanMemo) -> u64 { m.areas.len() }
+pub fn SpanMemo.pieces_len(m: SpanMemo) -> u64 { m.pieces.len() }
+pub fn SpanMemo.view_of_memo(m: SpanMemo) -> Option<SpanView> { m.view }

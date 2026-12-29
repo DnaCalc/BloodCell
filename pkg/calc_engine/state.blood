@@ -1,0 +1,4550 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// EngineState, SlotMap + Lockstep NodeMeta.SoA, AnchorIndex, Bindings,
+// Slots<T>, ReadersCache, LinkedWorkbooks, AsyncReturns, Pinned & PivotResults
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/{state,slots,linked,external,pinned}.rs
+// ---------------------------------------------------------------------------
+
+/// Default maximum reader edges in a recalculation closure (`1 << 27`).
+pub const CLOSURE_EDGE_LIMIT: u64 = 1u64 << 27u64
+
+/// `no_longer_read` pair cutoff: linear scan up to 1024 pairs, else `Set`.
+pub const NO_LONGER_READ_CUTOFF: u64 = 1024u64
+
+/// `NodeMeta.flags` bitmasks (kept in 100% lockstep with `std.SlotMap<FormulaNode>`).
+pub const META_FLAG_VOLATILE: u8 = 1u8
+pub const META_FLAG_ENTERED: u8 = 2u8
+pub const META_FLAG_CYCLIC: u8 = 4u8
+pub const META_FLAG_IS_TABLE: u8 = 8u8
+pub const META_FLAG_BOUND: u8 = 16u8
+
+/// `NodeMeta.role` tags.
+pub const META_ROLE_CELL: u8 = 0u8
+pub const META_ROLE_LEGACY_CELL: u8 = 1u8
+pub const META_ROLE_LEGACY_FILL: u8 = 2u8
+pub const META_ROLE_SPILL: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Slots<T> (sparse BTreeMap -> dense Vec at >= 25% occupancy, slots.rs)
+// ---------------------------------------------------------------------------
+
+priv fn div_ceil_4(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else {
+        ((n - 1u64) / 4u64) + 1u64
+    }
+}
+
+/// Slot-indexed storage that stays sparse for small closures and promotes to
+/// direct-indexed dense storage at >= 25% occupancy, preserving ascending slot order.
+pub enum Slots<T> {
+    Sparse {
+        entries: std.BTreeMap<u32, T>
+        slots: u64
+    }
+    Dense {
+        entries: Vec<Option<T>>
+    }
+}
+
+pub fn Slots.new<T>(slots: u64, expected: u64) -> Slots<T> {
+    if expected > 0u64 && expected >= div_ceil_4(slots) {
+        let entries: Vec<Option<T>> = Vec.with_capacity(slots)
+        let i: u64 = 0u64
+        while i < slots {
+            entries.push(.None)
+            i = i + 1u64
+        }
+        .Dense { entries: move entries }
+    } else {
+        .Sparse { entries: std.BTreeMap.new(), slots }
+    }
+}
+
+pub fn Slots.is_dense<T>(s: Slots<T>) -> bool {
+    s is .Dense { .. }
+}
+
+pub fn Slots.get_view<T>(s: Slots<T>, slot: u32) -> Option<view T> {
+    match s {
+        .Sparse { entries, .. } => entries.get_view(slot)
+        .Dense { entries } => {
+            let idx: u64 = slot.to_u64()
+            match entries.get_view(idx) {
+                .Some(opt) => match opt {
+                    .Some(v) => .Some(v)
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+pub fn Slots.remove<T: std.Storable>(mut s: Slots<T>, slot: u32) -> Option<T> {
+    let cur: Slots<T> = std.mem.replace(mut s, .Dense { entries: [] })
+    match cur {
+        .Sparse { entries, slots } => {
+            let out: Option<T> = entries.remove(slot)
+            s = .Sparse { entries: move entries, slots }
+            out
+        }
+        .Dense { entries } => {
+            let idx: u64 = slot.to_u64()
+            let out: Option<T> = if idx < entries.len() {
+                match vec_replace_opt<Option<T>>(mut entries, idx, .None) {
+                    .Some(inner) => inner
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            s = .Dense { entries: move entries }
+            out
+        }
+    }
+}
+
+pub fn Slots.reserve_dense<T: std.Storable>(mut s: Slots<T>, slots: u64) {
+    let cur: Slots<T> = std.mem.replace(mut s, .Dense { entries: [] })
+    match cur {
+        .Dense { entries } => {
+            s = .Dense { entries: move entries }
+        }
+        .Sparse { entries, .. } => {
+            let size: u64 = slots
+            let items: Vec<(u32, T)> = []
+            while true {
+                match entries.pop_first() {
+                    .Some((k, v)) => {
+                        let need: u64 = k.to_u64() + 1u64
+                        if need > size {
+                            size = need
+                        }
+                        items.push((k, move v))
+                    }
+                    .None => break
+                }
+            }
+            let dense: Vec<Option<T>> = Vec.with_capacity(size)
+            let i: u64 = 0u64
+            while i < size {
+                dense.push(.None)
+                i = i + 1u64
+            }
+            for item in move items {
+                let idx: u64 = item.0.to_u64()
+                vec_set<Option<T>>(mut dense, idx, .Some(move item.1))
+            }
+            s = .Dense { entries: move dense }
+        }
+    }
+}
+
+pub fn Slots.insert<T: std.Storable>(mut s: Slots<T>, slot: u32, move value: T) {
+    let cur: Slots<T> = std.mem.replace(mut s, .Dense { entries: [] })
+    match cur {
+        .Sparse { entries, slots } => {
+            entries.insert(slot, move value)
+            let promote: bool = entries.len() >= div_ceil_4(slots)
+            s = .Sparse { entries: move entries, slots }
+            if promote {
+                s.reserve_dense(slots)
+            }
+        }
+        .Dense { entries } => {
+            let idx: u64 = slot.to_u64()
+            let need: u64 = idx + 1u64
+            if entries.len() < need {
+                entries.reserve(need - entries.len())
+                while entries.len() < need {
+                    entries.push(.None)
+                }
+            }
+            vec_set<Option<T>>(mut entries, idx, .Some(move value))
+            s = .Dense { entries: move entries }
+        }
+    }
+}
+
+pub fn Slots.into_values<T>(move s: Slots<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    match s {
+        .Sparse { entries, .. } => {
+            while true {
+                match entries.pop_first() {
+                    .Some((_, v)) => out.push(move v)
+                    .None => break
+                }
+            }
+        }
+        .Dense { entries } => {
+            for item in move entries {
+                match item {
+                    .Some(v) => out.push(move v)
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Slots.values_cloned<T: std.Clone>(s: Slots<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    match s {
+        .Sparse { entries, .. } => {
+            entries.for_each { _k, v => out.push(v.clone()) }
+        }
+        .Dense { entries } => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                match entries[i] {
+                    .Some(v) => out.push(v.clone())
+                    .None => {}
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn Slots.for_each_view<T>(s: Slots<T>, f: (u32, view T) -> ()) {
+    match s {
+        .Sparse { entries, .. } => {
+            entries.for_each { k, v => f(k, v) }
+        }
+        .Dense { entries } => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                match entries[i] {
+                    .Some(v) => f(i.to_u32(), v)
+                    .None => {}
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ArrayRole, Binding, NodeMeta (@derive(std.SoA)), FormulaNode
+// ---------------------------------------------------------------------------
+
+/// How a bound formula's result fills cells.
+@derive(Copy, Eq, Hash, Show)
+pub enum ArrayRole {
+    Cell
+    LegacyCell
+    LegacyFill { area: calc_value.GridArea }
+    Spill
+}
+
+pub fn ArrayRole.tag(role: ArrayRole) -> u8 {
+    match role {
+        .Cell => META_ROLE_CELL
+        .LegacyCell => META_ROLE_LEGACY_CELL
+        .LegacyFill { .. } => META_ROLE_LEGACY_FILL
+        .Spill => META_ROLE_SPILL
+    }
+}
+
+/// Compact hot metadata kept in 100% lockstep `NodeMeta.SoA` alongside `std.SlotMap<FormulaNode>`.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct NodeMeta {
+    pub slot: u32
+    pub generation: u32
+    pub sheet_slot: u32
+    pub row: u32
+    pub col: u32
+    pub flags: u8
+    pub role: u8
+}
+
+/// One formula participant of the dependency graph.
+pub struct FormulaNode {
+    pub id: calc_value.NodeId
+    pub anchor: calc_value.CellKey
+    pub prerequisites: Option<Vec<Prerequisite>>
+    pub dynamic: Vec<Prerequisite>
+    pub cached_instance: Option<calc_fml.FormulaInstance>
+    pub role: ArrayRole
+    pub is_table_cell: bool
+    pub name_bindings: Vec<calc_fml.NameBindingProof>
+    pub callable_bindings: Vec<calc_fml.CallableBindingProof>
+    pub plan_id: Option<calc_fml.PlanId>
+}
+
+pub fn FormulaNode.id(n: FormulaNode) -> calc_value.NodeId { n.id }
+pub fn FormulaNode.anchor(n: FormulaNode) -> calc_value.CellKey { n.anchor }
+
+pub fn FormulaNode.prerequisites(n: FormulaNode) -> Option<[Prerequisite]> {
+    match n.prerequisites {
+        .Some(ps) => .Some(ps.view_of())
+        .None => .None
+    }
+}
+
+pub fn FormulaNode.dynamic_prerequisites(n: FormulaNode) -> [Prerequisite] {
+    n.dynamic.view_of()
+}
+
+pub fn FormulaNode.cached_instance(n: FormulaNode) -> Option<view calc_fml.FormulaInstance> {
+    match n.cached_instance {
+        .Some(inst) => .Some(inst)
+        .None => .None
+    }
+}
+
+pub fn FormulaNode.role(n: FormulaNode) -> ArrayRole { n.role }
+pub fn FormulaNode.is_table_cell(n: FormulaNode) -> bool { n.is_table_cell }
+pub fn FormulaNode.name_bindings(n: FormulaNode) -> [calc_fml.NameBindingProof] { n.name_bindings.view_of() }
+pub fn FormulaNode.callable_bindings(n: FormulaNode) -> [calc_fml.CallableBindingProof] { n.callable_bindings.view_of() }
+pub fn FormulaNode.plan_id(n: FormulaNode) -> Option<calc_fml.PlanId> { n.plan_id }
+
+/// Why `EngineState.set_prerequisites` refused.
+@derive(Copy, Eq, Hash, Show)
+pub enum PrerequisiteError {
+    StaleInputs { engine: AuthoredRevision, inputs: AuthoredRevision }
+    UnknownNode { node: calc_value.NodeId }
+    UnknownName { id: calc_value.NameId }
+    UnknownSheet { sheet: calc_value.SheetId }
+}
+
+/// A formula node's bound plan, refusal, or data-table descriptor.
+pub enum Binding {
+    Placed { instance: calc_fml.FormulaInstance, plan_id: Option<calc_fml.PlanId>, role: ArrayRole }
+    Refused { refusal: NotModeled }
+    DataTable { table: DataTable }
+}
+
+pub fn Binding.clone_binding(b: Binding) -> Binding {
+    match b {
+        .Placed { instance, plan_id, role } => {
+            let plan: calc_fml.CompiledPlan = instance.plan_view().to_owned()
+            let anchor: calc_fml.FormulaAnchor = instance.anchor_of()
+            let inst: calc_fml.FormulaInstance = match plan_id {
+                .Some(pid) => calc_fml.instantiate_plan(plan, pid, anchor)
+                .None => calc_fml.instantiate(plan, anchor)
+            }
+            .Placed { instance: move inst, plan_id, role }
+        }
+        .Refused { refusal } => .Refused { refusal: refusal.clone() }
+        .DataTable { table } => .DataTable { table }
+    }
+}
+
+/// Link target pair `(target, absolute_target)` of an external workbook.
+@derive(Eq, Hash, Show)
+pub struct LinkTarget {
+    pub target: Option<str>
+    pub absolute_target: Option<str>
+}
+
+pub fn link_target(book: ExternalBook) -> LinkTarget {
+    LinkTarget {
+        target: book.target.clone(),
+        absolute_target: book.absolute_target.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AnchorIndex (dense AnchorGrid when <= 2^24 && <= 4*n + 4096 + by_column)
+// ---------------------------------------------------------------------------
+
+priv struct AnchorGrid {
+    top: u32
+    left: u32
+    rows: u32
+    columns: u32
+    cells: Vec<Option<calc_value.NodeId>>
+}
+
+priv fn AnchorGrid.position(g: AnchorGrid, at: calc_value.CellKey) -> Option<u64> {
+    if at.row() < g.top || at.column() < g.left {
+        return .None
+    }
+    let r: u32 = at.row() - g.top
+    let c: u32 = at.column() - g.left
+    if r < g.rows && c < g.columns {
+        .Some((r.to_u64() * g.columns.to_u64()) + c.to_u64())
+    } else {
+        .None
+    }
+}
+
+pub struct AnchorIndex {
+    grids: Vec<Option<(calc_value.SheetId, AnchorGrid)>>
+    other: Map<calc_value.CellKey, calc_value.NodeId>
+    by_column: std.BTreeMap<(calc_value.SheetId, u32, u32), calc_value.NodeId>
+}
+
+pub fn AnchorIndex.new() -> AnchorIndex {
+    AnchorIndex {
+        grids: [],
+        other: Map.new(),
+        by_column: std.BTreeMap.new(),
+    }
+}
+
+impl std.Default for AnchorIndex {
+    fn default() -> AnchorIndex { AnchorIndex.new() }
+}
+
+@derive(Copy)
+priv struct SheetBounds {
+    top: u32
+    left: u32
+    bottom: u32
+    right: u32
+    count: u64
+}
+
+pub fn AnchorIndex.build(anchors: std.BTreeMap<calc_value.CellKey, calc_value.NodeId>) -> AnchorIndex {
+    let idx: AnchorIndex = AnchorIndex.new()
+    let bounds: std.BTreeMap<calc_value.SheetId, SheetBounds> = std.BTreeMap.new()
+    anchors.for_each { at, _node =>
+        let sh: calc_value.SheetId = at.sheet()
+        let cur: SheetBounds = match bounds.remove(sh) {
+            .Some(b) => b
+            .None => SheetBounds {
+                top: std.u32.MAX,
+                left: std.u32.MAX,
+                bottom: 0u32,
+                right: 0u32,
+                count: 0u64,
+            }
+        }
+        if at.row() < cur.top { cur.top = at.row() }
+        if at.column() < cur.left { cur.left = at.column() }
+        if at.row() > cur.bottom { cur.bottom = at.row() }
+        if at.column() > cur.right { cur.right = at.column() }
+        cur.count = cur.count + 1u64
+        bounds.insert(sh, cur)
+    }
+    bounds.for_each { sh, b =>
+        let rows: u32 = (b.bottom - b.top) + 1u32
+        let cols: u32 = (b.right - b.left) + 1u32
+        let area: u64 = rows.to_u64() * cols.to_u64()
+        if area <= (1u64 << 24u64) && area <= (4u64 * b.count) + 4096u64 {
+            let slot: u64 = sh.slot().to_u64()
+            let need: u64 = slot + 1u64
+            if idx.grids.len() < need {
+                idx.grids.reserve(need - idx.grids.len())
+                while idx.grids.len() < need {
+                    idx.grids.push(.None)
+                }
+            }
+            let cells: Vec<Option<calc_value.NodeId>> = Vec.with_capacity(area)
+            let i: u64 = 0u64
+            while i < area {
+                cells.push(.None)
+                i = i + 1u64
+            }
+            let grid: AnchorGrid = AnchorGrid {
+                top: b.top,
+                left: b.left,
+                rows,
+                columns: cols,
+                cells: move cells,
+            }
+            vec_set(mut idx.grids, slot, .Some((sh, move grid)))
+        }
+    }
+    anchors.for_each { at, node =>
+        idx.insert(at, node)
+    }
+    idx
+}
+
+pub fn AnchorIndex.get(idx: AnchorIndex, at: calc_value.CellKey) -> Option<calc_value.NodeId> {
+    let slot: u64 = at.sheet().slot().to_u64()
+    if slot < idx.grids.len() {
+        match idx.grids[slot] {
+            .Some((held, grid)) => {
+                if held == at.sheet() {
+                    match grid.position(at) {
+                        .Some(pos) => return grid.cells[pos]
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    idx.other.get_cloned(at)
+}
+
+pub fn AnchorIndex.insert(mut idx: AnchorIndex, at: calc_value.CellKey, node: calc_value.NodeId) {
+    idx.by_column.insert((at.sheet(), at.column(), at.row()), node)
+    let slot: u64 = at.sheet().slot().to_u64()
+    if slot < idx.grids.len() {
+        let taken: Option<(calc_value.SheetId, AnchorGrid)> = match vec_replace_opt(mut idx.grids, slot, .None) {
+            .Some(inner) => inner
+            .None => .None
+        }
+        match taken {
+            .Some((held, grid)) => {
+                let stored: bool = false
+                if held == at.sheet() {
+                    match grid.position(at) {
+                        .Some(pos) => {
+                            vec_set(mut grid.cells, pos, .Some(node))
+                            stored = true
+                        }
+                        .None => {}
+                    }
+                }
+                vec_set(mut idx.grids, slot, .Some((held, move grid)))
+                if stored {
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    idx.other.insert(at, node)
+}
+
+pub fn AnchorIndex.remove(mut idx: AnchorIndex, at: calc_value.CellKey) {
+    let _rm_col: Option<calc_value.NodeId> = idx.by_column.remove((at.sheet(), at.column(), at.row()))
+    let slot: u64 = at.sheet().slot().to_u64()
+    if slot < idx.grids.len() {
+        let taken: Option<(calc_value.SheetId, AnchorGrid)> = match vec_replace_opt(mut idx.grids, slot, .None) {
+            .Some(inner) => inner
+            .None => .None
+        }
+        match taken {
+            .Some((held, grid)) => {
+                let removed: bool = false
+                if held == at.sheet() {
+                    match grid.position(at) {
+                        .Some(pos) => {
+                            vec_set(mut grid.cells, pos, .None)
+                            removed = true
+                        }
+                        .None => {}
+                    }
+                }
+                vec_set(mut idx.grids, slot, .Some((held, move grid)))
+                if removed {
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    let _rm_other: Option<calc_value.NodeId> = idx.other.remove(at)
+}
+
+pub fn AnchorIndex.in_columns(idx: AnchorIndex, area: calc_value.GridArea) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    let sheet: calc_value.SheetId = area.sheet()
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let col: u32 = first.column()
+    while col <= last.column() {
+        let lo: (calc_value.SheetId, u32, u32) = (sheet, col, first.row())
+        let hi: (calc_value.SheetId, u32, u32) = (sheet, col, last.row())
+        idx.by_column.for_each_range(.Included { value: lo }, .Included { value: hi }) { _k, node =>
+            out.push(node)
+        }
+        col = col + 1u32
+    }
+    out
+}
+
+@derive(Copy)
+priv struct ColLimitStop {}
+
+pub fn AnchorIndex.in_columns_bounded(
+    idx: AnchorIndex,
+    area: calc_value.GridArea,
+    limit: u64,
+) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    if limit == 0u64 {
+        return out
+    }
+    let sheet: calc_value.SheetId = area.sheet()
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let col: u32 = first.column()
+    while col <= last.column() && out.len() < limit {
+        let lo: (calc_value.SheetId, u32, u32) = (sheet, col, first.row())
+        let hi: (calc_value.SheetId, u32, u32) = (sheet, col, last.row())
+        let _stopped: bool = try {
+            idx.by_column.for_each_range(.Included { value: lo }, .Included { value: hi }) { _k, node =>
+                out.push(node)
+                if out.len() >= limit {
+                    fail ColLimitStop {}
+                }
+            }
+            false
+        } catch {
+            ColLimitStop {} => true
+        }
+        col = col + 1u32
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bindings (slot-indexed bindings + spill_slots + week_slots)
+// ---------------------------------------------------------------------------
+
+pub struct Bindings {
+    slots: Vec<Option<(calc_value.NodeId, Binding)>>
+    held: u64
+    spill_slots: std.BTreeSet<u32>
+    week_slots: std.BTreeSet<u32>
+    spill_columns_valid: bool
+    spill_columns: std.BTreeMap<(calc_value.SheetId, u32), Vec<(u32, calc_value.NodeId)>>
+}
+
+pub fn Bindings.new() -> Bindings {
+    Bindings {
+        slots: [],
+        held: 0u64,
+        spill_slots: std.BTreeSet.new(),
+        week_slots: std.BTreeSet.new(),
+        spill_columns_valid: false,
+        spill_columns: std.BTreeMap.new(),
+    }
+}
+
+impl std.Default for Bindings {
+    fn default() -> Bindings { Bindings.new() }
+}
+
+pub fn Bindings.clone_bindings(b: Bindings) -> Bindings {
+    let slots: Vec<Option<(calc_value.NodeId, Binding)>> = Vec.with_capacity(b.slots.len())
+    let i: u64 = 0u64
+    while i < b.slots.len() {
+        match b.slots[i] {
+            .Some((node, bnd)) => slots.push(.Some((node, bnd.clone_binding())))
+            .None => slots.push(.None)
+        }
+        i = i + 1u64
+    }
+    let sp: std.BTreeSet<u32> = std.BTreeSet.new()
+    b.spill_slots.for_each { s => let _ins: bool = sp.insert(s) }
+    let wk: std.BTreeSet<u32> = std.BTreeSet.new()
+    b.week_slots.for_each { s => let _ins: bool = wk.insert(s) }
+    Bindings {
+        slots: move slots,
+        held: b.held,
+        spill_slots: move sp,
+        week_slots: move wk,
+        spill_columns_valid: false,
+        spill_columns: std.BTreeMap.new(),
+    }
+}
+
+pub fn Bindings.len(b: Bindings) -> u64 { b.held }
+
+pub fn Bindings.get_view(b: Bindings, node: calc_value.NodeId) -> Option<view Binding> {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= b.slots.len() {
+        return .None
+    }
+    match b.slots[slot] {
+        .Some((held, bnd)) => if held == node { .Some(bnd) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Bindings.contains_key(b: Bindings, node: calc_value.NodeId) -> bool {
+    b.get_view(node) is .Some(_)
+}
+
+pub fn Bindings.alone_with_week(b: Bindings, node: calc_value.NodeId) -> bool {
+    b.week_slots.len() == 1u64 && b.week_slots.contains(node.slot())
+}
+
+pub fn Bindings.anchors_moved(mut b: Bindings) {
+    b.spill_columns_valid = false
+    b.spill_columns.clear()
+}
+
+pub fn Bindings.spill_nodes(b: Bindings) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(b.spill_slots.len())
+    b.spill_slots.for_each { slot =>
+        let idx: u64 = slot.to_u64()
+        if idx < b.slots.len() {
+            match b.slots[idx] {
+                .Some((node, _)) => out.push(node)
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn Bindings.all_nodes(b: Bindings) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(b.held)
+    let i: u64 = 0u64
+    while i < b.slots.len() {
+        match b.slots[i] {
+            .Some((node, _)) => out.push(node)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn binding_uses_week(bnd: Binding) -> bool {
+    match bnd {
+        .Placed { instance, .. } => {
+            let plan: view calc_fml.CompiledPlan = instance.plan_view()
+            let calls: Vec<calc_func.FunctionCallTarget> = plan.calls()
+            let i: u64 = 0u64
+            while i < calls.len() {
+                if calls[i].uses_context(.WeekState) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            let vals: Vec<calc_func.FunctionCallTarget> = plan.function_values()
+            let j: u64 = 0u64
+            while j < vals.len() {
+                if vals[j].uses_context(.WeekState) {
+                    return true
+                }
+                j = j + 1u64
+            }
+            false
+        }
+        .DataTable { .. } => true
+        .Refused { .. } => false
+    }
+}
+
+pub fn Bindings.insert(mut b: Bindings, node: calc_value.NodeId, move binding: Binding) {
+    let slot: u64 = node.slot().to_u64()
+    let need: u64 = slot + 1u64
+    if b.slots.len() < need {
+        b.slots.reserve(need - b.slots.len())
+        while b.slots.len() < need {
+            b.slots.push(.None)
+        }
+    }
+    let is_spill: bool = match binding {
+        .Placed { role: .Spill, .. } => true
+        _ => false
+    }
+    if is_spill {
+        let _ins: bool = b.spill_slots.insert(node.slot())
+        b.spill_columns_valid = false
+        b.spill_columns.clear()
+    } else if b.spill_slots.remove(node.slot()) {
+        b.spill_columns_valid = false
+        b.spill_columns.clear()
+    }
+    if binding_uses_week(binding) {
+        let _ins: bool = b.week_slots.insert(node.slot())
+    } else {
+        let _rm: bool = b.week_slots.remove(node.slot())
+    }
+    let was_none: bool = b.slots[slot] is .None
+    vec_set(mut b.slots, slot, .Some((node, move binding)))
+    if was_none {
+        b.held = b.held + 1u64
+    }
+}
+
+pub fn Bindings.remove(mut b: Bindings, node: calc_value.NodeId) {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= b.slots.len() {
+        return
+    }
+    let matches_node: bool = match b.slots[slot] {
+        .Some((held, _)) => held == node
+        .None => false
+    }
+    if !matches_node {
+        return
+    }
+    if b.spill_slots.remove(node.slot()) {
+        b.spill_columns_valid = false
+        b.spill_columns.clear()
+    }
+    let _rm: bool = b.week_slots.remove(node.slot())
+    vec_set(mut b.slots, slot, .None)
+    if b.held > 0u64 {
+        b.held = b.held - 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReadersCache & Levels (cached topo order & parallel levels, invalidated on epoch)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ReadersKey {
+    pub index_epoch: u64
+    pub spill_epoch: u64
+    pub anchor_epoch: u64
+    pub tables_deferred: bool
+    pub sheets: Vec<calc_value.SheetId>
+}
+
+pub fn ReadersKey.of(state: EngineState, inputs: ModelRoot) -> ReadersKey {
+    let entries: [SheetEntry] = inputs.sheets()
+    let sheets: Vec<calc_value.SheetId> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        sheets.push(entries[i].id)
+        i = i + 1u64
+    }
+    ReadersKey {
+        index_epoch: state.index.epoch(),
+        spill_epoch: state.spill_epoch,
+        anchor_epoch: state.anchor_epoch,
+        tables_deferred: state.tables_deferred,
+        sheets: move sheets,
+    }
+}
+
+pub struct CachedReaders {
+    pub node: calc_value.NodeId
+    pub anchor: calc_value.CellKey
+    pub direct: Vec<calc_value.NodeId>
+    pub groups: Vec<ReadGroup>
+}
+
+@derive(Eq, Show)
+pub struct Levels {
+    pub level: Vec<u32>
+    pub starts: Vec<u64>
+    pub grouped: Vec<u64>
+}
+
+pub struct ReadersCache {
+    pub key: Option<ReadersKey>
+    pub entries: Vec<Option<CachedReaders>>
+    pub groups: Map<ReadGroup, Vec<calc_value.NodeId>>
+    pub ranks: Vec<u32>
+    pub full_order: Option<Vec<calc_value.NodeId>>
+    pub full_levels: Option<Levels>
+}
+
+pub fn ReadersCache.new() -> ReadersCache {
+    ReadersCache {
+        key: .None,
+        entries: [],
+        groups: Map.new(),
+        ranks: [],
+        full_order: .None,
+        full_levels: .None,
+    }
+}
+
+impl std.Default for ReadersCache {
+    fn default() -> ReadersCache { ReadersCache.new() }
+}
+
+pub fn ReadersCache.validate(mut rc: ReadersCache, state: EngineState, inputs: ModelRoot) {
+    let k: ReadersKey = ReadersKey.of(state, inputs)
+    match rc.key {
+        .Some(prev) => {
+            if prev == k {
+                return
+            }
+        }
+        .None => {}
+    }
+    rc.entries.clear()
+    rc.groups.clear()
+    rc.full_order = .None
+    rc.full_levels = .None
+    rc.ranks.clear()
+    let n: u64 = state.slot_to_key.len()
+    let i: u64 = 0u64
+    while i < n {
+        rc.ranks.push(std.u32.MAX)
+        i = i + 1u64
+    }
+    let rank: u32 = 0u32
+    state.by_anchor.for_each { _at, node =>
+        let slot: u64 = node.slot().to_u64()
+        if slot < rc.ranks.len() {
+            vec_set(mut rc.ranks, slot, rank)
+        }
+        rank = rank + 1u32
+    }
+    rc.key = .Some(move k)
+}
+
+pub fn ReadersCache.rank(rc: ReadersCache, node: calc_value.NodeId) -> u32 {
+    let slot: u64 = node.slot().to_u64()
+    if slot < rc.ranks.len() { rc.ranks[slot] } else { std.u32.MAX }
+}
+
+pub fn ReadersCache.get(
+    rc: ReadersCache,
+    node: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+) -> Option<view CachedReaders> {
+    let slot: u64 = node.slot().to_u64()
+    if slot >= rc.entries.len() {
+        return .None
+    }
+    match rc.entries[slot] {
+        .Some(held) => {
+            if held.node == node && held.anchor == anchor { .Some(held) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+pub fn ReadersCache.insert(
+    mut rc: ReadersCache,
+    node: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+    move direct: Vec<calc_value.NodeId>,
+    move groups: Vec<ReadGroup>,
+) {
+    let slot: u64 = node.slot().to_u64()
+    let need: u64 = slot + 1u64
+    if rc.entries.len() < need {
+        rc.entries.reserve(need - rc.entries.len())
+        while rc.entries.len() < need {
+            rc.entries.push(.None)
+        }
+    }
+    vec_set(mut rc.entries, slot, .Some(CachedReaders { node, anchor, direct, groups }))
+}
+
+pub fn ReadersCache.group(rc: ReadersCache, group: ReadGroup) -> Option<[calc_value.NodeId]> {
+    match rc.groups.get_view(group) {
+        .Some(xs) => .Some(xs.view_of())
+        .None => .None
+    }
+}
+
+pub fn ReadersCache.insert_group(mut rc: ReadersCache, group: ReadGroup, move readers: Vec<calc_value.NodeId>) {
+    rc.groups.insert(group, move readers)
+}
+
+pub fn ReadersCache.clear(mut rc: ReadersCache) {
+    rc.key = .None
+    rc.entries.clear()
+    rc.groups.clear()
+    rc.ranks.clear()
+    rc.full_order = .None
+    rc.full_levels = .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Collapsed-Pivot Results (Campaign 1 scope: kept_results.rs:320)
+// ---------------------------------------------------------------------------
+
+/// Materialized pivot output (Campaign 1: collapsed-pivot `#SPILL!` at `table.area.first()`).
+pub struct PivotResults {
+    pub cells: std.BTreeMap<calc_value.CellKey, (calc_value.CalcValue, Calculation)>
+    pub number_formats: std.BTreeMap<calc_value.CellKey, u32>
+    pub issues: Vec<str>
+}
+
+pub fn PivotResults.new() -> PivotResults {
+    PivotResults {
+        cells: std.BTreeMap.new(),
+        number_formats: std.BTreeMap.new(),
+        issues: [],
+    }
+}
+
+impl std.Default for PivotResults {
+    fn default() -> PivotResults { PivotResults.new() }
+}
+
+pub fn PivotResults.clone_pivots(p: PivotResults) -> PivotResults {
+    let cells: std.BTreeMap<calc_value.CellKey, (calc_value.CalcValue, Calculation)> = std.BTreeMap.new()
+    p.cells.for_each { at, pair =>
+        cells.insert(at, (pair.0.clone(), pair.1.clone_calc()))
+    }
+    let fmts: std.BTreeMap<calc_value.CellKey, u32> = std.BTreeMap.new()
+    p.number_formats.for_each { at, fmt =>
+        fmts.insert(at, fmt)
+    }
+    PivotResults {
+        cells: move cells,
+        number_formats: move fmts,
+        issues: p.issues.clone(),
+    }
+}
+
+/// Computes collapsed-pivot `#SPILL!` entries for `inputs.definitions.all_collapsed_pivots()`.
+pub fn PivotResults.calculate_collapsed(
+    inputs: ModelRoot,
+    tick: CalcTick,
+) -> PivotResults {
+    let out: PivotResults = PivotResults.new()
+    let pivots: Vec<(calc_value.SheetId, CollapsedPivot)> = inputs.definitions.all_collapsed_pivots()
+    let i: u64 = 0u64
+    while i < pivots.len() {
+        let p: CollapsedPivot = pivots[i].1
+        if p.collapsed {
+            let calc: Calculation = Calculation.new(
+                inputs.revision(),
+                tick,
+                calc_value.NumericMode.default(),
+            )
+            out.cells.insert(p.area.first(), (calc_value.CalcValue.error(.Spill), move calc))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn PivotResults.has_collapsed(inputs: ModelRoot) -> bool {
+    let pivots: Vec<(calc_value.SheetId, CollapsedPivot)> = inputs.definitions.all_collapsed_pivots()
+    let i: u64 = 0u64
+    while i < pivots.len() {
+        if pivots[i].1.collapsed {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Linked Workbooks (linked.rs)
+// ---------------------------------------------------------------------------
+
+pub struct LinkedValue {
+    pub value: calc_value.CalcValue
+    pub calculation: Option<Calculation>
+}
+
+impl std.Eq for LinkedValue {
+    fn eq(a: LinkedValue, b: LinkedValue) -> bool {
+        a.value == b.value && a.calculation == b.calculation
+    }
+}
+
+pub fn LinkedValue.clone_val(v: LinkedValue) -> LinkedValue {
+    let calc: Option<Calculation> = match v.calculation {
+        .Some(c) => .Some(c.clone_calc())
+        .None => .None
+    }
+    LinkedValue { value: v.value.clone(), calculation: move calc }
+}
+
+pub struct LinkedSheet {
+    pub name: str
+    pub cells: std.BTreeMap<(u32, u32), Option<LinkedValue>>
+    pub blank_proven: bool
+}
+
+impl std.Eq for LinkedSheet {
+    fn eq(a: LinkedSheet, b: LinkedSheet) -> bool {
+        if a.name != b.name || a.blank_proven != b.blank_proven || a.cells.len() != b.cells.len() {
+            return false
+        }
+        let same: bool = true
+        a.cells.for_each { k, va =>
+            if same {
+                match b.cells.get_view(k) {
+                    .Some(vb) => if va != vb { same = false }
+                    .None => same = false
+                }
+            }
+        }
+        same
+    }
+}
+
+pub fn LinkedSheet.clone_sheet(s: LinkedSheet) -> LinkedSheet {
+    let cells: std.BTreeMap<(u32, u32), Option<LinkedValue>> = std.BTreeMap.new()
+    s.cells.for_each { k, v =>
+        let cv: Option<LinkedValue> = match v {
+            .Some(lv) => .Some(lv.clone_val())
+            .None => .None
+        }
+        cells.insert(k, move cv)
+    }
+    LinkedSheet {
+        name: s.name.clone(),
+        cells: move cells,
+        blank_proven: s.blank_proven,
+    }
+}
+
+/// Immutable source snapshot captured from another workbook's `EngineState`.
+/// File caches never enter a `LinkedWorkbookSnapshot`.
+pub struct LinkedWorkbookSnapshot {
+    id: u64
+    revision: AuthoredRevision
+    workbook: WorkbookInstanceId
+    results: ReadViewId
+    pub sheets: Vec<LinkedSheet>
+}
+
+impl std.Eq for LinkedWorkbookSnapshot {
+    fn eq(a: LinkedWorkbookSnapshot, b: LinkedWorkbookSnapshot) -> bool {
+        a.id == b.id
+    }
+}
+
+impl std.Hash for LinkedWorkbookSnapshot {
+    fn hash(s: LinkedWorkbookSnapshot) -> u64 {
+        std.hash.mix64(s.id)
+    }
+}
+
+impl std.Show for LinkedWorkbookSnapshot {
+    fn show(s: LinkedWorkbookSnapshot, mut out: str) {
+        out.push("LinkedWorkbookSnapshot { id: ")
+        std.Show.show(s.id, mut out)
+        out.push(" }")
+    }
+}
+
+pub fn LinkedWorkbookSnapshot.clone_snapshot(s: LinkedWorkbookSnapshot) -> LinkedWorkbookSnapshot {
+    let sheets: Vec<LinkedSheet> = Vec.with_capacity(s.sheets.len())
+    let i: u64 = 0u64
+    while i < s.sheets.len() {
+        sheets.push(s.sheets[i].clone_sheet())
+        i = i + 1u64
+    }
+    LinkedWorkbookSnapshot {
+        id: s.id,
+        revision: s.revision,
+        workbook: s.workbook,
+        results: s.results,
+        sheets: move sheets,
+    }
+}
+
+pub fn LinkedWorkbookSnapshot.id(s: LinkedWorkbookSnapshot) -> u64 { s.id }
+pub fn LinkedWorkbookSnapshot.revision(s: LinkedWorkbookSnapshot) -> AuthoredRevision { s.revision }
+pub fn LinkedWorkbookSnapshot.workbook(s: LinkedWorkbookSnapshot) -> WorkbookInstanceId { s.workbook }
+pub fn LinkedWorkbookSnapshot.results(s: LinkedWorkbookSnapshot) -> ReadViewId { s.results }
+
+pub fn LinkedWorkbookSnapshot.sheet(s: LinkedWorkbookSnapshot, name: str) -> Option<view LinkedSheet> {
+    let i: u64 = 0u64
+    while i < s.sheets.len() {
+        if calc_value.workbook_names_equal(s.sheets[i].name, name) {
+            return .Some(s.sheets[i])
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn LinkedWorkbookSnapshot.calculation(
+    s: LinkedWorkbookSnapshot,
+    sheet: str,
+    row: u32,
+    column: u32,
+) -> Option<Calculation> {
+    let .Some(sh) = s.sheet(sheet) else { return .None }
+    match sh.cells.get_view((row, column)) {
+        .Some(.Some(lv)) => match lv.calculation {
+            .Some(c) => .Some(c.clone_calc())
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn linked_same_inputs(a: LinkedWorkbookSnapshot, b: LinkedWorkbookSnapshot) -> bool {
+    a.workbook == b.workbook && a.revision == b.revision && a.sheets == b.sheets
+}
+
+/// Version and snapshots of linked inputs observed during an evaluation.
+@derive(Eq, Hash, Show)
+pub struct LinkedInputStamp {
+    pub version: u64
+    pub sources: Vec<LinkedWorkbookSnapshot>
+}
+
+pub fn LinkedInputStamp.clone_stamp(s: LinkedInputStamp) -> LinkedInputStamp {
+    let out: Vec<LinkedWorkbookSnapshot> = Vec.with_capacity(s.sources.len())
+    let i: u64 = 0u64
+    while i < s.sources.len() {
+        out.push(s.sources[i].clone_snapshot())
+        i = i + 1u64
+    }
+    LinkedInputStamp { version: s.version, sources: move out }
+}
+
+pub struct LinkedWorkbooks {
+    pub entries: std.BTreeMap<u32, LinkedWorkbookSnapshot>
+}
+
+pub fn LinkedWorkbooks.new() -> LinkedWorkbooks {
+    LinkedWorkbooks { entries: std.BTreeMap.new() }
+}
+
+impl std.Default for LinkedWorkbooks {
+    fn default() -> LinkedWorkbooks { LinkedWorkbooks.new() }
+}
+
+pub fn LinkedWorkbooks.clone_map(m: LinkedWorkbooks) -> LinkedWorkbooks {
+    let out: std.BTreeMap<u32, LinkedWorkbookSnapshot> = std.BTreeMap.new()
+    m.entries.for_each { k, v => out.insert(k, v.clone_snapshot()) }
+    LinkedWorkbooks { entries: move out }
+}
+
+pub fn LinkedWorkbooks.get(m: LinkedWorkbooks, number: u32) -> Option<view LinkedWorkbookSnapshot> {
+    m.entries.get_view(number)
+}
+
+// ---------------------------------------------------------------------------
+// AsyncReturns (external.rs — representation_eq preserving -0.0 vs +0.0)
+// ---------------------------------------------------------------------------
+
+/// Representation equality for async duplicate detection (`-0.0 != +0.0`, cube unique names).
+pub fn same_async_return(held: calc_value.CalcValue, delivered: calc_value.CalcValue) -> bool {
+    calc_value.CalcValue.representation_eq(held, delivered)
+}
+
+priv struct AsyncRecord {
+    token: AsyncToken
+    returned: Option<calc_value.CalcValue>
+    revoked: bool
+}
+
+/// Owner-side async return authority tracking issued tokens, returns, and revocation tombstones.
+pub struct AsyncReturns {
+    records: std.BTreeMap<u64, AsyncRecord>
+}
+
+pub fn AsyncReturns.new() -> AsyncReturns {
+    AsyncReturns { records: std.BTreeMap.new() }
+}
+
+impl std.Default for AsyncReturns {
+    fn default() -> AsyncReturns { AsyncReturns.new() }
+}
+
+pub fn AsyncReturns.len(a: AsyncReturns) -> u64 { a.records.len() }
+pub fn AsyncReturns.is_empty(a: AsyncReturns) -> bool { a.records.is_empty() }
+
+/// Merges return identities from `other`, rejecting mismatched identities or conflicting duplicates.
+pub fn AsyncReturns.absorb(
+    mut a: AsyncReturns,
+    move other: AsyncReturns,
+) -> Result<(), AsyncRejection> {
+    let conflict: Option<AsyncRejection> = .None
+    other.records.for_each { id, incoming =>
+        if conflict is .None {
+            match a.records.get_view(id) {
+                .Some(existing) => {
+                    if existing.token != incoming.token {
+                        conflict = .Some(.IdentityMismatch)
+                    } else {
+                        match (existing.returned, incoming.returned) {
+                            (.Some(va), .Some(vb)) => {
+                                if !same_async_return(va, vb) {
+                                    conflict = .Some(.ConflictingDuplicate)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    match conflict {
+        .Some(err) => return .Err(err)
+        .None => {}
+    }
+    while true {
+        match other.records.pop_first() {
+            .Some((id, incoming)) => {
+                match a.records.remove(id) {
+                    .Some(existing) => {
+                        existing.revoked = existing.revoked || incoming.revoked
+                        if existing.returned is .None {
+                            existing.returned = incoming.returned
+                        }
+                        a.records.insert(id, move existing)
+                    }
+                    .None => {
+                        a.records.insert(id, move incoming)
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    .Ok(())
+}
+
+/// Updates tracked async tokens and revocations from calculation lifecycle events.
+pub fn AsyncReturns.observe(mut a: AsyncReturns, events: [CalcEvent]) {
+    let i: u64 = 0u64
+    while i < events.len() {
+        match events[i] {
+            .AwaitingAsync { token } => {
+                if !a.records.contains(token.id) {
+                    a.records.insert(
+                        token.id,
+                        AsyncRecord {
+                            token: token.clone(),
+                            returned: .None,
+                            revoked: false,
+                        },
+                    )
+                }
+            }
+            .Superseded { receipt } | .Completed { receipt } => {
+                if receipt.outcome != .Complete {
+                    let cmd: CalcCommandId = receipt.command
+                    let ids: Vec<u64> = a.records.keys_cloned()
+                    let j: u64 = 0u64
+                    while j < ids.len() {
+                        let id: u64 = ids[j]
+                        match a.records.remove(id) {
+                            .Some(rec) => {
+                                if rec.token.invocation.pass.command == cmd {
+                                    rec.revoked = true
+                                }
+                                a.records.insert(id, move rec)
+                            }
+                            .None => {}
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Revokes all tokens tracked by this ledger.
+pub fn AsyncReturns.revoke(mut a: AsyncReturns) {
+    let ids: Vec<u64> = a.records.keys_cloned()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: u64 = ids[i]
+        match a.records.remove(id) {
+            .Some(rec) => {
+                rec.revoked = true
+                a.records.insert(id, move rec)
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Classifies and delivers an asynchronous return using `accept` callback to hand off to active work.
+pub fn AsyncReturns.deliver_with(
+    mut a: AsyncReturns,
+    token: AsyncToken,
+    value: calc_value.CalcValue,
+    accept: (AsyncToken, calc_value.CalcValue) -> Result<(), AsyncRejection>,
+) -> AsyncDisposition {
+    let .Some(rec) = a.records.remove(token.id) else {
+        return .Rejected { reason: .UnknownToken }
+    }
+    if rec.token != token {
+        a.records.insert(token.id, move rec)
+        return .Rejected { reason: .IdentityMismatch }
+    }
+    match rec.returned {
+        .Some(held) => {
+            let dup: bool = same_async_return(held, value)
+            a.records.insert(token.id, move rec)
+            if dup {
+                return .Duplicate
+            } else {
+                return .Rejected { reason: .ConflictingDuplicate }
+            }
+        }
+        .None => {}
+    }
+    if rec.revoked {
+        a.records.insert(token.id, move rec)
+        return .Rejected { reason: .Revoked }
+    }
+    let res: Result<(), AsyncRejection> = accept(token.clone(), value.clone())
+    match res {
+        .Ok(()) => {
+            rec.returned = .Some(value.clone())
+            a.records.insert(token.id, move rec)
+            .Accepted
+        }
+        .Err(reason) => {
+            rec.revoked = true
+            a.records.insert(token.id, move rec)
+            .Rejected { reason }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EngineState Supporting Types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CalculationInputVersion {
+    pub environment: u64
+    pub volatile: u64
+    pub external: u64
+    pub linked: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ParallelMinimum {
+    pub wave: u64
+    pub level: u64
+}
+
+pub fn ParallelMinimum.default_min() -> ParallelMinimum {
+    ParallelMinimum { wave: 1024u64, level: 64u64 }
+}
+
+impl std.Default for ParallelMinimum {
+    fn default() -> ParallelMinimum { ParallelMinimum.default_min() }
+}
+
+/// What deleted or overwritten formula cells showed (for Undo/Move under Manual mode).
+pub struct DeletedResults {
+    pub results: Vec<(calc_value.CellKey, FormulaResult)>
+    pub spills: Vec<Spill>
+    pub cached_arrays: Vec<Spill>
+}
+
+pub fn DeletedResults.empty() -> DeletedResults {
+    DeletedResults { results: [], spills: [], cached_arrays: [] }
+}
+
+impl std.Default for DeletedResults {
+    fn default() -> DeletedResults { DeletedResults.empty() }
+}
+
+pub fn DeletedResults.cells(d: DeletedResults) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = Vec.with_capacity(d.results.len())
+    let i: u64 = 0u64
+    while i < d.results.len() {
+        out.push(d.results[i].0)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn DeletedResults.without_shown(move d: DeletedResults, engine: EngineState) -> DeletedResults {
+    let kept_res: Vec<(calc_value.CellKey, FormulaResult)> = []
+    let kept_cells: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    for pair in move d.results {
+        let keep: bool = match engine.node_at(pair.0) {
+            .Some(node) => match engine.results.of(node) {
+                .Some(shown) => shown.to_owned().without_stamp() != pair.1
+                .None => true
+            }
+            .None => true
+        }
+        if keep {
+            let _ins: bool = kept_cells.insert(pair.0)
+            kept_res.push(move pair)
+        }
+    }
+    let kept_spills: Vec<Spill> = []
+    for sp in move d.spills {
+        let keep: bool = match engine.spills.get(sp.anchor()) {
+            .Some(cur) => cur.to_owned() != sp || kept_cells.contains(sp.anchor())
+            .None => true
+        }
+        if keep {
+            kept_spills.push(move sp)
+        }
+    }
+    let kept_cached: Vec<Spill> = []
+    for sp in move d.cached_arrays {
+        let keep: bool = match engine.cached_arrays.get(sp.anchor()) {
+            .Some(cur) => cur.to_owned() != sp || kept_cells.contains(sp.anchor())
+            .None => true
+        }
+        if keep {
+            kept_cached.push(move sp)
+        }
+    }
+    DeletedResults {
+        results: move kept_res,
+        spills: move kept_spills,
+        cached_arrays: move kept_cached,
+    }
+}
+
+priv fn deleted_keep(move d: DeletedResults, wanted: calc_value.CellKey -> bool) -> DeletedResults {
+    let res: Vec<(calc_value.CellKey, FormulaResult)> = []
+    for pair in move d.results {
+        if wanted(pair.0) { res.push(move pair) }
+    }
+    let sps: Vec<Spill> = []
+    for sp in move d.spills {
+        if wanted(sp.anchor()) { sps.push(move sp) }
+    }
+    let cas: Vec<Spill> = []
+    for sp in move d.cached_arrays {
+        if wanted(sp.anchor()) { cas.push(move sp) }
+    }
+    DeletedResults { results: move res, spills: move sps, cached_arrays: move cas }
+}
+
+pub fn DeletedResults.within(move d: DeletedResults, areas: [calc_value.GridArea]) -> DeletedResults {
+    let meeting: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let i: u64 = 0u64
+    while i < d.spills.len() {
+        let j: u64 = 0u64
+        while j < areas.len() {
+            if areas_meet(areas[j], d.spills[i].area()) {
+                let _ins: bool = meeting.insert(d.spills[i].anchor())
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < d.cached_arrays.len() {
+        let j: u64 = 0u64
+        while j < areas.len() {
+            if areas_meet(areas[j], d.cached_arrays[k].area()) {
+                let _ins: bool = meeting.insert(d.cached_arrays[k].anchor())
+            }
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    deleted_keep(move d) { at =>
+        if meeting.contains(at) {
+            true
+        } else {
+            let hit: bool = false
+            let a: u64 = 0u64
+            while a < areas.len() {
+                if areas[a].contains(at) {
+                    hit = true
+                    break
+                }
+                a = a + 1u64
+            }
+            hit
+        }
+    }
+}
+
+pub fn DeletedResults.outside(move d: DeletedResults, areas: [calc_value.GridArea]) -> DeletedResults {
+    deleted_keep(move d) { at =>
+        let inside: bool = false
+        let a: u64 = 0u64
+        while a < areas.len() {
+            if areas[a].contains(at) {
+                inside = true
+                break
+            }
+            a = a + 1u64
+        }
+        !inside
+    }
+}
+
+pub fn DeletedResults.join_later(
+    mut d: DeletedResults,
+    move later: DeletedResults,
+    back: calc_value.CellKey -> Option<calc_value.CellKey>,
+) {
+    let held: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let i: u64 = 0u64
+    while i < d.results.len() {
+        let _ins: bool = held.insert(d.results[i].0)
+        i = i + 1u64
+    }
+    for pair in move later.results {
+        match back(pair.0) {
+            .Some(prev) => {
+                if !held.contains(prev) {
+                    d.results.push((prev, move pair.1))
+                }
+            }
+            .None => {}
+        }
+    }
+    for sp in move later.spills {
+        match back(sp.anchor()) {
+            .Some(prev) => {
+                if !held.contains(prev) {
+                    match sp.moved_to(prev) {
+                        .Some(moved) => d.spills.push(move moved)
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    for sp in move later.cached_arrays {
+        match back(sp.anchor()) {
+            .Some(prev) => {
+                if !held.contains(prev) {
+                    match sp.moved_to(prev) {
+                        .Some(moved) => d.cached_arrays.push(move moved)
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EngineState (Critic-Approved SlotMap + Lockstep NodeMeta.SoA + IdAllocator)
+// ---------------------------------------------------------------------------
+
+/// Overlap-preserving edge pruning (`state.rs:2682-2690`): returns only edges in `old`
+/// present in NEITHER `keep_a` NOR `keep_b` (linear scan <= 1024 pairs, else `Set`).
+pub fn no_longer_read(
+    move old: Vec<Prerequisite>,
+    keep_a: [Prerequisite],
+    keep_b: [Prerequisite],
+) -> Vec<Prerequisite> {
+    let total_keep: u64 = std.u64.saturating_add(keep_a.len(), keep_b.len())
+    let pairs: u64 = std.u64.saturating_mul(old.len(), total_keep)
+    if pairs <= NO_LONGER_READ_CUTOFF {
+        let out: Vec<Prerequisite> = []
+        let i: u64 = 0u64
+        while i < old.len() {
+            let edge: Prerequisite = old[i]
+            let retained: bool = false
+            let j: u64 = 0u64
+            while j < keep_a.len() {
+                if keep_a[j] == edge {
+                    retained = true
+                    break
+                }
+                j = j + 1u64
+            }
+            if !retained {
+                let k: u64 = 0u64
+                while k < keep_b.len() {
+                    if keep_b[k] == edge {
+                        retained = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+            }
+            if !retained {
+                out.push(edge)
+            }
+            i = i + 1u64
+        }
+        out
+    } else {
+        let still: Set<Prerequisite> = Set.with_capacity(total_keep)
+        let j: u64 = 0u64
+        while j < keep_a.len() {
+            let _ins: bool = still.insert(keep_a[j])
+            j = j + 1u64
+        }
+        let k: u64 = 0u64
+        while k < keep_b.len() {
+            let _ins: bool = still.insert(keep_b[k])
+            k = k + 1u64
+        }
+        let out: Vec<Prerequisite> = []
+        let i: u64 = 0u64
+        while i < old.len() {
+            if !still.contains(old[i]) {
+                out.push(old[i])
+            }
+            i = i + 1u64
+        }
+        out
+    }
+}
+
+/// Whether `at` holds no cell formula and lies inside a what-if `DataTable`.
+pub fn is_table_cell(inputs: ModelRoot, at: calc_value.CellKey) -> bool {
+    let has_formula: bool = match inputs.cell(at) {
+        .Some(inp) => inp.is_formula()
+        .None => false
+    }
+    !has_formula && inputs.definitions.data_table_containing(at) is .Some(_)
+}
+
+/// Host workbook facts snapshot stored on `EngineState` for `CELL`/`INFO`.
+pub struct WorkbookFactsSnapshot {
+    pub workbook_file: Option<calc_func.WorkbookFile>
+    pub active_cell: Option<calc_value.CellKey>
+    pub calculation_mode: Option<calc_func.CalculationMode>
+    pub application: Option<calc_func.ApplicationFacts>
+    pub open_worksheets: Option<u32>
+    pub cell_formats: Map<calc_value.CellKey, calc_func.CellFormatFacts>
+    pub column_widths: Map<(calc_value.SheetId, u32), calc_func.ColumnWidth>
+    pub top_left_cells: Map<calc_value.SheetId, calc_value.CellKey>
+    pub last_formatted_rows: Map<calc_value.SheetId, u32>
+}
+
+pub fn WorkbookFactsSnapshot.empty() -> WorkbookFactsSnapshot {
+    WorkbookFactsSnapshot {
+        workbook_file: .None,
+        active_cell: .None,
+        calculation_mode: .None,
+        application: .None,
+        open_worksheets: .None,
+        cell_formats: Map.new(),
+        column_widths: Map.new(),
+        top_left_cells: Map.new(),
+        last_formatted_rows: Map.new(),
+    }
+}
+
+pub fn WorkbookFactsSnapshot.clone_facts(f: WorkbookFactsSnapshot) -> WorkbookFactsSnapshot {
+    let cf: Map<calc_value.CellKey, calc_func.CellFormatFacts> = Map.with_capacity(f.cell_formats.len())
+    let cf_k: [calc_value.CellKey] = f.cell_formats.keys_view()
+    let cf_v: [calc_func.CellFormatFacts] = f.cell_formats.values_view()
+    let i: u64 = 0u64
+    while i < cf_k.len() {
+        cf.insert(cf_k[i], cf_v[i].clone())
+        i = i + 1u64
+    }
+    let cw: Map<(calc_value.SheetId, u32), calc_func.ColumnWidth> = Map.with_capacity(f.column_widths.len())
+    let cw_k: [(calc_value.SheetId, u32)] = f.column_widths.keys_view()
+    let cw_v: [calc_func.ColumnWidth] = f.column_widths.values_view()
+    let j: u64 = 0u64
+    while j < cw_k.len() {
+        cw.insert(cw_k[j], cw_v[j])
+        j = j + 1u64
+    }
+    let tl: Map<calc_value.SheetId, calc_value.CellKey> = Map.with_capacity(f.top_left_cells.len())
+    let tl_k: [calc_value.SheetId] = f.top_left_cells.keys_view()
+    let tl_v: [calc_value.CellKey] = f.top_left_cells.values_view()
+    let k: u64 = 0u64
+    while k < tl_k.len() {
+        tl.insert(tl_k[k], tl_v[k])
+        k = k + 1u64
+    }
+    let lr: Map<calc_value.SheetId, u32> = Map.with_capacity(f.last_formatted_rows.len())
+    let lr_k: [calc_value.SheetId] = f.last_formatted_rows.keys_view()
+    let lr_v: [u32] = f.last_formatted_rows.values_view()
+    let m: u64 = 0u64
+    while m < lr_k.len() {
+        lr.insert(lr_k[m], lr_v[m])
+        m = m + 1u64
+    }
+    WorkbookFactsSnapshot {
+        workbook_file: f.workbook_file.clone(),
+        active_cell: f.active_cell,
+        calculation_mode: f.calculation_mode,
+        application: f.application.clone(),
+        open_worksheets: f.open_worksheets,
+        cell_formats: move cf,
+        column_widths: move cw,
+        top_left_cells: move tl,
+        last_formatted_rows: move lr,
+    }
+}
+
+/// Derived calculation engine state for one workbook.
+pub struct EngineState {
+    pub observe_result_differences: bool
+    pub pivot_results: PivotResults
+    pub linked_workbooks: LinkedWorkbooks
+    pub linked_input_version: u64
+    pub link_targets: std.BTreeMap<u32, LinkTarget>
+    pub contract: ContractState
+    pub certificate_watch: std.BTreeSet<calc_value.NodeId>
+    pub refused_file_caches: std.BTreeMap<calc_value.NodeId, (FileCached, Option<Spill>)>
+    pub changed_inputs: std.BTreeSet<calc_value.NodeId>
+    pub early_edits: Vec<calc_value.GridArea>
+    pub rtd_readers: Map<calc_func.TopicKey, std.BTreeSet<calc_value.NodeId>>
+    pub rtd_ledger: calc_fml.RtdLedger
+    pub certificate_candidates: std.BTreeSet<calc_value.NodeId>
+    pub certificate_context: Option<(u64, u64)>
+    revision: AuthoredRevision
+    pub callables: calc_fml.CallableBindings
+    /// LIFO `(slot, generation)` authority (`acceptance.rs:1025-1044`). `.None` on pinned saves.
+    id_allocator: Option<calc_value.IdAllocator<calc_value.NodeId>>
+    pub destination: ResultDestination
+    tick_sequence: std.sync.Atomic<u64>
+    view_sequence: std.sync.Atomic<u64>
+    pub by_anchor: std.BTreeMap<calc_value.CellKey, calc_value.NodeId>
+    pub anchor_index: AnchorIndex
+    /// Live `FormulaNode` storage in `std.SlotMap`, indexed by `slot_to_key[node.slot()]`,
+    /// kept in 100% lockstep with `meta: NodeMeta.SoA`.
+    pub nodes: std.SlotMap<FormulaNode>
+    pub slot_to_key: Vec<Option<std.SlotMap.Key<FormulaNode>>>
+    pub meta: NodeMeta.SoA
+    pub index: ReverseIndex
+    pub plans: calc_fml.PlanCache
+    pub trace_nodes: bool
+    pub bindings: Bindings
+    pub results: Results
+    pub pending: std.BTreeSet<calc_value.NodeId>
+    pub range_redemand: std.BTreeSet<calc_value.NodeId>
+    pub retired: std.BTreeSet<calc_value.CellKey>
+    pub last_tick: u64
+    pub generation: u64
+    pub published_mode: Option<calc_value.NumericMode>
+    pub displayed_precision: bool
+    pub format_edits: u64
+    pub volatile: std.BTreeSet<calc_value.NodeId>
+    pub subtotal_cells: std.BTreeSet<calc_value.CellKey>
+    pub spills: SpillIndex
+    pub released_spills: std.BTreeMap<calc_value.CellKey, Spill>
+    pub cached_arrays: SpillIndex
+    pub blocked_spills: std.BTreeMap<calc_value.CellKey, calc_value.GridArea>
+    pub random_seed: u64
+    pub templates: Map<(calc_value.SheetId, calc_syntax.SemanticTemplateKey), calc_fml.PlanId>
+    pub name_templates_dirty: bool
+    pub environment: Option<calc_fml.SemanticEnvironment>
+    pub clock: Option<f64>
+    pub volatile_input_version: u64
+    pub workbook_facts: Option<WorkbookFactsSnapshot>
+    pub user_view: Option<calc_func.UserView>
+    pub cycle_members: std.BTreeSet<calc_value.NodeId>
+    pub last_calculation_iterated: bool
+    pub cycle_unmet: std.BTreeSet<calc_value.NodeId>
+    pub calc_chain: Option<Vec<calc_value.CellKey>>
+    pub entry_log: Vec<calc_value.CellKey>
+    pub circular_reported: Option<calc_value.CellKey>
+    pub entered: std.BTreeSet<calc_value.NodeId>
+    pub tables_deferred: bool
+    pub spill_epoch: u64
+    pub readers_cache: ReadersCache
+    pub anchor_epoch: u64
+    pub closure_edge_limit: u64
+    pub threads: u64
+    pub parallel_minimum: ParallelMinimum
+}
+
+/// Issues a fresh `NodeId` from `state.id_allocator`.
+pub fn issue_node_id(mut state: EngineState) -> calc_value.NodeId {
+    let taken: Option<calc_value.IdAllocator<calc_value.NodeId>> =
+        std.mem.take<Option<calc_value.IdAllocator<calc_value.NodeId>>>(mut state.id_allocator)
+    match taken {
+        .Some(alloc) => {
+            let id: calc_value.NodeId = try {
+                alloc.issue()?
+            } catch {
+                calc_value.IdError.Exhausted | calc_value.IdError.NotLive => {
+                    calc_value.NodeId.from_parts(std.u32.MAX, std.u32.MAX)
+                }
+            }
+            state.id_allocator = .Some(move alloc)
+            id
+        }
+        .None => calc_value.NodeId.from_parts(std.u32.MAX, std.u32.MAX)
+    }
+}
+
+/// Releases a `NodeId` back to `state.id_allocator` (preserving LIFO reuse & generation bump).
+pub fn release_node_id(mut state: EngineState, id: calc_value.NodeId) -> bool {
+    let taken: Option<calc_value.IdAllocator<calc_value.NodeId>> =
+        std.mem.take<Option<calc_value.IdAllocator<calc_value.NodeId>>>(mut state.id_allocator)
+    match taken {
+        .Some(alloc) => {
+            let ok: bool = try {
+                alloc.release(id)?
+                true
+            } catch {
+                calc_value.IdError.Exhausted | calc_value.IdError.NotLive => false
+            }
+            state.id_allocator = .Some(move alloc)
+            ok
+        }
+        .None => false
+    }
+}
+
+priv fn EngineState.slot_key(state: EngineState, id: calc_value.NodeId) -> Option<std.SlotMap.Key<FormulaNode>> {
+    let slot: u64 = id.slot().to_u64()
+    if slot >= state.slot_to_key.len() {
+        return .None
+    }
+    let .Some(key) = state.slot_to_key[slot] else { return .None }
+    match state.nodes.get_view(key) {
+        .Some(rec) => if rec.id == id { .Some(key) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn make_node_meta(id: calc_value.NodeId, anchor: calc_value.CellKey, flags: u8, role: ArrayRole) -> NodeMeta {
+    NodeMeta {
+        slot: id.slot(),
+        generation: id.generation(),
+        sheet_slot: anchor.sheet().slot(),
+        row: anchor.row(),
+        col: anchor.column(),
+        flags,
+        role: role.tag(),
+    }
+}
+
+/// Updates the lockstep `NodeMeta.SoA` entry for live `node` (anchor, flags, or role).
+pub fn EngineState.sync_node_meta(mut state: EngineState, id: calc_value.NodeId) {
+    let .Some(key) = state.slot_key(id) else { return }
+    let .Some(idx) = state.nodes.index_of(key) else { return }
+    let .Some(rec) = state.nodes.get_view(key) else { return }
+    let flags: u8 = 0u8
+    if state.volatile.contains(id) { flags = flags | META_FLAG_VOLATILE }
+    if state.entered.contains(id) { flags = flags | META_FLAG_ENTERED }
+    if state.cycle_members.contains(id) { flags = flags | META_FLAG_CYCLIC }
+    if rec.is_table_cell { flags = flags | META_FLAG_IS_TABLE }
+    if state.bindings.contains_key(id) { flags = flags | META_FLAG_BOUND }
+    let m: NodeMeta = make_node_meta(rec.id, rec.anchor, flags, rec.role)
+    let _ok: bool = try {
+        state.meta.set(idx, m)?
+        true
+    } catch {
+        std.NotFound => false
+    }
+}
+
+/// Verifies the lockstep invariant between `state.nodes` (`SlotMap`) and `state.meta` (`SoA`).
+pub fn EngineState.verify_soa_lockstep(state: EngineState) -> bool {
+    if state.nodes.len() != state.meta.len() {
+        return false
+    }
+    let keys: [std.SlotMap.Key<FormulaNode>] = state.nodes.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key: std.SlotMap.Key<FormulaNode> = keys[i]
+        let .Some(idx) = state.nodes.index_of(key) else { return false }
+        let .Some(rec) = state.nodes.get_view(key) else { return false }
+        let .Some(m) = state.meta.get_view(idx) else { return false }
+        if m.slot != rec.id.slot()
+            || m.generation != rec.id.generation()
+            || m.sheet_slot != rec.anchor.sheet().slot()
+            || m.row != rec.anchor.row()
+            || m.col != rec.anchor.column()
+            || m.role != rec.role.tag()
+        {
+            return false
+        }
+        let slot: u64 = rec.id.slot().to_u64()
+        if slot >= state.slot_to_key.len() {
+            return false
+        }
+        match state.slot_to_key[slot] {
+            .Some(mapped) => if mapped != key { return false }
+            .None => return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn EngineState.record_node(
+    mut state: EngineState,
+    id: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+    table_cell: bool,
+) {
+    let node: FormulaNode = FormulaNode {
+        id,
+        anchor,
+        prerequisites: .None,
+        dynamic: [],
+        cached_instance: .None,
+        role: .Cell,
+        is_table_cell: table_cell,
+        name_bindings: [],
+        callable_bindings: [],
+        plan_id: .None,
+    }
+    let flags: u8 = if table_cell { META_FLAG_IS_TABLE } else { 0u8 }
+    let key: std.SlotMap.Key<FormulaNode> = state.nodes.insert(move node)
+    state.meta.push(make_node_meta(id, anchor, flags, .Cell))
+    let slot: u64 = id.slot().to_u64()
+    let need: u64 = slot + 1u64
+    if state.slot_to_key.len() < need {
+        state.slot_to_key.reserve(need - state.slot_to_key.len())
+        while state.slot_to_key.len() < need {
+            state.slot_to_key.push(.None)
+        }
+    }
+    vec_set(mut state.slot_to_key, slot, .Some(key))
+    state.by_anchor.insert(anchor, id)
+    state.contract.replace(id)
+}
+
+pub fn EngineState.add_node(
+    mut state: EngineState,
+    id: calc_value.NodeId,
+    anchor: calc_value.CellKey,
+    table_cell: bool,
+) {
+    state.anchor_epoch = state.anchor_epoch + 1u64
+    state.record_node(id, anchor, table_cell)
+    state.anchor_index.insert(anchor, id)
+}
+
+pub fn EngineState.new(inputs: ModelRoot) -> EngineState {
+    let link_targets: std.BTreeMap<u32, LinkTarget> = std.BTreeMap.new()
+    let ext_idx: u64 = 0u64
+    while ext_idx < inputs.definitions.external_books.len() {
+        match inputs.definitions.external_books[ext_idx] {
+            .Some(book) => link_targets.insert((ext_idx + 1u64).to_u32(), link_target(book))
+            .None => {}
+        }
+        ext_idx = ext_idx + 1u64
+    }
+    let state: EngineState = EngineState {
+        observe_result_differences: false,
+        pivot_results: PivotResults.new(),
+        linked_workbooks: LinkedWorkbooks.new(),
+        linked_input_version: 0u64,
+        link_targets: move link_targets,
+        contract: ContractState.new(),
+        certificate_watch: std.BTreeSet.new(),
+        refused_file_caches: std.BTreeMap.new(),
+        changed_inputs: std.BTreeSet.new(),
+        early_edits: [],
+        rtd_readers: Map.new(),
+        rtd_ledger: calc_fml.RtdLedger.new(),
+        certificate_candidates: std.BTreeSet.new(),
+        certificate_context: .None,
+        revision: inputs.revision(),
+        callables: calc_fml.CallableBindings.new(),
+        id_allocator: .Some(calc_value.IdAllocator.new<calc_value.NodeId>()),
+        destination: .Live,
+        tick_sequence: std.sync.Atomic.new<u64>(0u64),
+        view_sequence: std.sync.Atomic.new<u64>(0u64),
+        by_anchor: std.BTreeMap.new(),
+        anchor_index: AnchorIndex.new(),
+        nodes: std.SlotMap.new<FormulaNode>(),
+        slot_to_key: [],
+        meta: NodeMeta.SoA.new(),
+        index: ReverseIndex.new(),
+        plans: calc_fml.PlanCache.new(),
+        trace_nodes: false,
+        bindings: Bindings.new(),
+        results: Results.new(),
+        pending: std.BTreeSet.new(),
+        range_redemand: std.BTreeSet.new(),
+        retired: std.BTreeSet.new(),
+        last_tick: 0u64,
+        generation: 0u64,
+        published_mode: .None,
+        displayed_precision: false,
+        format_edits: 0u64,
+        volatile: std.BTreeSet.new(),
+        subtotal_cells: std.BTreeSet.new(),
+        spills: SpillIndex.new(),
+        released_spills: std.BTreeMap.new(),
+        cached_arrays: SpillIndex.new(),
+        blocked_spills: std.BTreeMap.new(),
+        random_seed: 0u64,
+        templates: Map.new(),
+        name_templates_dirty: false,
+        environment: .None,
+        clock: .None,
+        volatile_input_version: 0u64,
+        workbook_facts: .None,
+        user_view: .None,
+        cycle_members: std.BTreeSet.new(),
+        last_calculation_iterated: false,
+        cycle_unmet: std.BTreeSet.new(),
+        calc_chain: .None,
+        entry_log: [],
+        circular_reported: .None,
+        entered: std.BTreeSet.new(),
+        tables_deferred: false,
+        spill_epoch: 0u64,
+        readers_cache: ReadersCache.new(),
+        anchor_epoch: 0u64,
+        closure_edge_limit: CLOSURE_EDGE_LIMIT,
+        threads: 1u64,
+        parallel_minimum: ParallelMinimum.default_min(),
+    }
+    let sheets: [SheetEntry] = inputs.sheets()
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let cells: Vec<(calc_value.CellKey, CellInput)> = inputs.sheet_cells_all(sheets[si].id) ?? []
+        let ci: u64 = 0u64
+        while ci < cells.len() {
+            if cells[ci].1.is_formula() {
+                let id: calc_value.NodeId = issue_node_id(mut state)
+                state.record_node(id, cells[ci].0, false)
+                let _ins: bool = state.pending.insert(id)
+            }
+            ci = ci + 1u64
+        }
+        si = si + 1u64
+    }
+    let dtables: [DataTable] = inputs.definitions.data_tables_view()
+    let ti: u64 = 0u64
+    while ti < dtables.len() {
+        let area: calc_value.GridArea = dtables[ti].area()
+        let r: u32 = area.first().row()
+        let end_r: u32 = area.last().row()
+        while r <= end_r {
+            let c: u32 = area.first().column()
+            let end_c: u32 = area.last().column()
+            while c <= end_c {
+                match try_cell_key(area.sheet(), r, c) {
+                    .Some(at) => {
+                        let has_formula: bool = match inputs.cell(at) {
+                            .Some(inp) => inp.is_formula()
+                            .None => false
+                        }
+                        if !state.by_anchor.contains(at) && !has_formula {
+                            let id: calc_value.NodeId = issue_node_id(mut state)
+                            state.record_node(id, at, true)
+                            let _ins: bool = state.pending.insert(id)
+                        }
+                    }
+                    .None => {}
+                }
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        ti = ti + 1u64
+    }
+    state.anchor_index = AnchorIndex.build(state.by_anchor)
+    if PivotResults.has_collapsed(inputs) {
+        let tick: CalcTick = CalcTick.new(state.allocate_tick())
+        state.pivot_results = PivotResults.calculate_collapsed(inputs, tick)
+    }
+    state
+}
+
+/// Builds an `EngineState` with file-stored `<v>` caches published as `FormulaResult.FileCached`
+/// (never treated as calculated; every node remains `pending`).
+pub fn EngineState.with_file_caches(
+    inputs: ModelRoot,
+    caches: [(calc_value.CellKey, FileCached)],
+) -> Result<EngineState, CacheWithoutFormula> {
+    let state: EngineState = EngineState.new(inputs)
+    let children: std.BTreeMap<calc_value.CellKey, FileCached> = std.BTreeMap.new()
+    let i: u64 = 0u64
+    while i < caches.len() {
+        let at: calc_value.CellKey = caches[i].0
+        let cache: FileCached = caches[i].1.clone()
+        match state.node_at(at) {
+            .Some(node) => {
+                state.results.publish(node, at, .FileCached { cache: move cache })
+            }
+            .None => {
+                if inputs.cell(at) is .None
+                    && inputs.definitions.unloaded(at) is .None
+                    && inputs.definitions.array_containing(at) is .Some(_)
+                {
+                    children.insert(at, move cache)
+                } else {
+                    return .Err(CacheWithoutFormula { at })
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let arrs: Vec<ArrayFormula> = inputs.definitions.arrays_all()
+    let ai: u64 = 0u64
+    while ai < arrs.len() {
+        let array: ArrayFormula = arrs[ai]
+        let at: calc_value.CellKey = array.anchor()
+        match state.node_at(at) {
+            .Some(node) => {
+                let anchor_cache: Option<FileCached> = match state.results.of(node) {
+                    .Some(.FileCached { cache }) => .Some(cache.clone())
+                    _ => .None
+                }
+                match anchor_cache {
+                    .Some(anc) => {
+                        let values: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+                        values.insert(at, anc.to_value())
+                        let area: calc_value.GridArea = array.area()
+                        children.for_each_range(
+                            .Included { value: area.first() },
+                            .Included { value: area.last() },
+                        ) { cell, ch =>
+                            if area.contains(cell) && ch.source == anc.source {
+                                values.insert(cell, ch.to_value())
+                            }
+                        }
+                        if values.len() == area.cell_count() {
+                            let flat: Vec<calc_value.CalcValue> = Vec.with_capacity(values.len())
+                            values.for_each { _k, v => flat.push(v.clone()) }
+                            let shape: calc_value.ArrayShape = calc_value.ArrayShape {
+                                rows: area.row_count().to_u64(),
+                                cols: area.column_count().to_u64(),
+                            }
+                            match calc_value.CalcArray.new(shape, move flat) {
+                                .Some(arr_val) => {
+                                    let is_legacy: bool = array.kind() == .Legacy
+                                    state.cached_arrays.insert(cached_spill(area, move arr_val, is_legacy))
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+    .Ok(move state)
+}
+
+// ---------------------------------------------------------------------------
+// EngineState Tick, View, Inspection & Configuration Methods
+// ---------------------------------------------------------------------------
+
+pub fn EngineState.allocate_tick(state: EngineState) -> u64 {
+    std.sync.Atomic.fetch_add(state.tick_sequence, 1u64, .Relaxed) + 1u64
+}
+
+pub fn EngineState.begin_tick(mut state: EngineState) {
+    state.last_tick = state.allocate_tick()
+}
+
+pub fn EngineState.advance_view(mut state: EngineState) {
+    state.generation = std.sync.Atomic.fetch_add(state.view_sequence, 1u64, .Relaxed) + 1u64
+}
+
+pub fn EngineState.revision(state: EngineState) -> AuthoredRevision { state.revision }
+pub fn EngineState.set_revision(mut state: EngineState, rev: AuthoredRevision) { state.revision = rev }
+pub fn EngineState.result_view(state: EngineState) -> ReadViewId { ReadViewId.new(state.generation) }
+pub fn EngineState.workbook_instance(state: EngineState) -> WorkbookInstanceId { state.contract.workbook }
+pub fn EngineState.node_count(state: EngineState) -> u64 { state.by_anchor.len() }
+pub fn EngineState.node_at(state: EngineState, at: calc_value.CellKey) -> Option<calc_value.NodeId> {
+    state.anchor_index.get(at)
+}
+
+pub fn EngineState.node_view(state: EngineState, id: calc_value.NodeId) -> Option<view FormulaNode> {
+    let .Some(key) = state.slot_key(id) else { return .None }
+    state.nodes.get_view(key)
+}
+
+pub fn EngineState.node_anchor(state: EngineState, id: calc_value.NodeId) -> Option<calc_value.CellKey> {
+    match state.node_view(id) {
+        .Some(n) => .Some(n.anchor)
+        .None => .None
+    }
+}
+
+pub fn EngineState.nodes_in_order(state: EngineState) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = Vec.with_capacity(state.by_anchor.len())
+    state.by_anchor.for_each { _at, id => out.push(id) }
+    out
+}
+
+pub fn EngineState.observe_result_differences(mut state: EngineState) {
+    state.observe_result_differences = true
+}
+
+pub fn EngineState.pivot_results(state: EngineState) -> view PivotResults {
+    state.pivot_results
+}
+
+pub fn EngineState.input_version(state: EngineState) -> CalculationInputVersion {
+    CalculationInputVersion {
+        environment: state.contract.environment,
+        volatile: state.volatile_input_version,
+        external: state.contract.external_inputs,
+        linked: state.linked_input_version,
+    }
+}
+
+pub fn EngineState.result_storage_stats(state: EngineState) -> ResultStorageStats {
+    state.results.stats()
+}
+
+pub fn EngineState.compact_result_storage(
+    mut state: EngineState,
+    max_slots: u64,
+) -> Option<ResultStorageStats> {
+    if !state.results.can_compact(state.by_anchor.len(), max_slots) {
+        return .None
+    }
+    state.results.compact()
+    .Some(state.results.stats())
+}
+
+pub fn EngineState.set_tables_deferred(mut state: EngineState, deferred: bool) {
+    state.tables_deferred = deferred
+}
+
+pub fn EngineState.set_threads(mut state: EngineState, threads: u64) {
+    state.threads = if threads == 0u64 { 1u64 } else { threads }
+}
+
+pub fn EngineState.threads(state: EngineState) -> u64 { state.threads }
+
+pub fn EngineState.set_parallel_minimum(mut state: EngineState, wave: u64, level: u64) {
+    state.parallel_minimum = ParallelMinimum {
+        wave: if wave == 0u64 { 1u64 } else { wave },
+        level: if level == 0u64 { 1u64 } else { level },
+    }
+}
+
+pub fn EngineState.set_closure_edge_limit(mut state: EngineState, limit: u64) {
+    state.closure_edge_limit = limit
+}
+
+pub fn EngineState.set_node_tracing(mut state: EngineState, on: bool) {
+    state.trace_nodes = on
+}
+
+pub fn EngineState.set_calc_chain(mut state: EngineState, move chain: Vec<calc_value.CellKey>) {
+    state.calc_chain = .Some(move chain)
+}
+
+pub fn EngineState.set_workbook_facts(
+    mut state: EngineState,
+    move facts: Option<WorkbookFactsSnapshot>,
+) {
+    state.workbook_facts = move facts
+    let _ep: u64 = state.contract.advance()
+    state.contract.facts = state.contract.epoch()
+}
+
+pub fn EngineState.set_user_view(mut state: EngineState, move user_view: Option<calc_func.UserView>) {
+    state.user_view = move user_view
+}
+
+pub fn EngineState.set_rtd_ledger(mut state: EngineState, move ledger: calc_fml.RtdLedger) {
+    state.rtd_ledger = move ledger
+}
+
+pub fn EngineState.random_seed(state: EngineState) -> u64 { state.random_seed }
+
+pub fn EngineState.direct_function_random(state: EngineState) -> RandomStream {
+    RandomStream.for_direct_function(state.random_seed, state.allocate_tick())
+}
+
+pub fn EngineState.set_random_seed(mut state: EngineState, seed: u64) {
+    if state.random_seed != seed {
+        state.random_seed = seed
+        state.volatile_input_version = state.volatile_input_version + 1u64
+        let vols: Vec<calc_value.NodeId> = state.volatile.to_vec_cloned()
+        let i: u64 = 0u64
+        while i < vols.len() {
+            let _p: bool = state.pending.insert(vols[i])
+            let _f: bool = state.contract.facility_roots.insert(vols[i])
+            i = i + 1u64
+        }
+        state.contract.invalidate(vols.view_of())
+    }
+}
+
+priv fn opt_f64_bits_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn opt_f64_floor_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => std.f64.floor(x) == std.f64.floor(y)
+        _ => false
+    }
+}
+
+priv fn sem_env_eq(
+    a: Option<calc_fml.SemanticEnvironment>,
+    b: Option<calc_fml.SemanticEnvironment>,
+) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            x.date_system == y.date_system
+                && x.compatibility_version == y.compatibility_version
+                && x.excel_version == y.excel_version
+                && x.profile == y.profile
+        }
+        _ => false
+    }
+}
+
+priv fn EngineState.turn_day(mut state: EngineState, clock: Option<f64>) {
+    if !opt_f64_floor_eq(state.clock, clock) {
+        state.contract.day = state.contract.advance()
+    }
+}
+
+pub fn EngineState.environment(state: EngineState) -> Option<calc_func.CalcEnvironment> {
+    match state.environment {
+        .Some(sem) => .Some(sem.at(state.clock))
+        .None => .None
+    }
+}
+
+pub fn EngineState.set_environment(
+    mut state: EngineState,
+    env: Option<calc_func.CalcEnvironment>,
+) {
+    let semantics: Option<calc_fml.SemanticEnvironment> = match env {
+        .Some(e) => .Some(calc_fml.SemanticEnvironment.from_calc_environment(e))
+        .None => .None
+    }
+    let clock: Option<f64> = match env {
+        .Some(e) => e.now
+        .None => .None
+    }
+    if !sem_env_eq(state.environment, semantics) {
+        state.environment = move semantics
+        state.contract.environment = state.contract.advance()
+        let all: Vec<calc_value.NodeId> = state.nodes_in_order()
+        state.contract.invalidate(all.view_of())
+        let i: u64 = 0u64
+        while i < all.len() {
+            let _ins: bool = state.pending.insert(all[i])
+            i = i + 1u64
+        }
+    } else if !opt_f64_bits_eq(state.clock, clock) {
+        let vols: Vec<calc_value.NodeId> = state.volatile.to_vec_cloned()
+        let i: u64 = 0u64
+        while i < vols.len() {
+            let _p: bool = state.pending.insert(vols[i])
+            let _f: bool = state.contract.facility_roots.insert(vols[i])
+            i = i + 1u64
+        }
+        state.contract.invalidate(vols.view_of())
+    }
+    if !opt_f64_bits_eq(state.clock, clock) {
+        state.volatile_input_version = state.volatile_input_version + 1u64
+    }
+    state.turn_day(clock)
+    state.clock = clock
+}
+
+pub fn EngineState.set_environment_from_now_on(
+    mut state: EngineState,
+    env: calc_func.CalcEnvironment,
+) {
+    state.environment = .Some(calc_fml.SemanticEnvironment.from_calc_environment(env))
+}
+
+pub fn EngineState.set_clock(mut state: EngineState, clock: Option<f64>) {
+    if !opt_f64_bits_eq(state.clock, clock) {
+        state.turn_day(clock)
+        state.clock = clock
+        state.volatile_input_version = state.volatile_input_version + 1u64
+        let vols: Vec<calc_value.NodeId> = state.volatile.to_vec_cloned()
+        let i: u64 = 0u64
+        while i < vols.len() {
+            let _p: bool = state.pending.insert(vols[i])
+            let _f: bool = state.contract.facility_roots.insert(vols[i])
+            i = i + 1u64
+        }
+        state.contract.invalidate(vols.view_of())
+    }
+}
+
+pub fn EngineState.mark_all_pending(mut state: EngineState) {
+    state.contract.force_all = true
+    let all: Vec<calc_value.NodeId> = state.nodes_in_order()
+    state.contract.invalidate(all.view_of())
+    let i: u64 = 0u64
+    while i < all.len() {
+        let _ins: bool = state.pending.insert(all[i])
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant #1: set_dynamic (Epoch Fast-Path + no_longer_read) & set_prerequisites
+// ---------------------------------------------------------------------------
+
+/// Replaces the dynamic prerequisites of a live node and updates `ReverseIndex`.
+/// **Invariant #1 epoch fast-path:** returns immediately without mutating `index`
+/// (preserving `index.epoch()` and `ReadersCache`) when `dynamic == old`.
+/// **Overlap-preserving pruning:** removes ONLY edges in `old \ (placed ∪ dynamic)`.
+pub fn EngineState.set_dynamic(
+    mut state: EngineState,
+    node: calc_value.NodeId,
+    move dynamic: Vec<Prerequisite>,
+) {
+    let .Some(key) = state.slot_key(node) else { return }
+    let unchanged: bool = match state.nodes.get_view(key) {
+        .Some(rec) => rec.dynamic == dynamic
+        .None => return
+    }
+    if unchanged {
+        return
+    }
+    let old_dyn: Vec<Prerequisite> = []
+    let placed_copy: Vec<Prerequisite> = []
+    let new_copy: Vec<Prerequisite> = dynamic.clone()
+    let _ok: bool = try {
+        state.nodes.update(key) { mut rec =>
+            old_dyn = std.mem.take<Vec<Prerequisite>>(mut rec.dynamic)
+            rec.dynamic = new_copy.clone()
+            match rec.prerequisites {
+                .Some(ps) => {
+                    let i: u64 = 0u64
+                    while i < ps.len() {
+                        placed_copy.push(ps[i])
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }?
+        true
+    } catch {
+        std.NotFound => false
+    }
+    let drop_edges: Vec<Prerequisite> = no_longer_read(
+        move old_dyn,
+        placed_copy.view_of(),
+        new_copy.view_of(),
+    )
+    state.index.remove(node, drop_edges.view_of())
+    state.index.insert(node, new_copy.view_of())
+}
+
+/// Replaces the static (`placed`) prerequisites of a live node and updates `ReverseIndex`,
+/// preserving edges still present in `new_placed ∪ dynamic`.
+pub fn EngineState.set_prerequisites(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    move prerequisites: Vec<Prerequisite>,
+) -> Result<(), PrerequisiteError> {
+    if inputs.revision() != state.revision {
+        return .Err(.StaleInputs { engine: state.revision, inputs: inputs.revision() })
+    }
+    let .Some(key) = state.slot_key(node) else {
+        return .Err(.UnknownNode { node })
+    }
+    let i: u64 = 0u64
+    while i < prerequisites.len() {
+        let p: Prerequisite = prerequisites[i]
+        let shs: Vec<calc_value.SheetId> = p.sheets()
+        let s: u64 = 0u64
+        while s < shs.len() {
+            if inputs.sheet_by_id(shs[s]) is .None {
+                return .Err(.UnknownSheet { sheet: shs[s] })
+            }
+            s = s + 1u64
+        }
+        match p {
+            .Name { id } => {
+                if inputs.definitions.name_table().get(id) is .None {
+                    return .Err(.UnknownName { id })
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    let old_placed: Option<Vec<Prerequisite>> = .None
+    let dyn_copy: Vec<Prerequisite> = []
+    let new_copy: Vec<Prerequisite> = prerequisites.clone()
+    let _ok: bool = try {
+        state.nodes.update(key) { mut rec =>
+            old_placed = std.mem.take<Option<Vec<Prerequisite>>>(mut rec.prerequisites)
+            rec.prerequisites = .Some(new_copy.clone())
+            let j: u64 = 0u64
+            while j < rec.dynamic.len() {
+                dyn_copy.push(rec.dynamic[j])
+                j = j + 1u64
+            }
+        }?
+        true
+    } catch {
+        std.NotFound => false
+    }
+    match old_placed {
+        .Some(old) => {
+            let drop_edges: Vec<Prerequisite> = no_longer_read(
+                move old,
+                new_copy.view_of(),
+                dyn_copy.view_of(),
+            )
+            state.index.remove(node, drop_edges.view_of())
+        }
+        .None => {}
+    }
+    state.index.insert(node, new_copy.view_of())
+    .Ok(())
+}
+
+/// Attaches a compiled `FormulaInstance` and binding metadata to a live node once at bind time.
+pub fn EngineState.set_node_binding(
+    mut state: EngineState,
+    node: calc_value.NodeId,
+    move binding: Binding,
+    move name_bindings: Vec<calc_fml.NameBindingProof>,
+    move callable_bindings: Vec<calc_fml.CallableBindingProof>,
+) {
+    let .Some(key) = state.slot_key(node) else { return }
+    let inst_plan_anchor: Option<(calc_fml.CompiledPlan, Option<calc_fml.PlanId>, calc_fml.FormulaAnchor)> = match binding {
+        .Placed { instance, plan_id, .. } => {
+            .Some((instance.plan_view().to_owned(), plan_id, instance.anchor_of()))
+        }
+        _ => .None
+    }
+    let role: ArrayRole = match binding {
+        .Placed { role: r, .. } => r
+        _ => .Cell
+    }
+    let pid: Option<calc_fml.PlanId> = match binding {
+        .Placed { plan_id, .. } => plan_id
+        _ => .None
+    }
+    let nb_copy: Vec<calc_fml.NameBindingProof> = name_bindings.clone()
+    let prev_pid: Option<calc_fml.PlanId> = .None
+    let _ok: bool = try {
+        state.nodes.update(key) { mut rec =>
+            prev_pid = rec.plan_id
+            rec.cached_instance = match inst_plan_anchor {
+                .Some((pl, opt_pid, anc)) => .Some(match opt_pid {
+                    .Some(p) => calc_fml.instantiate_plan(pl.clone(), p, anc)
+                    .None => calc_fml.instantiate(pl.clone(), anc)
+                })
+                .None => .None
+            }
+            rec.role = role
+            rec.name_bindings = nb_copy.clone()
+            rec.callable_bindings = callable_bindings.clone()
+            rec.plan_id = pid
+        }?
+        true
+    } catch {
+        std.NotFound => false
+    }
+    match prev_pid {
+        .Some(old_p) => state.plans.release_plan(old_p)
+        .None => {}
+    }
+    state.index.set_name_bindings(node, move name_bindings)
+    state.bindings.insert(node, move binding)
+    state.sync_node_meta(node)
+}
+
+/// Clears `state.templates` while releasing every held `PlanId` reference in `state.plans`.
+pub fn EngineState.clear_templates(mut state: EngineState) {
+    let ks: [(calc_value.SheetId, calc_syntax.SemanticTemplateKey)] = state.templates.keys_view()
+    let pids: Vec<calc_fml.PlanId> = Vec.with_capacity(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        match state.templates.get_cloned(ks[i].clone()) {
+            .Some(pid) => pids.push(pid)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    state.templates.clear()
+    let j: u64 = 0u64
+    while j < pids.len() {
+        state.plans.release_plan(pids[j])
+        j = j + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node Removal, Unbinding, Rebuilding & Structural Moves
+// ---------------------------------------------------------------------------
+
+/// Removes a live node, maintaining 100% lockstep between `SlotMap` and `NodeMeta.SoA`
+/// (capturing `nodes.index_of(key)` BEFORE `nodes.remove(key)` and calling `meta.swap_remove(idx)`).
+pub fn EngineState.remove_node(mut state: EngineState, node: calc_value.NodeId) {
+    let .Some(key) = state.slot_key(node) else { return }
+    let .Some(idx) = state.nodes.index_of(key) else { return }
+    let .Some(rec) = state.nodes.remove(key) else { return }
+    let _meta_removed: Option<NodeMeta> = try {
+        .Some(state.meta.swap_remove(idx)?)
+    } catch {
+        std.NotFound => .None
+    }
+    let slot: u64 = node.slot().to_u64()
+    if slot < state.slot_to_key.len() {
+        vec_set(mut state.slot_to_key, slot, .None)
+    }
+    match rec.prerequisites {
+        .Some(ps) => state.index.remove(node, ps.view_of())
+        .None => {}
+    }
+    state.index.remove(node, rec.dynamic.view_of())
+    state.index.set_name_bindings(node, [])
+    match rec.plan_id {
+        .Some(pid) => state.plans.release_plan(pid)
+        .None => {}
+    }
+    state.bindings.remove(node)
+    let _ca: Option<Spill> = state.cached_arrays.remove(rec.anchor)
+    match state.spills.remove(rec.anchor) {
+        .Some(sp) => state.released_spills.insert(rec.anchor, move sp)
+        .None => {}
+    }
+    state.contract.retire(node)
+    let _cw: bool = state.certificate_watch.remove(node)
+    let _cc: bool = state.certificate_candidates.remove(node)
+    let _vo: bool = state.volatile.remove(node)
+    let _en: bool = state.entered.remove(node)
+    let _rf: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+    let _ci: bool = state.changed_inputs.remove(node)
+    let _st: bool = state.subtotal_cells.remove(rec.anchor)
+    let _pn: bool = state.pending.remove(node)
+    let _rr: bool = state.range_redemand.remove(node)
+    let _cm: bool = state.cycle_members.remove(node)
+    let _cu: bool = state.cycle_unmet.remove(node)
+    let _rt: bool = state.retired.insert(rec.anchor)
+    state.anchor_epoch = state.anchor_epoch + 1u64
+    state.results.retire(node, rec.anchor)
+    let _ba: Option<calc_value.NodeId> = state.by_anchor.remove(rec.anchor)
+    state.anchor_index.remove(rec.anchor)
+    let _rel: bool = release_node_id(mut state, node)
+}
+
+priv fn EngineState.drop_binding(mut state: EngineState, node: calc_value.NodeId, replace_formula: bool) {
+    let .Some(key) = state.slot_key(node) else { return }
+    let old_placed: Option<Vec<Prerequisite>> = .None
+    let old_dyn: Vec<Prerequisite> = []
+    let old_pid: Option<calc_fml.PlanId> = .None
+    let anchor: calc_value.CellKey = match state.nodes.get_view(key) {
+        .Some(rec) => rec.anchor
+        .None => return
+    }
+    let _ok: bool = try {
+        state.nodes.update(key) { mut rec =>
+            old_placed = std.mem.take<Option<Vec<Prerequisite>>>(mut rec.prerequisites)
+            old_dyn = std.mem.take<Vec<Prerequisite>>(mut rec.dynamic)
+            old_pid = rec.plan_id
+            rec.cached_instance = .None
+            rec.role = .Cell
+            rec.name_bindings.clear()
+            rec.callable_bindings.clear()
+            rec.plan_id = .None
+        }?
+        true
+    } catch {
+        std.NotFound => false
+    }
+    match old_pid {
+        .Some(pid) => state.plans.release_plan(pid)
+        .None => {}
+    }
+    match old_placed {
+        .Some(ps) => state.index.remove(node, ps.view_of())
+        .None => {}
+    }
+    state.index.remove(node, old_dyn.view_of())
+    state.bindings.remove(node)
+    let _vo: bool = state.volatile.remove(node)
+    let _st: bool = state.subtotal_cells.remove(anchor)
+    let _pn: bool = state.pending.insert(node)
+    if replace_formula {
+        let _rf: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+        state.contract.replace(node)
+    }
+    state.index.set_name_bindings(node, [])
+    state.sync_node_meta(node)
+}
+
+pub fn EngineState.unbind_node(mut state: EngineState, node: calc_value.NodeId) {
+    state.drop_binding(node, true)
+}
+
+pub fn EngineState.rebind_names(mut state: EngineState, node: calc_value.NodeId) {
+    state.drop_binding(node, false)
+}
+
+pub fn EngineState.rebuild_bindings(mut state: EngineState) {
+    state.circular_reported = .None
+    state.index.clear()
+    let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node: calc_value.NodeId = nodes[i]
+        match state.slot_key(node) {
+            .Some(key) => {
+                let _ok: bool = try {
+                    state.nodes.update(key) { mut rec =>
+                        rec.prerequisites = .None
+                        rec.dynamic.clear()
+                        rec.cached_instance = .None
+                        rec.role = .Cell
+                        rec.name_bindings.clear()
+                        rec.callable_bindings.clear()
+                        rec.plan_id = .None
+                    }?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+                state.bindings.remove(node)
+                state.sync_node_meta(node)
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    state.volatile.clear()
+    state.subtotal_cells.clear()
+    state.templates.clear()
+    state.plans = calc_fml.PlanCache.new()
+    state.contract.bindings = state.contract.advance()
+    state.mark_all_pending()
+}
+
+pub fn EngineState.apply_moves(
+    mut state: EngineState,
+    moves: [(calc_value.NodeId, Option<calc_value.CellKey>)],
+) -> Vec<calc_value.NodeId> {
+    state.contract.coordinates = state.contract.advance()
+    let removed: Vec<calc_value.NodeId> = []
+    let held_spills: Vec<Spill> = []
+    let new_cached: SpillIndex = SpillIndex.new()
+    let anchors: std.BTreeMap<calc_value.NodeId, calc_value.CellKey> = std.BTreeMap.new()
+    let circular_node: Option<calc_value.NodeId> = match state.circular_reported {
+        .Some(at) => state.node_at(at)
+        .None => .None
+    }
+    let i: u64 = 0u64
+    while i < moves.len() {
+        let node: calc_value.NodeId = moves[i].0
+        let dest: Option<calc_value.CellKey> = moves[i].1
+        let .Some(was) = state.node_anchor(node) else {
+            i = i + 1u64
+            continue
+        }
+        match dest {
+            .None => {
+                state.remove_node(node)
+                removed.push(node)
+            }
+            .Some(at) => {
+                match state.spills.get(was) {
+                    .Some(sp) => match sp.moved_to(at) {
+                        .Some(moved) => held_spills.push(move moved)
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                match state.cached_arrays.get(was) {
+                    .Some(sp) => match sp.moved_to(at) {
+                        .Some(moved) => new_cached.insert(move moved)
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                let from_file: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+                state.unbind_node(node)
+                match from_file {
+                    .Some(entry) => state.refused_file_caches.insert(node, move entry)
+                    .None => {}
+                }
+                anchors.insert(node, at)
+            }
+        }
+        i = i + 1u64
+    }
+    state.circular_reported = match circular_node {
+        .Some(cn) => anchors.get_cloned(cn)
+        .None => .None
+    }
+    state.by_anchor.clear()
+    let anchor_pairs: Vec<(calc_value.NodeId, calc_value.CellKey)> = anchors.entries_cloned()
+    let j: u64 = 0u64
+    while j < anchor_pairs.len() {
+        let node: calc_value.NodeId = anchor_pairs[j].0
+        let at: calc_value.CellKey = anchor_pairs[j].1
+        match state.slot_key(node) {
+            .Some(key) => {
+                let _ok: bool = try {
+                    state.nodes.update(key) { mut rec => rec.anchor = at }?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+                state.sync_node_meta(node)
+            }
+            .None => {}
+        }
+        state.by_anchor.insert(at, node)
+        j = j + 1u64
+    }
+    state.anchor_index = AnchorIndex.build(state.by_anchor)
+    state.bindings.anchors_moved()
+    state.anchor_epoch = state.anchor_epoch + 1u64
+    state.results.clear_orphans()
+    state.retired.clear()
+    state.released_spills.clear()
+    state.spills = SpillIndex.new()
+    for sp in move held_spills {
+        if state.spills.meeting_anchors(sp.area()).is_empty() {
+            state.spills.insert(move sp)
+        }
+    }
+    state.cached_arrays = move new_cached
+    state.blocked_spills.clear()
+    state.spill_epoch = state.spill_epoch + 1u64
+    state.clear_templates()
+    let _ev: u64 = state.plans.evict_expired()
+    state.subtotal_cells.clear()
+    removed
+}
+
+pub fn EngineState.take_spill(mut state: EngineState, anchor: calc_value.CellKey) -> Option<Spill> {
+    let released: Option<Spill> = state.released_spills.remove(anchor)
+    let held: Option<Spill> = state.spills.remove(anchor)
+    if held is .None && released is .Some(_) {
+        state.spill_epoch = state.spill_epoch + 1u64
+    }
+    match held {
+        .Some(sp) => .Some(sp)
+        .None => released
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publication, Linked Workbooks, Callables & RTD Invalidation
+// ---------------------------------------------------------------------------
+
+pub fn EngineState.publish_result(
+    mut state: EngineState,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+    move result: FormulaResult,
+) {
+    let array: Option<Spill> = state.cached_arrays.remove(at)
+    let watch: bool = match result.stamp() {
+        .Some(st) => {
+            !st.reads.details.absences.is_empty()
+                || !st.reads.details.facts.is_empty()
+                || !st.reads.details.names.is_empty()
+                || !st.reads.details.callables.is_empty()
+                || !st.reads.details.external_inputs.is_empty()
+                || st.reads.uses_boundary_cache
+                || st.reads.legacy_boundary
+        }
+        .None => false
+    }
+    if watch {
+        let _ins: bool = state.certificate_watch.insert(node)
+    } else {
+        let _rm: bool = state.certificate_watch.remove(node)
+    }
+    let rtds: Vec<calc_func.RtdRead> = result.rtd_reads_cloned()
+    let i: u64 = 0u64
+    while i < rtds.len() {
+        let topic: calc_func.TopicKey = rtds[i].topic.clone()
+        let existed: bool = state.rtd_readers.modify(topic.clone()) { mut set =>
+            let _ins: bool = set.insert(node)
+        }
+        if !existed {
+            let s: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+            let _ins: bool = s.insert(node)
+            state.rtd_readers.insert(move topic, move s)
+        }
+        i = i + 1u64
+    }
+    match result {
+        .NotModeled { .. } => {
+            if !state.entered.contains(node) {
+                match state.results.of(node) {
+                    .Some(.FileCached { cache }) => {
+                        state.refused_file_caches.insert(node, (cache.clone(), move array))
+                    }
+                    .Some(.NotModeled { .. }) => {}
+                    _ => {
+                        let _rm: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+                    }
+                }
+            } else {
+                let _rm: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+            }
+        }
+        _ => {
+            let _rm: Option<(FileCached, Option<Spill>)> = state.refused_file_caches.remove(node)
+        }
+    }
+    state.results.publish(node, at, move result)
+}
+
+pub fn EngineState.inputs_changed(
+    mut state: EngineState,
+    reached: [calc_value.NodeId],
+    areas: Option<Vec<calc_value.GridArea>>,
+) {
+    let unbound: bool = state.bindings.len() < state.by_anchor.len()
+    let every: bool = unbound && (areas is .None)
+    if unbound {
+        match areas {
+            .Some(list) => {
+                let i: u64 = 0u64
+                while i < list.len() {
+                    let a: calc_value.GridArea = list[i]
+                    let exists: bool = false
+                    let j: u64 = 0u64
+                    while j < state.early_edits.len() {
+                        if state.early_edits[j] == a {
+                            exists = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    if !exists {
+                        state.early_edits.push(a)
+                    }
+                    i = i + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    let k: u64 = 0u64
+    while k < reached.len() {
+        let node: calc_value.NodeId = reached[k]
+        match state.results.of(node) {
+            .Some(.FileCached { .. }) | .Some(.NotModeled { .. }) => {
+                let _ins: bool = state.changed_inputs.insert(node)
+            }
+            _ => {}
+        }
+        k = k + 1u64
+    }
+    if every {
+        let all: Vec<calc_value.NodeId> = state.nodes_in_order()
+        let m: u64 = 0u64
+        while m < all.len() {
+            let node: calc_value.NodeId = all[m]
+            match state.results.of(node) {
+                .Some(.FileCached { .. }) | .Some(.NotModeled { .. }) => {
+                    let _ins: bool = state.changed_inputs.insert(node)
+                }
+                _ => {}
+            }
+            m = m + 1u64
+        }
+    }
+}
+
+pub fn EngineState.set_linked_workbook(
+    mut state: EngineState,
+    number: u32,
+    move source: Option<LinkedWorkbookSnapshot>,
+) {
+    match (state.linked_workbooks.get(number), source) {
+        (.Some(old), .Some(src)) => {
+            if linked_same_inputs(old, src) {
+                return
+            }
+            state.linked_workbooks.entries.insert(number, move src)
+        }
+        (.None, .Some(src)) => {
+            state.linked_workbooks.entries.insert(number, move src)
+        }
+        (.Some(_), .None) => {
+            let _rm: Option<LinkedWorkbookSnapshot> = state.linked_workbooks.entries.remove(number)
+        }
+        (.None, .None) => return
+    }
+    state.linked_input_version = state.linked_input_version + 1u64
+    state.volatile_input_version = state.volatile_input_version + 1u64
+    let all: Vec<calc_value.NodeId> = state.nodes_in_order()
+    state.contract.invalidate(all.view_of())
+    let i: u64 = 0u64
+    while i < all.len() {
+        let _ins: bool = state.pending.insert(all[i])
+        i = i + 1u64
+    }
+}
+
+pub fn EngineState.linked_snapshot(
+    state: EngineState,
+    inputs: ModelRoot,
+) -> Option<LinkedWorkbookSnapshot> {
+    if inputs.revision() != state.revision() {
+        return .None
+    }
+    let id: u64 = std.sync.next_unique_id()
+    let sheets_out: Vec<LinkedSheet> = []
+    let val: ResultValidation = state.validation(inputs)
+    let shs: [SheetEntry] = inputs.sheets()
+    let si: u64 = 0u64
+    while si < shs.len() {
+        let sh: view SheetEntry = shs[si]
+        let cells: std.BTreeMap<(u32, u32), Option<LinkedValue>> = std.BTreeMap.new()
+        let full: calc_value.GridArea = calc_value.GridArea.full_sheet(sh.id)
+        let blank_proven: bool = inputs.definitions.unloaded_in(full).is_empty()
+        let sh_cells: Vec<(calc_value.CellKey, CellInput)> = inputs.sheet_cells_all(sh.id) ?? []
+        let ci: u64 = 0u64
+        while ci < sh_cells.len() {
+            let at: calc_value.CellKey = sh_cells[ci].0
+            let inp: view CellInput = sh_cells[ci].1
+            let lv: Option<LinkedValue> = match inp {
+                .Number { value } => .Some(LinkedValue {
+                    value: calc_value.CalcValue.number(value.get()),
+                    calculation: .None,
+                })
+                .Text { value } => .Some(LinkedValue {
+                    value: calc_value.CalcValue.text(value.text().to_owned()),
+                    calculation: .None,
+                })
+                .Logical { value } => .Some(LinkedValue {
+                    value: calc_value.CalcValue.logical(value),
+                    calculation: .None,
+                })
+                .Error { code } => .Some(LinkedValue {
+                    value: calc_value.CalcValue.error(code),
+                    calculation: .None,
+                })
+                .Formula { .. } => {
+                    let valid_res: Option<LinkedValue> = match val.result(state, inputs, at) {
+                        .Some(_) => match state.result(at) {
+                            .Some(.Calculated { value, calculation }) => {
+                                let shown_val: calc_value.CalcValue = match state.spill(at) {
+                                    .Some(sp) => sp.value_at(at)
+                                    .None => value.clone()
+                                }
+                                .Some(LinkedValue {
+                                    value: move shown_val,
+                                    calculation: .Some(calculation.clone_calc()),
+                                })
+                            }
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                    if valid_res is .None {
+                        blank_proven = false
+                    }
+                    valid_res
+                }
+            }
+            cells.insert((at.row(), at.column()), move lv)
+            ci = ci + 1u64
+        }
+        let all_sp: Vec<Spill> = state.spills.all_spills()
+        let spi: u64 = 0u64
+        while spi < all_sp.len() {
+            let sp: view Spill = all_sp[spi]
+            if sp.anchor().sheet() == sh.id {
+                let valid: bool = val.result(state, inputs, sp.anchor()) is .Some(_)
+                let calc_opt: Option<Calculation> = match state.result(sp.anchor()) {
+                    .Some(.Calculated { calculation, .. }) => .Some(calculation.clone_calc())
+                    _ => .None
+                }
+                let area: calc_value.GridArea = sp.area()
+                let r: u32 = area.first().row()
+                while r <= area.last().row() {
+                    let c: u32 = area.first().column()
+                    while c <= area.last().column() {
+                        match try_cell_key(sh.id, r, c) {
+                            .Some(at) => {
+                                if at == sp.anchor() || inputs.cell(at) is .None {
+                                    let entry: Option<LinkedValue> = if valid {
+                                        let cc: Option<Calculation> = match calc_opt {
+                                            .Some(ref_c) => .Some(ref_c.clone_calc())
+                                            .None => .None
+                                        }
+                                        .Some(LinkedValue {
+                                            value: sp.value_at(at),
+                                            calculation: move cc,
+                                        })
+                                    } else {
+                                        .None
+                                    }
+                                    cells.insert((r, c), move entry)
+                                }
+                            }
+                            .None => {}
+                        }
+                        c = c + 1u32
+                    }
+                    r = r + 1u32
+                }
+                if !valid {
+                    blank_proven = false
+                }
+            }
+            spi = spi + 1u64
+        }
+        state.pivot_results.cells.for_each { at, pair =>
+            if at.sheet() == sh.id {
+                cells.insert(
+                    (at.row(), at.column()),
+                    .Some(LinkedValue {
+                        value: pair.0.clone(),
+                        calculation: .Some(pair.1.clone_calc()),
+                    }),
+                )
+            }
+        }
+        if !state.pivot_results.issues.is_empty() {
+            blank_proven = false
+        }
+        let sh_nodes: Vec<calc_value.NodeId> = state.nodes_anchored_in(full)
+        let ni: u64 = 0u64
+        while ni < sh_nodes.len() {
+            match state.node_anchor(sh_nodes[ni]) {
+                .Some(anc) => {
+                    if !cells.contains((anc.row(), anc.column())) {
+                        blank_proven = false
+                        cells.insert((anc.row(), anc.column()), .None)
+                    }
+                }
+                .None => {}
+            }
+            ni = ni + 1u64
+        }
+        let unl: Vec<(calc_value.CellKey, UnloadedCell)> = inputs.definitions.unloaded_in(full)
+        let ui: u64 = 0u64
+        while ui < unl.len() {
+            cells.insert((unl[ui].0.row(), unl[ui].0.column()), .None)
+            ui = ui + 1u64
+        }
+        sheets_out.push(LinkedSheet {
+            name: sh.name.to_string_lossy(),
+            cells: move cells,
+            blank_proven,
+        })
+        si = si + 1u64
+    }
+    .Some(LinkedWorkbookSnapshot {
+        id,
+        revision: inputs.revision(),
+        workbook: state.workbook_instance(),
+        results: state.result_view(),
+        sheets: move sheets_out,
+    })
+}
+
+pub fn EngineState.set_callable_bindings(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    move next: calc_fml.CallableBindings,
+) {
+    if state.callables == next {
+        return
+    }
+    let affected: Vec<calc_value.NodeId> = []
+    let all_bound: Vec<calc_value.NodeId> = state.bindings.all_nodes()
+    let i: u64 = 0u64
+    while i < all_bound.len() {
+        let node: calc_value.NodeId = all_bound[i]
+        let changed: bool = match state.bindings.get_view(node) {
+            .Some(.Placed { instance, .. }) => {
+                let proofs: [calc_fml.CallableBindingProof] = instance.plan_view().callable_bindings()
+                let bad: bool = false
+                let j: u64 = 0u64
+                while j < proofs.len() {
+                    if !next.validates(proofs[j]) {
+                        bad = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                bad
+            }
+            .Some(.Refused { refusal: .Compile { error: .NotModelled { gap: .UnknownFunction { .. }, .. } } }) => true
+            _ => false
+        }
+        let stamp_bad: bool = match state.results.of(node) {
+            .Some(res) => match res.stamp() {
+                .Some(st) => {
+                    let bad: bool = false
+                    let j: u64 = 0u64
+                    while j < st.reads.details.callables.len() {
+                        if !next.validates(st.reads.details.callables[j]) {
+                            bad = true
+                            break
+                        }
+                        j = j + 1u64
+                    }
+                    bad
+                }
+                .None => false
+            }
+            .None => false
+        }
+        if changed || stamp_bad {
+            affected.push(node)
+        }
+        i = i + 1u64
+    }
+    let dirty: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, affected.view_of())
+    let k: u64 = 0u64
+    while k < affected.len() {
+        state.rebind_names(affected[k])
+        k = k + 1u64
+    }
+    state.contract.invalidate(dirty.view_of())
+    let t_keys: [(calc_value.SheetId, calc_syntax.SemanticTemplateKey)] = state.templates.keys_view()
+    let drop_keys: Vec<(calc_value.SheetId, calc_syntax.SemanticTemplateKey)> = []
+    let ti: u64 = 0u64
+    while ti < t_keys.len() {
+        let tk: (calc_value.SheetId, calc_syntax.SemanticTemplateKey) = t_keys[ti].clone()
+        match state.templates.get_cloned(tk.clone()) {
+            .Some(pid) => match state.plans.get_view(pid) {
+                .Some(plan) => {
+                    let proofs: [calc_fml.CallableBindingProof] = plan.callable_bindings()
+                    let p: u64 = 0u64
+                    while p < proofs.len() {
+                        if !next.validates(proofs[p]) {
+                            drop_keys.push(move tk)
+                            break
+                        }
+                        p = p + 1u64
+                    }
+                }
+                .None => drop_keys.push(move tk)
+            }
+            .None => {}
+        }
+        ti = ti + 1u64
+    }
+    let di: u64 = 0u64
+    while di < drop_keys.len() {
+        match state.templates.remove(drop_keys[di]) {
+            .Some(old_pid) => state.plans.release_plan(old_pid)
+            .None => {}
+        }
+        di = di + 1u64
+    }
+    let _ev: u64 = state.plans.evict_expired()
+    state.callables = move next
+}
+
+pub fn EngineState.invalidate_rtd_topic(
+    mut state: EngineState,
+    inputs: ModelRoot,
+    topic: calc_func.TopicKey,
+    lease: calc_func.RtdLease,
+    sequence: u64,
+    is_connect_admission: bool,
+    already_admitted: [calc_value.NodeId],
+) {
+    let readers: Vec<calc_value.NodeId> = match state.rtd_readers.get_view(topic) {
+        .Some(set) => set.to_vec_cloned()
+        .None => []
+    }
+    let live: Vec<calc_value.NodeId> = []
+    let gone: Vec<calc_value.NodeId> = []
+    let i: u64 = 0u64
+    while i < readers.len() {
+        let node: calc_value.NodeId = readers[i]
+        let reads_topic: bool = match state.results.of(node) {
+            .Some(res) => {
+                let rtds: Vec<calc_func.RtdRead> = res.rtd_reads_cloned()
+                let hit: bool = false
+                let j: u64 = 0u64
+                while j < rtds.len() {
+                    if rtds[j].topic == topic {
+                        hit = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                hit
+            }
+            .None => false
+        }
+        if reads_topic {
+            live.push(node)
+        } else {
+            gone.push(node)
+        }
+        i = i + 1u64
+    }
+    if !gone.is_empty() {
+        let emptied: bool = false
+        let _ex: bool = state.rtd_readers.modify(topic.clone()) { mut set =>
+            let g: u64 = 0u64
+            while g < gone.len() {
+                let _rm: bool = set.remove(gone[g])
+                g = g + 1u64
+            }
+            if set.is_empty() {
+                emptied = true
+            }
+        }
+        if emptied {
+            let _rm: Option<std.BTreeSet<calc_value.NodeId>> = state.rtd_readers.remove(topic)
+        }
+    }
+    let roots: Vec<calc_value.NodeId> = []
+    let li: u64 = 0u64
+    while li < live.len() {
+        let n: calc_value.NodeId = live[li]
+        let skip: bool = false
+        if is_connect_admission {
+            let ai: u64 = 0u64
+            while ai < already_admitted.len() {
+                if already_admitted[ai] == n {
+                    skip = true
+                    break
+                }
+                ai = ai + 1u64
+            }
+        }
+        if !skip {
+            roots.push(n)
+            let _ins: bool = state.pending.insert(n)
+        }
+        li = li + 1u64
+    }
+    let dirty: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, roots.view_of())
+    state.contract.invalidate(dirty.view_of())
+    state.contract.external_versions.insert(topic.clone(), (lease, sequence))
+    state.contract.external_inputs = state.contract.external_inputs + 1u64
+    if is_connect_admission {
+        return
+    }
+    state.volatile_input_version = state.volatile_input_version + 1u64
+    let vols: Vec<calc_value.NodeId> = state.volatile.to_vec_cloned()
+    let vi: u64 = 0u64
+    while vi < vols.len() {
+        let _p: bool = state.pending.insert(vols[vi])
+        let _f: bool = state.contract.facility_roots.insert(vols[vi])
+        vi = vi + 1u64
+    }
+    state.contract.invalidate(vols.view_of())
+}
+
+pub fn EngineState.reads_rtd_topic(
+    state: EngineState,
+    topic: calc_func.TopicKey,
+    lease: calc_func.RtdLease,
+) -> bool {
+    let .Some(set) = state.rtd_readers.get_view(topic) else { return false }
+    let nodes: Vec<calc_value.NodeId> = set.to_vec_cloned()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match state.results.of(nodes[i]) {
+            .Some(res) => {
+                let rtds: Vec<calc_func.RtdRead> = res.rtd_reads_cloned()
+                let j: u64 = 0u64
+                while j < rtds.len() {
+                    if rtds[j].topic == topic && rtds[j].lease == lease {
+                        return true
+                    }
+                    j = j + 1u64
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Queries: Results, Spills, Pending, Stale, Dirty Closure, Circular, Volatile
+// ---------------------------------------------------------------------------
+
+pub fn EngineState.result_of(
+    state: EngineState,
+    node: calc_value.NodeId,
+    at: calc_value.CellKey,
+) -> Option<view FormulaResult> {
+    match state.results.of(node) {
+        .Some(r) => .Some(r)
+        .None => state.results.orphan(at)
+    }
+}
+
+pub fn EngineState.result(state: EngineState, at: calc_value.CellKey) -> Option<view FormulaResult> {
+    match state.node_at(at) {
+        .Some(node) => state.result_of(node, at)
+        .None => state.results.orphan(at)
+    }
+}
+
+pub fn EngineState.results_in_order(state: EngineState) -> Vec<(calc_value.CellKey, FormulaResult)> {
+    let out: Vec<(calc_value.CellKey, FormulaResult)> = []
+    let live: Vec<(calc_value.NodeId, FormulaResult)> = state.results.live_entries()
+    for pair in move live {
+        match state.node_anchor(pair.0) {
+            .Some(anc) => out.push((anc, move pair.1))
+            .None => {}
+        }
+    }
+    let orphs: Vec<(calc_value.CellKey, FormulaResult)> = state.results.orphan_entries()
+    for pair in move orphs {
+        out.push(move pair)
+    }
+    // Sort by CellKey
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && out[j - 1u64].0 > out[j].0 {
+            out.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn EngineState.pending(state: EngineState) -> Vec<calc_value.NodeId> {
+    state.pending.to_vec_cloned()
+}
+
+pub fn EngineState.is_volatile(state: EngineState, node: calc_value.NodeId) -> bool {
+    state.volatile.contains(node)
+}
+
+pub fn EngineState.spill(state: EngineState, anchor: calc_value.CellKey) -> Option<view Spill> {
+    state.spills.get(anchor)
+}
+
+pub fn EngineState.spill_covering(state: EngineState, at: calc_value.CellKey) -> Option<view Spill> {
+    state.spills.covering(at)
+}
+
+pub fn EngineState.blocked_spill_area(
+    state: EngineState,
+    anchor: calc_value.CellKey,
+) -> Option<calc_value.GridArea> {
+    state.blocked_spills.get_cloned(anchor)
+}
+
+pub fn EngineState.spills_all(state: EngineState) -> Vec<Spill> {
+    state.spills.all_spills()
+}
+
+pub fn EngineState.cached_array(state: EngineState, anchor: calc_value.CellKey) -> Option<view Spill> {
+    state.cached_arrays.get(anchor)
+}
+
+pub fn EngineState.cached_array_covering(state: EngineState, at: calc_value.CellKey) -> Option<view Spill> {
+    state.cached_arrays.covering(at)
+}
+
+pub fn EngineState.spill_anchors_meeting(
+    state: EngineState,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = []
+    let sps: Vec<Spill> = state.spills.meeting(area)
+    let i: u64 = 0u64
+    while i < sps.len() {
+        if !sps[i].is_fixed() && sps[i].area().first() != sps[i].area().last() {
+            out.push(sps[i].anchor())
+        }
+        i = i + 1u64
+    }
+    let cas: Vec<Spill> = state.cached_arrays.meeting(area)
+    let j: u64 = 0u64
+    while j < cas.len() {
+        if !cas[j].is_fixed() && cas[j].area().first() != cas[j].area().last() {
+            out.push(cas[j].anchor())
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+pub fn EngineState.spills_reaching(
+    state: EngineState,
+    span_area: calc_value.GridArea,
+) -> Vec<calc_value.NodeId> {
+    let all: Vec<calc_value.NodeId> = state.bindings.spill_nodes()
+    if all.is_empty() {
+        return []
+    }
+    let sheet: calc_value.SheetId = span_area.sheet()
+    let last_row: u32 = span_area.last().row()
+    let last_col: u32 = span_area.last().column()
+    let out: Vec<calc_value.NodeId> = []
+    let i: u64 = 0u64
+    while i < all.len() {
+        let node: calc_value.NodeId = all[i]
+        match state.node_anchor(node) {
+            .Some(at) => {
+                if at.sheet() == sheet && at.row() <= last_row && at.column() <= last_col {
+                    out.push(node)
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn EngineState.nodes_anchored_in(
+    state: EngineState,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.NodeId> {
+    if area.row_count() > area.column_count() {
+        state.anchor_index.in_columns(area)
+    } else {
+        let out: Vec<calc_value.NodeId> = []
+        state.by_anchor.for_each_range(
+            .Included { value: area.first() },
+            .Included { value: area.last() },
+        ) { at, node =>
+            if area.contains(at) {
+                out.push(node)
+            }
+        }
+        out
+    }
+}
+
+pub fn EngineState.anchors_in(
+    state: EngineState,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = []
+    state.by_anchor.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at, _node =>
+        if area.contains(at) {
+            out.push(at)
+        }
+    }
+    out
+}
+
+pub fn EngineState.dependents_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Vec<calc_value.CellKey> {
+    let nodes: Vec<calc_value.NodeId> = []
+    state.index.dependents_of_cell(inputs, at, mut nodes)
+    let cells: Vec<calc_value.CellKey> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match state.node_anchor(nodes[i]) {
+            .Some(anc) => cells.push(anc)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    cells.sort_unstable()
+    cells.dedup()
+    cells
+}
+
+pub fn EngineState.readers_of_area(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.CellKey> {
+    let nodes: Vec<calc_value.NodeId> = state.index.readers_of_area(inputs, area)
+    let cells: Vec<calc_value.CellKey> = Vec.with_capacity(nodes.len())
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match state.node_anchor(nodes[i]) {
+            .Some(anc) => cells.push(anc)
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    cells
+}
+
+priv fn filter_out_leaving(
+    nodes: [calc_value.NodeId],
+    leaving: std.BTreeSet<calc_value.NodeId>,
+) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if !leaving.contains(nodes[i]) {
+            out.push(nodes[i])
+        }
+        i = i + 1u64
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+pub fn EngineState.dependents_of_cell(
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    leaving: std.BTreeSet<calc_value.NodeId>,
+) -> Vec<calc_value.NodeId> {
+    let raw: Vec<calc_value.NodeId> = []
+    state.index.dependents_of_cell(inputs, at, mut raw)
+    filter_out_leaving(raw.view_of(), leaving)
+}
+
+pub fn EngineState.dependents_of_area(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    leaving: std.BTreeSet<calc_value.NodeId>,
+) -> Vec<calc_value.NodeId> {
+    let raw: Vec<calc_value.NodeId> = []
+    state.index.dependents_of_area(inputs, area, mut raw)
+    filter_out_leaving(raw.view_of(), leaving)
+}
+
+pub fn EngineState.dependents_of_emptied(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    emptied: [calc_value.CellKey],
+    leaving: std.BTreeSet<calc_value.NodeId>,
+) -> Vec<calc_value.NodeId> {
+    let raw_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    state.index.dependents_of_cells_in_area(inputs, area, emptied, mut raw_set)
+    let raw: Vec<calc_value.NodeId> = raw_set.to_vec_cloned()
+    filter_out_leaving(raw.view_of(), leaving)
+}
+
+pub fn EngineState.name_dependents(state: EngineState, id: calc_value.NameId) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    state.index.name_dependents(id, mut out)
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+pub fn EngineState.name_prerequisites(state: EngineState, id: calc_value.NameId) -> Vec<calc_value.NameId> {
+    state.index.name_children(id)
+}
+
+/// Computes the invalidation areas of `node` (published spill, multi-cell file array
+/// area, plus `unknown_shape_reach(anchor)` for dynamic arrays whose next result may
+/// spill southeast), matching Rust `recalc.rs:4383-4400, 4637-4655` 1:1.
+/// Note: `state.blocked_spills` is intentionally EXCLUDED (a blocked spill never
+/// overwrites its blocking cell, so dirtying the blocked anchor must not invalidate
+/// readers of that blocking cell).
+pub fn invalidation_areas_for_state(
+    state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+) -> Vec<calc_value.GridArea> {
+    let out: Vec<calc_value.GridArea> = []
+    let .Some(anchor) = state.node_anchor(node) else { return out }
+    match state.spills.get(anchor) {
+        .Some(sp) => out.push(sp.area())
+        .None => {}
+    }
+    match inputs.definitions.array(anchor) {
+        .Some(arr) => {
+            if arr.area().cell_count() > 1u64 {
+                let seen: bool = false
+                let i: u64 = 0u64
+                while i < out.len() {
+                    if out[i] == arr.area() {
+                        seen = true
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if !seen {
+                    out.push(arr.area())
+                }
+            }
+            if arr.kind() != .Legacy {
+                let reach: calc_value.GridArea = unknown_shape_reach(anchor)
+                let seen_r: bool = false
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j] == reach {
+                        seen_r = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !seen_r {
+                    out.push(reach)
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn reader_may_read_blank_in(
+    state: EngineState,
+    inputs: ModelRoot,
+    reader: calc_value.NodeId,
+    reach: calc_value.GridArea,
+) -> bool {
+    let .Some(rec) = state.node_view(reader) else { return true }
+    let .Some(placed) = rec.prerequisites() else { return true }
+    let pi: u64 = 0u64
+    while pi < placed.len() {
+        let hits: bool = match placed[pi] {
+            .Name { .. } => false
+            .Cell { at } => reach.contains(at) && (inputs.cell(at) is .None)
+            .Area { area } => match area.intersection(reach) {
+                .Some(part) => may_hold_blank(inputs, part)
+                .None => false
+            }
+            .AxisValue { .. } | .SheetSpan { .. } => placed[pi].meets_area(reach)
+        }
+        if hits {
+            return true
+        }
+        pi = pi + 1u64
+    }
+    let dyn_ps: [Prerequisite] = rec.dynamic_prerequisites()
+    let di: u64 = 0u64
+    while di < dyn_ps.len() {
+        let hits: bool = match dyn_ps[di] {
+            .Name { .. } => false
+            .Cell { at } => reach.contains(at) && (inputs.cell(at) is .None)
+            .Area { area } => match area.intersection(reach) {
+                .Some(part) => may_hold_blank(inputs, part)
+                .None => false
+            }
+            .AxisValue { .. } | .SheetSpan { .. } => dyn_ps[di].meets_area(reach)
+        }
+        if hits {
+            return true
+        }
+        di = di + 1u64
+    }
+    false
+}
+
+/// Genuine `std.Worklist` transitive dirty-closure over `ReverseIndex` (`cell_dependents`,
+/// `groups_of_cell`/`larger_group`/`group_readers`, and spill invalidation areas).
+pub fn dirty_closure_nodes(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+) -> Vec<calc_value.NodeId> {
+    let work: std.Worklist = std.Worklist.with_capacity(roots.len())
+    let members: Vec<calc_value.NodeId> = []
+    let slot_to_node: Map<u64, calc_value.NodeId> = Map.new()
+    let i: u64 = 0u64
+    while i < roots.len() {
+        let node: calc_value.NodeId = roots[i]
+        let sid: u64 = node.slot().to_u64()
+        if work.push(sid) {
+            slot_to_node.insert(sid, node)
+            members.push(node)
+        }
+        i = i + 1u64
+    }
+    let groups_met: Set<ReadGroup> = Set.new()
+    let found: Vec<calc_value.NodeId> = []
+    let area_found: Vec<calc_value.NodeId> = []
+    let keys: Vec<ReadGroup> = []
+    while true {
+        let .Some(sid) = work.pop() else { break }
+        let .Some(node) = slot_to_node.get_cloned(sid) else { continue }
+        let .Some(anchor) = state.node_anchor(node) else { continue }
+        found.clear()
+        let areas: Vec<calc_value.GridArea> = invalidation_areas_for_state(state, inputs, node)
+        let reach_area: calc_value.GridArea = unknown_shape_reach(anchor)
+        let ai: u64 = 0u64
+        while ai < areas.len() {
+            let area: calc_value.GridArea = areas[ai]
+            if area == reach_area {
+                area_found.clear()
+                state.index.dependents_of_area(inputs, area, mut area_found)
+                let afi: u64 = 0u64
+                while afi < area_found.len() {
+                    let cand: calc_value.NodeId = area_found[afi]
+                    if reader_may_read_blank_in(state, inputs, cand, area) {
+                        found.push(cand)
+                    }
+                    afi = afi + 1u64
+                }
+            } else {
+                state.index.dependents_of_area(inputs, area, mut found)
+            }
+            ai = ai + 1u64
+        }
+        state.index.cell_dependents(anchor, mut found)
+        keys.clear()
+        state.index.groups_of_cell(inputs, anchor, mut keys)
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let cur: Option<ReadGroup> = .Some(keys[ki])
+            while true {
+                match cur {
+                    .Some(grp) => {
+                        if groups_met.insert(grp) {
+                            state.index.group_readers(grp, mut found)
+                            cur = state.index.larger_group(grp)
+                        } else {
+                            break
+                        }
+                    }
+                    .None => break
+                }
+            }
+            ki = ki + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < found.len() {
+            let reader: calc_value.NodeId = found[fi]
+            let r_sid: u64 = reader.slot().to_u64()
+            if !work.has_seen(r_sid) {
+                let skip_table: bool = if state.tables_deferred {
+                    match state.node_anchor(reader) {
+                        .Some(r_anc) => is_table_cell(inputs, r_anc)
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                if !skip_table && work.push(r_sid) {
+                    slot_to_node.insert(r_sid, reader)
+                    members.push(reader)
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+    members.sort_unstable()
+    members
+}
+
+/// Formula cells whose published result is stale, in ascending `CellKey` order.
+pub fn EngineState.stale(state: EngineState, inputs: ModelRoot) -> Option<Vec<calc_value.CellKey>> {
+    if inputs.revision() != state.revision {
+        return .None
+    }
+    if state.pending.len() == state.by_anchor.len() {
+        let cells: Vec<calc_value.CellKey> = state.by_anchor.keys_cloned()
+        state.retired.for_each { at => cells.push(at) }
+        if !state.retired.is_empty() {
+            cells.sort_unstable()
+            cells.dedup()
+        }
+        return .Some(move cells)
+    }
+    let pending_roots: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    let progress: Progress = Progress.new(0u64)
+    let all_nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let i: u64 = 0u64
+    while i < all_nodes.len() {
+        let nid: calc_value.NodeId = all_nodes[i]
+        let invalid: bool = match state.results.of(nid) {
+            .Some(res) => match res.stamp() {
+                .Some(st) => !certificate_valid(state, inputs, mut progress, st.to_owned(), state.contract.facts)
+                .None => false
+            }
+            .None => false
+        }
+        if invalid {
+            pending_roots.push(nid)
+        }
+        i = i + 1u64
+    }
+    let closure: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, pending_roots.view_of())
+    let cells: Vec<calc_value.CellKey> = Vec.with_capacity(closure.len() + state.retired.len())
+    let j: u64 = 0u64
+    while j < closure.len() {
+        match state.node_anchor(closure[j]) {
+            .Some(anc) => cells.push(anc)
+            .None => {}
+        }
+        j = j + 1u64
+    }
+    state.retired.for_each { at => cells.push(at) }
+    cells.sort_unstable()
+    cells.dedup()
+    .Some(move cells)
+}
+
+pub fn EngineState.circular_cells(state: EngineState) -> Vec<calc_value.CellKey> {
+    let cells: Vec<calc_value.CellKey> = []
+    state.cycle_members.for_each { node =>
+        if !state.cycle_unmet.contains(node) {
+            match state.node_anchor(node) {
+                .Some(anc) => cells.push(anc)
+                .None => {}
+            }
+        }
+    }
+    cells.sort_unstable()
+    cells
+}
+
+pub fn EngineState.iterated_cycles_pending(state: EngineState) -> bool {
+    state.last_calculation_iterated && !state.cycle_members.is_empty()
+}
+
+pub fn EngineState.circular_reported(state: EngineState) -> Option<calc_value.CellKey> {
+    if state.last_calculation_iterated {
+        return .None
+    }
+    let .Some(named) = state.circular_reported else { return .None }
+    let stands: bool = match state.node_at(named) {
+        .Some(node) => state.cycle_members.contains(node)
+        .None => false
+    }
+    if stands {
+        .Some(named)
+    } else {
+        let cells: Vec<calc_value.CellKey> = state.circular_cells()
+        if cells.is_empty() { .None } else { .Some(cells[0u64]) }
+    }
+}
+
+pub fn EngineState.needs_recalc(state: EngineState, inputs: ModelRoot) -> bool {
+    let candidates: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    state.contract.demanded.for_each { n => candidates.push(n) }
+    state.range_redemand.for_each { n => candidates.push(n) }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let node: calc_value.NodeId = candidates[i]
+        let skip: bool = if state.tables_deferred {
+            match state.node_anchor(node) {
+                .Some(anc) => is_table_cell(inputs, anc)
+                .None => false
+            }
+        } else {
+            false
+        }
+        if !skip {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn EngineState.formulas_wait(state: EngineState) -> bool {
+    let candidates: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    state.contract.demanded.for_each { n => candidates.push(n) }
+    state.range_redemand.for_each { n => candidates.push(n) }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let node: calc_value.NodeId = candidates[i]
+        if !state.cycle_members.contains(node) && state.node_view(node) is .Some(_) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn EngineState.always_calculates(state: EngineState, inputs: ModelRoot) -> bool {
+    !state.volatile.is_empty()
+        || (inputs.definitions.iteration.enabled && !state.cycle_members.is_empty())
+}
+
+pub fn EngineState.needs_recalc_for_state(state: EngineState, inputs: ModelRoot) -> bool {
+    let ignored: bool = !state.last_calculation_iterated
+    let candidates: Vec<calc_value.NodeId> = state.pending.to_vec_cloned()
+    state.range_redemand.for_each { n => candidates.push(n) }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let node: calc_value.NodeId = candidates[i]
+        let ignore_cyc: bool = ignored && state.cycle_members.contains(node)
+        let ignore_tbl: bool = if state.tables_deferred {
+            match state.node_anchor(node) {
+                .Some(anc) => is_table_cell(inputs, anc)
+                .None => false
+            }
+        } else {
+            false
+        }
+        if !ignore_cyc && !ignore_tbl {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn EngineState.calculation_required_at(state: EngineState, at: calc_value.CellKey) -> bool {
+    let .Some(node) = state.node_at(at) else { return false }
+    let req: RequirementState = state.contract.requirement(node)
+    state.pending.contains(node)
+        || state.range_redemand.contains(node)
+        || req.required != req.satisfied
+}
+
+pub fn EngineState.requirement_at(
+    state: EngineState,
+    at: calc_value.CellKey,
+) -> Option<RequirementState> {
+    let .Some(node) = state.node_at(at) else { return .None }
+    .Some(state.contract.requirement(node))
+}
+
+pub fn EngineState.subtotal_cells_in(
+    state: EngineState,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = []
+    state.subtotal_cells.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at =>
+        if area.contains(at) {
+            out.push(at)
+        }
+    }
+    out
+}
+
+pub fn EngineState.rows_hidden_by_default(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+) -> Vec<u32> {
+    if !inputs.definitions.rows_hidden_by_default(area.sheet()) {
+        return []
+    }
+    let rows: std.BTreeSet<u32> = std.BTreeSet.new()
+    let cells: Vec<(calc_value.CellKey, CellInput)> = inputs.cells(area) ?? []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let _ins: bool = rows.insert(cells[i].0.row())
+        i = i + 1u64
+    }
+    let sps: Vec<Spill> = state.spills.meeting(area)
+    let j: u64 = 0u64
+    while j < sps.len() {
+        let held: calc_value.GridArea = sps[j].area()
+        let lo_r: u32 = if held.first().row() > area.first().row() { held.first().row() } else { area.first().row() }
+        let hi_r: u32 = if held.last().row() < area.last().row() { held.last().row() } else { area.last().row() }
+        let r: u32 = lo_r
+        while r <= hi_r {
+            let _ins: bool = rows.insert(r)
+            r = r + 1u32
+        }
+        j = j + 1u64
+    }
+    state.by_anchor.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at, _node =>
+        if area.contains(at) {
+            let _ins: bool = rows.insert(at.row())
+        }
+    }
+    state.pivot_results.cells.for_each_range(
+        .Included { value: area.first() },
+        .Included { value: area.last() },
+    ) { at, _pair =>
+        if area.contains(at) {
+            let _ins: bool = rows.insert(at.row())
+        }
+    }
+    let out: Vec<u32> = []
+    rows.for_each { r =>
+        if !inputs.definitions.lists_row(area.sheet(), r) {
+            out.push(r)
+        }
+    }
+    out
+}
+
+pub fn EngineState.permitted_cache(
+    state: EngineState,
+    at: calc_value.CellKey,
+) -> Option<view FormulaResult> {
+    let .Some(node) = state.node_at(at) else { return .None }
+    if state.entered.contains(node) {
+        return .None
+    }
+    match state.results.of(node) {
+        .Some(.Calculated { .. }) | .Some(.FileCached { .. }) => state.results.of(node)
+        _ => .None
+    }
+}
+
+pub fn EngineState.refused_file_cache(
+    state: EngineState,
+    at: calc_value.CellKey,
+) -> Option<view FileCached> {
+    let .Some(node) = state.node_at(at) else { return .None }
+    if state.entered.contains(node) {
+        return .None
+    }
+    match state.results.of(node) {
+        .Some(.NotModeled { .. }) => match state.refused_file_caches.get_view(node) {
+            .Some(pair) => .Some(pair.0)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Pinned Save Snapshot
+// ---------------------------------------------------------------------------
+
+pub struct ResultValidation {
+    unsettled: Set<calc_value.NodeId>
+}
+
+pub fn EngineState.validation(state: EngineState, inputs: ModelRoot) -> ResultValidation {
+    let unsettled: Set<calc_value.NodeId> = Set.new()
+    if !state.contract.facility_roots.is_empty() && inputs.revision() == state.revision {
+        let roots: Vec<calc_value.NodeId> = state.contract.facility_roots.to_vec_cloned()
+        let members: Vec<calc_value.NodeId> = dirty_closure_nodes(state, inputs, roots.view_of())
+        let i: u64 = 0u64
+        while i < members.len() {
+            let _ins: bool = unsettled.insert(members[i])
+            i = i + 1u64
+        }
+    }
+    ResultValidation { unsettled: move unsettled }
+}
+
+pub fn ResultValidation.result(
+    v: ResultValidation,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Option<FreshnessClaim> {
+    let .Some(node) = state.node_at(at) else { return .None }
+    if v.unsettled.contains(node) {
+        return .None
+    }
+    let .Some(res) = state.result(at) else { return .None }
+    let .Some(st) = res.stamp() else { return .None }
+    if st.reads.legacy_boundary
+        || st.reads.external_cache
+        || st.reads.uses_boundary_cache
+        || st.reads.uses_imported_cache
+    {
+        return .None
+    }
+    let cur: RequirementState = state.contract.requirement(st.target.node)
+    if cur.required != cur.satisfied {
+        return .None
+    }
+    let progress: Progress = Progress.new(0u64)
+    if certificate_valid(state, inputs, mut progress, st.to_owned(), state.contract.facts) {
+        .Some(st.certification)
+    } else {
+        .None
+    }
+}
+
+pub fn EngineState.validated_result(
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Option<FreshnessClaim> {
+    let v: ResultValidation = state.validation(inputs)
+    v.result(state, inputs, at)
+}
+
+/// Isolated save-time snapshot (`pinned.rs`: `tables_deferred = false`, preserves `user_view`).
+pub fn EngineState.snapshot_for_save(state: EngineState, save: CommandId) -> EngineState {
+    let out: EngineState = EngineState {
+        observe_result_differences: false,
+        pivot_results: state.pivot_results.clone_pivots(),
+        linked_workbooks: state.linked_workbooks.clone_map(),
+        linked_input_version: state.linked_input_version,
+        link_targets: std.BTreeMap.new(),
+        contract: state.contract.clone_state(),
+        certificate_watch: std.BTreeSet.new(),
+        refused_file_caches: std.BTreeMap.new(),
+        changed_inputs: std.BTreeSet.new(),
+        early_edits: state.early_edits.clone(),
+        rtd_readers: Map.new(),
+        rtd_ledger: calc_fml.RtdLedger.new(),
+        certificate_candidates: std.BTreeSet.new(),
+        certificate_context: state.certificate_context,
+        revision: state.revision,
+        callables: state.callables.clone(),
+        id_allocator: .None,
+        destination: .PinnedSave { save },
+        tick_sequence: std.sync.Atomic.new<u64>(std.sync.Atomic.load(state.tick_sequence, .Relaxed)),
+        view_sequence: std.sync.Atomic.new<u64>(std.sync.Atomic.load(state.view_sequence, .Relaxed)),
+        by_anchor: std.BTreeMap.new(),
+        anchor_index: AnchorIndex.build(state.by_anchor),
+        nodes: std.SlotMap.new<FormulaNode>(),
+        slot_to_key: [],
+        meta: NodeMeta.SoA.new(),
+        index: ReverseIndex.new(),
+        plans: calc_fml.PlanCache.new(),
+        trace_nodes: state.trace_nodes,
+        bindings: state.bindings.clone_bindings(),
+        results: state.results.clone_results(),
+        pending: std.BTreeSet.new(),
+        range_redemand: std.BTreeSet.new(),
+        retired: std.BTreeSet.new(),
+        last_tick: state.last_tick,
+        generation: state.generation,
+        published_mode: state.published_mode.clone(),
+        displayed_precision: state.displayed_precision,
+        format_edits: state.format_edits,
+        volatile: std.BTreeSet.new(),
+        subtotal_cells: std.BTreeSet.new(),
+        spills: SpillIndex.new(),
+        released_spills: std.BTreeMap.new(),
+        cached_arrays: SpillIndex.new(),
+        blocked_spills: std.BTreeMap.new(),
+        random_seed: state.random_seed,
+        templates: Map.new(),
+        name_templates_dirty: state.name_templates_dirty,
+        environment: match state.environment {
+            .Some(e) => .Some(calc_fml.SemanticEnvironment {
+                date_system: e.date_system,
+                compatibility_version: e.compatibility_version,
+                excel_version: e.excel_version,
+                profile: e.profile.clone(),
+            })
+            .None => .None
+        },
+        clock: state.clock,
+        volatile_input_version: state.volatile_input_version,
+        workbook_facts: match state.workbook_facts {
+            .Some(f) => .Some(f.clone_facts())
+            .None => .None
+        },
+        user_view: state.user_view.clone(),
+        cycle_members: std.BTreeSet.new(),
+        last_calculation_iterated: state.last_calculation_iterated,
+        cycle_unmet: std.BTreeSet.new(),
+        calc_chain: state.calc_chain.clone(),
+        entry_log: state.entry_log.clone(),
+        circular_reported: state.circular_reported,
+        entered: std.BTreeSet.new(),
+        tables_deferred: false,
+        spill_epoch: state.spill_epoch,
+        readers_cache: ReadersCache.new(),
+        anchor_epoch: state.anchor_epoch,
+        closure_edge_limit: state.closure_edge_limit,
+        threads: state.threads,
+        parallel_minimum: state.parallel_minimum,
+    }
+    state.link_targets.for_each { k, v => out.link_targets.insert(k, v.clone()) }
+    state.pending.for_each { n => let _ins: bool = out.pending.insert(n) }
+    state.volatile.for_each { n => let _ins: bool = out.volatile.insert(n) }
+    state.entered.for_each { n => let _ins: bool = out.entered.insert(n) }
+    state.cycle_members.for_each { n => let _ins: bool = out.cycle_members.insert(n) }
+    state.cycle_unmet.for_each { n => let _ins: bool = out.cycle_unmet.insert(n) }
+    state.by_anchor.for_each { at, node =>
+        out.by_anchor.insert(at, node)
+        match state.node_view(node) {
+            .Some(rec) => {
+                let copy_node: FormulaNode = FormulaNode {
+                    id: rec.id,
+                    anchor: rec.anchor,
+                    prerequisites: rec.prerequisites.clone(),
+                    dynamic: rec.dynamic.clone(),
+                    cached_instance: .None,
+                    role: rec.role,
+                    is_table_cell: rec.is_table_cell,
+                    name_bindings: rec.name_bindings.clone(),
+                    callable_bindings: rec.callable_bindings.clone(),
+                    plan_id: rec.plan_id,
+                }
+                let key: std.SlotMap.Key<FormulaNode> = out.nodes.insert(move copy_node)
+                out.meta.push(make_node_meta(rec.id, rec.anchor, 0u8, rec.role))
+                let slot: u64 = rec.id.slot().to_u64()
+                let need: u64 = slot + 1u64
+                if out.slot_to_key.len() < need {
+                    out.slot_to_key.reserve(need - out.slot_to_key.len())
+                    while out.slot_to_key.len() < need {
+                        out.slot_to_key.push(.None)
+                    }
+                }
+                vec_set(mut out.slot_to_key, slot, .Some(key))
+                match rec.prerequisites {
+                    .Some(ps) => out.index.insert(rec.id, ps.view_of())
+                    .None => {}
+                }
+                out.index.insert(rec.id, rec.dynamic.view_of())
+                out.sync_node_meta(rec.id)
+            }
+            .None => {}
+        }
+    }
+    let all_sp: Vec<Spill> = state.spills.all_spills()
+    for sp in move all_sp { out.spills.insert(move sp) }
+    let all_ca: Vec<Spill> = state.cached_arrays.all_spills()
+    for sp in move all_ca { out.cached_arrays.insert(move sp) }
+    state.blocked_spills.for_each { at, area => out.blocked_spills.insert(at, area) }
+    out
+}
+
+/// Rebuilds a fresh `EngineState` for `inputs` preserving host settings, tick/view counters, and identity.
+pub fn EngineState.rebuilt(state: EngineState, inputs: ModelRoot) -> EngineState {
+    let out: EngineState = EngineState.new(inputs)
+    out.observe_result_differences = state.observe_result_differences
+    out.linked_workbooks = state.linked_workbooks.clone_map()
+    out.linked_input_version = state.linked_input_version
+    let moved_links: Vec<u32> = []
+    state.linked_workbooks.entries.for_each { num, _snap =>
+        if state.link_targets.get_cloned(num) != out.link_targets.get_cloned(num) {
+            moved_links.push(num)
+        }
+    }
+    let i: u64 = 0u64
+    while i < moved_links.len() {
+        out.set_linked_workbook(moved_links[i], .None)
+        i = i + 1u64
+    }
+    out.callables = state.callables.clone()
+    out.last_tick = state.last_tick
+    out.tick_sequence = std.sync.Atomic.new<u64>(std.sync.Atomic.load(state.tick_sequence, .Relaxed))
+    out.view_sequence = std.sync.Atomic.new<u64>(std.sync.Atomic.load(state.view_sequence, .Relaxed))
+    out.advance_view()
+    out.environment = match state.environment {
+        .Some(e) => .Some(calc_fml.SemanticEnvironment {
+            date_system: e.date_system,
+            compatibility_version: e.compatibility_version,
+            excel_version: e.excel_version,
+            profile: e.profile.clone(),
+        })
+        .None => .None
+    }
+    out.clock = state.clock
+    out.volatile_input_version = state.volatile_input_version
+    out.workbook_facts = match state.workbook_facts {
+        .Some(f) => .Some(f.clone_facts())
+        .None => .None
+    }
+    out.user_view = state.user_view.clone()
+    out.random_seed = state.random_seed
+    out.tables_deferred = state.tables_deferred
+    out.threads = state.threads
+    out.parallel_minimum = state.parallel_minimum
+    out.closure_edge_limit = state.closure_edge_limit
+    out.trace_nodes = state.trace_nodes
+    let nodes: Vec<calc_value.NodeId> = out.nodes_in_order()
+    out.contract.inherit_identity(state.contract, nodes.view_of())
+    out
+}
+
+pub fn EngineState.rebuilt_holding_results(
+    state: EngineState,
+    inputs: ModelRoot,
+    moved: calc_value.CellKey -> Option<calc_value.CellKey>,
+) -> EngineState {
+    let out: EngineState = state.rebuilt(inputs)
+    let old_nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    let i: u64 = 0u64
+    while i < old_nodes.len() {
+        let old_id: calc_value.NodeId = old_nodes[i]
+        match state.node_anchor(old_id) {
+            .Some(at) => match moved(at) {
+                .Some(to) => match out.node_at(to) {
+                    .Some(new_id) => {
+                        match state.results.of(old_id) {
+                            .Some(res) => out.results.publish(new_id, to, res.to_owned().without_stamp())
+                            .None => {}
+                        }
+                        match state.spills.get(at) {
+                            .Some(sp) => match sp.moved_to(to) {
+                                .Some(msp) => {
+                                    if out.spills.meeting_anchors(msp.area()).is_empty() {
+                                        out.spills.insert(move msp)
+                                    }
+                                }
+                                .None => {}
+                            }
+                            .None => {}
+                        }
+                        match state.cached_arrays.get(at) {
+                            .Some(sp) => match sp.moved_to(to) {
+                                .Some(msp) => {
+                                    if out.cached_arrays.meeting_anchors(msp.area()).is_empty() {
+                                        out.cached_arrays.insert(move msp)
+                                    }
+                                }
+                                .None => {}
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn EngineState.hold_result(
+    mut state: EngineState,
+    at: calc_value.CellKey,
+    move result: FormulaResult,
+) -> bool {
+    let .Some(node) = state.node_at(at) else { return false }
+    state.results.publish(node, at, result.without_stamp())
+    if state.pending.insert(node) {
+        let one: Vec<calc_value.NodeId> = [node]
+        state.contract.invalidate(one.view_of())
+        state.certificate_context = .None
+    }
+    let _en: bool = state.entered.remove(node)
+    match state.spills.remove(at) {
+        .Some(sp) => {
+            state.released_spills.insert(at, move sp)
+            state.spill_epoch = state.spill_epoch + 1u64
+        }
+        .None => {}
+    }
+    let _ca: Option<Spill> = state.cached_arrays.remove(at)
+    state.sync_node_meta(node)
+    true
+}
+
+pub fn EngineState.hold_value(
+    mut state: EngineState,
+    at: calc_value.CellKey,
+    move value: calc_value.CalcValue,
+) -> bool {
+    let calc: Calculation = Calculation.new(
+        state.revision(),
+        CalcTick.new(state.last_tick),
+        calc_value.NumericMode.default(),
+    )
+    state.hold_result(at, .Calculated { value: move value, calculation: move calc })
+}
+
+pub fn EngineState.hold_spill(mut state: EngineState, move spill: Spill) {
+    let anchor: calc_value.CellKey = spill.anchor()
+    let is_file_cached: Option<bool> = match state.node_at(anchor) {
+        .Some(node) => match state.results.of(node) {
+            .Some(.FileCached { .. }) => .Some(true)
+            .Some(_) => .Some(false)
+            .None => .None
+        }
+        .None => .None
+    }
+    match is_file_cached {
+        .Some(true) => {
+            if spill.is_fixed() {
+                let reaching: Vec<calc_value.CellKey> = state.cached_arrays.meeting_anchors(spill.area())
+                let i: u64 = 0u64
+                while i < reaching.len() {
+                    let _rm: Option<Spill> = state.cached_arrays.remove(reaching[i])
+                    i = i + 1u64
+                }
+            }
+            if state.cached_arrays.meeting_anchors(spill.area()).is_empty() {
+                state.cached_arrays.insert(move spill)
+            }
+            state.spill_epoch = state.spill_epoch + 1u64
+        }
+        .Some(false) => {
+            if spill.is_fixed() {
+                let reaching: Vec<calc_value.CellKey> = state.spills.meeting_anchors(spill.area())
+                let i: u64 = 0u64
+                while i < reaching.len() {
+                    let _rm: Option<Spill> = state.spills.remove(reaching[i])
+                    i = i + 1u64
+                }
+            }
+            if state.spills.meeting_anchors(spill.area()).is_empty() {
+                state.spills.insert(move spill)
+            }
+            state.spill_epoch = state.spill_epoch + 1u64
+        }
+        .None => {}
+    }
+}

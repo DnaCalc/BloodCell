@@ -1,0 +1,987 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Unit Tests for Model Subset, Graph & Spatial Indices (23 tests)
+// Ports all 14 inline tests from graph.rs (10), spill.rs (3), written.rs (1)
+// plus ModelRoot, NameTable, DataTable, moved_*, FiniteNumber, SheetName,
+// B3 running-total chain (Small + Large BTreeMap blocks), merge_blocks,
+// publishable overflow, and ConditionalRuleSource/Validation stubs.
+// ---------------------------------------------------------------------------
+
+priv fn test_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    match try_cell_key(sheet, row, col) {
+        .Some(c) => c
+        .None => calc_value.GridArea.full_sheet(sheet).first()
+    }
+}
+
+priv fn test_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.GridArea {
+    match try_grid_area_coords(sheet, r1, c1, r2, c2) {
+        .Some(a) => a
+        .None => calc_value.GridArea.full_sheet(sheet)
+    }
+}
+
+priv fn try_sheet_name(s: str) -> Result<SheetName, SheetNameError> {
+    try {
+        .Ok(SheetName.from_str(s)?)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+priv fn test_root(sheet_ids: [calc_value.SheetId]) -> ModelRoot {
+    let entries: Vec<SheetEntry> = []
+    let i: u64 = 0u64
+    while i < sheet_ids.len() {
+        let idx_num: u64 = i + 1u64
+        match try_sheet_name("Sheet$idx_num") {
+            .Ok(name) => {
+                entries.push(SheetEntry.new(sheet_ids[i], SheetKey.new(idx_num.to_u32()), move name, .Visible))
+            }
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    try {
+        ModelRoot.new(AuthoredRevision.new(1u64), move entries)?
+    } catch {
+        ModelRootError.DuplicateSheetKey { .. }
+        | ModelRootError.DuplicateSheetId { .. }
+        | ModelRootError.CellOnUnknownSheet { .. }
+        | ModelRootError.DefinitionOnUnknownSheet { .. }
+        | ModelRootError.ArrayWithoutFormula { .. } => ModelRoot.empty()
+    }
+}
+
+priv fn test_row_array(values: [f64]) -> calc_value.CalcValue {
+    let row: Vec<calc_value.CalcValue> = Vec.with_capacity(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        row.push(calc_value.CalcValue.number(values[i]))
+        i = i + 1u64
+    }
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.from_rows([move row]) {
+        .Some(a) => a
+        .None => calc_value.CalcArray.from_scalar(calc_value.CalcValue.number(0.0))
+    }
+    calc_value.CalcValue.array(move arr)
+}
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+@overflow(wrap)
+priv fn lcg64(state: u64) -> u64 {
+    state * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. graph.rs inline tests (10 tests)
+// ---------------------------------------------------------------------------
+
+test "graph: cell_edge_dependents_query_and_removal" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let cell: calc_value.CellKey = test_cell(sheet, 2u32, 3u32)
+    let other: calc_value.CellKey = test_cell(sheet, 2u32, 4u32)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(10u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [.Cell { at: cell }])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, cell, mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, other, mut out)
+    assert out.is_empty()
+
+    index.remove(node, [.Cell { at: cell }])
+    out.clear()
+    index.dependents_of_cell(root, cell, mut out)
+    assert out.is_empty()
+}
+
+test "graph: area_edge_dependents_query_and_containment" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let area: calc_value.GridArea = test_area(sheet, 2u32, 2u32, 4u32, 4u32)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(20u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [.Area { area }])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, test_cell(sheet, 3u32, 3u32), mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(sheet, 1u32, 1u32), mut out)
+    assert out.is_empty()
+
+    let overlap: calc_value.GridArea = test_area(sheet, 3u32, 3u32, 5u32, 5u32)
+    out.clear()
+    index.dependents_of_area(root, overlap, mut out)
+    assert out == [node]
+}
+
+test "graph: axis_interval_row_edge_finds_dependents_on_row_hit" {
+    let sheet1: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let sheet2: calc_value.SheetId = calc_value.SheetId.from_parts(2u32, 1u32)
+    let root: ModelRoot = test_root([sheet1, sheet2])
+    let interval: AxisInterval = AxisInterval.new(sheet1, .Rows, 10u32, 20u32)?
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(30u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [Prerequisite.axis_interval(interval)])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, test_cell(sheet1, 15u32, 1u32), mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(sheet1, 9u32, 1u32), mut out)
+    assert out.is_empty()
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(sheet2, 15u32, 1u32), mut out)
+    assert out.is_empty()
+}
+
+test "graph: axis_interval_column_edge_finds_dependents_on_column_hit" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let interval: AxisInterval = AxisInterval.new(sheet, .Columns, 5u32, 8u32)?
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(40u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [Prerequisite.axis_interval(interval)])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, test_cell(sheet, 100u32, 6u32), mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(sheet, 100u32, 4u32), mut out)
+    assert out.is_empty()
+}
+
+test "graph: sheet_span_edge_finds_dependents_on_all_member_sheets" {
+    let s1: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let s2: calc_value.SheetId = calc_value.SheetId.from_parts(2u32, 1u32)
+    let s3: calc_value.SheetId = calc_value.SheetId.from_parts(3u32, 1u32)
+    let root: ModelRoot = test_root([s1, s2, s3])
+    let target: calc_value.GridArea = test_area(s1, 2u32, 2u32, 3u32, 3u32)
+    let span: SheetSpan = SheetSpan.new(target, s3)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(50u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [Prerequisite.sheet_span(span)])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, test_cell(s1, 2u32, 2u32), mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(s2, 3u32, 3u32), mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_cell(root, test_cell(s3, 2u32, 3u32), mut out)
+    assert out == [node]
+}
+
+test "graph: sheet_span_edge_ignores_sheet_outside_span" {
+    let s1: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let s2: calc_value.SheetId = calc_value.SheetId.from_parts(2u32, 1u32)
+    let s3: calc_value.SheetId = calc_value.SheetId.from_parts(3u32, 1u32)
+    let s4: calc_value.SheetId = calc_value.SheetId.from_parts(4u32, 1u32)
+    let root: ModelRoot = test_root([s1, s2, s3, s4])
+    let target: calc_value.GridArea = test_area(s1, 2u32, 2u32, 3u32, 3u32)
+    let span: SheetSpan = SheetSpan.new(target, s3)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(55u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [Prerequisite.sheet_span(span)])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, test_cell(s4, 2u32, 2u32), mut out)
+    assert out.is_empty()
+}
+
+test "graph: name_edge_finds_dependents_of_dirtied_name" {
+    let name1: calc_value.NameId = calc_value.NameId.from_parts(1u32, 1u32)
+    let name2: calc_value.NameId = calc_value.NameId.from_parts(2u32, 1u32)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(60u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [.Name { id: name1 }])
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_name(name1, mut out)
+    assert out == [node]
+
+    out.clear()
+    index.dependents_of_name(name2, mut out)
+    assert out.is_empty()
+}
+
+test "graph: reverse_index_clear_advances_epoch_and_drops_all_indexes" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let cell: calc_value.CellKey = test_cell(sheet, 1u32, 1u32)
+    let name: calc_value.NameId = calc_value.NameId.from_parts(1u32, 1u32)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(70u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    let epoch0: u64 = index.epoch()
+    // Empty insert/remove must NOT bump epoch.
+    index.insert(node, [])
+    index.remove(node, [])
+    assert index.epoch() == epoch0
+
+    index.insert(node, [.Cell { at: cell }, .Name { id: name }])
+    let epoch_before: u64 = index.epoch()
+    assert epoch_before > epoch0
+
+    let all: Vec<(calc_value.NodeId, Prerequisite)> = index.all_prerequisites_for_verification()
+    assert all.len() == 2u64
+
+    index.clear()
+    assert index.epoch() > epoch_before
+
+    let out: Vec<calc_value.NodeId> = []
+    index.dependents_of_cell(root, cell, mut out)
+    assert out.is_empty()
+
+    out.clear()
+    index.dependents_of_name(name, mut out)
+    assert out.is_empty()
+}
+
+test "graph: dependents_of_cells_in_area_filters_candidates_to_touched_cells" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let area: calc_value.GridArea = test_area(sheet, 1u32, 1u32, 2u32, 2u32)
+    let node: calc_value.NodeId = calc_value.NodeId.from_parts(80u32, 1u32)
+
+    let index: ReverseIndex = ReverseIndex.new()
+    index.insert(node, [.Area { area }])
+
+    let query_area: calc_value.GridArea = test_area(sheet, 1u32, 1u32, 4u32, 4u32)
+    let out: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+
+    let touched_outside: [calc_value.CellKey; 2] = [
+        test_cell(sheet, 3u32, 3u32),
+        test_cell(sheet, 4u32, 4u32),
+    ]
+    index.dependents_of_cells_in_area(root, query_area, touched_outside, mut out)
+    assert out.is_empty()
+
+    let touched_inside: [calc_value.CellKey; 1] = [test_cell(sheet, 2u32, 2u32)]
+    index.dependents_of_cells_in_area(root, query_area, touched_inside, mut out)
+    assert out.to_vec_cloned() == [node]
+}
+
+test "graph: node_set_scaling_from_empty_to_one_to_many_is_sorted_and_deduplicated" {
+    let set: NodeSet = .Empty
+    assert set == .Empty
+
+    let n5: calc_value.NodeId = calc_value.NodeId.from_parts(5u32, 1u32)
+    let n2: calc_value.NodeId = calc_value.NodeId.from_parts(2u32, 1u32)
+    let n8: calc_value.NodeId = calc_value.NodeId.from_parts(8u32, 1u32)
+
+    set.insert(n5)
+    assert set == .One { node: n5 }
+    set.insert(n5)
+    assert set == .One { node: n5 }
+
+    set.insert(n2)
+    assert set == .Many { nodes: [n2, n5] }
+
+    set.insert(n8)
+    assert set == .Many { nodes: [n2, n5, n8] }
+    set.insert(n5)
+    assert set == .Many { nodes: [n2, n5, n8] }
+
+    set.remove(n2)
+    assert set == .Many { nodes: [n5, n8] }
+
+    set.remove(n8)
+    assert set == .One { node: n5 }
+
+    set.remove(n5)
+    assert set == .Empty
+}
+
+// ---------------------------------------------------------------------------
+// 2. B3 running totals: groups_of_cell + larger_group chain (Small & Large blocks)
+// ---------------------------------------------------------------------------
+
+test "graph: b3_running_totals_groups_of_cell_and_larger_group_small_and_large_blocks" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 1u32)
+    let root: ModelRoot = test_root([sheet])
+    let index: ReverseIndex = ReverseIndex.new()
+
+    // Insert 200 running totals SUM($A$1:A1)..SUM($A$1:A200).
+    // Rows 1..=16 land in level h=0 (Small block, 16 rects);
+    // Rows 17..=64 land in level h=1 (Small block, 48 rects);
+    // Rows 65..=200 land in level h=2 (Large BTreeMap block, 136 rects > 64!).
+    let i: u32 = 1u32
+    while i <= 200u32 {
+        let node: calc_value.NodeId = calc_value.NodeId.from_parts(i, 0u32)
+        let area: calc_value.GridArea = test_area(sheet, 1u32, 1u32, i, 1u32)
+        index.insert(node, [.Area { area }])
+        i = i + 1u32
+    }
+
+    // Querying A1 via groups_of_cell + larger_group must reach ALL 200 nodes once,
+    // with only 3 seed groups (one per active height level: h=0, h=1, h=2).
+    let groups: Vec<ReadGroup> = []
+    index.groups_of_cell(root, test_cell(sheet, 1u32, 1u32), mut groups)
+    assert groups.len() == 3u64
+
+    let reached: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let cur: Option<ReadGroup> = .Some(groups[gi])
+        while true {
+            match cur {
+                .Some(g) => {
+                    let readers: Vec<calc_value.NodeId> = []
+                    index.group_readers(g, mut readers)
+                    let ri: u64 = 0u64
+                    while ri < readers.len() {
+                        let _ins: bool = reached.insert(readers[ri])
+                        ri = ri + 1u64
+                    }
+                    cur = index.larger_group(g)
+                }
+                .None => break
+            }
+        }
+        gi = gi + 1u64
+    }
+    assert reached.len() == 200u64
+
+    // Querying A200 must reach ONLY node 200 (1 seed group, 0 larger_group).
+    let g200: Vec<ReadGroup> = []
+    index.groups_of_cell(root, test_cell(sheet, 200u32, 1u32), mut g200)
+    assert g200.len() == 1u64
+    assert index.larger_group(g200[0u64]) is .None
+    let r200: Vec<calc_value.NodeId> = []
+    index.group_readers(g200[0u64], mut r200)
+    assert r200 == [calc_value.NodeId.from_parts(200u32, 0u32)]
+
+    // Querying A100 via groups_of_cell + larger_group reaches nodes 100..=200 (101 nodes).
+    let g100: Vec<ReadGroup> = []
+    index.groups_of_cell(root, test_cell(sheet, 100u32, 1u32), mut g100)
+    assert g100.len() == 1u64
+    let count100: u64 = 0u64
+    let cur100: Option<ReadGroup> = .Some(g100[0u64])
+    while true {
+        match cur100 {
+            .Some(g) => {
+                count100 = count100 + 1u64
+                cur100 = index.larger_group(g)
+            }
+            .None => break
+        }
+    }
+    assert count100 == 101u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. spill.rs inline tests (3 tests) + merge_blocks / beside_anchor / publishable
+// ---------------------------------------------------------------------------
+
+test "spill: a_legacy_fill_repeats_one_row_and_pads_with_na" {
+    let alloc: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new<calc_value.SheetId>()
+    let s: calc_value.SheetId = alloc.issue()?
+    let area: calc_value.GridArea = test_area(s, 1u32, 1u32, 2u32, 3u32)
+    let fill: Spill = fill_of(area, test_row_array([1.0, 2.0]))?
+    assert fill.value_at(test_cell(s, 1u32, 1u32)).clone() == calc_value.CalcValue.number(1.0)
+    assert fill.value_at(test_cell(s, 2u32, 2u32)).clone() == calc_value.CalcValue.number(2.0)
+    assert fill.value_at(test_cell(s, 2u32, 3u32)).clone() == calc_value.CalcValue.error(.NA)
+}
+
+test "spill: the_areas_found_by_position_are_those_that_meet" {
+    let one: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let sizes: [u32; 3] = [3u32, 40u32, 400u32]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let size: u32 = sizes[si]
+        let held: std.BTreeMap<u32, calc_value.GridArea> = std.BTreeMap.new()
+        let index: AreaIndex<u32> = AreaIndex.new<u32>()
+        let round: u32 = 0u32
+        while round < 1_500u32 {
+            // Generate filed area
+            state = xorshift64(state)
+            let r1: u32 = 1u32 + ((state >> 20u64) % 400u64).to_u32()
+            state = xorshift64(state)
+            let c1: u32 = 1u32 + ((state >> 20u64) % 40u64).to_u32()
+            state = xorshift64(state)
+            let kind1: u32 = ((state >> 20u64) % 6u64).to_u32()
+            let dr1: u32 = 0u32
+            let dc1: u32 = 0u32
+            if kind1 == 0u32 {
+                state = xorshift64(state)
+                dr1 = ((state >> 20u64) % 20_000u64).to_u32()
+            } else if kind1 == 1u32 {
+                state = xorshift64(state)
+                dr1 = ((state >> 20u64) % 90u64).to_u32()
+                state = xorshift64(state)
+                dc1 = ((state >> 20u64) % 600u64).to_u32()
+            } else if kind1 == 2u32 {
+                dr1 = calc_value.MAX_ROWS - r1
+                state = xorshift64(state)
+                dc1 = ((state >> 20u64) % 3u64).to_u32()
+            } else {
+                state = xorshift64(state)
+                dr1 = ((state >> 20u64) % 4u64).to_u32()
+                state = xorshift64(state)
+                dc1 = ((state >> 20u64) % 4u64).to_u32()
+            }
+            let filed: calc_value.GridArea = test_area(one, r1, c1, r1 + dr1, c1 + dc1)
+
+            // Generate asked area
+            state = xorshift64(state)
+            let r2: u32 = 1u32 + ((state >> 20u64) % 400u64).to_u32()
+            state = xorshift64(state)
+            let c2: u32 = 1u32 + ((state >> 20u64) % 40u64).to_u32()
+            state = xorshift64(state)
+            let kind2: u32 = ((state >> 20u64) % 6u64).to_u32()
+            let dr2: u32 = 0u32
+            let dc2: u32 = 0u32
+            if kind2 == 0u32 {
+                state = xorshift64(state)
+                dr2 = ((state >> 20u64) % 20_000u64).to_u32()
+            } else if kind2 == 1u32 {
+                state = xorshift64(state)
+                dr2 = ((state >> 20u64) % 90u64).to_u32()
+                state = xorshift64(state)
+                dc2 = ((state >> 20u64) % 600u64).to_u32()
+            } else if kind2 == 2u32 {
+                dr2 = calc_value.MAX_ROWS - r2
+                state = xorshift64(state)
+                dc2 = ((state >> 20u64) % 3u64).to_u32()
+            } else {
+                state = xorshift64(state)
+                dr2 = ((state >> 20u64) % 4u64).to_u32()
+                state = xorshift64(state)
+                dc2 = ((state >> 20u64) % 4u64).to_u32()
+            }
+            let asked: calc_value.GridArea = test_area(one, r2, c2, r2 + dr2, c2 + dc2)
+
+            state = xorshift64(state)
+            let key: u32 = ((state >> 20u64) % size.to_u64()).to_u32()
+            match held.remove(key) {
+                .Some(old) => index.remove(key, old)
+                .None => {}
+            }
+            if round % 3u32 != 0u32 {
+                index.insert(key, filed)
+                held.insert(key, filed)
+            }
+
+            let all: Vec<u32> = []
+            held.for_each { k, a =>
+                if areas_meet(a, asked) {
+                    all.push(k)
+                }
+            }
+            assert index.meeting(asked) == all
+
+            let at: calc_value.CellKey = asked.first()
+            let covering: Option<u32> = index.covering(at)
+            let any_cov: bool = false
+            held.for_each { _k, a =>
+                if a.contains(at) {
+                    any_cov = true
+                }
+            }
+            assert (covering is .Some(_)) == any_cov
+            match covering {
+                .Some(k) => {
+                    match held.get_cloned(k) {
+                        .Some(a_cov) => assert a_cov.contains(at)
+                        .None => assert false
+                    }
+                }
+                .None => {}
+            }
+            round = round + 1u32
+        }
+        si = si + 1u64
+    }
+}
+
+test "spill: the_index_finds_covering_and_meeting_spills" {
+    let s: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let index: SpillIndex = SpillIndex.new()
+    let small: calc_value.GridArea = test_area(s, 2u32, 2u32, 4u32, 2u32)
+    let tall: calc_value.GridArea = test_area(s, 1u32, 10u32, 100_000u32, 10u32)
+
+    let .Some(small_arr) = calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 3u64, cols: 1u64 },
+        [
+            calc_value.CalcValue.number(1.0),
+            calc_value.CalcValue.number(2.0),
+            calc_value.CalcValue.number(3.0),
+        ],
+    ) else {
+        assert false
+        return
+    }
+    index.insert(spill_of(small, small_arr))
+
+    let col_vals: Vec<calc_value.CalcValue> = Vec.with_capacity(100_000u64)
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        col_vals.push(calc_value.CalcValue.number(i.to_f64()))
+        i = i + 1u64
+    }
+    let .Some(tall_arr) = calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 100_000u64, cols: 1u64 },
+        move col_vals,
+    ) else {
+        assert false
+        return
+    }
+    index.insert(spill_of(tall, tall_arr))
+
+    match index.covering(test_cell(s, 3u32, 2u32)) {
+        .Some(sp) => assert sp.anchor() == test_cell(s, 2u32, 2u32)
+        .None => assert false
+    }
+    assert index.covering(test_cell(s, 5u32, 2u32)) is .None
+    match index.covering(test_cell(s, 99_999u32, 10u32)) {
+        .Some(sp) => assert sp.value_at(test_cell(s, 99_999u32, 10u32)).clone() == calc_value.CalcValue.number(99_998.0)
+        .None => assert false
+    }
+    let whole: calc_value.GridArea = test_area(s, 1u32, 1u32, calc_value.MAX_ROWS, 20u32)
+    assert index.meeting_anchors(whole).len() == 2u64
+    let _rm: Option<Spill> = index.remove(test_cell(s, 1u32, 10u32))
+    assert index.covering(test_cell(s, 5u32, 10u32)) is .None
+    assert index.meeting_anchors(whole).len() == 1u64
+}
+
+test "spill: merge_blocks_beside_anchor_fill_limit_and_publishable_overflow" {
+    let s: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+    let merge: calc_value.GridArea = test_area(s, 1u32, 1u32, 1u32, 2u32)
+    // Multi-cell spill blocked even when merge only touches anchor A1:B1.
+    let multi: calc_value.GridArea = test_area(s, 1u32, 1u32, 3u32, 1u32)
+    assert merge_blocks(multi, [merge])
+    // 1-cell result at A1 is NEVER blocked by a merge covering A1:B1.
+    let single: calc_value.GridArea = test_area(s, 1u32, 1u32, 1u32, 1u32)
+    assert !merge_blocks(single, [merge])
+
+    // beside_anchor returns at most 2 disjoint rects covering extent \ {anchor}.
+    let rect: calc_value.GridArea = test_area(s, 2u32, 3u32, 5u32, 6u32)
+    let beside: Vec<calc_value.GridArea> = beside_anchor(rect)
+    assert beside.len() == 2u64
+    assert beside[0u64] == test_area(s, 2u32, 4u32, 2u32, 6u32)
+    assert beside[1u64] == test_area(s, 3u32, 3u32, 5u32, 6u32)
+    assert beside_anchor(single).len() == 0u64
+
+    // extent_of clips at grid edges and reports fits == false.
+    let near_edge: (calc_value.GridArea, bool) = extent_of(
+        test_cell(s, calc_value.MAX_ROWS, 1u32),
+        2u64,
+        1u64,
+    )
+    assert !near_edge.1
+    assert near_edge.0 == test_area(s, calc_value.MAX_ROWS, 1u32, calc_value.MAX_ROWS, 1u32)
+
+    // FILL_LIMIT refuses full-sheet legacy fill.
+    let too_big_res: Result<Spill, calc_fml.EvalFault> = try {
+        .Ok(fill_of(calc_value.GridArea.full_sheet(s), calc_value.CalcValue.number(1.0))?)
+    } catch {
+        err => .Err(err)
+    }
+    assert too_big_res is .Err(.NotModelled { .. })
+
+    // publishable_cell_value admits qualified Excel overflow NaN, rejects unqualified NaN/Inf.
+    let .Some(ov) = calc_value.CalcValue.excel_overflow_number(
+        std.f64.from_bits(0xfff0_0000_0000_000au64),
+    ) else {
+        assert false
+        return
+    }
+    assert publishable_cell_value(move ov) is .Ok(_)
+    assert publishable_cell_value(calc_value.CalcValue.number(std.f64.NAN)) is .Err(_)
+    assert publishable_cell_value(calc_value.CalcValue.number(std.f64.INFINITY)) is .Err(_)
+    assert publishable_cell_value(calc_value.CalcValue.empty()) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 4. written.rs inline test (600-round randomized oracle)
+// ---------------------------------------------------------------------------
+
+test "written: the_latest_write_in_an_area_is_that_of_all_writes" {
+    let sheets: [calc_value.SheetId; 2] = [
+        calc_value.SheetId.from_parts(1u32, 1u32),
+        calc_value.SheetId.from_parts(2u32, 1u32),
+    ]
+    let seed: u64 = 7u64
+    let written: Written = Written.new()
+    let all: Vec<(calc_value.GridArea, u64)> = []
+
+    let version: u64 = 1u64
+    while version <= 600u64 {
+        let height: u32 = if version % 40u64 == 0u64 { 9u32 } else { 1u32 }
+        seed = lcg64(seed)
+        let sh: calc_value.SheetId = sheets[((seed >> 33u64) % 2u64)]
+        seed = lcg64(seed)
+        let band: u64 = (seed >> 33u64) % 3u64
+        seed = lcg64(seed)
+        let off: u32 = ((seed >> 33u64) % 200u64).to_u32()
+        let top: u32 = if band == 0u64 {
+            1u32 + off
+        } else if band == 1u64 {
+            1u32 + 4_000u32 + off
+        } else {
+            1u32 + (1_048_575u32 - off)
+        }
+        seed = lcg64(seed)
+        let dh: u32 = ((seed >> 33u64) % height.to_u64()).to_u32()
+        let bottom: u32 = if top + dh < calc_value.MAX_ROWS { top + dh } else { calc_value.MAX_ROWS }
+        seed = lcg64(seed)
+        let left: u32 = 1u32 + ((seed >> 33u64) % 6u64).to_u32()
+        let right: u32 = if height == 1u32 {
+            left
+        } else {
+            seed = lcg64(seed)
+            left + ((seed >> 33u64) % 4u64).to_u32()
+        }
+        let at: calc_value.GridArea = test_area(sh, top, left, bottom, right)
+        written.note(at, version)
+        all.push((at, version))
+
+        let qheights: [u32; 4] = [1u32, 70u32, 5_000u32, 1_048_576u32]
+        let qi: u64 = 0u64
+        while qi < 4u64 {
+            let qh: u32 = qheights[qi]
+            seed = lcg64(seed)
+            let qsh: calc_value.SheetId = sheets[((seed >> 33u64) % 2u64)]
+            seed = lcg64(seed)
+            let qband: u64 = (seed >> 33u64) % 3u64
+            seed = lcg64(seed)
+            let qoff: u32 = ((seed >> 33u64) % 200u64).to_u32()
+            let qtop: u32 = if qband == 0u64 {
+                1u32 + qoff
+            } else if qband == 1u64 {
+                1u32 + 4_000u32 + qoff
+            } else {
+                1u32 + (1_048_575u32 - qoff)
+            }
+            seed = lcg64(seed)
+            let qdh: u32 = ((seed >> 33u64) % qh.to_u64()).to_u32()
+            let qbottom: u32 = if qtop + qdh < calc_value.MAX_ROWS { qtop + qdh } else { calc_value.MAX_ROWS }
+            seed = lcg64(seed)
+            let qleft: u32 = 1u32 + ((seed >> 33u64) % 6u64).to_u32()
+            let qright: u32 = if qh == 1u32 {
+                qleft
+            } else {
+                seed = lcg64(seed)
+                qleft + ((seed >> 33u64) % 4u64).to_u32()
+            }
+            let asked: calc_value.GridArea = test_area(qsh, qtop, qleft, qbottom, qright)
+            let expected: u64 = 0u64
+            let ai: u64 = 0u64
+            while ai < all.len() {
+                if areas_meet(all[ai].0, asked) && all[ai].1 > expected {
+                    expected = all[ai].1
+                }
+                ai = ai + 1u64
+            }
+            assert written.latest(asked) == expected
+            qi = qi + 1u64
+        }
+        version = version + 1u64
+    }
+
+    written.clear()
+    assert written.latest(calc_value.GridArea.full_sheet(sheets[0u64])) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Model types & ModelRoot tests (FiniteNumber, SheetName, NameTable,
+//    DataTable, moved_*, ModelRoot.apply/apply_structural, stubs)
+// ---------------------------------------------------------------------------
+
+test "model: finite_number_preserves_signed_zero_and_rejects_nonfinite" {
+    let .Some(pos0) = FiniteNumber.new(0.0) else {
+        assert false
+        return
+    }
+    let .Some(neg0) = FiniteNumber.from_bits(0x8000_0000_0000_0000u64) else {
+        assert false
+        return
+    }
+    assert pos0 != neg0
+    assert pos0.to_bits() == 0u64
+    assert neg0.to_bits() == 0x8000_0000_0000_0000u64
+    assert std.Hash.hash(pos0) != std.Hash.hash(neg0)
+
+    assert FiniteNumber.new(std.f64.NAN) is .None
+    assert FiniteNumber.new(std.f64.INFINITY) is .None
+    assert FiniteNumber.new(std.f64.NEG_INFINITY) is .None
+}
+
+test "model: sheet_name_validation_rules" {
+    // Valid 31-unit ASCII and interior apostrophe
+    assert try_sheet_name("1234567890123456789012345678901") is .Ok(_)
+    assert try_sheet_name("Bob's Sheet") is .Ok(_)
+
+    // Empty rejected
+    assert try_sheet_name("") is .Err(.Empty)
+
+    // 32 UTF-16 units rejected
+    assert try_sheet_name("12345678901234567890123456789012") is .Err(.TooLong { units: 32u64 })
+
+    // Non-BMP emoji counts as 2 UTF-16 code units: 30 ASCII + 1 emoji = 32 -> TooLong!
+    assert try_sheet_name("123456789012345678901234567890😀") is .Err(.TooLong { units: 32u64 })
+
+    // Leading / trailing apostrophe rejected
+    assert try_sheet_name("'Sheet") is .Err(.BoundaryApostrophe)
+    assert try_sheet_name("Sheet'") is .Err(.BoundaryApostrophe)
+
+    // All 7 forbidden characters rejected
+    let bad: [str; 7] = ["a:b", "a\\b", "a/b", "a?b", "a*b", "a[b", "a]b"]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert try_sheet_name(bad[i]) is .Err(.ForbiddenCharacter { .. })
+        i = i + 1u64
+    }
+}
+
+test "model: name_table_monotonic_ids_scoping_and_restoration" {
+    let s1: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let s2: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+    let nt: NameTable = NameTable.new([
+        DefinedName.simple("Rate", .Workbook, "0.05"),
+        DefinedName.simple("Rate", .Sheet { sheet: s1 }, "0.10"),
+        DefinedName.simple("Æon", .Workbook, "42"),
+    ])
+
+    // Sheet-scoped shadows workbook-scoped on s1; s2 falls back to workbook.
+    match nt.resolve_scoped(s1, "RATE") {
+        .Some(n) => assert n.definition.formula == "0.10"
+        .None => assert false
+    }
+    match nt.resolve_scoped(s2, "rate") {
+        .Some(n) => assert n.definition.formula == "0.05"
+        .None => assert false
+    }
+    // Defined-name ligature folding: AEon matches Æon.
+    match nt.lookup(.Workbook, "AEON") {
+        .Some(n) => assert n.definition.formula == "42"
+        .None => assert false
+    }
+
+    // Editing a name preserves NameId and bumps binding_version.
+    let .Some(rate_node) = nt.lookup(.Workbook, "Rate") else {
+        assert false
+        return
+    }
+    let rate_id: calc_value.NameId = rate_node.id
+    let v_before: u64 = nt.binding_version()
+    let snap: Vec<NameRestoration> = nt.snapshot_keys(
+        [calc_value.NameKey.new(.Workbook, "Rate")],
+        true,
+    )
+    assert nt.set_formula(.Workbook, "rate", .Some("0.07"))
+    assert nt.binding_version() > v_before
+    match nt.lookup(.Workbook, "Rate") {
+        .Some(n) => {
+            assert n.id == rate_id
+            assert n.definition.formula == "0.07"
+        }
+        .None => assert false
+    }
+
+    // Removing and re-adding allocates a fresh monotonic NameId (never reuses removed ID).
+    assert nt.remove_name(.Workbook, "Rate")
+    assert nt.get(rate_id) is .None
+    assert nt.set_formula(.Workbook, "Rate", .Some("0.09"))
+    let .Some(new_node) = nt.lookup(.Workbook, "Rate") else {
+        assert false
+        return
+    }
+    assert new_node.id != rate_id
+
+    // RestoreNames restores original formula.
+    assert nt.restore_records(snap.view_of())
+    match nt.lookup(.Workbook, "Rate") {
+        .Some(n) => assert n.definition.formula == "0.05"
+        .None => assert false
+    }
+}
+
+test "model: data_table_what_if_and_moved" {
+    let s: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    // Top-left at row 1 or col 1 is rejected.
+    assert DataTable.new(
+        test_area(s, 1u32, 2u32, 3u32, 3u32),
+        .Column { input: test_cell(s, 1u32, 1u32) },
+    ) is .None
+
+    // 2D table B11:C12 with formula at A10, row input B1, col input C1.
+    let .Some(dt) = DataTable.new(
+        test_area(s, 11u32, 2u32, 12u32, 3u32),
+        .Both { row: test_cell(s, 1u32, 2u32), column: test_cell(s, 1u32, 3u32) },
+    ) else {
+        assert false
+        return
+    }
+    match dt.what_if(test_cell(s, 12u32, 3u32)) {
+        .Some(wi) => {
+            assert wi.0 == test_cell(s, 10u32, 1u32)
+            assert wi.1.len() == 2u64
+            assert wi.1[0u64] == (test_cell(s, 1u32, 2u32), test_cell(s, 10u32, 3u32))
+            assert wi.1[1u64] == (test_cell(s, 1u32, 3u32), test_cell(s, 12u32, 1u32))
+        }
+        .None => assert false
+    }
+
+    // Inserting 2 rows at row 5 shifts B11:C12 -> B13:C14, leaving inputs B1, C1 intact.
+    let ins: AxisEdit = AxisEdit.new(s, .Rows, .Insert, 5u32, 2u32)?
+    match dt.moved({ a => moved_area(ins, a) }, { c => moved_cell(ins, c) }) {
+        .Some(moved_dt) => assert moved_dt.area() == test_area(s, 13u32, 2u32, 14u32, 3u32)
+        .None => assert false
+    }
+}
+
+test "model: moved_coordinates_and_model_root_structural_edits" {
+    let root: ModelRoot = ModelRoot.empty()
+    let s: calc_value.SheetId = root.add_sheet("S")?
+    let .Some(num1) = CellInput.number(1.0) else {
+        assert false
+        return
+    }
+    let .Some(num6) = CellInput.number(6.0) else {
+        assert false
+        return
+    }
+    let fml: CellInput = CellInput.formula("{1;2}")?
+
+    let defs: Definitions = Definitions.new(
+        [ArrayFormula.new(test_area(s, 10u32, 1u32, 11u32, 1u32), .Legacy)],
+        [],
+        [Table.simple("T", s, test_area(s, 5u32, 1u32, 7u32, 2u32), ["A", "B"])],
+        [(test_cell(s, 12u32, 1u32), .DataTable)],
+    ).with_hidden_rows([(s, 6u32, .Manual), (s, 2u32, .Manual)])
+
+    let r0: ModelRoot = ModelRoot.with_definitions(
+        AuthoredRevision.new(0u64),
+        root.sheets().to_vec(),
+        [
+            (test_cell(s, 1u32, 1u32), num1.clone()),
+            (test_cell(s, 6u32, 1u32), num6.clone()),
+            (test_cell(s, 10u32, 1u32), move fml),
+        ],
+        move defs,
+    )?
+    assert r0.rows_hold_a_cell(s, 5u32, 7u32)
+    assert !r0.rows_hold_a_cell(s, 2u32, 5u32)
+
+    // Insert 2 rows at row 3 via apply_structural.
+    let insert_rows: AxisEdit = AxisEdit.new(s, .Rows, .Insert, 3u32, 2u32)?
+    let batch: OpBatch = OpBatch.new(AuthoredRevision.new(0u64), [.EditAxis { edit: insert_rows }])
+    provide { FormulaRewriter.Unchanged } {
+        let r1: ModelRoot = r0.apply_structural(batch)?
+        assert r1.revision() == AuthoredRevision.new(1u64)
+        assert r1.same_lineage(r0)
+        assert !r1.same_edition(r0)
+        match r1.cell(test_cell(s, 1u32, 1u32)) {
+            .Some(c) => assert c.to_owned() == num1
+            .None => assert false
+        }
+        match r1.cell(test_cell(s, 8u32, 1u32)) {
+            .Some(c) => assert c.to_owned() == num6
+            .None => assert false
+        }
+        assert r1.cell(test_cell(s, 6u32, 1u32)) is .None
+        assert r1.definitions.tables[0u64].area == test_area(s, 7u32, 1u32, 9u32, 2u32)
+        assert r1.definitions.array(test_cell(s, 12u32, 1u32)) == .Some(ArrayFormula.new(test_area(s, 12u32, 1u32, 13u32, 1u32), .Legacy))
+        assert r1.definitions.unloaded(test_cell(s, 14u32, 1u32)) is .Some(_)
+        assert r1.definitions.hidden_rows(s, 1u32, 20u32) == [(2u32, .Manual), (8u32, .Manual)]
+
+        // Delete overlapping run checks moved_run exact semantics.
+        let del_rows: AxisEdit = AxisEdit.new(s, .Rows, .Delete, 4u32, 3u32)?
+        assert moved_run(del_rows, 2u32, 8u32) == .Some((2u32, 5u32))
+        assert moved_run(del_rows, 4u32, 6u32) is .None
+        assert moved_run(del_rows, 5u32, 9u32) == .Some((4u32, 6u32))
+
+        // Sheet rename + move + remove through apply_structural.
+        let s2_name: SheetName = SheetName.from_str("Second")?
+        let batch2: OpBatch = OpBatch.new(
+            r1.revision(),
+            [.EditSheet { edit: .Insert { key: SheetKey.new(2u32), name: move s2_name, position: 2u32 } }],
+        )
+        let r2: ModelRoot = r1.apply_structural(batch2)?
+        assert r2.sheets().len() == 2u64
+        let s2_id: calc_value.SheetId = r2.sheets()[1u64].id
+        let renamed: SheetName = SheetName.from_str("Renamed")?
+        let batch3: OpBatch = OpBatch.new(
+            r2.revision(),
+            [
+                .EditSheet { edit: .Rename { sheet: s2_id, name: move renamed } },
+                .EditSheet { edit: .Move { sheet: s2_id, position: 1u32 } },
+            ],
+        )
+        let r3: ModelRoot = r2.apply_structural(batch3)?
+        assert r3.sheets()[0u64].id == s2_id
+        assert r3.sheets()[0u64].name.to_string_lossy() == "Renamed"
+    }
+}
+
+test "model: conditional_rule_validation_stubs_and_same_table_bindings" {
+    let s: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let cond: ConditionalRuleSource = ConditionalRuleSource {
+        areas: [test_area(s, 3u32, 2u32, 10u32, 4u32)],
+        formulas: ["B3>TaxRate"],
+        threshold_formulas: [],
+        authored: true,
+    }
+    assert cond.origin() == .Some(test_cell(s, 3u32, 2u32))
+
+    let val: Validation = Validation {
+        areas: [test_area(s, 5u32, 1u32, 8u32, 1u32)],
+        formula1: .Some("=AllowedList"),
+        formula2: .None,
+    }
+    assert val.origin() == .Some(test_cell(s, 5u32, 1u32))
+
+    let t1: Table = Table.simple("Sales", s, test_area(s, 1u32, 1u32, 5u32, 2u32), ["Qty", "Price"])
+    let t2: Table = t1.clone()
+    t2.totals_labels = [.Some("Total"), .None]
+    // Labels do not affect structured-reference table bindings!
+    assert same_table_bindings([t1.clone()], [t2.clone()])
+    t2.columns = ["Qty", "UnitPrice"]
+    assert !same_table_bindings([t1], [t2])
+
+    // CollapsedPivot stub check.
+    let piv: CollapsedPivot = CollapsedPivot {
+        id: 1u32,
+        area: test_area(s, 2u32, 2u32, 4u32, 3u32),
+        collapsed: true,
+    }
+    assert piv.collapsed && piv.area.first() == test_cell(s, 2u32, 2u32)
+}

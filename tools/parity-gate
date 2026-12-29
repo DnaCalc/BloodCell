@@ -439,17 +439,131 @@ def parse_json_output(label: str, proc: subprocess.CompletedProcess[str]) -> dic
         ) from exc
 
 
+_TEST_SUMMARY_RE = re.compile(
+    r"listed=(\d+)\s+picked=(\d+)\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)"
+)
+_VM_REFUSED_RE = re.compile(
+    r"^refused\s+(.+?):\s+((?:the test runs VM fibers|tape, search and trace require VM execution).*)$"
+)
+_VM_LISTED_RE = re.compile(r"^(.+?)\s+\(depth\s+\d+,\s+[^)]+\)\s+vm$")
+
+
+def read_workspace_members() -> list[str]:
+    """Read member package paths directly from workspace.blood (fail-closed)."""
+    ws_path = REPO_ROOT / "workspace.blood"
+    if not ws_path.is_file():
+        raise RuntimeError(f"Missing workspace manifest: {ws_path}")
+    text = ws_path.read_text(encoding="utf-8")
+    m = re.search(r"members\s*:\s*\[([^\]]*)\]", text, re.S)
+    if not m:
+        raise RuntimeError(f"Unable to parse members list in {ws_path}")
+    members = re.findall(r'"([^"]+)"', m.group(1))
+    if not members:
+        raise RuntimeError(f"Empty members list in {ws_path}")
+    return members
+
+
+def _parse_blood_test_summary(text: str) -> dict[str, int] | None:
+    last: re.Match[str] | None = None
+    for m in _TEST_SUMMARY_RE.finditer(text):
+        last = m
+    if last is None:
+        return None
+    return {
+        "listed": int(last.group(1)),
+        "picked": int(last.group(2)),
+        "executed": int(last.group(3)),
+        "passed": int(last.group(4)),
+        "failed": int(last.group(5)),
+        "skipped": int(last.group(6)),
+        "refused": int(last.group(7)),
+    }
+
+
+def _parse_blood_test_refusals(text: str) -> tuple[set[str], list[str]]:
+    """Split `refused ...` lines into known VM-only test names vs unexplained refusals."""
+    vm_refused: set[str] = set()
+    unexpected: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("refused "):
+            continue
+        m = _VM_REFUSED_RE.match(line)
+        if m:
+            vm_refused.add(m.group(1))
+        else:
+            unexpected.append(line)
+    return vm_refused, unexpected
+
+
+def _run_vm_refused_tests(
+    env: dict[str, str],
+    vm_refused_names: set[str],
+) -> tuple[CheckResult, dict[str, int] | None]:
+    """Run every VM-refused test in one `--engine vm` invocation (zero redundant `--list` passes)."""
+    t0 = time.monotonic()
+    details: list[str] = []
+
+    sorted_names = sorted(vm_refused_names)
+    target_pkgs: list[str] = []
+    seen_pkgs: set[str] = set()
+    for full_name in sorted_names:
+        if "." in full_name:
+            pkg = full_name.split(".", 1)[0]
+            cand = f"pkg/{pkg}"
+            if cand not in seen_pkgs and (REPO_ROOT / cand).is_dir():
+                seen_pkgs.add(cand)
+                target_pkgs.append(cand)
+            else:
+                cand_tool = f"tools/{pkg}"
+                if cand_tool not in seen_pkgs and (REPO_ROOT / cand_tool).is_dir():
+                    seen_pkgs.add(cand_tool)
+                    target_pkgs.append(cand_tool)
+
+    cmd: list[str] = ["blood", "test", *target_pkgs, "--engine", "vm", "--timeout", "120"]
+    for full_name in sorted_names:
+        short_name = full_name.split(".", 1)[1] if "." in full_name else full_name
+        cmd.extend(["-k", short_name])
+
+    proc = run_cmd(cmd, env=env, cwd=REPO_ROOT)
+    dt = time.monotonic() - t0
+    combined = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+    counts = _parse_blood_test_summary(combined)
+
+    expected = len(sorted_names)
+    ok = (
+        proc.returncode == 0
+        and counts is not None
+        and counts["failed"] == 0
+        and counts["skipped"] == 0
+        and counts["refused"] == 0
+        and counts["executed"] == expected
+        and counts["passed"] == counts["executed"] == counts["picked"] == expected
+    )
+    if not ok:
+        details.append(
+            f"vm test run failed (rc={proc.returncode}, expected={expected}, counts={counts}): {combined}"
+        )
+        summary = f"FAIL (rc={proc.returncode}, counts={counts})"
+    else:
+        assert counts is not None
+        summary = (
+            f"ok passed={counts['passed']}/{counts['executed']} "
+            f"(1:1 match with {expected} native VM-refused)"
+        )
+    return CheckResult("blood test --engine vm", ok, summary, dt, details), counts
+
+
 def run_blood_workspace_checks(
     env: dict[str, str],
     include_test: bool = True,
+    milestone: str | None = None,
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     checks: list[tuple[str, list[str]]] = [
         ("blood check", ["blood", "check"]),
         ("blood lint", ["blood", "lint"]),
     ]
-    if include_test:
-        checks.append(("blood test --all-reaching", ["blood", "test", "--all-reaching"]))
 
     for name, cmd in checks:
         t0 = time.monotonic()
@@ -481,6 +595,103 @@ def run_blood_workspace_checks(
         if not ok and not details:
             details = [d for d in (proc.stdout.strip(), proc.stderr.strip()) if d]
         results.append(CheckResult(name=name, passed=ok, summary=summary, elapsed_s=dt, details=details))
+
+    if not include_test:
+        return results
+
+    members = read_workspace_members()
+    member_set = set(members)
+    if milestone == "chunk0":
+        native_targets = ["tools/parity_driver"] if "tools/parity_driver" in member_set else ["--all-reaching"]
+        native_label = "blood test (chunk0, --release)"
+    elif milestone in MILESTONE_PACKAGES and milestone not in ("chunk4", "chunk5", "all"):
+        wanted = [f"pkg/{p}" for p in MILESTONE_PACKAGES[milestone]] + ["tools/parity_driver"]
+        native_targets = [w for w in wanted if w in member_set]
+        native_label = f"blood test ({milestone}, --release)"
+    else:
+        native_targets = ["--all-reaching"]
+        native_label = "blood test --all-reaching --release"
+
+    t0 = time.monotonic()
+    proc = run_cmd(
+        ["blood", "test", *native_targets, "--release", "--timeout", "120"],
+        env=env,
+        cwd=REPO_ROOT,
+    )
+    dt = time.monotonic() - t0
+    combined = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x)
+    counts = _parse_blood_test_summary(combined)
+    vm_refused_names, unexpected_refusals = _parse_blood_test_refusals(combined)
+
+    vm_res: CheckResult | None = None
+    vm_counts: dict[str, int] | None = None
+    if vm_refused_names:
+        vm_res, vm_counts = _run_vm_refused_tests(env, vm_refused_names)
+
+    details = []
+    ok = True
+    if counts is None:
+        ok = False
+        details.append(f"missing blood test summary (rc={proc.returncode}): {combined}")
+    else:
+        expected_rc = 0 if counts["refused"] == 0 else 2
+        if proc.returncode != expected_rc:
+            ok = False
+            details.append(
+                f"unexpected exit code {proc.returncode} (expected {expected_rc})"
+            )
+        if counts["failed"] != 0 or counts["skipped"] != 0:
+            ok = False
+            details.append(f"nonzero failed/skipped: {counts}")
+        if (
+            counts["executed"] <= 0
+            or counts["passed"] != counts["executed"]
+            or counts["executed"] + counts["refused"] != counts["picked"]
+        ):
+            ok = False
+            details.append(f"inconsistent test counts: {counts}")
+        if unexpected_refusals:
+            ok = False
+            details.append(f"unexplained refusals: {unexpected_refusals}")
+        if len(vm_refused_names) != counts["refused"]:
+            ok = False
+            details.append(
+                f"refused count mismatch: parsed {len(vm_refused_names)} VM-refused lines vs summary refused={counts['refused']}"
+            )
+        if counts["refused"] > 0:
+            if vm_res is None or not vm_res.passed or vm_counts is None:
+                ok = False
+                details.append("paired --engine vm verification failed")
+            elif (
+                counts["refused"] != vm_counts["executed"]
+                or vm_counts["passed"] != vm_counts["executed"]
+            ):
+                ok = False
+                details.append(
+                    f"native refused={counts['refused']} != vm passed={vm_counts['passed']}/executed={vm_counts['executed']}"
+                )
+        if not ok and combined:
+            details.append(combined)
+
+    if ok:
+        assert counts is not None
+        if counts["refused"] > 0 and vm_counts is not None:
+            summary = (
+                f"ok passed={counts['passed']}/{counts['executed']} "
+                f"(failed=0 skipped=0; {counts['refused']}/{vm_counts['passed']} VM-refused verified)"
+            )
+        else:
+            summary = (
+                f"ok passed={counts['passed']}/{counts['executed']} "
+                f"(failed=0 skipped=0 refused=0)"
+            )
+    else:
+        summary = f"FAIL (rc={proc.returncode}, counts={counts})"
+
+    results.append(CheckResult(native_label, ok, summary, dt, details))
+    if vm_res is not None:
+        results.append(vm_res)
+
     return results
 
 
@@ -1042,6 +1253,7 @@ def run_planted_fault_checks(
     tmp: Path,
     witness_paired_jsonl: Path | None = None,
     fml_jsonl: Path | None = None,
+    engine_jsonl: Path | None = None,
 ) -> CheckResult:
     """Run in-driver verify-fault-detection PLUS file-level negative checks.
 
@@ -1050,6 +1262,8 @@ def run_planted_fault_checks(
     error-code-swap negative probes on real witness output rows.
     When `fml_jsonl` is provided (Chunk 3+), also runs 1-ULP and error-code-swap
     negative probes on real `fml-captures` output rows.
+    When `engine_jsonl` is provided (Chunk 4+), also runs 1-ULP and missing-row
+    negative probes on real `engine-captures` output rows.
     """
     t0 = time.monotonic()
     ok = True
@@ -1304,8 +1518,86 @@ def run_planted_fault_checks(
                 ok = False
                 details.append(f"PLANTED FAULT MISSED [fml err-swap]: rc={pf2.returncode}, out={sf2}")
 
+    # Optional Chunk 4 engine-captures negative probes (real numeric 1-ULP + real missing-row)
+    caught_eng_checks = 0
+    if engine_jsonl is not None:
+        eng_sample: list[dict[str, Any]] = []
+        e_num_idx: int | None = None
+        with engine_jsonl.open("r", encoding="utf-8") as fin:
+            for line in fin:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                val = rec.get("value") or {}
+                t = val.get("t")
+                if len(eng_sample) < 64:
+                    idx = len(eng_sample)
+                    eng_sample.append({"id": rec["id"], "value": val})
+                    if e_num_idx is None and t == "n":
+                        e_num_idx = idx
+                elif e_num_idx is None and t == "n":
+                    e_num_idx = len(eng_sample)
+                    eng_sample.append({"id": rec["id"], "value": val})
+                if len(eng_sample) >= 64 and e_num_idx is not None:
+                    break
+
+        if e_num_idx is None or len(eng_sample) < 2:
+            ok = False
+            details.append("engine-captures baseline missing numeric row for negative probes")
+        else:
+            e_exp = tmp / "fault_eng_exp.jsonl"
+            write_jsonl(e_exp, eng_sample)
+
+            # Engine probe 1: 1-ULP LSB flip on a real numeric engine-captures row
+            e_mut_ulp = tmp / "fault_eng_1ulp.jsonl"
+            mut_e1 = [dict(r) for r in eng_sample]
+            orig_e_hex = mut_e1[e_num_idx]["value"]["bits"]
+            mut_e1[e_num_idx] = {
+                "id": mut_e1[e_num_idx]["id"],
+                "value": {"t": "n", "bits": f"{int(orig_e_hex, 16) ^ 1:016x}"},
+            }
+            write_jsonl(e_mut_ulp, mut_e1)
+            pe1 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--expected", str(e_exp), "--actual", str(e_mut_ulp)],
+                env=env,
+            )
+            se1 = parse_json_output("fault check eng 1-ulp", pe1) if pe1.stdout.strip() else {}
+            if pe1.returncode != 0 and se1.get("ok") is False and se1.get("failed", 0) >= 1:
+                caught_eng_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [eng 1-ulp]: rc={pe1.returncode}, out={se1}")
+
+            # Engine probe 2: Missing/dropped row on real engine-captures stream
+            e_mut_miss = tmp / "fault_eng_missing.jsonl"
+            write_jsonl(e_mut_miss, eng_sample[:-1])
+            pe2 = run_cmd(
+                [str(BLOOD_BIN), "compare", "--expected", str(e_exp), "--actual", str(e_mut_miss)],
+                env=env,
+            )
+            se2 = parse_json_output("fault check eng missing-row", pe2) if pe2.stdout.strip() else {}
+            if pe2.returncode != 0 and se2.get("ok") is False and se2.get("missing", 0) >= 1:
+                caught_eng_checks += 1
+            else:
+                ok = False
+                details.append(f"PLANTED FAULT MISSED [eng missing-row]: rc={pe2.returncode}, out={se2}")
+
     dt = time.monotonic() - t0
-    if witness_paired_jsonl is not None and fml_jsonl is not None:
+    if witness_paired_jsonl is not None and fml_jsonl is not None and engine_jsonl is not None:
+        msg = (
+            f"drv={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} "
+            f"x87={caught_file_checks}/4 wit={caught_wit_checks}/2 "
+            f"fml={caught_fml_checks}/2 eng={caught_eng_checks}/2 caught"
+        )
+        all_caught = (
+            ok
+            and caught_file_checks == 4
+            and caught_wit_checks == 2
+            and caught_fml_checks == 2
+            and caught_eng_checks == 2
+        )
+    elif witness_paired_jsonl is not None and fml_jsonl is not None:
         msg = (
             f"drv={vrep.get('caught', 0)}/{vrep.get('total_probes', 4)} "
             f"x87={caught_file_checks}/4 wit={caught_wit_checks}/2 fml={caught_fml_checks}/2 caught"
@@ -1326,13 +1618,21 @@ def run_planted_fault_checks(
     return CheckResult("planted faults (neg)", all_caught, msg, dt, details)
 
 
-def print_results_table(title: str, results: list[CheckResult], total_elapsed_s: float) -> bool:
+def print_results_table(
+    title: str,
+    results: list[CheckResult],
+    total_elapsed_s: float,
+    compact: bool = False,
+) -> bool:
     all_ok = all(r.passed for r in results)
     lines: list[str] = []
     lines.append(f"=== {title} ===")
     for r in results:
         tag = "PASS" if r.passed else "FAIL"
-        lines.append(f"  [{tag}] {r.name:<30} {r.summary} [{r.elapsed_s:.2f}s]")
+        if compact:
+            lines.append(f"  [{tag}] {r.name:<22} {r.summary} [{r.elapsed_s:.1f}s]")
+        else:
+            lines.append(f"  [{tag}] {r.name:<30} {r.summary} [{r.elapsed_s:.2f}s]")
         for d in r.details:
             for sub in d.splitlines()[:6]:
                 lines.append(f"         ! {sub}")
@@ -1350,7 +1650,7 @@ def cmd_self_test(dnacalc_root: Path, env: dict[str, str], force_rebuild: bool) 
     ensure_drivers(dnacalc_root, env, force_rebuild)
 
     results: list[CheckResult] = []
-    results.extend(run_blood_workspace_checks(env))
+    results.extend(run_blood_workspace_checks(env, milestone="chunk0"))
 
     with tempfile.TemporaryDirectory(prefix="bloodcell-selftest-") as td:
         tmp = Path(td)
@@ -1960,7 +2260,7 @@ def run_chunk1_checks(
     t_start = time.monotonic()
     ensure_drivers(dnacalc_root, env, force_rebuild)
     results: list[CheckResult] = []
-    results.extend(run_blood_workspace_checks(env, include_test=not quick))
+    results.extend(run_blood_workspace_checks(env, include_test=not quick, milestone="chunk1"))
 
     with tempfile.TemporaryDirectory(prefix="bloodcell-chunk1-") as td:
         tmp = Path(td)
@@ -2457,7 +2757,7 @@ def run_chunk2_checks(
     t_start = time.monotonic()
     ensure_drivers(dnacalc_root, env, force_rebuild)
     results: list[CheckResult] = []
-    results.extend(run_blood_workspace_checks(env, include_test=not quick))
+    results.extend(run_blood_workspace_checks(env, include_test=not quick, milestone="chunk2"))
 
     with tempfile.TemporaryDirectory(prefix="bloodcell-chunk2-") as td:
         tmp = Path(td)
@@ -3293,7 +3593,7 @@ def run_chunk3_checks(
     t_start = time.monotonic()
     ensure_drivers(dnacalc_root, env, force_rebuild)
     results: list[CheckResult] = []
-    results.extend(run_blood_workspace_checks(env, include_test=not quick))
+    results.extend(run_blood_workspace_checks(env, include_test=not quick, milestone="chunk3"))
 
     with tempfile.TemporaryDirectory(prefix="bloodcell-chunk3-") as td:
         tmp = Path(td)
@@ -3334,6 +3634,785 @@ def run_chunk3_checks(
                 fml_jsonl=blood_fml_jsonl,
             )
         )
+
+    elapsed = time.monotonic() - t_start
+    return all(r.passed for r in results), results, elapsed
+
+
+# ---------------------------------------------------------------------------
+# Chunk 4 — Incremental Engine (`calc_engine`)
+# ---------------------------------------------------------------------------
+
+
+def ensure_engine_model_cache(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+) -> Path:
+    """Cache ONLY the static `.xlsx -> ModelRoot` input export for `calc-engine` under target/model-cache/."""
+    git_proc = run_cmd(["git", "-C", str(dnacalc_root), "rev-parse", "HEAD"], env=env, cwd=REPO_ROOT)
+    dnacalc_sha = git_proc.stdout.strip()[:12] if git_proc.returncode == 0 and git_proc.stdout.strip() else "unknown"
+
+    h = hashlib.sha256()
+    for rel in ("src/export_model.rs", "src/captures.rs", "src/wire.rs"):
+        p = RUST_DRIVER_SRC / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    export_sha = h.hexdigest()[:12]
+
+    cache_root = MODEL_CACHE_DIR / f"{dnacalc_sha}-{export_sha}" / "engine"
+    models_dir = cache_root / "calc-engine"
+    complete_stamp = cache_root / ".complete"
+
+    if not force_rebuild and complete_stamp.is_file() and models_dir.is_dir():
+        existing_models = list(models_dir.rglob("*.model.jsonl"))
+        if len(existing_models) == 7:
+            return models_dir
+
+    cache_root.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-engine-", dir=str(cache_root.parent)))
+    try:
+        sum_path = staging / "export.summary.json"
+        eproc = run_cmd(
+            [
+                str(RUST_BIN),
+                "export-model",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--crate",
+                "engine",
+                "--out-dir",
+                str(staging),
+                "--summary-json",
+                str(sum_path),
+            ],
+            env=env,
+        )
+        if eproc.returncode != 0 or not sum_path.is_file():
+            raise RuntimeError(
+                f"export-model --crate engine failed (rc={eproc.returncode}): {eproc.stderr.strip()}"
+            )
+        esum = json.loads(sum_path.read_text(encoding="utf-8"))
+        staged_models = list((staging / "calc-engine").rglob("*.model.jsonl"))
+        if (
+            esum.get("files_exported") != 7
+            or esum.get("total_targets") != 1719
+            or len(staged_models) != 7
+        ):
+            raise RuntimeError(
+                f"export-model --crate engine incomplete: summary={esum}, files={len(staged_models)}"
+            )
+        (staging / ".complete").write_text(
+            json.dumps(
+                {
+                    "dnacalc_sha": dnacalc_sha,
+                    "export_sha": export_sha,
+                    "files_exported": esum.get("files_exported"),
+                    "total_targets": esum.get("total_targets"),
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if cache_root.exists():
+            shutil.rmtree(cache_root)
+        staging.rename(cache_root)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return models_dir
+
+
+def run_chunk4_det_vm(env: dict[str, str]) -> CheckResult:
+    """Run deterministic VM fiber & Tape tests (`blood test pkg/calc_engine --engine vm -k calc_engine_det`)."""
+    res, _counts, _listed = _run_calc_engine_vm_tests(env)
+    return res
+
+
+def run_chunk4_engine_captures(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    tmp: Path,
+    force_rebuild: bool = False,
+    compare_rust: bool = True,
+) -> tuple[CheckResult, Path]:
+    t0 = time.monotonic()
+    details: list[str] = []
+    ok = True
+    blood_jsonl = tmp / "c4_blood_engine_captures.jsonl"
+    blood_sum = tmp / "c4_blood_engine_captures.sum.json"
+
+    try:
+        models_dir = ensure_engine_model_cache(dnacalc_root, env, force_rebuild)
+    except RuntimeError as exc:
+        return CheckResult("engine-captures (7 files)", False, str(exc), time.monotonic() - t0, [str(exc)]), blood_jsonl
+
+    bp = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "eval-engine-captures",
+            "--models",
+            str(models_dir),
+            "--out",
+            str(blood_jsonl),
+            "--summary-json",
+            str(blood_sum),
+        ],
+        env=env,
+    )
+    bsum: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_sum.is_file() or not blood_jsonl.is_file():
+        ok = False
+        details.append(f"blood eval-engine-captures failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum.read_text(encoding="utf-8"))
+        if not (
+            bsum.get("ok") is True
+            and bsum.get("files") == 7
+            and bsum.get("denominator") == 1719
+            and bsum.get("matched") == 1719
+            and bsum.get("mismatched") == 0
+            and bsum.get("not_modeled") == 0
+            and bsum.get("failed") == 0
+            and bsum.get("missing_fixture") == 0
+        ):
+            ok = False
+            details.append(
+                f"unexpected blood engine-captures counts: matched={bsum.get('matched')}/{bsum.get('denominator')}, "
+                f"mm={bsum.get('mismatched')}, nm={bsum.get('not_modeled')}, failed={bsum.get('failed')}"
+            )
+            for d in (bsum.get("diffs") or [])[:6]:
+                details.append(f"diff {d}")
+
+    rust_note = ""
+    if ok and compare_rust:
+        rust_jsonl = tmp / "c4_rust_engine_captures.jsonl"
+        rust_sum = tmp / "c4_rust_engine_captures.sum.json"
+        rp = run_cmd(
+            [
+                str(RUST_BIN),
+                "captures",
+                "--crate",
+                "engine",
+                "--dnacalc-root",
+                str(dnacalc_root),
+                "--emit-jsonl",
+                str(rust_jsonl),
+                "--summary-json",
+                str(rust_sum),
+            ],
+            env=env,
+        )
+        if rp.returncode != 0 or not rust_jsonl.is_file() or not rust_sum.is_file():
+            ok = False
+            details.append(f"rust captures[engine] failed (rc={rp.returncode}): {rp.stderr.strip()}")
+        else:
+            cp = run_cmd(
+                [
+                    str(BLOOD_BIN),
+                    "compare",
+                    "--use-actual",
+                    "--expected",
+                    str(rust_jsonl),
+                    "--actual",
+                    str(blood_jsonl),
+                ],
+                env=env,
+            )
+            try:
+                cs = parse_json_output("blood engine-captures vs rust", cp)
+            except RuntimeError as exc:
+                ok = False
+                details.append(str(exc))
+                cs = {}
+            if not (
+                cp.returncode == 0
+                and cs.get("ok") is True
+                and cs.get("total") == 1719
+                and cs.get("passed") == 1719
+                and cs.get("failed") == 0
+                and cs.get("missing") == 0
+                and cs.get("extra") == 0
+                and cs.get("duplicate_ids") == 0
+            ):
+                ok = False
+                details.append(f"blood engine-captures vs rust diff: {cs}")
+            else:
+                rust_note = ", vs Rust 0 diffs"
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{bsum.get('matched', 0)}/{bsum.get('denominator', 1719)} (mm=0{rust_note})"
+        if ok
+        else f"FAIL (matched={bsum.get('matched', 0)}/{bsum.get('denominator', 1719)}, mm={bsum.get('mismatched', '?')})"
+    )
+    return CheckResult("engine-captures (7 files)", ok, msg, dt, details), blood_jsonl
+
+
+def run_chunk4_s1_s8(env: dict[str, str], tmp: Path) -> CheckResult:
+    """Run all 8 ENGINE_INVARIANTS.md scenarios S1-S8 natively through pkg/calc_engine."""
+    t0 = time.monotonic()
+    sum_path = tmp / "c4_s1_s8.sum.json"
+    proc = run_cmd(
+        [str(BLOOD_BIN), "eval-s1-s8", "--summary-json", str(sum_path)],
+        env=env,
+    )
+    dt = time.monotonic() - t0
+    details: list[str] = []
+    ok = proc.returncode == 0 and sum_path.is_file()
+    passed = 0
+    total = 8
+    if sum_path.is_file():
+        rep = json.loads(sum_path.read_text(encoding="utf-8"))
+        passed = int(rep.get("passed", 0))
+        total = int(rep.get("total", 8))
+        if not (rep.get("ok") is True and passed == 8 and rep.get("failed") == 0 and total == 8):
+            ok = False
+            for sc in rep.get("scenarios") or []:
+                if not sc.get("passed"):
+                    details.append(f"{sc.get('id')}: {sc.get('detail')}")
+    else:
+        details.append(f"eval-s1-s8 failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    msg = f"{passed}/{total} scenarios PASS (RecalcTrace + PoolTasks)" if ok else f"FAIL ({passed}/{total})"
+    return CheckResult("engine-s1-s8", ok, msg, dt, details)
+
+
+def _build_chunk4_dag_fuzz_scenarios(count: int = 1000) -> list[dict[str, Any]]:
+    """Generate `count` deterministic seeded synthetic DAG JSONL scenarios across all 9 engine families."""
+    import random
+
+    rng = random.Random(0x444E4143414C4334)
+    scenarios: list[dict[str, Any]] = []
+
+    def num_in(v: float) -> dict[str, Any]:
+        return _num(float(v))
+
+    def cell(sh: str, r: int, c: int, inp: dict[str, Any]) -> dict[str, Any]:
+        return {"sheet": sh, "row": r, "col": c, "input": inp}
+
+    def pr(sh: str, r: int, c: int) -> dict[str, Any]:
+        return {"sheet": sh, "row": r, "col": c}
+
+    for idx in range(count):
+        family = idx % 9
+        dag_id = f"dag_{idx:04d}_f{family}"
+        # Alternate Legacy (parallel-eligible ArrayRole.Cell) and Dynamic (ArrayRole.Spill)
+        # across scenarios so engine-dag-fuzz always exercises real multi-threaded par_map_dynamic waves.
+        dag_form = "Legacy" if (idx % 2 == 0) else "Dynamic"
+
+        def fml_in(text: str, form: str | None = None) -> dict[str, Any]:
+            return {"t": "f", "text": text, "form": dag_form if form is None else form}
+
+        if family == 0:
+            # 1. Static DAG chains, fan-out diamonds, clear, and incremental edits
+            depth = rng.randint(4, 10)
+            v0 = rng.randint(-50, 50) + rng.choice([0.0, 0.25, 0.5, -0.125])
+            v1 = rng.randint(-50, 50) + 0.5
+            cells = [cell("Sheet1", 1, 1, num_in(v0))]
+            probes = [pr("Sheet1", 1, 1)]
+            for r in range(2, depth + 1):
+                op = rng.choice(["+1", "*1.5", "-0.25", "+2"])
+                cells.append(cell("Sheet1", r, 1, fml_in(f"=A{r - 1}{op}")))
+                cells.append(cell("Sheet1", r, 2, fml_in(f"=A{r}*2+A1")))
+                cells.append(cell("Sheet1", r, 3, fml_in(f"=B{r}-A{r - 1}")))
+                probes.append(pr("Sheet1", r, 1))
+                probes.append(pr("Sheet1", r, 2))
+                probes.append(pr("Sheet1", r, 3))
+            clear_r = rng.randint(2, depth)
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 1, "input": num_in(v1)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "clear", "sheet": "Sheet1", "row": clear_r, "col": 2},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 1:
+            # 2. Cold & warm INDIRECT / OFFSET chains (E->D->A + INDIRECT & OFFSET)
+            n_rows = rng.randint(3, 8)
+            cells = []
+            probes = []
+            for r in range(1, n_rows + 1):
+                base_v = float(rng.randint(1, 30))
+                cells.append(cell("Sheet1", r, 5, num_in(base_v)))
+                cells.append(cell("Sheet1", r, 4, fml_in(f"=E{r}+{r}")))
+                cells.append(cell("Sheet1", r, 1, fml_in(f"=D{r}*2")))
+                if (idx + r) % 2 == 0:
+                    cells.append(cell("Sheet1", r, 2, fml_in(f'=INDIRECT("A"&"{r}")')))
+                else:
+                    cells.append(cell("Sheet1", r, 2, fml_in(f"=OFFSET(B{r},0,-1)")))
+                cells.append(cell("Sheet1", r, 3, fml_in(f"=B{r}+10")))
+                probes.extend([pr("Sheet1", r, 1), pr("Sheet1", r, 2), pr("Sheet1", r, 3)])
+            edit_r = rng.randint(1, n_rows)
+            new_v = float(rng.randint(40, 90))
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": edit_r, "col": 5, "input": num_in(new_v)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 26, "input": num_in(77.0)},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 2:
+            # 3. Dynamic target switch (D1: 1 -> 2 -> 3, edit abandoned A1)
+            vals = [float(rng.randint(10, 200)) for _ in range(4)]
+            cells = [
+                cell("Sheet1", 1, 1, num_in(vals[0])),
+                cell("Sheet1", 2, 1, num_in(vals[1])),
+                cell("Sheet1", 3, 1, num_in(vals[2])),
+                cell("Sheet1", 4, 1, num_in(vals[3])),
+                cell("Sheet1", 1, 4, num_in(1.0)),
+                cell("Sheet1", 1, 2, fml_in('=INDIRECT("A"&D1)')),
+                cell("Sheet1", 1, 3, fml_in("=B1*3")),
+            ]
+            probes = [pr("Sheet1", 1, 2), pr("Sheet1", 1, 3)]
+            t2 = rng.choice([2, 3, 4])
+            t3 = rng.choice([x for x in (2, 3, 4) if x != t2])
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 4, "input": num_in(float(t2))},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 1, "input": num_in(999.0)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 4, "input": num_in(float(t3))},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 3:
+            # 4. Static + dynamic overlap (=A1 + INDIRECT("A"&D1), switch D1, edit A1)
+            a1v = float(rng.randint(5, 40))
+            a2v = float(rng.randint(50, 90))
+            a1_new = float(rng.randint(100, 150))
+            cells = [
+                cell("Sheet1", 1, 1, num_in(a1v)),
+                cell("Sheet1", 2, 1, num_in(a2v)),
+                cell("Sheet1", 1, 4, num_in(1.0)),
+                cell("Sheet1", 1, 2, fml_in('=A1+INDIRECT("A"&D1)')),
+                cell("Sheet1", 1, 3, fml_in("=B1+A2")),
+            ]
+            probes = [pr("Sheet1", 1, 2), pr("Sheet1", 1, 3)]
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 4, "input": num_in(2.0)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 1, "input": num_in(a1_new)},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 4:
+            # 5. Dynamic cycles (non-iterative stable hold, with/without file_cached)
+            use_fc = (idx % 18) < 9
+            fc_a = float(rng.randint(1, 25))
+            fc_b = float(rng.randint(1, 25))
+            cells = [
+                cell("Sheet1", 1, 1, fml_in('=INDIRECT("B1")+1')),
+                cell("Sheet1", 1, 2, fml_in('=INDIRECT("A1")+1')),
+                cell("Sheet1", 1, 3, fml_in("=A1+B1")),
+                cell("Sheet1", 2, 1, num_in(10.0)),
+                cell("Sheet1", 2, 2, fml_in("=A2*2")),
+            ]
+            probes = [pr("Sheet1", 1, 1), pr("Sheet1", 1, 2), pr("Sheet1", 1, 3), pr("Sheet1", 2, 2)]
+            sc: dict[str, Any] = {
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 2, "col": 1, "input": num_in(25.0)},
+                    {"op": "recalc", "probe": probes},
+                ],
+            }
+            if use_fc:
+                sc["file_cached"] = [
+                    {"sheet": "Sheet1", "row": 1, "col": 1, "value": num_in(fc_a)},
+                    {"sheet": "Sheet1", "row": 1, "col": 2, "value": num_in(fc_b)},
+                ]
+            scenarios.append(sc)
+
+        elif family == 5:
+            # 6. Dynamic spills (_xlfn.SEQUENCE, resize, SUM(A1#), blocker & unblock)
+            n1 = rng.randint(2, 5)
+            n2 = rng.randint(3, 7)
+            blocker_r = min(n1, n2)
+            cells = [
+                cell("Sheet1", 1, 4, num_in(float(n1))),
+                cell("Sheet1", 1, 1, fml_in("=_xlfn.SEQUENCE(D1)", form="Dynamic")),
+                cell("Sheet1", 1, 2, fml_in("=SUM(A1#)")),
+                cell("Sheet1", 2, 2, fml_in("=ROWS(A1#)")),
+            ]
+            probes = [pr("Sheet1", r, 1) for r in range(1, max(n1, n2) + 1)] + [
+                pr("Sheet1", 1, 2),
+                pr("Sheet1", 2, 2),
+            ]
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 4, "input": num_in(float(n2))},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": blocker_r, "col": 1, "input": num_in(99.0)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "clear", "sheet": "Sheet1", "row": blocker_r, "col": 1},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 6:
+            # 7. Iterative Gauss-Seidel convergence (multi-sheet canonical order + set_iteration)
+            max_it = rng.choice([1, 3, 10, 25])
+            k_mul = rng.choice([0.5, 0.25, 0.75])
+            seed_v = float(rng.randint(2, 20))
+            cells = [
+                cell("A", 1, 1, fml_in(f"=C!A1*{k_mul}+{seed_v}")),
+                cell("b", 1, 1, fml_in("=A!A1+1")),
+                cell("C", 1, 1, fml_in("=b!A1*0.5")),
+            ]
+            probes = [pr("A", 1, 1), pr("b", 1, 1), pr("C", 1, 1)]
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["C", "b", "A"],
+                "settings": {"iteration": True, "max_iterations": max_it, "max_change": 1e-6},
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set_iteration", "enabled": True, "max_iterations": max_it + 2, "max_change": 1e-9},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+        elif family == 7:
+            # 8. Structural edits (insert_rows / delete_rows / insert_cols / delete_cols)
+            v_a = float(rng.randint(1, 20))
+            v_b = float(rng.randint(1, 20))
+            v_c = float(rng.randint(1, 20))
+            do_cols = (idx % 18) >= 9
+            if not do_cols:
+                cells = [
+                    cell("Sheet1", 1, 1, num_in(v_a)),
+                    cell("Sheet1", 2, 1, num_in(v_b)),
+                    cell("Sheet1", 3, 1, num_in(v_c)),
+                    cell("Sheet1", 1, 2, fml_in("=SUM(A1:A3)")),
+                    cell("Sheet1", 2, 2, fml_in("=A2*10")),
+                    cell("Sheet1", 3, 2, fml_in("=A3+B1")),
+                ]
+                probes1 = [pr("Sheet1", 1, 2), pr("Sheet1", 2, 2), pr("Sheet1", 3, 2)]
+                probes2 = [pr("Sheet1", 1, 2), pr("Sheet1", 3, 2), pr("Sheet1", 4, 2)]
+                scenarios.append({
+                    "id": dag_id,
+                    "sheets": ["Sheet1"],
+                    "cells": cells,
+                    "steps": [
+                        {"op": "recalc", "probe": probes1},
+                        {"op": "insert_rows", "sheet": "Sheet1", "first": 2, "count": 1},
+                        {"op": "set", "sheet": "Sheet1", "row": 2, "col": 1, "input": num_in(100.0)},
+                        {"op": "recalc", "probe": probes2},
+                        {"op": "delete_rows", "sheet": "Sheet1", "first": 2, "count": 1},
+                        {"op": "recalc", "probe": probes1},
+                    ],
+                })
+            else:
+                cells = [
+                    cell("Sheet1", 1, 1, num_in(v_a)),
+                    cell("Sheet1", 1, 2, num_in(v_b)),
+                    cell("Sheet1", 1, 3, num_in(v_c)),
+                    cell("Sheet1", 2, 1, fml_in("=SUM(A1:C1)")),
+                    cell("Sheet1", 2, 2, fml_in("=B1*5")),
+                ]
+                probes1 = [pr("Sheet1", 2, 1), pr("Sheet1", 2, 2)]
+                probes2 = [pr("Sheet1", 2, 1), pr("Sheet1", 2, 3)]
+                scenarios.append({
+                    "id": dag_id,
+                    "sheets": ["Sheet1"],
+                    "cells": cells,
+                    "steps": [
+                        {"op": "recalc", "probe": probes1},
+                        {"op": "insert_cols", "sheet": "Sheet1", "first": 2, "count": 1},
+                        {"op": "set", "sheet": "Sheet1", "row": 1, "col": 2, "input": num_in(50.0)},
+                        {"op": "recalc", "probe": probes2},
+                        {"op": "delete_cols", "sheet": "Sheet1", "first": 2, "count": 1},
+                        {"op": "recalc", "probe": probes1},
+                    ],
+                })
+
+        else:
+            # 9. Running totals (=SUM($A$1:A{r})) + top/mid/bottom point edits
+            n_rows = rng.randint(6, 16)
+            cells = []
+            probes = []
+            for r in range(1, n_rows + 1):
+                cells.append(cell("Sheet1", r, 1, num_in(float(rng.randint(1, 20)))))
+                cells.append(cell("Sheet1", r, 2, fml_in(f"=SUM($A$1:A{r})")))
+                probes.append(pr("Sheet1", r, 2))
+            mid_r = n_rows // 2
+            scenarios.append({
+                "id": dag_id,
+                "sheets": ["Sheet1"],
+                "cells": cells,
+                "steps": [
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": 1, "col": 1, "input": num_in(100.0)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": mid_r, "col": 1, "input": num_in(-5.5)},
+                    {"op": "recalc", "probe": probes},
+                    {"op": "set", "sheet": "Sheet1", "row": n_rows, "col": 1, "input": num_in(500.0)},
+                    {"op": "recalc", "probe": probes},
+                ],
+            })
+
+    return scenarios
+
+
+def run_chunk4_dag_fuzz(
+    env: dict[str, str],
+    tmp: Path,
+    num_dags: int = 1000,
+) -> CheckResult:
+    """Run `num_dags` deterministic DAGs through BOTH Rust `eval-dag` and BloodCell `eval-dag --mode both`."""
+    t0 = time.monotonic()
+    details: list[str] = []
+    ok = True
+
+    scenarios = _build_chunk4_dag_fuzz_scenarios(num_dags)
+    in_jsonl = tmp / f"c4_dag_fuzz_{num_dags}.in.jsonl"
+    rust_out = tmp / f"c4_dag_fuzz_{num_dags}.rust.jsonl"
+    rust_sum_p = tmp / f"c4_dag_fuzz_{num_dags}.rust.sum.json"
+    blood_out = tmp / f"c4_dag_fuzz_{num_dags}.blood.jsonl"
+    blood_sum_p = tmp / f"c4_dag_fuzz_{num_dags}.blood.sum.json"
+
+    with in_jsonl.open("w", encoding="utf-8") as f:
+        for sc in scenarios:
+            f.write(json.dumps(sc, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    rp = run_cmd(
+        [
+            str(RUST_BIN),
+            "eval-dag",
+            "--input",
+            str(in_jsonl),
+            "--out",
+            str(rust_out),
+            "--summary-json",
+            str(rust_sum_p),
+        ],
+        env=env,
+    )
+    rsum: dict[str, Any] = {}
+    if rp.returncode != 0 or not rust_out.is_file() or not rust_sum_p.is_file():
+        ok = False
+        details.append(f"rust eval-dag failed (rc={rp.returncode}): {rp.stderr.strip()}")
+    else:
+        rsum = json.loads(rust_sum_p.read_text(encoding="utf-8"))
+        if rsum.get("scenarios") != num_dags or rsum.get("faults", 1) != 0:
+            ok = False
+            details.append(f"rust eval-dag unexpected summary: {rsum}")
+
+    bp = run_cmd(
+        [
+            str(BLOOD_BIN),
+            "eval-dag",
+            "--input",
+            str(in_jsonl),
+            "--out",
+            str(blood_out),
+            "--mode",
+            "both",
+            "--threads",
+            "4",
+            "--summary-json",
+            str(blood_sum_p),
+        ],
+        env=env,
+    )
+    bsum: dict[str, Any] = {}
+    if bp.returncode != 0 or not blood_out.is_file() or not blood_sum_p.is_file():
+        ok = False
+        details.append(f"blood eval-dag --mode both failed (rc={bp.returncode}): {bp.stderr.strip()}")
+    else:
+        bsum = json.loads(blood_sum_p.read_text(encoding="utf-8"))
+        if not (
+            bsum.get("ok") is True
+            and bsum.get("scenarios") == num_dags
+            and bsum.get("faults") == 0
+            and bsum.get("parallel_mismatches") == 0
+        ):
+            ok = False
+            details.append(f"blood eval-dag unexpected summary: {bsum}")
+            for pd in (bsum.get("parallel_diffs") or [])[:6]:
+                details.append(f"parallel diff: {pd}")
+
+    probes = int(rsum.get("probes", 0))
+    passed = 0
+    if ok:
+        cp = run_cmd(
+            [
+                str(BLOOD_BIN),
+                "compare",
+                "--use-actual",
+                "--max-diffs",
+                "10",
+                "--expected",
+                str(rust_out),
+                "--actual",
+                str(blood_out),
+            ],
+            env=env,
+        )
+        try:
+            cs = parse_json_output("blood eval-dag vs rust", cp)
+        except RuntimeError as exc:
+            ok = False
+            details.append(str(exc))
+            cs = {}
+        passed = int(cs.get("passed", 0))
+        if not (
+            cp.returncode == 0
+            and cs.get("ok") is True
+            and cs.get("total") == probes
+            and passed == probes
+            and cs.get("failed") == 0
+            and cs.get("missing") == 0
+            and cs.get("extra") == 0
+            and cs.get("duplicate_ids") == 0
+        ):
+            ok = False
+            details.append(f"blood eval-dag vs rust diff: passed={passed}/{probes}, failed={cs.get('failed')}")
+            for d in (cs.get("diffs") or [])[:6]:
+                details.append(f"diff {d}")
+
+    dt = time.monotonic() - t0
+    label = f"engine-dag-fuzz ({num_dags} DAGs)"
+    msg = (
+        f"{num_dags}/{num_dags} DAGs, {passed}/{probes} probes (ser==par==Rust, 0 diffs)"
+        if ok
+        else f"FAIL ({passed}/{probes} probes, par_mm={bsum.get('parallel_mismatches', '?')})"
+    )
+    return CheckResult(label, ok, msg, dt, details)
+
+
+def run_chunk4_checks(
+    dnacalc_root: Path,
+    env: dict[str, str],
+    force_rebuild: bool,
+    quick: bool,
+) -> tuple[bool, list[CheckResult], float]:
+    t_start = time.monotonic()
+    ensure_drivers(dnacalc_root, env, force_rebuild)
+    results: list[CheckResult] = []
+    results.extend(run_blood_workspace_checks(env, include_test=not quick, milestone="chunk4"))
+
+    with tempfile.TemporaryDirectory(prefix="bloodcell-chunk4-") as td:
+        tmp = Path(td)
+        if not quick:
+            r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+            results.append(r_x87)
+            results.append(run_chunk1_x87_hw(dnacalc_root, env))
+            results.append(run_chunk1_arm_batch(dnacalc_root, env, tmp))
+            results.append(run_chunk1_intel_batch_amd(dnacalc_root, env, tmp))
+            results.append(run_chunk1_intel_batch_intel(dnacalc_root, env, tmp))
+            results.append(run_chunk1_syntax_diff(dnacalc_root, env, tmp))
+            results.append(run_chunk2_sweep_check(dnacalc_root, env, tmp))
+            r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=True)
+            results.append(r_wit)
+            results.append(
+                run_chunk2_func_captures(
+                    dnacalc_root,
+                    env,
+                    tmp,
+                    force_rebuild=force_rebuild,
+                    compare_rust=True,
+                )
+            )
+            r_fml_cap, blood_fml_jsonl = run_chunk3_fml_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(r_fml_cap)
+            results.append(run_chunk3_fml_diff(dnacalc_root, env, tmp))
+            r_eng_cap, blood_eng_jsonl = run_chunk4_engine_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(r_eng_cap)
+            results.append(run_chunk4_s1_s8(env, tmp))
+            results.append(run_chunk4_dag_fuzz(env, tmp, num_dags=1000))
+            results.append(
+                run_planted_fault_checks(
+                    blood_x87_jsonl,
+                    env,
+                    tmp,
+                    witness_paired_jsonl=blood_wit_jsonl,
+                    fml_jsonl=blood_fml_jsonl,
+                    engine_jsonl=blood_eng_jsonl,
+                )
+            )
+        else:
+            # Fast (< 12s, <= 1,450 B) Chunk 4 quick-status gate
+            r_x87, blood_x87_jsonl = run_chunk1_x87_amd(dnacalc_root, env, tmp)
+            results.append(CheckResult("x87 (AMD)", r_x87.passed, "252/252 (0d)" if r_x87.passed else r_x87.summary, r_x87.elapsed_s, r_x87.details))
+            r_arm = run_chunk1_arm_batch(dnacalc_root, env, tmp)
+            results.append(CheckResult("arm-batch", r_arm.passed, "224/224 (0d)" if r_arm.passed else r_arm.summary, r_arm.elapsed_s, r_arm.details))
+            r_wit, blood_wit_jsonl = run_chunk2_witnesses(dnacalc_root, env, tmp, compare_rust=False)
+            results.append(CheckResult("witnesses", r_wit.passed, "41030/41030 (13p)" if r_wit.passed else r_wit.summary, r_wit.elapsed_s, r_wit.details))
+            r_fml_cap, blood_fml_jsonl = run_chunk3_fml_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(CheckResult("fml-captures", r_fml_cap.passed, "323/323 (0d)" if r_fml_cap.passed else r_fml_cap.summary, r_fml_cap.elapsed_s, r_fml_cap.details))
+            r_eng_cap, blood_eng_jsonl = run_chunk4_engine_captures(
+                dnacalc_root,
+                env,
+                tmp,
+                force_rebuild=force_rebuild,
+                compare_rust=True,
+            )
+            results.append(CheckResult("engine-captures", r_eng_cap.passed, "1719/1719 (mm=0, Rust 0d)" if r_eng_cap.passed else r_eng_cap.summary, r_eng_cap.elapsed_s, r_eng_cap.details))
+            r_s18 = run_chunk4_s1_s8(env, tmp)
+            results.append(CheckResult("engine-s1-s8", r_s18.passed, "8/8 PASS" if r_s18.passed else r_s18.summary, r_s18.elapsed_s, r_s18.details))
+            r_dag = run_chunk4_dag_fuzz(env, tmp, num_dags=50)
+            results.append(CheckResult("engine-dag (50)", r_dag.passed, "50/50 ser==par==Rust (0d)" if r_dag.passed else r_dag.summary, r_dag.elapsed_s, r_dag.details))
+            r_flt = run_planted_fault_checks(
+                blood_x87_jsonl,
+                env,
+                tmp,
+                witness_paired_jsonl=blood_wit_jsonl,
+                fml_jsonl=blood_fml_jsonl,
+                engine_jsonl=blood_eng_jsonl,
+            )
+            results.append(CheckResult("planted faults", r_flt.passed, r_flt.summary, r_flt.elapsed_s, r_flt.details))
 
     elapsed = time.monotonic() - t_start
     return all(r.passed for r in results), results, elapsed
@@ -3385,6 +4464,19 @@ def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force
         ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed)
         return 0 if ok else 1
 
+    if ms == "chunk4":
+        missing = missing_milestone_packages(ms)
+        if missing:
+            print(
+                f"=== BloodCell Quick Status ({ms}) ===\n"
+                f"  [FAIL] milestone {ms:<20} not yet implemented (missing packages: {', '.join(missing)})\n"
+                f"RESULT: FAIL (milestone {ms} not yet implemented, BLOOD_NO_VERDICT_CACHE=1, {time.monotonic() - t_start:.2f}s)"
+            )
+            return 1
+        _all_ok, results, elapsed = run_chunk4_checks(dnacalc_root, env, force_rebuild, quick=True)
+        ok = print_results_table(f"BloodCell Quick Status ({ms})", results, elapsed, compact=True)
+        return 0 if ok else 1
+
     if ms != "chunk0":
         missing = missing_milestone_packages(ms)
         if missing:
@@ -3404,7 +4496,7 @@ def cmd_quick_status(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force
     # chunk0 quick status: < 10s target, < 25s Stop hook limit, summary in last 1,500 chars
     ensure_drivers(dnacalc_root, env, force_rebuild)
     results: list[CheckResult] = []
-    results.extend(run_blood_workspace_checks(env, include_test=True))
+    results.extend(run_blood_workspace_checks(env, include_test=True, milestone="chunk0"))
 
     with tempfile.TemporaryDirectory(prefix="bloodcell-quick-") as td:
         tmp = Path(td)
@@ -3477,6 +4569,10 @@ def cmd_milestone(dnacalc_root: Path, env: dict[str, str], ms_arg: str, force_re
         _all_ok, results, elapsed = run_chunk3_checks(dnacalc_root, env, force_rebuild, quick=False)
         ok = print_results_table("BloodCell Parity Gate --milestone chunk3", results, elapsed)
         return 0 if ok else 1
+    if ms == "chunk4":
+        _all_ok, results, elapsed = run_chunk4_checks(dnacalc_root, env, force_rebuild, quick=False)
+        ok = print_results_table("BloodCell Parity Gate --milestone chunk4", results, elapsed)
+        return 0 if ok else 1
     print(f"RESULT: FAIL — full runner for milestone {ms} not yet wired")
     return 1
 
@@ -3495,6 +4591,7 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
     has_chunk1 = not missing_milestone_packages("chunk1")
     has_chunk2 = not missing_milestone_packages("chunk2")
     has_chunk3 = not missing_milestone_packages("chunk3")
+    has_chunk4 = not missing_milestone_packages("chunk4")
     results: list[CheckResult] = []
     with tempfile.TemporaryDirectory(prefix="bloodcell-suite-") as td:
         tmp = Path(td)
@@ -3547,8 +4644,22 @@ def cmd_suite(dnacalc_root: Path, env: dict[str, str], suite: str, force_rebuild
         if suite in ("fml-diff", "all") and has_chunk3:
             results.append(run_chunk3_fml_diff(dnacalc_root, env, tmp))
         if suite in ("engine-captures", "all"):
-            r, _, _ = run_capture_crate("engine", dnacalc_root, env, tmp, check_comparator=True)
-            results.append(r)
+            if has_chunk4:
+                r, _ = run_chunk4_engine_captures(
+                    dnacalc_root,
+                    env,
+                    tmp,
+                    force_rebuild=force_rebuild,
+                    compare_rust=True,
+                )
+                results.append(r)
+            else:
+                r, _, _ = run_capture_crate("engine", dnacalc_root, env, tmp, check_comparator=True)
+                results.append(r)
+        if suite in ("engine-s1-s8", "all") and has_chunk4:
+            results.append(run_chunk4_s1_s8(env, tmp))
+        if suite in ("engine-dag-fuzz", "all") and has_chunk4:
+            results.append(run_chunk4_dag_fuzz(env, tmp, num_dags=1000))
         if suite in ("func-captures", "all"):
             if has_chunk2:
                 results.append(
@@ -3787,6 +4898,8 @@ def build_parser() -> argparse.ArgumentParser:
             "fml-captures",
             "fml-diff",
             "engine-captures",
+            "engine-s1-s8",
+            "engine-dag-fuzz",
             "ffi",
             "all",
         ],

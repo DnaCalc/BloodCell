@@ -1,0 +1,846 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Tests for Wave B1b:
+// random, lines, span_memo, result, contract, state (SlotMap + lockstep SoA),
+// edit (linear PreparedEngineChange), linked, external (AsyncReturns), RecalcTrace
+// ---------------------------------------------------------------------------
+
+priv fn sc_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    try {
+        calc_value.CellKey.new(sheet, row, col)?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet).first()
+        }
+    }
+}
+
+priv fn sc_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> calc_value.GridArea {
+    try {
+        calc_value.GridArea.new(sc_cell(sheet, r1, c1), sc_cell(sheet, r2, c2))?
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => {
+            calc_value.GridArea.full_sheet(sheet)
+        }
+    }
+}
+
+priv fn sc_formula(text: str) -> CellInput {
+    let ft: FormulaText = try {
+        FormulaText.from_str(text)?
+    } catch {
+        FormulaTextError.Empty => {
+            FormulaText {
+                text: calc_value.ExcelText.from_interop_assignment("=1"),
+                form: .Dynamic,
+                explicit_form: false,
+                unbound_sheets: [],
+                block: .None,
+            }
+        }
+    }
+    .Formula { value: move ft }
+}
+
+priv fn sc_num(v: f64) -> CellInput {
+    let fn_val: FiniteNumber = FiniteNumber.new(v) ?? FiniteNumber { value: 0.0 }
+    .Number { value: fn_val }
+}
+
+priv fn sc_make_root(
+    sheet_count: u32,
+) -> (ModelRoot, Vec<calc_value.SheetId>) fails { SheetNameError, calc_value.IdError } {
+    let root: ModelRoot = ModelRoot.empty()
+    let sheets: Vec<calc_value.SheetId> = []
+    let i: u32 = 1u32
+    while i <= sheet_count {
+        let name: str = "Sheet"
+        std.Show.show(i, mut name)
+        let sh: calc_value.SheetId = root.add_sheet(name)?
+        sheets.push(sh)
+        i = i + 1u32
+    }
+    (move root, move sheets)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic PRNG & RandomSource Layers (random.rs)
+// ---------------------------------------------------------------------------
+
+test "random streams are keyed by seed tick and cell and bounded in [0, 1)" {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new<calc_value.SheetId>()
+    let sheet: calc_value.SheetId = ids.issue()?
+    let a1: calc_value.CellKey = sc_cell(sheet, 1u32, 1u32)
+    let a2: calc_value.CellKey = sc_cell(sheet, 2u32, 1u32)
+
+    let s1: RandomStream = RandomStream.new(7u64, 1u64, a1)
+    let s1_copy: RandomStream = RandomStream.new(7u64, 1u64, a1)
+    let s_tick: RandomStream = RandomStream.new(7u64, 2u64, a1)
+    let s_cell: RandomStream = RandomStream.new(7u64, 1u64, a2)
+    let s_seed: RandomStream = RandomStream.new(8u64, 1u64, a1)
+
+    let i: u64 = 0u64
+    let diff_tick: bool = false
+    let diff_cell: bool = false
+    let diff_seed: bool = false
+    while i < 8u64 {
+        let u1: f64 = s1.next_unit()
+        let u1c: f64 = s1_copy.next_unit()
+        let ut: f64 = s_tick.next_unit()
+        let uc: f64 = s_cell.next_unit()
+        let us: f64 = s_seed.next_unit()
+        assert(std.f64.to_bits(u1) == std.f64.to_bits(u1c))
+        assert(u1 >= 0.0 && u1 < 1.0)
+        if std.f64.to_bits(u1) != std.f64.to_bits(ut) { diff_tick = true }
+        if std.f64.to_bits(u1) != std.f64.to_bits(uc) { diff_cell = true }
+        if std.f64.to_bits(u1) != std.f64.to_bits(us) { diff_seed = true }
+        i = i + 1u64
+    }
+    assert(diff_tick && diff_cell && diff_seed)
+
+    // Bit-exact verification of splitmix64, fnv1a64, and evaluation_seed constants
+    assert(fnv1a64([]) == 0xCBF2_9CE4_8422_2325u64)
+    assert(splitmix64(0u64) == 0u64)
+    assert(evaluation_seed(0x1234u64, 3u32, 1u64) == (0x1234u64 ^ (3u64 << 32u64) ^ (1u64 << 17u64)))
+}
+
+test "recorded random caps at 1024 samples and counts omitted and bridges RandomSource" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let a1: calc_value.CellKey = sc_cell(sheet, 1u32, 1u32)
+    let rec: RecordedRandom = RecordedRandom.new(RandomStream.new(42u64, 9u64, a1))
+    let i: u64 = 0u64
+    while i < 1030u64 {
+        let v: f64 = rec.next_unit()
+        assert(v >= 0.0 && v < 1.0)
+        i = i + 1u64
+    }
+    let ev: RandomDrawEvidence = rec.into_evidence()
+    assert(ev.samples.len() == MAX_RECORDED_RANDOM_DRAWS)
+    assert(ev.omitted == 6u64)
+
+    // Verify EngineRandom layer bridges calc_func.RandomSource
+    let direct_expected: RandomStream = RandomStream.for_direct_function(99u64, 5u64)
+    let expected_val: f64 = direct_expected.next_unit()
+    let mtx: std.sync.Mutex<RandomStream> = std.sync.Mutex.new(RandomStream.for_direct_function(99u64, 5u64))
+    let got: Option<f64> = provide { EngineRandom(mtx) } {
+        assert(calc_func.RandomSource.is_present())
+        calc_func.RandomSource.next_unit()
+    }
+    let _released: RandomStream = mtx.into_inner()
+    match got {
+        .Some(v) => assert(std.f64.to_bits(v) == std.f64.to_bits(expected_val))
+        .None => assert(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Result Publishability (eng14/eng15 is_excel_overflow) & Dense Results
+// ---------------------------------------------------------------------------
+
+test "NotModeled.publishable admits finite numbers and qualified excel overflow only" {
+    let ovf: calc_value.CalcValue = match calc_value.CalcValue.excel_overflow_number(
+        std.f64.from_bits(0x7ff1_ccf3_85eb_c8a0u64),
+    ) {
+        .Some(v) => v
+        .None => {
+            assert(false)
+            calc_value.CalcValue.number(0.0)
+        }
+    }
+    let good_list: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.number(2.5),
+        ovf,
+        calc_value.CalcValue.logical(true),
+        calc_value.CalcValue.error(.Div0),
+        calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment("a")),
+    ]
+    let good_ok: u64 = 0u64
+    let i: u64 = 0u64
+    while i < good_list.len() {
+        let orig: calc_value.CalcValue = good_list[i].clone()
+        match NotModeled.publishable(good_list[i].clone()) {
+            .Ok(pub_v) => {
+                assert(calc_value.CalcValue.representation_eq(pub_v, orig))
+                good_ok = good_ok + 1u64
+            }
+            .Err(_) => assert(false)
+        }
+        i = i + 1u64
+    }
+    assert(good_ok == 5u64)
+
+    let .Some(arr) = calc_value.CalcArray.new(
+        calc_value.ArrayShape { rows: 1u64, cols: 2u64 },
+        [calc_value.CalcValue.number(1.0), calc_value.CalcValue.number(2.0)],
+    ) else {
+        assert(false)
+        return
+    }
+    let bad_list: Vec<calc_value.CalcValue> = [
+        calc_value.CalcValue.number(std.f64.INFINITY),
+        calc_value.CalcValue.number(std.f64.NAN),
+        calc_value.CalcValue.number(std.f64.from_bits(0x7ff1_ccf3_85eb_c8a0u64)),
+        calc_value.CalcValue.number(std.f64.from_bits(0xfff0_0000_0000_000au64)),
+        calc_value.CalcValue.empty(),
+        calc_value.CalcValue.missing(),
+        calc_value.CalcValue.array(move arr),
+    ]
+    let bad_refused: u64 = 0u64
+    let j: u64 = 0u64
+    while j < bad_list.len() {
+        match NotModeled.publishable(bad_list[j].clone()) {
+            .Err(.Result { .. }) => bad_refused = bad_refused + 1u64
+            _ => assert(false)
+        }
+        j = j + 1u64
+    }
+    assert(bad_refused == 7u64)
+}
+
+test "ResultDifferences detects -0.0 vs +0.0 and caps changes at 100" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let c0: Calculation = Calculation.new(AUTHORED_REVISION_INITIAL, CalcTick.new(1u64), calc_value.NumericMode.default())
+    let pos0: FormulaResult = .Calculated { value: calc_value.CalcValue.number(0.0), calculation: c0.clone_calc() }
+    let neg0: FormulaResult = .Calculated { value: calc_value.CalcValue.number(-0.0), calculation: c0.clone_calc() }
+
+    let diffs: ResultDifferences = ResultDifferences { total: 0u64, changes: [], followers_limited: false }
+    diffs.record(sc_cell(sheet, 1u32, 1u32), .Some(pos0), .Some(pos0))
+    assert(diffs.total == 0u64)
+    diffs.record(sc_cell(sheet, 1u32, 1u32), .Some(pos0), .Some(neg0))
+    assert(diffs.total == 1u64 && diffs.changes.len() == 1u64)
+
+    let k: u32 = 2u32
+    while k <= 120u32 {
+        diffs.record(sc_cell(sheet, k, 1u32), .None, .Some(pos0))
+        k = k + 1u32
+    }
+    assert(diffs.total == 120u64)
+    assert(diffs.changes.len() == RESULT_DIFFERENCES_CAP)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Slots<T>, SlotMap + Lockstep NodeMeta.SoA, & IdAllocator LIFO Reuse
+// ---------------------------------------------------------------------------
+
+test "Slots stays sparse for high slots and promotes to dense preserving order" {
+    let slots: Slots<u32> = Slots.new<u32>(1_000_003u64, 3u64)
+    slots.insert(1_000_002u32, 1_000_002u32)
+    slots.insert(1_000_000u32, 1_000_000u32)
+    slots.insert(1_000_001u32, 1_000_001u32)
+    assert(!slots.is_dense())
+    assert(slots.values_cloned() == [1_000_000u32, 1_000_001u32, 1_000_002u32])
+    slots.reserve_dense(1_000_003u64)
+    assert(slots.is_dense())
+    slots.insert(1_000_001u32, 7u32)
+    assert(slots.into_values() == [1_000_000u32, 7u32, 1_000_002u32])
+
+    let growing: Slots<u32> = Slots.new<u32>(16u64, 1u64)
+    growing.insert(15u32, 15u32)
+    growing.insert(8u32, 8u32)
+    growing.insert(9u32, 9u32)
+    growing.insert(10u32, 10u32)
+    assert(growing.is_dense())
+    assert(growing.into_values() == [8u32, 9u32, 10u32, 15u32])
+}
+
+test "SlotMap and NodeMeta.SoA stay in 100% lockstep across insert/swap_remove/reuse" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    root.set_cell(sc_cell(s, 1u32, 1u32), sc_formula("=1"))?
+    root.set_cell(sc_cell(s, 2u32, 1u32), sc_formula("=2"))?
+    root.set_cell(sc_cell(s, 3u32, 1u32), sc_formula("=3"))?
+    root.set_cell(sc_cell(s, 4u32, 1u32), sc_formula("=4"))?
+
+    let state: EngineState = EngineState.new(root)
+    assert(state.node_count() == 4u64)
+    assert(state.verify_soa_lockstep())
+
+    let n1: calc_value.NodeId = state.node_at(sc_cell(s, 1u32, 1u32)) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    let n2: calc_value.NodeId = state.node_at(sc_cell(s, 2u32, 1u32)) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    let n4: calc_value.NodeId = state.node_at(sc_cell(s, 4u32, 1u32)) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    assert(n1.slot() == 0u32 && n2.slot() == 1u32 && n4.slot() == 3u32)
+
+    // Remove middle node (triggers swap_remove of SlotMap AND NodeMeta.SoA!)
+    state.remove_node(n2)
+    assert(state.node_count() == 3u64)
+    assert(state.verify_soa_lockstep())
+    assert(state.node_view(n2) is .None)
+    assert(state.node_view(n4) is .Some(_))
+
+    // Remove first node too
+    state.remove_node(n1)
+    assert(state.node_count() == 2u64)
+    assert(state.verify_soa_lockstep())
+
+    // LIFO reuse: next issued NodeId MUST reuse n1's slot (0) with incremented generation!
+    let reused: calc_value.NodeId = issue_node_id(mut state)
+    assert(reused.slot() == n1.slot())
+    assert(reused.generation() == n1.generation() + 1u32)
+    state.add_node(reused, sc_cell(s, 10u32, 2u32), false)
+    assert(state.node_count() == 3u64)
+    assert(state.verify_soa_lockstep())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Invariant #1: set_dynamic Epoch Fast-Path & no_longer_read Union Oracle
+// ---------------------------------------------------------------------------
+
+test "set_dynamic preserves epoch when unchanged and no_longer_read preserves overlap" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    let a1: calc_value.CellKey = sc_cell(s, 1u32, 1u32)
+    let a2: calc_value.CellKey = sc_cell(s, 2u32, 1u32)
+    let b1: calc_value.CellKey = sc_cell(s, 1u32, 2u32)
+    root.set_cell(b1, sc_formula("=A1+INDIRECT(\"A\"&D1)"))?
+
+    let state: EngineState = EngineState.new(root)
+    let nb: calc_value.NodeId = state.node_at(b1) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    assert(state.set_prerequisites(root, nb, [.Cell { at: a1 }]) is .Ok(()))
+
+    // First dynamic set adds A1 (overlaps placed A1)
+    state.set_dynamic(nb, [.Cell { at: a1 }])
+    let epoch_after_first: u64 = state.index.epoch()
+    // Epoch fast-path: identical dynamic list MUST NOT bump index.epoch()!
+    state.set_dynamic(nb, [.Cell { at: a1 }])
+    assert(state.index.epoch() == epoch_after_first)
+
+    // S5: switch dynamic from A1 -> A2; static placed A1 MUST survive!
+    state.set_dynamic(nb, [.Cell { at: a2 }])
+    assert(state.dependents_at(root, a1) == [b1])
+    assert(state.dependents_at(root, a2) == [b1])
+
+    // S4: switch dynamic from A2 -> empty; abandoned dynamic A2 MUST be pruned, static A1 survives!
+    state.set_dynamic(nb, [])
+    assert(state.dependents_at(root, a1) == [b1])
+    assert(state.dependents_at(root, a2).is_empty())
+}
+
+test "the reverse index is always the exact union of placed and dynamic prerequisites" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(2u32)?
+    let root: ModelRoot = pair.0
+    let s0: calc_value.SheetId = pair.1[0u64]
+    let s1: calc_value.SheetId = pair.1[1u64]
+    root.set_cell(sc_cell(s0, 9u32, 9u32), sc_formula("=1"))?
+    root.set_cell(sc_cell(s0, 9u32, 10u32), sc_formula("=1"))?
+
+    let ax_row: AxisInterval = AxisInterval.new(s0, .Rows, 2u32, 3u32)?
+    let ax_col: AxisInterval = AxisInterval.new(s0, .Columns, 1u32, 2u32)?
+    let choices: Vec<Prerequisite> = [
+        .Cell { at: sc_cell(s0, 2u32, 1u32) },
+        .Area { area: sc_area(s0, 2u32, 1u32, 2u32, 1u32) },
+        .Area { area: sc_area(s0, 2u32, 1u32, 3u32, 1u32) },
+        .Area { area: sc_area(s0, 1u32, 1u32, 3u32, 2u32) },
+        .Area { area: sc_area(s0, 3u32, 1u32, 5u32, 3u32) },
+        .Cell { at: sc_cell(s0, 3u32, 3u32) },
+        Prerequisite.axis_interval(ax_row),
+        Prerequisite.axis_interval(ax_col),
+        Prerequisite.sheet_span(SheetSpan.new(sc_area(s0, 2u32, 1u32, 3u32, 1u32), s1)),
+    ]
+
+    let state: EngineState = EngineState.new(root)
+    let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    assert(nodes.len() == 2u64)
+
+    let draw: u64 = 0x2545_f491_4f6c_dd1du64
+    let step: u64 = 0u64
+    while step < 250u64 {
+        draw = draw ^ (draw << 13u64)
+        draw = draw ^ (draw >> 7u64)
+        draw = draw ^ (draw << 17u64)
+        let node: calc_value.NodeId = nodes[draw & 1u64]
+        let list: Vec<Prerequisite> = []
+        let b: u64 = 0u64
+        while b < choices.len() {
+            if ((draw >> (8u64 + (2u64 * b))) & 3u64) == 0u64 {
+                list.push(choices[b])
+            }
+            b = b + 1u64
+        }
+        let op: u64 = (draw >> 1u64) & 7u64
+        if op == 0u64 {
+            state.unbind_node(node)
+        } else if op <= 3u64 {
+            assert(state.set_prerequisites(root, node, move list) is .Ok(()))
+        } else {
+            state.set_dynamic(node, move list)
+        }
+        let row: u32 = 1u32
+        while row <= 6u32 {
+            let col: u32 = 1u32
+            while col <= 4u32 {
+                let cell: calc_value.CellKey = sc_cell(s0, row, col)
+                let scanned: Vec<calc_value.CellKey> = []
+                let ni: u64 = 0u64
+                while ni < nodes.len() {
+                    let nid: calc_value.NodeId = nodes[ni]
+                    match state.node_view(nid) {
+                        .Some(rec) => {
+                            let hit: bool = false
+                            match rec.prerequisites {
+                                .Some(ps) => {
+                                    let k: u64 = 0u64
+                                    while k < ps.len() {
+                                        if ps[k].covers(cell) { hit = true; break }
+                                        k = k + 1u64
+                                    }
+                                }
+                                .None => {}
+                            }
+                            if !hit {
+                                let k: u64 = 0u64
+                                while k < rec.dynamic.len() {
+                                    if rec.dynamic[k].covers(cell) { hit = true; break }
+                                    k = k + 1u64
+                                }
+                            }
+                            if hit { scanned.push(rec.anchor) }
+                        }
+                        .None => {}
+                    }
+                    ni = ni + 1u64
+                }
+                scanned.sort_unstable()
+                assert(state.dependents_at(root, cell) == scanned)
+                col = col + 1u32
+            }
+            row = row + 1u32
+        }
+        step = step + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Linear PreparedEngineChange: prepare / commit / abort / Rewrite / Structural
+// ---------------------------------------------------------------------------
+
+test "linear PreparedEngineChange abort releases NodeIds with LIFO generation bump" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    let a1: calc_value.CellKey = sc_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = sc_cell(s, 1u32, 2u32)
+
+    let state: EngineState = EngineState.new(root)
+    let batch: OpBatch = OpBatch.new(
+        root.revision(),
+        [.SetCell { at: a1, input: sc_formula("=10") }, .SetCell { at: b1, input: sc_formula("=20") }],
+    )
+    let prep1: PreparedEngineChange = match prepare_edit(mut state, root, batch.clone()) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(prep1.node_changes().len() == 2u64)
+    let id_a_first: calc_value.NodeId = match prep1.node_changes()[0u64] {
+        .Added { node, .. } => node
+        _ => calc_value.NodeId.from_parts(99u32, 99u32)
+    }
+    let id_b_first: calc_value.NodeId = match prep1.node_changes()[1u64] {
+        .Added { node, .. } => node
+        _ => calc_value.NodeId.from_parts(99u32, 99u32)
+    }
+    assert(id_a_first.slot() == 0u32 && id_b_first.slot() == 1u32)
+    // Abort releases reserved IDs (forward order: slot 0 then slot 1 -> LIFO top is slot 1)
+    abort_edit(mut state, move prep1)
+    assert(state.node_count() == 0u64)
+
+    // Re-preparing reuses slots with bumped generations!
+    let prep2: PreparedEngineChange = match prepare_edit(mut state, root, batch.clone()) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let id_a_second: calc_value.NodeId = match prep2.node_changes()[0u64] {
+        .Added { node, .. } => node
+        _ => calc_value.NodeId.from_parts(99u32, 99u32)
+    }
+    let id_b_second: calc_value.NodeId = match prep2.node_changes()[1u64] {
+        .Added { node, .. } => node
+        _ => calc_value.NodeId.from_parts(99u32, 99u32)
+    }
+    assert(id_a_second.slot() == 1u32 && id_a_second.generation() == 1u32)
+    assert(id_b_second.slot() == 0u32 && id_b_second.generation() == 1u32)
+
+    let receipt: CommitReceipt = commit_edit(mut state, move prep2)
+    assert(receipt.added().len() == 2u64)
+    assert(state.node_count() == 2u64)
+    let next_rev: AuthoredRevision = root.revision().checked_next() ?? root.revision()
+    assert(state.revision() == next_rev)
+    assert(state.verify_soa_lockstep())
+}
+
+test "prepare_edit emits InputSeed.Rewrite for identical literal and dirties dependents" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    let a1: calc_value.CellKey = sc_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = sc_cell(s, 1u32, 2u32)
+    root.set_cell(a1, sc_num(42.0))?
+    root.set_cell(b1, sc_formula("=A1*2"))?
+
+    let state: EngineState = EngineState.new(root)
+    let nb: calc_value.NodeId = state.node_at(b1) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    assert(state.set_prerequisites(root, nb, [.Cell { at: a1 }]) is .Ok(()))
+    state.pending.clear()
+
+    // Write the exact same literal 42.0 to A1 -> MUST emit InputSeed.Rewrite and pending nb!
+    let batch: OpBatch = OpBatch.new(root.revision(), [.SetCell { at: a1, input: sc_num(42.0) }])
+    let prep: PreparedEngineChange = match prepare_edit(mut state, root, batch) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(prep.seeds().len() == 1u64)
+    match prep.seeds()[0u64] {
+        .Rewrite { at, dependents } => {
+            assert(at == a1)
+            assert(dependents == [nb])
+        }
+        _ => assert(false)
+    }
+    let _rcpt: CommitReceipt = commit_edit(mut state, move prep)
+    assert(state.pending.contains(nb))
+}
+
+test "structural delete moves surviving nodes and removes deleted nodes in SoA lockstep" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    root.set_cell(sc_cell(s, 1u32, 1u32), sc_formula("=1"))?
+    root.set_cell(sc_cell(s, 2u32, 1u32), sc_formula("=2"))?
+    root.set_cell(sc_cell(s, 3u32, 1u32), sc_formula("=3"))?
+
+    let state: EngineState = EngineState.new(root)
+    let n3: calc_value.NodeId = state.node_at(sc_cell(s, 3u32, 1u32)) ?? calc_value.NodeId.from_parts(99u32, 99u32)
+    let del_row2: AxisEdit = AxisEdit.new(s, .Rows, .Delete, 2u32, 1u32)?
+    let batch: OpBatch = OpBatch.new(root.revision(), [.EditAxis { edit: del_row2 }])
+    let prep: PreparedEngineChange = match prepare_edit(mut state, root, batch) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let rcpt: CommitReceipt = commit_edit(mut state, move prep)
+    assert(rcpt.removed().len() == 1u64)
+    assert(state.node_count() == 2u64)
+    assert(state.node_at(sc_cell(s, 2u32, 1u32)) == .Some(n3))
+    assert(state.verify_soa_lockstep())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Contract: CalcScope.transformed, Generation Cuts & RecalcTrace
+// ---------------------------------------------------------------------------
+
+test "CalcScope.transformed handles partial cut, partial shift, and removed sheet" {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new<calc_value.SheetId>()
+    let a: calc_value.SheetId = ids.issue()?
+    let b: calc_value.SheetId = ids.issue()?
+    let scope: CalcScope = .Range { areas: [sc_area(a, 1u32, 1u32, 4u32, 4u32)] }
+    let moved: CalcScope = scope.transformed(.MoveCells {
+        area: sc_area(a, 2u32, 2u32, 3u32, 3u32),
+        to: sc_cell(b, 6u32, 6u32),
+        source_name: "A",
+        target_name: "B",
+    })
+    let count: u64 = 0u64
+    let r: u32 = 1u32
+    while r <= 10u32 {
+        let c: u32 = 1u32
+        while c <= 10u32 {
+            let exp_a: bool = r <= 4u32 && c <= 4u32 && !((r >= 2u32 && r <= 3u32) && (c >= 2u32 && c <= 3u32))
+            let exp_b: bool = (r >= 6u32 && r <= 7u32) && (c >= 6u32 && c <= 7u32)
+            assert(moved.contains(sc_cell(a, r, c)) == exp_a)
+            assert(moved.contains(sc_cell(b, r, c)) == exp_b)
+            if moved.contains(sc_cell(a, r, c)) { count = count + 1u64 }
+            if moved.contains(sc_cell(b, r, c)) { count = count + 1u64 }
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    assert(count == 16u64)
+
+    let sh_scope: CalcScope = .Sheet { sheet: a }
+    let removed_sheet_scope: CalcScope = sh_scope.transformed(.RemoveSheet { sheet: a, order: [] })
+    assert(removed_sheet_scope == .Range { areas: [] })
+}
+
+test "ContractState generations and RequirementCut preserve pinned snapshots across slot reuse" {
+    let old: calc_value.NodeId = calc_value.NodeId.from_parts(256u32, 1u32)
+    let newer: calc_value.NodeId = calc_value.NodeId.from_parts(256u32, 2u32)
+    let cs: ContractState = ContractState.new()
+    cs.replace(old)
+    let g_old: u64 = cs.generation(old)
+    let pinned: ContractState = cs.clone_state()
+    cs.replace(newer)
+    let g_new: u64 = cs.generation(newer)
+    assert(g_new > g_old)
+    assert(cs.generation(old) == 1u64)
+    assert(pinned.generation(old) == g_old)
+    cs.retire(old)
+    assert(cs.generation(newer) == g_new)
+
+    // inherit_identity preserves workbook and keeps admitted RequirementCut untouched
+    let cut_state: ContractState = ContractState.new()
+    cut_state.replace(old)
+    let one: Vec<calc_value.NodeId> = [old]
+    cut_state.require_at(one.view_of(), 17u64)
+    let snap: RequirementCut = cut_state.snapshot()
+    let rebuilt: ContractState = ContractState.new()
+    rebuilt.inherit_identity(cut_state, one.view_of())
+    assert(rebuilt.workbook == cut_state.workbook)
+    assert(rebuilt.generation(old) > cut_state.generation(old))
+    assert(snap.get(old) == .Some(RequirementState { value_version: .None, required: 17u64, satisfied: 0u64, forced: 17u64 }))
+}
+
+test "RecalcTrace Null is zero-cost and Capture records and drains TraceEvents" {
+    provide { RecalcTrace.Null, RecalcTraceControl.Null } {
+        assert(!RecalcTrace.is_capturing())
+        RecalcTrace.emit(.Begin { wave: 0u32, order_len: 1u64 })
+        assert(RecalcTraceControl.take_events().is_empty())
+    }
+
+    let captured: Vec<TraceEvent> = provide { RecalcTrace.Capture } {
+        assert(RecalcTrace.is_capturing())
+        let n0: calc_value.NodeId = calc_value.NodeId.from_parts(0u32, 0u32)
+        RecalcTrace.emit(.Begin { wave: 0u32, order_len: 2u64 })
+        RecalcTrace.emit(.Kept { node: n0 })
+        let evs: Vec<TraceEvent> = RecalcTraceControl.take_events()
+        assert(RecalcTraceControl.take_events().is_empty())
+        evs
+    }
+    assert(captured.len() == 2u64)
+    assert(captured[0u64] == .Begin { wave: 0u32, order_len: 2u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Lines, SpanMemo, AsyncReturns & Collapsed Pivot #SPILL!
+// ---------------------------------------------------------------------------
+
+test "Lines enforces SHORT bypass, second-search activation, admit cap, and thread-safe release" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let short_area: calc_value.GridArea = sc_area(sheet, 1u32, 1u32, 16u32, 1u32)
+    let long_area: calc_value.GridArea = sc_area(sheet, 1u32, 1u32, 17u32, 1u32)
+
+    let lines: Lines = Lines.new()
+    // Short area always bypasses
+    assert(lines.searched(short_area, .None) is .None)
+    assert(lines.searched(short_area, .None) is .None)
+
+    // Long area activates on 2nd search
+    assert(lines.searched(long_area, .None) is .None)
+    let id1: Option<u64> = lines.searched(long_area, .None)
+    assert(id1 == .Some(0u64))
+    assert(lines.searched(long_area, .None) == .Some(0u64))
+
+    lines.line_blank(0u64, 5u64)
+    assert(lines.line_covered(0u64) == 5u64)
+    let rt: (u64, Vec<BlankRun>) = lines.line_read_to(0u64, .None)
+    assert(rt.0 == 5u64 && rt.1.len() == 1u64)
+
+    // Exact-area RunningSum cache (bypassed on short, cached on exact long area)
+    let sum_val: calc_fml.AreaSum = calc_fml.AreaSum {
+        sum: calc_func.RunningSum { total: 100.0, last_left: 50.0, numbers: 10u64 },
+        blanks: [(0u64, 2u64)],
+    }
+    lines.keep_sum(short_area, sum_val)
+    assert(lines.sum(short_area) is .None)
+    lines.keep_sum(long_area, calc_fml.AreaSum {
+        sum: calc_func.RunningSum { total: 100.0, last_left: 50.0, numbers: 10u64 },
+        blanks: [(0u64, 2u64)],
+    })
+    assert(lines.sum(long_area) is .Some(_))
+
+    // Admit respects MOST_CELLS cap
+    assert(lines.admit(MOST_CELLS))
+    assert(!lines.admit(1u64))
+    lines.forget()
+    assert(lines.held() == 0u64 && lines.sum(long_area) is .None)
+
+    let shared_copy: Lines = lines.share()
+    shared_copy.release()
+    lines.release()
+}
+
+test "SpanMemo caches only settled summaries and drops meeting areas" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let a1: calc_value.GridArea = sc_area(sheet, 1u32, 1u32, 10u32, 1u32)
+    let a2: calc_value.GridArea = sc_area(sheet, 20u32, 1u32, 30u32, 1u32)
+    let fill: calc_value.GridArea = sc_area(sheet, 5u32, 1u32, 6u32, 2u32)
+    let view1: SpanView = SpanView.new(1u64, 1u64, 0u64)
+    let view2: SpanView = SpanView.new(2u64, 1u64, 0u64)
+
+    let memo: SpanMemo = SpanMemo.with_thresholds(SpanThresholds.for_tests())
+    let pending_sum: SpanSummary = SpanSummary {
+        versions: SpanVersions {
+            authored: 1u64, value: .None, required: 1u64, satisfied: 0u64,
+            formulas: 1u64, pending: 1u64, uncertified: 0u64, legacy_tick: 0u64,
+            boundary_cache: 0u64, imported_cache: 0u64, refused: 0u64,
+        },
+        observed: false,
+    }
+    let settled_sum: SpanSummary = SpanSummary {
+        versions: SpanVersions {
+            authored: 2u64, value: .None, required: 1u64, satisfied: 1u64,
+            formulas: 3u64, pending: 0u64, uncertified: 0u64, legacy_tick: 0u64,
+            boundary_cache: 0u64, imported_cache: 0u64, refused: 0u64,
+        },
+        observed: false,
+    }
+
+    // Unsettled (pending > 0) MUST NOT be cached
+    memo.put_area(view1, a1, pending_sum)
+    assert(memo.peek_area(view1, a1) is .None)
+
+    // Settled areas are cached and selectively dropped by drop_meeting
+    memo.put_area(view1, a1, settled_sum)
+    memo.put_area(view1, a2, settled_sum)
+    assert(memo.get_area(view1, a1) == .Some(settled_sum))
+    assert(memo.get_area(view2, a1) is .None)
+    memo.drop_meeting(fill)
+    assert(memo.peek_area(view1, a1) is .None)
+    assert(memo.peek_area(view1, a2) == .Some(settled_sum))
+}
+
+test "AsyncReturns enforces representation_eq (-0.0 vs +0.0) and revocation tombstones" {
+    assert(same_async_return(calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(2.0)))
+    assert(!same_async_return(calc_value.CalcValue.number(0.0), calc_value.CalcValue.number(-0.0)))
+
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(0u32, 0u32)
+    let cmd: CalcCommandId = CalcCommandId { domain_incarnation: 1u64, sequence: 1u64 }
+    let pass: CalcPassId = CalcPassId { command: cmd, ordinal: 0u32, reason: .Initial }
+    let wb: WorkbookInstanceId = WorkbookInstanceId { document: 1u64, incarnation: 1u64 }
+    let inv: InvocationId = InvocationId {
+        pass,
+        workbook: wb,
+        locus: sc_cell(sheet, 1u32, 1u32),
+        evaluation: 1u64,
+        call_site: 0u32,
+        occurrence: [],
+        reason: .NewCommandDemand,
+    }
+    let tok: AsyncToken = AsyncToken {
+        destination: .Live,
+        id: 77u64,
+        invocation: inv.clone(),
+        runtime: 1u64,
+        target: EvaluationTarget {
+            workbook: wb,
+            origin_revision: AUTHORED_REVISION_INITIAL,
+            formula_generation: 1u64,
+            node: calc_value.NodeId.from_parts(0u32, 0u32),
+            locus: sc_cell(sheet, 1u32, 1u32),
+        },
+        provider: calc_func.UserCallableIdentity { table: 1u64, slot: 0u32, generation: 1u64 },
+        request: 1u64,
+        required: 1u64,
+    }
+
+    let ledger: AsyncReturns = AsyncReturns.new()
+    assert(ledger.deliver_with(tok.clone(), calc_value.CalcValue.number(0.0)) { _t, _v => .Ok(()) } == .Rejected { reason: .UnknownToken })
+
+    let evs: Vec<CalcEvent> = [.AwaitingAsync { token: tok.clone() }]
+    ledger.observe(evs.view_of())
+    assert(ledger.deliver_with(tok.clone(), calc_value.CalcValue.number(0.0)) { _t, _v => .Ok(()) } == .Accepted)
+    assert(ledger.deliver_with(tok.clone(), calc_value.CalcValue.number(0.0)) { _t, _v => .Ok(()) } == .Duplicate)
+    assert(ledger.deliver_with(tok.clone(), calc_value.CalcValue.number(-0.0)) { _t, _v => .Ok(()) } == .Rejected { reason: .ConflictingDuplicate })
+}
+
+test "collapsed pivot places #SPILL! at area.first and rebuilt keeps host settings" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    let piv_area: calc_value.GridArea = sc_area(s, 3u32, 2u32, 5u32, 4u32)
+    root.definitions.set_collapsed_pivots(s, [CollapsedPivot { id: 1u32, area: piv_area, collapsed: true }])
+
+    let state: EngineState = EngineState.new(root)
+    match state.pivot_results.cells.get_view(sc_cell(s, 3u32, 2u32)) {
+        .Some(entry) => assert(entry.0 == calc_value.CalcValue.error(.Spill))
+        .None => assert(false)
+    }
+
+    // rebuilt & rebuilt_holding_results preserve host settings (`state.rs:2707`)
+    state.set_threads(3u64)
+    state.set_parallel_minimum(7u64, 5u64)
+    state.set_closure_edge_limit(11u64)
+    state.set_node_tracing(true)
+    state.set_tables_deferred(true)
+    let r1: EngineState = state.rebuilt(root)
+    let r2: EngineState = state.rebuilt_holding_results(root) { at => .Some(at) }
+    assert(r1.threads == 3u64 && r2.threads == 3u64)
+    assert(r1.parallel_minimum == ParallelMinimum { wave: 7u64, level: 5u64 })
+    assert(r2.parallel_minimum == ParallelMinimum { wave: 7u64, level: 5u64 })
+    assert(r1.closure_edge_limit == 11u64 && r2.closure_edge_limit == 11u64)
+    assert(r1.trace_nodes && r2.trace_nodes && r1.tables_deferred && r2.tables_deferred)
+}
+
+test "with_file_caches loads FileCached without marking calculated and rejects orphan cache" {
+    let pair: (ModelRoot, Vec<calc_value.SheetId>) = sc_make_root(1u32)?
+    let root: ModelRoot = pair.0
+    let s: calc_value.SheetId = pair.1[0u64]
+    let a1: calc_value.CellKey = sc_cell(s, 1u32, 1u32)
+    let b1: calc_value.CellKey = sc_cell(s, 1u32, 2u32)
+    root.set_cell(a1, sc_formula("=1+1"))?
+
+    let n2: FiniteNumber = FiniteNumber.new(2.0) ?? FiniteNumber { value: 0.0 }
+    let fc: FileCached = FileCached.new(.Number { value: n2 }, SourcePart.new("xl/worksheets/sheet1.xml", 1u32, 100u64))
+    let good_caches: Vec<(calc_value.CellKey, FileCached)> = [(a1, fc.clone())]
+    let state: EngineState = match EngineState.with_file_caches(root, good_caches.view_of()) {
+        .Ok(st) => st
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    match state.result(a1) {
+        .Some(.FileCached { cache }) => assert(cache.to_value() == calc_value.CalcValue.number(2.0))
+        _ => assert(false)
+    }
+    // Every node stays pending until calculated
+    assert(state.pending().len() == 1u64)
+
+    // LinkedWorkbookSnapshot must never expose FileCached as a source value
+    let snap: LinkedWorkbookSnapshot = match state.linked_snapshot(root) {
+        .Some(sn) => sn
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    match snap.sheet("Sheet1") {
+        .Some(sh) => {
+            assert(!sh.blank_proven)
+            match sh.cells.get_view((1u32, 1u32)) {
+                .Some(.None) => {}
+                _ => assert(false)
+            }
+        }
+        .None => assert(false)
+    }
+
+    // Cache on cell without formula is refused with CacheWithoutFormula
+    let bad_caches: Vec<(calc_value.CellKey, FileCached)> = [(b1, fc)]
+    match EngineState.with_file_caches(root, bad_caches.view_of()) {
+        .Err(err) => assert(err.at == b1)
+        .Ok(_) => assert(false)
+    }
+}

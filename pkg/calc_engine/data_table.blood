@@ -1,0 +1,1726 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// What-If Data Tables ({=TABLE(row, col)}), AffectedSets & WhatIf Evaluator
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/data_table.rs
+// ---------------------------------------------------------------------------
+
+/// Maximum total affected formula members retained across `AffectedSets` before FIFO trim.
+pub const DATA_TABLE_MEMBERS: u64 = 1u64 << 21u64
+
+/// Native recursion depth limit before `WhatIf` unwinds to its iterative `waiting` trampoline.
+pub const DATA_TABLE_DEPTH: u64 = 16u64
+
+/// A typed refusal of a data table cell, owned by L3 (`dc-b1l`).
+pub fn data_table_refusal(construct: str) -> NotModeled {
+    .Evaluation {
+        fault: .NotModelled {
+            construct: construct.clone(),
+            owner: "dc-b1l",
+        },
+    }
+}
+
+/// Refusal returned when a what-if substitution reaches a circular reference.
+pub fn data_table_circular() -> NotModeled {
+    data_table_refusal("a data table whose substitution reaches a circular reference")
+}
+
+/// Optional precision-as-displayed cell rounder for isolated `WhatIf` evaluations.
+pub service DataTableRounder default DataTableRounder.Identity {
+    fn round(
+        at: calc_value.CellKey,
+        value: calc_value.CalcValue,
+    ) -> Result<calc_value.CalcValue, NotModeled>
+}
+
+/// Zero-overhead identity rounder (used when precision-as-displayed is off).
+pub layer DataTableRounder.Identity: DataTableRounder {
+    fn round(
+        _at: calc_value.CellKey,
+        value: calc_value.CalcValue,
+    ) -> Result<calc_value.CalcValue, NotModeled> {
+        .Ok(value.clone())
+    }
+}
+
+/// Outcome of evaluating one what-if data table cell.
+@derive(Eq, Show)
+pub enum TableOutcome {
+    Value {
+        value: calc_value.CalcValue
+        /// Whether the substitution read a value from another workbook's cache (`kept_results.rs:444`).
+        external_cached: bool
+    }
+    Waits {
+        on: calc_value.NodeId
+        cell: calc_value.CellKey
+    }
+    Kept
+    Refused {
+        reason: NotModeled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Affected & AffectedSets (Transitive Closure + Dynamic Edge Fixpoint dc-2p221)
+// ---------------------------------------------------------------------------
+
+/// Formulas transitively reading one of a set of overridden input cells, sorted
+/// row-major by `CellKey` for `O(log N)` lookup, plus affected array formulas.
+@derive(Eq, Show)
+pub struct Affected {
+    pub cells: Vec<(calc_value.CellKey, calc_value.NodeId)>
+    pub arrays: Vec<(calc_value.NodeId, calc_value.GridArea)>
+}
+
+/// Transitive closure over `ReverseIndex` starting from `roots` (without skipping
+/// data-table cells, so `WhatIf.evaluate` detects and refuses nested data tables).
+priv fn affected_closure_nodes(
+    state: EngineState,
+    inputs: ModelRoot,
+    roots: [calc_value.NodeId],
+) -> Vec<calc_value.NodeId> {
+    let work: std.Worklist = std.Worklist.with_capacity(roots.len())
+    let members: Vec<calc_value.NodeId> = []
+    let slot_to_node: Map<u64, calc_value.NodeId> = Map.new()
+    let i: u64 = 0u64
+    while i < roots.len() {
+        let node: calc_value.NodeId = roots[i]
+        let sid: u64 = node.slot().to_u64()
+        if work.push(sid) {
+            slot_to_node.insert(sid, node)
+            members.push(node)
+        }
+        i = i + 1u64
+    }
+    let groups_met: Set<ReadGroup> = Set.new()
+    let found: Vec<calc_value.NodeId> = []
+    let keys: Vec<ReadGroup> = []
+    while true {
+        let .Some(sid) = work.pop() else { break }
+        let .Some(node) = slot_to_node.get_cloned(sid) else { continue }
+        let .Some(anchor) = state.node_anchor(node) else { continue }
+        found.clear()
+        let areas: Vec<calc_value.GridArea> = invalidation_areas_for_state(state, inputs, node)
+        let ai: u64 = 0u64
+        while ai < areas.len() {
+            state.index.dependents_of_area(inputs, areas[ai], mut found)
+            ai = ai + 1u64
+        }
+        state.index.cell_dependents(anchor, mut found)
+        keys.clear()
+        state.index.groups_of_cell(inputs, anchor, mut keys)
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let cur: Option<ReadGroup> = .Some(keys[ki])
+            while true {
+                match cur {
+                    .Some(grp) => {
+                        if groups_met.insert(grp) {
+                            state.index.group_readers(grp, mut found)
+                            cur = state.index.larger_group(grp)
+                        } else {
+                            break
+                        }
+                    }
+                    .None => break
+                }
+            }
+            ki = ki + 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < found.len() {
+            let reader: calc_value.NodeId = found[fi]
+            let r_sid: u64 = reader.slot().to_u64()
+            if !work.has_seen(r_sid) && work.push(r_sid) {
+                slot_to_node.insert(r_sid, reader)
+                members.push(reader)
+            }
+            fi = fi + 1u64
+        }
+    }
+    members.sort_unstable()
+    members
+}
+
+/// Computes the transitive affected formula set for `overridden` input cells, iterating
+/// to fixpoint against runtime-discovered dynamic edges `found` (`dc-2p221`).
+pub fn Affected.of(
+    state: EngineState,
+    inputs: ModelRoot,
+    overridden: [calc_value.CellKey],
+    found: std.BTreeMap<calc_value.NodeId, Vec<Prerequisite>>,
+) -> Affected {
+    let root_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let dep_buf: Vec<calc_value.NodeId> = []
+    let oi: u64 = 0u64
+    while oi < overridden.len() {
+        dep_buf.clear()
+        state.index.dependents_of_cell(inputs, overridden[oi], mut dep_buf)
+        let di: u64 = 0u64
+        while di < dep_buf.len() {
+            let _ins: bool = root_set.insert(dep_buf[di])
+            di = di + 1u64
+        }
+        oi = oi + 1u64
+    }
+    let found_entries: Vec<(calc_value.NodeId, Vec<Prerequisite>)> = []
+    found.for_each { node, reads =>
+        found_entries.push((node, reads.clone()))
+    }
+    while true {
+        let roots_vec: Vec<calc_value.NodeId> = root_set.to_vec_cloned()
+        let members: Vec<calc_value.NodeId> =
+            affected_closure_nodes(state, inputs, roots_vec.view_of())
+        let cells: Vec<(calc_value.CellKey, calc_value.NodeId)> = Vec.with_capacity(members.len())
+        let mi: u64 = 0u64
+        while mi < members.len() {
+            let node: calc_value.NodeId = members[mi]
+            match state.node_anchor(node) {
+                .Some(anc) => cells.push((anc, node))
+                .None => {}
+            }
+            mi = mi + 1u64
+        }
+        cells.sort_unstable()
+        let arrays: Vec<(calc_value.NodeId, calc_value.GridArea)> = []
+        let ci: u64 = 0u64
+        while ci < cells.len() {
+            let at: calc_value.CellKey = cells[ci].0
+            let node: calc_value.NodeId = cells[ci].1
+            match state.bindings.get_view(node) {
+                .Some(.Placed { role: .Spill, .. }) => {
+                    arrays.push((node, unknown_shape_reach(at)))
+                }
+                .Some(.Placed { role: .LegacyFill { area }, .. }) => {
+                    arrays.push((node, area))
+                }
+                _ => {}
+            }
+            ci = ci + 1u64
+        }
+        let affected: Affected = Affected { cells: move cells, arrays: move arrays }
+        let known: u64 = root_set.len()
+        let fi: u64 = 0u64
+        while fi < found_entries.len() {
+            let node: calc_value.NodeId = found_entries[fi].0
+            if affected.gains(state, inputs, node, found_entries[fi].1.view_of(), overridden) {
+                let _ins: bool = root_set.insert(node)
+            }
+            fi = fi + 1u64
+        }
+        if root_set.len() == known {
+            return affected
+        }
+    }
+    Affected { cells: [], arrays: [] }
+}
+
+/// Binary search for an affected formula at `at` (`O(log N)`).
+pub fn Affected.at(a: Affected, cell: calc_value.CellKey) -> Option<calc_value.NodeId> {
+    let lo: u64 = 0u64
+    let hi: u64 = a.cells.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) / 2u64)
+        let cur: calc_value.CellKey = a.cells[mid].0
+        if cur < cell {
+            lo = mid + 1u64
+        } else if cur > cell {
+            hi = mid
+        } else {
+            return .Some(a.cells[mid].1)
+        }
+    }
+    .None
+}
+
+/// All affected formulas inside `area` in exact row-major order.
+pub fn Affected.within(
+    a: Affected,
+    area: calc_value.GridArea,
+) -> Vec<(calc_value.CellKey, calc_value.NodeId)> {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let lo: u64 = 0u64
+    let hi: u64 = a.cells.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) / 2u64)
+        if a.cells[mid].0 < first {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let out: Vec<(calc_value.CellKey, calc_value.NodeId)> = []
+    let i: u64 = lo
+    while i < a.cells.len() {
+        let pair: (calc_value.CellKey, calc_value.NodeId) = a.cells[i]
+        if pair.0 > last {
+            break
+        }
+        if area.contains(pair.0) {
+            out.push(pair)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Affected array formulas whose result may fill a blank cell of `area`, paired with the intersection.
+pub fn Affected.may_fill(
+    a: Affected,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+) -> Vec<(calc_value.NodeId, calc_value.GridArea)> {
+    if a.arrays.is_empty() || !may_hold_blank(inputs, area) {
+        return []
+    }
+    let out: Vec<(calc_value.NodeId, calc_value.GridArea)> = []
+    let i: u64 = 0u64
+    while i < a.arrays.len() {
+        match a.arrays[i].1.intersection(area) {
+            .Some(part) => out.push((a.arrays[i].0, part))
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Whether `node` (reading `reads`) belongs to this affected set and is not yet in it.
+pub fn Affected.gains(
+    a: Affected,
+    state: EngineState,
+    inputs: ModelRoot,
+    node: calc_value.NodeId,
+    reads: [Prerequisite],
+    overridden: [calc_value.CellKey],
+) -> bool {
+    let .Some(anc) = state.node_anchor(node) else { return false }
+    if a.at(anc) is .Some(_) {
+        return false
+    }
+    let ri: u64 = 0u64
+    while ri < reads.len() {
+        let read: Prerequisite = reads[ri]
+        let oi: u64 = 0u64
+        while oi < overridden.len() {
+            if read.covers(overridden[oi]) {
+                return true
+            }
+            oi = oi + 1u64
+        }
+        match read {
+            .Cell { at: cell } => {
+                if a.at(cell) is .Some(_)
+                    || !a.may_fill(inputs, calc_value.GridArea.cell(cell)).is_empty()
+                {
+                    return true
+                }
+            }
+            .Area { area } => {
+                if !a.within(area).is_empty() || !a.may_fill(inputs, area).is_empty() {
+                    return true
+                }
+            }
+            _ => {
+                let ci: u64 = 0u64
+                while ci < a.cells.len() {
+                    if read.covers(a.cells[ci].0) {
+                        return true
+                    }
+                    ci = ci + 1u64
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    false
+}
+
+/// Cache of `Affected` sets shared across data table cells substituting the same input
+/// cells within one recalculation (`dc-o2rgq`), invalidated on `ReadersKey` change or
+/// runtime-discovered dynamic edges (`dc-2p221`), and bounded to `DATA_TABLE_MEMBERS`.
+pub struct AffectedSets {
+    key: Option<ReadersKey>
+    sets: Vec<(Vec<calc_value.CellKey>, Affected)>
+    found: std.BTreeMap<calc_value.NodeId, Vec<Prerequisite>>
+    order: Vec<calc_value.NodeId>
+    seen: u64
+    pub built_count: u64
+}
+
+pub fn AffectedSets.new() -> AffectedSets {
+    AffectedSets {
+        key: .None,
+        sets: [],
+        found: std.BTreeMap.new(),
+        order: [],
+        seen: 0u64,
+        built_count: 0u64,
+    }
+}
+
+impl std.Default for AffectedSets {
+    fn default() -> AffectedSets { AffectedSets.new() }
+}
+
+pub fn AffectedSets.set_count(s: AffectedSets) -> u64 {
+    s.sets.len()
+}
+
+pub fn AffectedSets.first_set_view(s: AffectedSets) -> Option<view Affected> {
+    if s.sets.is_empty() {
+        .None
+    } else {
+        .Some(s.sets[0u64].1)
+    }
+}
+
+/// Records dynamic edges `reads` discovered while evaluating `node` earlier in this recalc.
+pub fn AffectedSets.read(
+    mut s: AffectedSets,
+    node: calc_value.NodeId,
+    reads: [Prerequisite],
+) {
+    if reads.is_empty() {
+        let _rm: Option<Vec<Prerequisite>> = s.found.remove(node)
+        return
+    }
+    let unchanged: bool = match s.found.get_view(node) {
+        .Some(prev) => {
+            if prev.len() != reads.len() {
+                false
+            } else {
+                let eq: bool = true
+                let i: u64 = 0u64
+                while i < prev.len() {
+                    if prev[i] != reads[i] {
+                        eq = false
+                        break
+                    }
+                    i = i + 1u64
+                }
+                eq
+            }
+        }
+        .None => false
+    }
+    if !unchanged {
+        let copied: Vec<Prerequisite> = Vec.with_capacity(reads.len())
+        let i: u64 = 0u64
+        while i < reads.len() {
+            copied.push(reads[i])
+            i = i + 1u64
+        }
+        s.found.insert(node, move copied)
+        s.order.push(node)
+    }
+}
+
+/// Drops the oldest cached sets until total members `<= members` or only 1 set remains.
+pub fn AffectedSets.trim(mut s: AffectedSets, members: u64) {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.sets.len() {
+        total = total + s.sets[i].1.cells.len()
+        i = i + 1u64
+    }
+    let dropped: u64 = 0u64
+    while total > members && (dropped + 1u64) < s.sets.len() {
+        total = total - s.sets[dropped].1.cells.len()
+        dropped = dropped + 1u64
+    }
+    if dropped > 0u64 {
+        let kept: Vec<(Vec<calc_value.CellKey>, Affected)> =
+            Vec.with_capacity(s.sets.len() - dropped)
+        let k: u64 = dropped
+        while k < s.sets.len() {
+            kept.push(s.sets[k].clone())
+            k = k + 1u64
+        }
+        s.sets = move kept
+    }
+}
+
+priv fn cell_keys_eq(a: [calc_value.CellKey], b: [calc_value.CellKey]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Returns (and caches) the `Affected` set for `overrides`'s keys.
+pub fn AffectedSets.get(
+    mut s: AffectedSets,
+    state: EngineState,
+    inputs: ModelRoot,
+    overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
+) -> Affected {
+    let cur_key: ReadersKey = ReadersKey.of(state, inputs)
+    let key_same: bool = match s.key {
+        .Some(prev) => prev == cur_key
+        .None => false
+    }
+    if !key_same {
+        s.sets.clear()
+        s.key = .Some(move cur_key)
+    }
+    let prev_seen: u64 = s.seen
+    s.seen = s.order.len()
+    if prev_seen < s.order.len() {
+        let kept: Vec<(Vec<calc_value.CellKey>, Affected)> = []
+        let si: u64 = 0u64
+        while si < s.sets.len() {
+            let invalidated: bool = false
+            let oi: u64 = prev_seen
+            while oi < s.order.len() {
+                let node: calc_value.NodeId = s.order[oi]
+                let hit: bool = match s.found.get_view(node) {
+                    .Some(reads) => s.sets[si].1.gains(
+                        state,
+                        inputs,
+                        node,
+                        reads.view_of(),
+                        s.sets[si].0.view_of(),
+                    )
+                    .None => false
+                }
+                if hit {
+                    invalidated = true
+                    break
+                }
+                oi = oi + 1u64
+            }
+            if !invalidated {
+                kept.push(s.sets[si].clone())
+            }
+            si = si + 1u64
+        }
+        s.sets = move kept
+    }
+    let keys: Vec<calc_value.CellKey> = overrides.keys_cloned()
+    let fi: u64 = 0u64
+    while fi < s.sets.len() {
+        if cell_keys_eq(s.sets[fi].0.view_of(), keys.view_of()) {
+            return s.sets[fi].1.clone()
+        }
+        fi = fi + 1u64
+    }
+    let computed: Affected = Affected.of(state, inputs, keys.view_of(), s.found)
+    s.sets.push((move keys, computed.clone()))
+    s.trim(DATA_TABLE_MEMBERS)
+    s.built_count = s.built_count + 1u64
+    computed
+}
+
+// ---------------------------------------------------------------------------
+// Isolated WhatIf Evaluator & SheetRead.WhatIf Layer (DEPTH = 16 Trampoline)
+// ---------------------------------------------------------------------------
+
+priv enum Changed {
+    Input { cell: calc_value.CellKey }
+    Formula { node: calc_value.NodeId }
+    Value { value: calc_value.CalcValue }
+    Blank
+}
+
+/// Mutable state for one table cell's isolated what-if substitution.
+/// Accessed via short critical sections in `std.sync.Mutex<WhatIfState>` — NEVER
+/// held across recursive formula evaluations (100% deadlock-free!).
+priv struct WhatIfState {
+    mode: calc_value.NumericMode
+    environment: Option<calc_func.CalcEnvironment>
+    overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>
+    affected: Affected
+    memo: std.BTreeMap<calc_value.NodeId, Option<Result<SpillOutcome, NotModeled>>>
+    depth: u64
+    deeper: Option<calc_value.NodeId>
+    refused: Option<NotModeled>
+    uncomputed: Option<(calc_value.CellKey, calc_value.NodeId)>
+    external: bool
+    kept: bool
+    denial: Option<calc_fml.ReadDenial>
+}
+
+priv fn WhatIfState.new(
+    mode: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    move overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
+    move affected: Affected,
+    external: bool,
+) -> WhatIfState {
+    WhatIfState {
+        mode: mode.clone(),
+        environment: environment.clone(),
+        overrides,
+        affected,
+        memo: std.BTreeMap.new(),
+        depth: 0u64,
+        deeper: .None,
+        refused: .None,
+        uncomputed: .None,
+        external,
+        kept: false,
+        denial: .None,
+    }
+}
+
+priv fn vec_contains_node(xs: [calc_value.NodeId], target: calc_value.NodeId) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn what_if_note_eff(wi: view std.sync.Mutex<WhatIfState>, eff: ReadEffects) {
+    std.sync.Mutex.with(wi) { mut w =>
+        if eff.external {
+            w.external = true
+        }
+        if eff.kept {
+            w.kept = true
+        }
+        if w.uncomputed is .None {
+            w.uncomputed = eff.uncomputed
+        }
+        match eff.effective_denial() {
+            .Some(d) => w.denial = .Some(move d)
+            .None => {}
+        }
+    }
+}
+
+priv fn what_if_base_value(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    at: calc_value.CellKey,
+) -> Option<calc_value.CalcValue> {
+    let eff: ReadEffects = ReadEffects.new(.None)
+    eff.use_lines = false
+    let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+        state,
+        inputs,
+        progress,
+        spills,
+        ctx,
+        mut eff,
+        calc_fml.READ_REQUEST_DEPENDENCY,
+        calc_value.GridArea.cell(at),
+        false,
+    )
+    what_if_note_eff(wi, eff)
+    match calc_fml.read_cell_by_area(runs.view_of(), at) {
+        .Ok(.Value { value }) => .Some(move value)
+        .Ok(.Blank) => .Some(calc_value.CalcValue.empty())
+        _ => .None
+    }
+}
+
+priv fn round_spill_with_rounder(
+    move sp: Spill,
+) -> Result<Spill, NotModeled> needs { DataTableRounder } {
+    let area: calc_value.GridArea = sp.area()
+    let fixed: bool = sp.is_fixed()
+    let shape: calc_value.ArrayShape = sp.values().shape()
+    let first: calc_value.CellKey = area.first()
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(shape.rows * shape.cols)
+    let r: u64 = 0u64
+    while r < shape.rows {
+        let c: u64 = 0u64
+        while c < shape.cols {
+            let at: calc_value.CellKey = match try_cell_key(
+                first.sheet(),
+                first.row() + r.to_u32(),
+                first.column() + c.to_u32(),
+            ) {
+                .Some(k) => k
+                .None => first
+            }
+            let val: calc_value.CalcValue = match sp.values().get(r, c) {
+                .Some(v) => v.to_owned()
+                .None => calc_value.CalcValue.empty()
+            }
+            match DataTableRounder.round(at, val) {
+                .Ok(rounded) => cells.push(move rounded)
+                .Err(e) => return .Err(move e)
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let arr: calc_value.CalcArray = match calc_value.CalcArray.new(shape, move cells) {
+        .Some(a) => a
+        .None => sp.values().to_owned()
+    }
+    .Ok(cached_spill(area, move arr, fixed))
+}
+
+priv fn what_if_blocks(
+    state: EngineState,
+    inputs: ModelRoot,
+    spills: SpillIndex,
+    wi: view std.sync.Mutex<WhatIfState>,
+    anchor: calc_value.CellKey,
+    extent: calc_value.GridArea,
+) -> bool {
+    let dtables: [DataTable] = inputs.definitions.data_tables_view()
+    let beside: Vec<calc_value.GridArea> = beside_anchor(extent)
+    let override_keys: Vec<calc_value.CellKey> =
+        std.sync.Mutex.with(wi) { mut w => w.overrides.keys_cloned() }
+    let bi: u64 = 0u64
+    while bi < beside.len() {
+        let part: calc_value.GridArea = beside[bi]
+        match inputs.cells(part) {
+            .Some(cs) => {
+                if !cs.is_empty() {
+                    return true
+                }
+            }
+            .None => return true
+        }
+        let oi: u64 = 0u64
+        while oi < override_keys.len() {
+            if part.contains(override_keys[oi]) {
+                return true
+            }
+            oi = oi + 1u64
+        }
+        let arrs: Vec<ArrayFormula> = inputs.definitions.arrays_meeting(part)
+        let ai: u64 = 0u64
+        while ai < arrs.len() {
+            if arrs[ai].anchor() != anchor {
+                return true
+            }
+            ai = ai + 1u64
+        }
+        let dti: u64 = 0u64
+        while dti < dtables.len() {
+            if areas_meet(dtables[dti].area(), part) {
+                return true
+            }
+            dti = dti + 1u64
+        }
+        bi = bi + 1u64
+    }
+    match inputs.definitions.merges(anchor.sheet()) {
+        .Some(merges) => {
+            if merge_blocks(extent, merges) {
+                return true
+            }
+        }
+        .None => {}
+    }
+    let check_spills: Vec<Spill> = spills.meeting(extent)
+    let pub_spills: Vec<Spill> = state.spills.meeting(extent)
+    let pi: u64 = 0u64
+    while pi < pub_spills.len() {
+        check_spills.push(pub_spills[pi].clone())
+        pi = pi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < check_spills.len() {
+        let other: calc_value.CellKey = check_spills[si].anchor()
+        if other != anchor {
+            let other_affected: bool =
+                std.sync.Mutex.with(wi) { mut w => w.affected.at(other) is .Some(_) }
+            if !other_affected {
+                return true
+            }
+        }
+        si = si + 1u64
+    }
+    false
+}
+
+priv fn what_if_placed(
+    state: EngineState,
+    inputs: ModelRoot,
+    spills: SpillIndex,
+    wi: view std.sync.Mutex<WhatIfState>,
+    anchor: calc_value.CellKey,
+    role: ArrayRole,
+    value: calc_value.CalcValue,
+) -> Result<SpillOutcome, NotModeled> needs { DataTableRounder } {
+    if value.is_callable() || (role == .Cell && value.as_array() is .Some(_)) {
+        return .Err(data_table_refusal(
+            "a data table whose formula's value is an array or a LAMBDA value",
+        ))
+    }
+    let outcome: SpillOutcome = match role {
+        .LegacyFill { area } => {
+            try {
+                .Fills { spill: fill_of(area, value)? }
+            } catch {
+                fault => return .Err(.Evaluation { fault })
+            }
+        }
+        .Spill => match value.as_array() {
+            .Some(arr) => {
+                if arr.cell_count() > 1u64 {
+                    let (extent, fits): (calc_value.GridArea, bool) =
+                        extent_of_shape(anchor, arr.shape())
+                    if fits && !what_if_blocks(state, inputs, spills, wi, anchor, extent) {
+                        .Fills { spill: spill_of(extent, arr.to_owned()) }
+                    } else {
+                        .Blocked { extent }
+                    }
+                } else {
+                    let first: calc_value.CalcValue = match arr.get(0u64, 0u64) {
+                        .Some(v) => shown(v.to_owned())
+                        .None => value.clone()
+                    }
+                    .Scalar { value: move first }
+                }
+            }
+            .None => .Scalar { value: value.clone() }
+        }
+        .Cell | .LegacyCell => {
+            let first: calc_value.CalcValue = match value.as_array() {
+                .Some(arr) => match arr.get(0u64, 0u64) {
+                    .Some(v) => shown(v.to_owned())
+                    .None => value.clone()
+                }
+                .None => value.clone()
+            }
+            .Scalar { value: move first }
+        }
+    }
+    match outcome {
+        .Fills { spill } => match round_spill_with_rounder(move spill) {
+            .Ok(sp) => .Ok(.Fills { spill: move sp })
+            .Err(e) => .Err(move e)
+        }
+        .Scalar { value: v } => match DataTableRounder.round(anchor, v) {
+            .Ok(rv) => .Ok(.Scalar { value: move rv })
+            .Err(e) => .Err(move e)
+        }
+        .Blocked { extent } => .Ok(.Blocked { extent })
+    }
+}
+
+priv fn cells_of_area(area: calc_value.GridArea) -> Vec<calc_value.CellKey> {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let out: Vec<calc_value.CellKey> = Vec.with_capacity(area.cell_count())
+    let r: u32 = first.row()
+    while r <= last.row() {
+        let c: u32 = first.column()
+        while c <= last.column() {
+            match try_cell_key(first.sheet(), r, c) {
+                .Some(at) => out.push(at)
+                .None => {}
+            }
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    out
+}
+
+priv fn what_if_filled_in(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    area: calc_value.GridArea,
+) -> std.BTreeMap<calc_value.CellKey, Changed> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let may_fills: Vec<(calc_value.NodeId, calc_value.GridArea)> =
+        std.sync.Mutex.with(wi) { mut w => w.affected.may_fill(inputs, area) }
+    let out: std.BTreeMap<calc_value.CellKey, Changed> = std.BTreeMap.new()
+    let mi: u64 = 0u64
+    while mi < may_fills.len() {
+        let node: calc_value.NodeId = may_fills[mi].0
+        let part: calc_value.GridArea = may_fills[mi].1
+        let .Some(anchor) = state.node_anchor(node) else {
+            mi = mi + 1u64
+            continue
+        }
+        // Mark cells previously covered by this affected spill as Changed.Blank.
+        let prev_areas: Vec<calc_value.GridArea> = []
+        match spills.get(anchor) {
+            .Some(sp) => match sp.area().intersection(part) {
+                .Some(p) => prev_areas.push(p)
+                .None => {}
+            }
+            .None => {}
+        }
+        match state.spills.get(anchor) {
+            .Some(sp) => match sp.area().intersection(part) {
+                .Some(p) => prev_areas.push(p)
+                .None => {}
+            }
+            .None => {}
+        }
+        let pa: u64 = 0u64
+        while pa < prev_areas.len() {
+            let cs: Vec<calc_value.CellKey> = cells_of_area(prev_areas[pa])
+            let ci: u64 = 0u64
+            while ci < cs.len() {
+                let at: calc_value.CellKey = cs[ci]
+                let is_override: bool =
+                    std.sync.Mutex.with(wi) { mut w => w.overrides.contains(at) }
+                if at != anchor && inputs.cell(at) is .None && !is_override && !out.contains(at) {
+                    out.insert(at, .Blank)
+                }
+                ci = ci + 1u64
+            }
+            pa = pa + 1u64
+        }
+        // An array currently being evaluated sees its own spill cells as blank.
+        let in_progress: bool = std.sync.Mutex.with(wi) { mut w =>
+            match w.memo.get_view(node) {
+                .Some(.None) => true
+                _ => false
+            }
+        }
+        if in_progress {
+            mi = mi + 1u64
+            continue
+        }
+        match what_if_outcome(state, inputs, progress, spills, ctx, wi, node) {
+            .Ok(.Fills { spill }) => {
+                match spill.area().intersection(part) {
+                    .Some(filled) => {
+                        let cs: Vec<calc_value.CellKey> = cells_of_area(filled)
+                        let ci: u64 = 0u64
+                        while ci < cs.len() {
+                            let at: calc_value.CellKey = cs[ci]
+                            let is_override: bool =
+                                std.sync.Mutex.with(wi) { mut w => w.overrides.contains(at) }
+                            if at != anchor && inputs.cell(at) is .None && !is_override {
+                                out.insert(at, .Value { value: spill.value_at(at) })
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        mi = mi + 1u64
+    }
+    out
+}
+
+priv fn sort_changed_by_index(mut xs: Vec<(u64, Changed)>) {
+    // Insertion/shell sort by row-major index (typically very few overridden/affected cells per area).
+    let n: u64 = xs.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let j: u64 = i
+            while j >= gap && xs[j - gap].0 > xs[j].0 {
+                let a_idx: u64 = j - gap
+                let tmp: (u64, Changed) = match vec_replace_opt(mut xs, a_idx, (0u64, .Blank)) {
+                    .Some(v) => v
+                    .None => (0u64, .Blank)
+                }
+                let b_val: (u64, Changed) = match vec_replace_opt(mut xs, j, move tmp) {
+                    .Some(v) => v
+                    .None => (0u64, .Blank)
+                }
+                vec_set(mut xs, a_idx, move b_val)
+                j = j - gap
+            }
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn what_if_changed_in(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    area: calc_value.GridArea,
+) -> Vec<(u64, Changed)> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let first: calc_value.CellKey = area.first()
+    let width: u64 = area.column_count().to_u64()
+    let out: Vec<(u64, Changed)> = std.sync.Mutex.with(wi) { mut w =>
+        let list: Vec<(u64, Changed)> = []
+        let within: Vec<(calc_value.CellKey, calc_value.NodeId)> = w.affected.within(area)
+        let i: u64 = 0u64
+        while i < within.len() {
+            let at: calc_value.CellKey = within[i].0
+            if !w.overrides.contains(at) {
+                let idx: u64 = (at.row() - first.row()).to_u64() * width
+                    + (at.column() - first.column()).to_u64()
+                list.push((idx, .Formula { node: within[i].1 }))
+            }
+            i = i + 1u64
+        }
+        w.overrides.for_each { at, _val =>
+            if area.contains(at) {
+                let idx: u64 = (at.row() - first.row()).to_u64() * width
+                    + (at.column() - first.column()).to_u64()
+                list.push((idx, .Input { cell: at }))
+            }
+        }
+        list
+    }
+    let filled: std.BTreeMap<calc_value.CellKey, Changed> =
+        what_if_filled_in(state, inputs, progress, spills, ctx, wi, area)
+    let filled_entries: Vec<(u64, Changed)> = []
+    filled.for_each { at, ch =>
+        let idx: u64 = (at.row() - first.row()).to_u64() * width
+            + (at.column() - first.column()).to_u64()
+        let copied: Changed = match ch {
+            .Input { cell } => .Input { cell }
+            .Formula { node } => .Formula { node }
+            .Value { value } => .Value { value: value.clone() }
+            .Blank => .Blank
+        }
+        filled_entries.push((idx, move copied))
+    }
+    for entry in move filled_entries {
+        out.push(move entry)
+    }
+    if out.len() > 1u64 {
+        sort_changed_by_index(mut out)
+    }
+    out
+}
+
+priv fn what_if_read_area_runs(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    request: calc_fml.ReadRequest,
+    area: calc_value.GridArea,
+) -> Vec<calc_fml.CellRun> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let changed: Vec<(u64, Changed)> =
+        what_if_changed_in(state, inputs, progress, spills, ctx, wi, area)
+    if changed.is_empty() {
+        let eff: ReadEffects = ReadEffects.new(.None)
+        eff.use_lines = false
+        let runs: Vec<calc_fml.CellRun> =
+            live_read_area_runs(state, inputs, progress, spills, ctx, mut eff, request, area, false)
+        what_if_note_eff(wi, eff)
+        return runs
+    }
+    let first: calc_value.CellKey = area.first()
+    let width: u64 = area.column_count().to_u64()
+    let runs: Vec<calc_fml.CellRun> = []
+    let next: u64 = 0u64
+
+    let ci: u64 = 0u64
+    while ci < changed.len() {
+        let idx: u64 = changed[ci].0
+        if idx > next {
+            push_what_if_plain_segment(
+                state,
+                inputs,
+                progress,
+                spills,
+                ctx,
+                wi,
+                request,
+                area,
+                first,
+                width,
+                next,
+                idx,
+                mut runs,
+            )
+        }
+        match changed[ci].1 {
+            .Input { cell } => {
+                let val_opt: Option<calc_value.CalcValue> =
+                    std.sync.Mutex.with(wi) { mut w => w.overrides.get_cloned(cell) }
+                match val_opt {
+                    .Some(v) => runs.push(.Values { values: [move v] })
+                    .None => runs.push(.Missing { count: 1u64 })
+                }
+            }
+            .Formula { node } => {
+                match what_if_outcome(state, inputs, progress, spills, ctx, wi, node) {
+                    .Ok(out) => runs.push(.Values { values: [out.anchor_value()] })
+                    .Err(_) => runs.push(.Missing { count: 1u64 })
+                }
+            }
+            .Value { value } => {
+                runs.push(.Values { values: [value.clone()] })
+            }
+            .Blank => {
+                runs.push(.Blank { count: 1u64 })
+            }
+        }
+        next = idx + 1u64
+        ci = ci + 1u64
+    }
+    if area.cell_count() > next {
+        push_what_if_plain_segment(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            wi,
+            request,
+            area,
+            first,
+            width,
+            next,
+            area.cell_count(),
+            mut runs,
+        )
+    }
+    runs
+}
+
+priv fn push_what_if_plain_segment(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    request: calc_fml.ReadRequest,
+    area: calc_value.GridArea,
+    first: calc_value.CellKey,
+    width: u64,
+    from: u64,
+    to: u64,
+    mut out: Vec<calc_fml.CellRun>,
+) {
+    let at: u64 = from
+    while at < to {
+        let row: u64 = at / width
+        let next_row_start: u64 = (row + 1u64) * width
+        let row_end: u64 = if next_row_start < to { next_row_start } else { to }
+        let seg_opt: Option<calc_value.GridArea> = try_grid_area_coords(
+            area.sheet(),
+            first.row() + row.to_u32(),
+            first.column() + (at % width).to_u32(),
+            first.row() + row.to_u32(),
+            first.column() + ((row_end - 1u64) % width).to_u32(),
+        )
+        match seg_opt {
+            .Some(seg) => {
+                let eff: ReadEffects = ReadEffects.new(.None)
+                eff.use_lines = false
+                let seg_runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+                    state,
+                    inputs,
+                    progress,
+                    spills,
+                    ctx,
+                    mut eff,
+                    request,
+                    seg,
+                    false,
+                )
+                what_if_note_eff(wi, eff)
+                for r in move seg_runs {
+                    out.push(move r)
+                }
+            }
+            .None => out.push(.Missing { count: row_end - at })
+        }
+        at = row_end
+    }
+}
+
+/// Isolated `calc_fml.SheetRead` layer for what-if data table substitutions.
+pub layer SheetRead.WhatIf(
+    state: view EngineState,
+    inputs: view ModelRoot,
+    progress: view Progress,
+    spills: view SpillIndex,
+    ctx: view LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+): calc_fml.SheetRead needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    fn read_cell(
+        request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome fails { calc_fml.EvalWait } {
+        let runs: Vec<calc_fml.CellRun> = what_if_read_area_runs(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            wi,
+            request,
+            calc_value.GridArea.cell(at),
+        )
+        let (wait_opt, denial): (Option<calc_value.CellKey>, Option<calc_fml.ReadDenial>) =
+            std.sync.Mutex.with(wi) { mut w =>
+                let target: Option<calc_value.CellKey> = match w.uncomputed {
+                    .Some((c, _)) => .Some(c)
+                    .None => .None
+                }
+                (target, w.denial.clone())
+            }
+        if request.policy != .DiagnosticSnapshot {
+            match wait_opt {
+                .Some(target) => fail calc_fml.EvalWait { target }
+                .None => {}
+            }
+        }
+        calc_fml.cell_outcome_from_runs(runs.view_of(), at, denial)
+    }
+
+    fn read_area(
+        request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.AreaReadOutcome fails { calc_fml.EvalWait } {
+        let runs: Vec<calc_fml.CellRun> = what_if_read_area_runs(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            wi,
+            request,
+            area,
+        )
+        let (wait_opt, denial): (Option<calc_value.CellKey>, Option<calc_fml.ReadDenial>) =
+            std.sync.Mutex.with(wi) { mut w =>
+                let target: Option<calc_value.CellKey> = match w.uncomputed {
+                    .Some((c, _)) => .Some(c)
+                    .None => .None
+                }
+                (target, w.denial.clone())
+            }
+        if request.policy != .DiagnosticSnapshot {
+            match wait_opt {
+                .Some(target) => fail calc_fml.EvalWait { target }
+                .None => {}
+            }
+        }
+        calc_fml.area_outcome_from_runs(runs.view_of(), area, denial)
+    }
+
+    fn read_area_lazily(
+        request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.LazyAreaReadOutcome {
+        let saved_wait: Option<(calc_value.CellKey, calc_value.NodeId)> =
+            std.sync.Mutex.with(wi) { mut w => w.uncomputed }
+        let runs: Vec<calc_fml.CellRun> = what_if_read_area_runs(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            wi,
+            request,
+            area,
+        )
+        let denial: Option<calc_fml.ReadDenial> = std.sync.Mutex.with(wi) { mut w =>
+            w.uncomputed = saved_wait
+            w.denial.clone()
+        }
+        calc_fml.lazy_area_outcome_from_runs(runs.view_of(), area, denial)
+    }
+
+    fn spill_extent(anchor: calc_value.CellKey) -> calc_fml.SpillExtent fails { calc_fml.EvalWait } {
+        let aff_node: Option<calc_value.NodeId> =
+            std.sync.Mutex.with(wi) { mut w => w.affected.at(anchor) }
+        match aff_node {
+            .Some(node) => {
+                return match what_if_outcome(state, inputs, progress, spills, ctx, wi, node) {
+                    .Ok(.Fills { spill }) => {
+                        if !spill.is_fixed() {
+                            .Area { area: spill.area() }
+                        } else {
+                            .NotModelled
+                        }
+                    }
+                    .Ok(.Scalar { .. }) => .Area { area: calc_value.GridArea.cell(anchor) }
+                    .Ok(.Blocked { .. }) => .None
+                    .Err(_) => .NotModelled
+                }
+            }
+            .None => {}
+        }
+        let eff: ReadEffects = ReadEffects.new(.None)
+        eff.use_lines = false
+        let wait_target: Option<calc_value.CellKey> = .None
+        let ext: calc_fml.SpillExtent = try {
+            live_spill_extent(state, inputs, progress, spills, ctx, mut eff, anchor)?
+        } catch {
+            calc_fml.EvalWait { target } => {
+                wait_target = .Some(target)
+                .NotModelled
+            }
+        }
+        what_if_note_eff(wi, eff)
+        match wait_target {
+            .Some(target) => fail calc_fml.EvalWait { target }
+            .None => ext
+        }
+    }
+
+    fn is_dynamic_array(anchor: calc_value.CellKey) -> Option<bool> {
+        live_is_dynamic_array(state, anchor)
+    }
+
+    fn pending_producer(at: calc_value.CellKey) -> bool {
+        let uncomp: Option<(calc_value.CellKey, calc_value.NodeId)> =
+            std.sync.Mutex.with(wi) { mut w => w.uncomputed }
+        match uncomp {
+            .Some((cell, node)) => {
+                if cell != at {
+                    return false
+                }
+                let ok: bool = match state.bindings.get_view(node) {
+                    .None | .Some(.Refused { .. }) => false
+                    _ => true
+                }
+                ok && progress.is_scheduled(node) && !progress.is_evaluated(node)
+            }
+            .None => false
+        }
+    }
+
+    fn read_fact(_fact: calc_fml.FactRead) {}
+    fn can_reuse_reads() -> bool { false }
+
+    fn search_line(
+        _request: calc_fml.ReadRequest,
+        _area: calc_value.GridArea,
+        _key: calc_func.ExactLookupKey,
+        _from_end: bool,
+    ) -> Option<calc_fml.LineSearch> {
+        .None
+    }
+
+    fn shared_sum(
+        _request: calc_fml.ReadRequest,
+        _area: calc_value.GridArea,
+    ) -> Option<calc_fml.AreaSum> {
+        .None
+    }
+
+    fn keep_sum(_area: calc_value.GridArea, _sum: calc_fml.AreaSum) {}
+
+    fn rows_hold_a_cell(
+        sheet: calc_value.SheetId,
+        first_row: u32,
+        last_row: u32,
+    ) -> Option<bool> {
+        if inputs.definitions.external_sheet(sheet) is .Some(_) {
+            return .None
+        }
+        if inputs.sheet_by_id(sheet) is .None {
+            return .None
+        }
+        .Some(inputs.rows_hold_a_cell(sheet, first_row, last_row))
+    }
+
+    fn subtotal_exclusions(
+        area: calc_value.GridArea,
+    ) -> Option<calc_func.SubtotalExclusions> {
+        let eff: ReadEffects = ReadEffects.new(.None)
+        eff.use_lines = false
+        live_subtotal_exclusions(state, inputs, progress, spills, ctx, mut eff, area)
+    }
+
+    fn provisional_argument_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_reference: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn what_if_evaluate_node(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    node: calc_value.NodeId,
+) -> Result<SpillOutcome, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let (instance, role): (calc_fml.FormulaInstance, ArrayRole) =
+        match state.bindings.get_view(node) {
+            .Some(.Placed { instance: inst, role: r, .. }) => (inst.clone(), r)
+            .Some(.Refused { refusal }) => return .Err(refusal.clone())
+            .Some(.DataTable { .. }) => {
+                return .Err(data_table_refusal(
+                    "a data table whose substitution reaches another table",
+                ))
+            }
+            .None => return .Err(data_table_refusal("a data table whose formula is not bound"))
+        }
+    let (mode, env): (calc_value.NumericMode, Option<calc_func.CalcEnvironment>) =
+        std.sync.Mutex.with(wi) { mut w => (w.mode.clone(), w.environment.clone()) }
+    let eval_ctx: calc_fml.FormulaEvaluationContext =
+        calc_fml.FormulaEvaluationContext.new(mode, env, calc_fml.READ_REQUEST_DEPENDENCY)
+    let sheet: calc_value.SheetId = instance.anchor_of().sheet
+    let is_lotus: bool = match inputs.sheet_by_id(sheet) {
+        .Some(sh) => sh.lotus_evaluation
+        .None => false
+    }
+    if is_lotus {
+        eval_ctx = eval_ctx.with_lotus_evaluation()
+    }
+    match role {
+        .LegacyCell => eval_ctx = eval_ctx.filling(1u32, 1u32)
+        .LegacyFill { area } => eval_ctx = eval_ctx.filling(area.row_count(), area.column_count())
+        .Cell | .Spill => {}
+    }
+
+    let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let eval_res: Result<calc_value.CalcValue, calc_fml.EvalFault> = provide {
+        SnapshotCatalog(inputs),
+        SheetRead.WhatIf(state, inputs, progress, spills, ctx, wi),
+        calc_fml.ReadTraceControl.Null,
+        calc_fml.SpillCheck.None,
+        calc_fml.EvalObserver.Null,
+        calc_fml.RtdCut.Null,
+        calc_fml.RtdConnector.Null,
+        calc_fml.UserFunctionHost.Null,
+        calc_fml.UserFunctions.Null,
+        calc_fml.UserEffectsSink.Null,
+        calc_fml.ReferenceHandlesService.Null,
+        calc_fml.CachedSheetRead.None,
+        EngineHostFacts(state, inputs),
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+    } {
+        try {
+            calc_fml.evaluate(instance, mut scratch, eval_ctx)?
+        } catch {
+            calc_fml.EvalWait { target } => .Err(.MissingInput { cell: target })
+        }
+    }
+
+    match eval_res {
+        .Ok(val) => {
+            let anchor: calc_value.CellKey = match state.node_anchor(node) {
+                .Some(a) => a
+                .None => return .Err(data_table_refusal("a data table whose formula is not live"))
+            }
+            what_if_placed(state, inputs, spills, wi, anchor, role, val)
+        }
+        .Err(fault) => {
+            let first_refusal: Option<NotModeled> =
+                std.sync.Mutex.with(wi) { mut w => w.refused.clone() }
+            match first_refusal {
+                .Some(r) => .Err(move r)
+                .None => .Err(.Evaluation { fault })
+            }
+        }
+    }
+}
+
+/// Evaluates `node` under the current substitution with an explicit `waiting` stack
+/// trampoline unwinding whenever recursive depth exceeds `DATA_TABLE_DEPTH` (`16`).
+priv fn what_if_outcome(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    node: calc_value.NodeId,
+) -> Result<SpillOutcome, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let at_root: bool = std.sync.Mutex.with(wi) { mut w => w.depth == 0u64 }
+    if at_root {
+        let cached: Option<Result<SpillOutcome, NotModeled>> =
+            std.sync.Mutex.with(wi) { mut w =>
+                match w.memo.get_view(node) {
+                    .Some(.Some(res)) => .Some(res.clone())
+                    .Some(.None) => .Some(.Err(data_table_circular()))
+                    .None => .None
+                }
+            }
+        match cached {
+            .Some(res) => return res
+            .None => {}
+        }
+        let waiting: Vec<calc_value.NodeId> = [node]
+        while !waiting.is_empty() {
+            let next: calc_value.NodeId = waiting[waiting.len() - 1u64]
+            std.sync.Mutex.with(wi) { mut w => w.depth = 1u64 }
+            let res: Result<SpillOutcome, NotModeled> =
+                what_if_outcome_step(state, inputs, progress, spills, ctx, wi, next)
+            let deeper_opt: Option<calc_value.NodeId> = std.sync.Mutex.with(wi) { mut w =>
+                w.depth = 0u64
+                std.mem.take<Option<calc_value.NodeId>>(mut w.deeper)
+            }
+            match deeper_opt {
+                .Some(deeper) => {
+                    if vec_contains_node(waiting.view_of(), deeper) {
+                        return .Err(data_table_circular())
+                    }
+                    waiting.push(deeper)
+                }
+                .None => {
+                    if waiting.len() == 1u64 {
+                        return res
+                    }
+                    let _popped: bool = try {
+                        let _n: calc_value.NodeId = waiting.pop()?
+                        true
+                    } catch {
+                        std.NotFound => false
+                    }
+                }
+            }
+        }
+        return .Err(data_table_circular())
+    }
+    what_if_outcome_step(state, inputs, progress, spills, ctx, wi, node)
+}
+
+priv fn what_if_outcome_step(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    wi: view std.sync.Mutex<WhatIfState>,
+    node: calc_value.NodeId,
+) -> Result<SpillOutcome, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let pre: Option<Result<SpillOutcome, NotModeled>> = std.sync.Mutex.with(wi) { mut w =>
+        match w.memo.get_view(node) {
+            .Some(.Some(res)) => return .Some(res.clone())
+            .Some(.None) => {
+                if w.refused is .None {
+                    w.refused = .Some(data_table_circular())
+                }
+                return .Some(.Err(data_table_circular()))
+            }
+            .None => {}
+        }
+        if w.deeper is .Some(_) {
+            return .Some(.Err(data_table_circular()))
+        }
+        if w.depth > DATA_TABLE_DEPTH {
+            w.deeper = .Some(node)
+            return .Some(.Err(data_table_circular()))
+        }
+        w.memo.insert(node, .None)
+        w.depth = w.depth + 1u64
+        .None
+    }
+    match pre {
+        .Some(res) => return res
+        .None => {}
+    }
+
+    let result: Result<SpillOutcome, NotModeled> =
+        what_if_evaluate_node(state, inputs, progress, spills, ctx, wi, node)
+
+    std.sync.Mutex.with(wi) { mut w =>
+        w.depth = w.depth - 1u64
+        if w.deeper is .Some(_) {
+            let _rm: Option<Option<Result<SpillOutcome, NotModeled>>> = w.memo.remove(node)
+        } else {
+            match result {
+                .Err(refused) => {
+                    if w.refused is .None {
+                        w.refused = .Some(refused.clone())
+                    }
+                }
+                .Ok(_) => {}
+            }
+            w.memo.insert(node, .Some(result.clone()))
+        }
+    }
+    result
+}
+
+/// Evaluates one cell `at` of what-if `DataTable` `table` under the current recalculation view.
+/// Clean entrypoint called directly by `recalc.blood` (and unit tests).
+pub fn evaluate_data_table_cell(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    mode: calc_value.NumericMode,
+    environment: Option<calc_func.CalcEnvironment>,
+    table: DataTable,
+    at: calc_value.CellKey,
+    mut sets: AffectedSets,
+) -> TableOutcome needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    DataTableRounder,
+} {
+    let .Some((formula, pairs)) = table.what_if(at) else {
+        return .Refused { reason: data_table_refusal("a data table cell outside its table") }
+    }
+    let overrides: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue> = std.BTreeMap.new()
+    let external: bool = false
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let input_cell: calc_value.CellKey = pairs[pi].0
+        let from_cell: calc_value.CellKey = pairs[pi].1
+        let eff: ReadEffects = ReadEffects.new(.None)
+        eff.use_lines = false
+        let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            mut eff,
+            calc_fml.READ_REQUEST_DEPENDENCY,
+            calc_value.GridArea.cell(from_cell),
+            false,
+        )
+        if eff.external {
+            external = true
+        }
+        if eff.kept {
+            return .Kept
+        }
+        match eff.uncomputed {
+            .Some((cell, on)) => return .Waits { on, cell }
+            .None => {}
+        }
+        match calc_fml.read_cell_by_area(runs.view_of(), from_cell) {
+            .Ok(.Value { value }) => overrides.insert(input_cell, move value)
+            .Ok(.Blank) => overrides.insert(input_cell, calc_value.CalcValue.empty())
+            _ => {
+                return .Refused {
+                    reason: data_table_refusal(
+                        "a data table whose row or column value is not available",
+                    ),
+                }
+            }
+        }
+        pi = pi + 1u64
+    }
+
+    let affected: Affected = sets.get(state, inputs, overrides)
+    let wi_mtx: std.sync.Mutex<WhatIfState> = std.sync.Mutex.new(WhatIfState.new(
+        mode,
+        environment,
+        move overrides,
+        move affected,
+        external,
+    ))
+
+    let over_formula: Option<calc_value.CalcValue> =
+        std.sync.Mutex.with(wi_mtx) { mut w => w.overrides.get_cloned(formula) }
+    let outcome: Result<calc_value.CalcValue, NotModeled> = match over_formula {
+        .Some(v) => .Ok(move v)
+        .None => {
+            let aff_formula: Option<calc_value.NodeId> =
+                std.sync.Mutex.with(wi_mtx) { mut w => w.affected.at(formula) }
+            match aff_formula {
+                .Some(node) => {
+                    match what_if_outcome(state, inputs, progress, spills, ctx, wi_mtx, node) {
+                        .Ok(.Scalar { value }) => .Ok(move value)
+                        .Ok(_) => .Err(data_table_refusal(
+                            "a data table whose formula's value is an array or a LAMBDA value",
+                        ))
+                        .Err(e) => .Err(move e)
+                    }
+                }
+                .None => {
+                    let chs: Vec<(u64, Changed)> = what_if_changed_in(
+                        state,
+                        inputs,
+                        progress,
+                        spills,
+                        ctx,
+                        wi_mtx,
+                        calc_value.GridArea.cell(formula),
+                    )
+                    let last_ch: Option<(u64, Changed)> = try {
+                        .Some(chs.pop()?)
+                    } catch {
+                        std.NotFound => .None
+                    }
+                    match last_ch {
+                        .Some((_, .Value { value })) => .Ok(move value)
+                        .Some((_, .Blank)) => .Ok(calc_value.CalcValue.empty())
+                        _ => match what_if_base_value(state, inputs, progress, spills, ctx, wi_mtx, formula) {
+                            .Some(v) => .Ok(move v)
+                            .None => .Err(data_table_refusal(
+                                "a data table whose formula cell holds no value",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let wi_final: WhatIfState = std.sync.Mutex.into_inner(move wi_mtx)
+    let wait_opt: Option<(calc_value.CellKey, calc_value.NodeId)> = wi_final.uncomputed
+    let ext_final: bool = wi_final.external
+    if wi_final.kept {
+        return .Kept
+    }
+    match wait_opt {
+        .Some((cell, on)) => return .Waits { on, cell }
+        .None => {}
+    }
+    match outcome {
+        .Ok(val) => {
+            let final_val: calc_value.CalcValue = if val.is_empty() {
+                calc_value.CalcValue.number(0.0)
+            } else {
+                val
+            }
+            .Value {
+                value: move final_val,
+                external_cached: ext_final,
+            }
+        }
+        .Err(reason) => .Refused { reason }
+    }
+}

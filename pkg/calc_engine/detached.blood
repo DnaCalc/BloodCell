@@ -1,0 +1,2719 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// Detached Evaluation, Defined-Name Inspection, Formula-Bar F9 Step Inspection,
+// Stepped Selected-Name Calculation Work & Excel Wildcard Text Matcher
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/{
+//   detached.rs, detached_name.rs, detached_inspection.rs,
+//   detached_work.rs, text_match.rs
+// }
+// ---------------------------------------------------------------------------
+
+// ===========================================================================
+// 1. Excel Wildcard Text Matcher (text_match.rs)
+// ===========================================================================
+
+/// Whether two Unicode scalar values are the same, with or without regard to case.
+/// Matches Rust `a.to_lowercase().eq(b.to_lowercase())` (including multi-scalar
+/// lowercase expansions such as `İ` U+0130 -> `i\u{0307}`).
+pub fn text_match_same(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if case_sensitive || a == b {
+        return a == b
+    }
+    if a < 128u32 && b < 128u32 {
+        let la: u32 = if a >= 65u32 && a <= 90u32 { a + 32u32 } else { a }
+        let lb: u32 = if b >= 65u32 && b <= 90u32 { b + 32u32 } else { b }
+        return la == lb
+    }
+    std.text.lower(std.text.from_scalar(a)) == std.text.lower(std.text.from_scalar(b))
+}
+
+/// One element of an Excel `*`, `?`, `~` wildcard pattern.
+@derive(Copy, Eq, Hash, Show)
+pub enum WildcardToken {
+    /// `*`: any number of characters.
+    Star
+    /// `?`: one character.
+    Any
+    /// The character itself.
+    Char { ch: u32 }
+    /// The character after `~`, taken literally; `.None` at the end of the pattern
+    /// (which matches a literal `~`).
+    Escape { ch: Option<u32> }
+}
+
+/// Whether `tok` stands for the character `actual`.
+pub fn WildcardToken.matches_char(tok: WildcardToken, actual: u32, case_sensitive: bool) -> bool {
+    match tok {
+        .Any => true
+        .Char { ch } => text_match_same(actual, ch, case_sensitive)
+        .Escape { ch } => text_match_same(actual, ch ?? 0x7Eu32, case_sensitive)
+        .Star => false
+    }
+}
+
+/// Whether Excel Replace supports `tok` (documented tilde escapes are `~*`, `~?`, `~~`).
+pub fn WildcardToken.supported_for_replacement(tok: WildcardToken) -> bool {
+    match tok {
+        .Escape { ch } => match ch {
+            .Some(c) => c == 0x2Au32 || c == 0x3Fu32 || c == 0x7Eu32
+            .None => false
+        }
+        _ => true
+    }
+}
+
+priv fn collect_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let len: u64 = s.len()
+    let at: u64 = 0u64
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at = at + d.len
+    }
+    out
+}
+
+/// Parses `pattern` into Excel `*`, `?`, `~` wildcard tokens.
+pub fn wildcard_tokens(pattern: str) -> Vec<WildcardToken> {
+    let out: Vec<WildcardToken> = []
+    let len: u64 = pattern.len()
+    let at: u64 = 0u64
+    while at < len {
+        let d: std.text.Decoded = std.text.decode_char(pattern, at)
+        at = at + d.len
+        let cp: u32 = d.c
+        if cp == 0x2Au32 {
+            out.push(.Star)
+        } else if cp == 0x3Fu32 {
+            out.push(.Any)
+        } else if cp == 0x7Eu32 {
+            if at < len {
+                let next_d: std.text.Decoded = std.text.decode_char(pattern, at)
+                at = at + next_d.len
+                let next_cp: u32 = next_d.c
+                out.push(.Escape { ch: .Some(next_cp) })
+            } else {
+                out.push(.Escape { ch: .None })
+            }
+        } else {
+            out.push(.Char { ch: cp })
+        }
+    }
+    out
+}
+
+/// Returns the literal text of a Find pattern with only text and documented wildcard escapes
+/// (`~*`, `~?`, `~~`). Returns `.None` if wildcards or undocumented tilde escapes appear.
+pub fn literal_pattern(pattern: str) -> Option<str> {
+    let toks: Vec<WildcardToken> = wildcard_tokens(pattern)
+    let out: std.text.Builder = std.text.Builder.with_capacity(pattern.len())
+    let i: u64 = 0u64
+    while i < toks.len() {
+        match toks[i] {
+            .Char { ch } => {
+                let _w: u64 = out.push_scalar(ch)
+            }
+            .Escape { ch: .Some(c) } => {
+                if c == 0x2Au32 || c == 0x3Fu32 || c == 0x7Eu32 {
+                    let _w: u64 = out.push_scalar(c)
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None
+        }
+        i = i + 1u64
+    }
+    .Some(out.finish())
+}
+
+/// Whether `pattern` uses only the documented tilde escapes (`~*`, `~?`, `~~`) for Replace.
+pub fn replacement_pattern_supported(pattern: str) -> bool {
+    let toks: Vec<WildcardToken> = wildcard_tokens(pattern)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        if !toks[i].supported_for_replacement() {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Excel's documented `*`, `?` and `~` pattern matcher, with explicit case sensitivity,
+/// whole-cell vs. substring, and wildcards options.
+pub fn text_matches(
+    text: str,
+    needle: str,
+    case_sensitive: bool,
+    whole_cell: bool,
+    wildcards: bool,
+) -> bool {
+    if needle.len() == 0u64 {
+        return false
+    }
+    if !wildcards {
+        if case_sensitive {
+            return if whole_cell {
+                text == needle
+            } else {
+                std.text.contains(text, needle)
+            }
+        }
+        let tc: Vec<u32> = collect_scalars(text)
+        let nc: Vec<u32> = collect_scalars(needle)
+        if whole_cell {
+            if tc.len() != nc.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < tc.len() {
+                if !text_match_same(tc[i], nc[i], false) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            return true
+        }
+        if nc.len() > tc.len() {
+            return false
+        }
+        let max_start: u64 = tc.len() - nc.len()
+        let start: u64 = 0u64
+        while start <= max_start {
+            let matched: bool = true
+            let j: u64 = 0u64
+            while j < nc.len() {
+                if !text_match_same(tc[start + j], nc[j], false) {
+                    matched = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if matched {
+                return true
+            }
+            start = start + 1u64
+        }
+        return false
+    }
+
+    let raw_toks: Vec<WildcardToken> = wildcard_tokens(needle)
+    let pattern: Vec<WildcardToken> = if whole_cell {
+        move raw_toks
+    } else {
+        let wrapped: Vec<WildcardToken> = Vec.with_capacity(raw_toks.len() + 2u64)
+        wrapped.push(.Star)
+        let wi: u64 = 0u64
+        while wi < raw_toks.len() {
+            wrapped.push(raw_toks[wi])
+            wi = wi + 1u64
+        }
+        wrapped.push(.Star)
+        move wrapped
+    }
+    let tc: Vec<u32> = collect_scalars(text)
+    let at: u64 = 0u64
+    let p: u64 = 0u64
+    let star: Option<u64> = .None
+    let retry: u64 = 0u64
+    while at < tc.len() {
+        if p < pattern.len() && pattern[p].matches_char(tc[at], case_sensitive) {
+            at = at + 1u64
+            p = p + 1u64
+        } else if p < pattern.len() && (pattern[p] is .Star) {
+            star = .Some(p)
+            p = p + 1u64
+            retry = at
+        } else {
+            match star {
+                .Some(previous) => {
+                    retry = retry + 1u64
+                    at = retry
+                    p = previous + 1u64
+                }
+                .None => return false
+            }
+        }
+    }
+    while p < pattern.len() && (pattern[p] is .Star) {
+        p = p + 1u64
+    }
+    p == pattern.len()
+}
+
+// ===========================================================================
+// 2. Detached Evaluation Policy, Context, Table Scope & Formula (detached.rs)
+// ===========================================================================
+
+/// Which stored values a detached consumer is allowed to consume. No policy
+/// admits calculation, effects, graph edges or publication.
+@derive(Copy, Eq, Hash, Show)
+pub enum DetachedReadPolicy {
+    /// A display may inspect historical published values. The outcome makes no
+    /// claim that its inputs are current.
+    PublishedValues
+    /// Read held worksheet values, including permitted file caches. Reading them
+    /// leaves their provenance and calculation obligations in place.
+    DisplayedValues
+    /// A diagnostic or authoring decision refuses stale and external-cache inputs.
+    CurrentValues
+}
+
+/// Reusable precomputed workbook freshness/display snapshot for a batch of
+/// detached evaluations. The dirty closure is computed once for `CurrentValues`.
+pub struct DetachedEvaluationContext {
+    policy: DetachedReadPolicy
+    numeric: calc_value.NumericMode
+    revision: AuthoredRevision
+    lineage: u64
+    edition: u64
+    stale: Vec<calc_value.CellKey>
+    all_values_current: bool
+    progress: Progress
+    spills: SpillIndex
+    displayed: Option<BoundarySnapshot>
+}
+
+priv fn detached_refused(construct: str, owner: str) -> NotModeled {
+    .Evaluation {
+        fault: .NotModelled {
+            construct: construct.clone(),
+            owner: owner.clone(),
+        },
+    }
+}
+
+priv fn detached_clone_displayed(opt: Option<BoundarySnapshot>) -> Option<BoundarySnapshot> {
+    match opt {
+        .Some(snap) => .Some(snap.clone_snapshot())
+        .None => .None
+    }
+}
+
+priv fn detached_make_live_ctx(displayed: Option<BoundarySnapshot>) -> LiveReadContext {
+    let ctx: LiveReadContext = LiveReadContext.standard()
+    ctx.displayed_values = displayed is .Some(_)
+    ctx.boundary_caches = detached_clone_displayed(displayed)
+    ctx
+}
+
+/// Builds a `DetachedEvaluationContext` using `state.published_mode` (or `.Fast`).
+/// Refuses a revision mismatch before any reads.
+pub fn DetachedEvaluationContext.new(
+    state: EngineState,
+    inputs: ModelRoot,
+    policy: DetachedReadPolicy,
+) -> Result<DetachedEvaluationContext, NotModeled> {
+    let mode: calc_value.NumericMode = match state.published_mode {
+        .Some(m) => m.clone()
+        .None => .Fast
+    }
+    DetachedEvaluationContext.new_with_numeric_mode(state, inputs, policy, mode)
+}
+
+/// Builds a `DetachedEvaluationContext` with an explicit `NumericMode`.
+/// Under `CurrentValues`, computes the stale closure once, schedules stale/mode-mismatched/
+/// circular/boundary-cache/imported-cache/legacy-boundary nodes so reads refuse them, and
+/// computes `all_formula_values_current`.
+pub fn DetachedEvaluationContext.new_with_numeric_mode(
+    state: EngineState,
+    inputs: ModelRoot,
+    policy: DetachedReadPolicy,
+    numeric: calc_value.NumericMode,
+) -> Result<DetachedEvaluationContext, NotModeled> {
+    if state.revision() != inputs.revision() {
+        return .Err(detached_refused(
+            "a diagnostic snapshot from another authored revision",
+            "dc-hsa5.6",
+        ))
+    }
+    let stale: Vec<calc_value.CellKey> = match policy {
+        .CurrentValues => match state.stale(inputs) {
+            .Some(xs) => move xs
+            .None => []
+        }
+        .PublishedValues | .DisplayedValues => []
+    }
+    let mode_mismatch: bool = match state.published_mode {
+        .Some(published) => published != numeric
+        .None => false
+    }
+    let all_nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
+    if policy == .CurrentValues && mode_mismatch {
+        let ni: u64 = 0u64
+        while ni < all_nodes.len() {
+            match state.node_anchor(all_nodes[ni]) {
+                .Some(anc) => stale.push(anc)
+                .None => {}
+            }
+            ni = ni + 1u64
+        }
+        stale.sort_unstable()
+        stale.dedup()
+    }
+    let progress: Progress = Progress.new(state.slot_to_key.len())
+    let si: u64 = 0u64
+    while si < stale.len() {
+        match state.node_at(stale[si]) {
+            .Some(node) => progress.schedule(node)
+            .None => {}
+        }
+        si = si + 1u64
+    }
+    let all_values_current: bool = stale.is_empty()
+    if policy == .CurrentValues {
+        let ni: u64 = 0u64
+        while ni < all_nodes.len() {
+            let nid: calc_value.NodeId = all_nodes[ni]
+            let is_current_node: bool = false
+            match state.node_anchor(nid) {
+                .Some(anchor) => {
+                    match state.result(anchor) {
+                        .Some(.Calculated { calculation, .. }) => {
+                            let stamp_qualified: bool = match calculation.stamp() {
+                                .Some(st) => st.reads.uses_boundary_cache
+                                    || st.reads.uses_imported_cache
+                                    || st.reads.legacy_boundary
+                                .None => false
+                            }
+                            let qualified: bool = calculation.held_by_circular_rule()
+                                || calculation.boundary_cache
+                                || calculation.imported_cache
+                                || stamp_qualified
+                            if qualified {
+                                progress.schedule(nid)
+                            }
+                            is_current_node = !qualified && !calculation.reads_external_links()
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+            all_values_current = all_values_current && is_current_node
+            ni = ni + 1u64
+        }
+    }
+    let displayed: Option<BoundarySnapshot> = if policy == .DisplayedValues {
+        .Some(BoundarySnapshot.capture(
+            state,
+            inputs,
+            .Range { areas: [] },
+            std.BTreeSet.new(),
+        ))
+    } else {
+        .None
+    }
+    .Ok(DetachedEvaluationContext {
+        policy,
+        numeric: numeric.clone(),
+        revision: inputs.revision(),
+        lineage: inputs.lineage(),
+        edition: inputs.edition(),
+        stale: move stale,
+        all_values_current,
+        progress: move progress,
+        spills: SpillIndex.new(),
+        displayed: move displayed,
+    })
+}
+
+pub fn DetachedEvaluationContext.policy(ctx: DetachedEvaluationContext) -> DetachedReadPolicy {
+    ctx.policy
+}
+
+pub fn DetachedEvaluationContext.numeric_mode(
+    ctx: DetachedEvaluationContext,
+) -> view calc_value.NumericMode {
+    ctx.numeric
+}
+
+/// Available only for a `CurrentValues` context; historical display contexts do not
+/// compute freshness.
+pub fn DetachedEvaluationContext.stale_cells(
+    ctx: DetachedEvaluationContext,
+) -> Option<[calc_value.CellKey]> {
+    if ctx.policy == .CurrentValues {
+        .Some(ctx.stale.view_of())
+    } else {
+        .None
+    }
+}
+
+/// Conservative admission for an aggregate consumer without its own executed read
+/// certificate. Refusals, file/held/qualified caches and stale results fail.
+pub fn DetachedEvaluationContext.all_formula_values_current(
+    ctx: DetachedEvaluationContext,
+) -> Option<bool> {
+    if ctx.policy == .CurrentValues {
+        .Some(ctx.all_values_current)
+    } else {
+        .None
+    }
+}
+
+/// Bind against this snapshot's callable metadata without granting an executable runtime.
+pub fn DetachedEvaluationContext.compile(
+    _ctx: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+    form: calc_syntax.FormulaForm,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_in(inputs, text, origin, form, .Some(state.callables.clone()))
+}
+
+/// Read a cell through the same freshness and occupancy policy as expressions in `ctx`.
+pub fn DetachedEvaluationContext.read_cell(
+    ctx: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Result<calc_value.CalcValue, NotModeled> {
+    if state.revision() != ctx.revision
+        || inputs.revision() != ctx.revision
+        || inputs.lineage() != ctx.lineage
+        || inputs.edition() != ctx.edition
+    {
+        return .Err(detached_refused(
+            "a diagnostic snapshot from another authored revision",
+            "dc-hsa5.6",
+        ))
+    }
+    if (inputs.sheet_by_id(at.sheet()) is .None)
+        && (inputs.definitions.external_sheet(at.sheet()) is .None)
+    {
+        return .Err(.Evaluation { fault: .MissingInput { cell: at } })
+    }
+    let lctx: LiveReadContext = detached_make_live_ctx(ctx.displayed)
+    let eff: ReadEffects = ReadEffects.new(.None)
+    let waited: bool = false
+    let outcome: calc_fml.CellReadOutcome = try {
+        live_read_cell(
+            state,
+            inputs,
+            ctx.progress,
+            ctx.spills,
+            lctx,
+            mut eff,
+            calc_fml.ReadRequest.diagnostic(),
+            at,
+        )?
+    } catch {
+        calc_fml.EvalWait { .. } => {
+            waited = true
+            .Missing
+        }
+    }
+    if waited
+        || (eff.uncomputed is .Some(_))
+        || (ctx.policy == .CurrentValues && eff.external)
+    {
+        return .Err(.Evaluation { fault: .MissingInput { cell: at } })
+    }
+    match outcome {
+        .Value { value } => .Ok(move value)
+        .Blank => .Ok(calc_value.CalcValue.empty())
+        .Missing => .Err(.Evaluation { fault: .MissingInput { cell: at } })
+        .Denied { denial } => .Err(.Evaluation {
+            fault: .NotModelled {
+                construct: denial.construct,
+                owner: denial.owner,
+            },
+        })
+        .Contract { error } => .Err(.Evaluation { fault: .ReadContract { error } })
+    }
+}
+
+/// The table enclosing `at`, as a canonical key (`\u{2}r1,c1:r2,c2` or `\u{2}` outside tables).
+/// Matches Rust `recalc::own_table_key`.
+priv fn detached_own_table_key(inputs: ModelRoot, at: calc_value.CellKey) -> str {
+    let tables: [Table] = inputs.definitions.tables_view()
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].area.contains(at) {
+            let first: calc_value.CellKey = tables[i].area.first()
+            let last: calc_value.CellKey = tables[i].area.last()
+            return "\u{2}${first.row()},${first.column()}:${last.row()},${last.column()}"
+        }
+        i = i + 1u64
+    }
+    "\u{2}"
+}
+
+/// The tables a detached formula was bound to: its plan holds their cells, not their names.
+@derive(Eq, Hash, Show)
+pub struct TablesUsed {
+    pub named: bool
+    /// Key of the table around the caller when unqualified structured refs (e.g. `[Qty]`)
+    /// were bound, or `.None` if no enclosing-table lookup occurred.
+    pub own: Option<str>
+}
+
+pub fn TablesUsed.empty() -> TablesUsed {
+    TablesUsed { named: false, own: .None }
+}
+
+impl std.Default for TablesUsed {
+    fn default() -> TablesUsed { TablesUsed.empty() }
+}
+
+pub fn TablesUsed.of(
+    used: CatalogTables,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> TablesUsed {
+    let own: Option<str> = if used.own {
+        .Some(detached_own_table_key(inputs, at))
+    } else {
+        .None
+    }
+    TablesUsed { named: used.named, own }
+}
+
+/// Whether a formula compiled against `compiled_tables` at its original anchor still binds
+/// to the exact same table cells when evaluated at `at` over `inputs` (`kept_results.rs:527`).
+pub fn TablesUsed.stand(
+    t: TablesUsed,
+    compiled_tables: [Table],
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> bool {
+    let any: bool = t.named || (t.own is .Some(_))
+    if any && !same_table_bindings(compiled_tables, inputs.definitions.tables_view()) {
+        return false
+    }
+    match t.own {
+        .Some(own_key) => own_key == detached_own_table_key(inputs, at)
+        .None => true
+    }
+}
+
+/// Evidence from an explicit diagnostic; it installs no cell or shared name result.
+@derive(Eq, Show)
+pub struct DetachedNameEvaluation {
+    /// Computed value or typed refusal for this evaluation.
+    pub outcome: Result<calc_value.CalcValue, NotModeled>
+    /// Arithmetic policy used by the evaluator.
+    pub numeric: calc_value.NumericMode
+    /// Present for a selected, admitted name pass; never a synthetic cell root.
+    pub root: Option<NameInvocationId>
+    /// Calculation inputs observed by the invocation.
+    pub inputs: CalculationInputVersion
+    /// The supplied owner clock, not an implicit time sample during evaluation.
+    pub clock: Option<f64>
+    /// Random draws recorded by the evaluation.
+    pub random_draws: RandomDrawEvidence
+    /// Definition invocations executed during the evaluation.
+    pub invocations: Vec<calc_fml.NameInvocation>
+    /// Number of additional definition invocations omitted from the retained evidence.
+    pub omitted: u64
+}
+
+/// A formula compiled for detached evaluation: its text read in A1 notation for a formula
+/// at `origin`, to be placed at any valid cell without staging or publishing into the graph.
+pub struct DetachedFormula {
+    reference_result: bool
+    plan: calc_fml.CompiledPlan
+    compiled_revision: AuthoredRevision
+    compiled_lineage: u64
+    compiled_edition: u64
+    compiled_definitions: Definitions
+    caller_sheet: calc_value.SheetId
+    selected_name: Option<calc_fml.BoundName>
+    tables: TablesUsed
+}
+
+pub fn DetachedFormula.clone_formula(f: DetachedFormula) -> DetachedFormula {
+    DetachedFormula {
+        reference_result: f.reference_result,
+        plan: f.plan.clone(),
+        compiled_revision: f.compiled_revision,
+        compiled_lineage: f.compiled_lineage,
+        compiled_edition: f.compiled_edition,
+        compiled_definitions: f.compiled_definitions.clone(),
+        caller_sheet: f.caller_sheet,
+        selected_name: f.selected_name,
+        tables: f.tables.clone(),
+    }
+}
+
+pub fn DetachedFormula.plan_view(f: DetachedFormula) -> view calc_fml.CompiledPlan { f.plan }
+pub fn DetachedFormula.selected_name(f: DetachedFormula) -> Option<calc_fml.BoundName> { f.selected_name }
+pub fn DetachedFormula.caller_sheet(f: DetachedFormula) -> calc_value.SheetId { f.caller_sheet }
+pub fn DetachedFormula.is_reference_result(f: DetachedFormula) -> bool { f.reference_result }
+pub fn DetachedFormula.tables_used(f: DetachedFormula) -> view TablesUsed { f.tables }
+
+/// Compiles `text` (A1 notation, without leading `=`) as a legacy formula at `origin`.
+pub fn DetachedFormula.compile(
+    inputs: ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_in(inputs, text, origin, .Legacy, .None)
+}
+
+/// Compiles `text` (A1 notation, without leading `=`) in dynamic-array form at `origin`.
+pub fn DetachedFormula.compile_dynamic(
+    inputs: ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_in(inputs, text, origin, .Dynamic, .None)
+}
+
+/// Compiles `text` in dynamic-array form with registered callable bindings.
+pub fn DetachedFormula.compile_dynamic_with_bindings(
+    inputs: ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+    functions: calc_fml.CallableBindings,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_in(inputs, text, origin, .Dynamic, .Some(functions.clone()))
+}
+
+priv fn DetachedFormula.compile_in(
+    inputs: ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+    form: calc_syntax.FormulaForm,
+    functions: Option<calc_fml.CallableBindings>,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    let source: str = "=$text"
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(origin)
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.new())
+    let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> = provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+    } {
+        match functions {
+            .Some(bindings) => calc_fml.compile_loaded_with(tree, anchor, form, bindings)
+            .None => calc_fml.compile_loaded(tree, anchor, form)
+        }
+    }
+    let cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    match compiled {
+        .Ok(plan) => .Ok(DetachedFormula {
+            reference_result: false,
+            plan: move plan,
+            compiled_revision: inputs.revision(),
+            compiled_lineage: inputs.lineage(),
+            compiled_edition: inputs.edition(),
+            compiled_definitions: inputs.definitions.clone(),
+            caller_sheet: origin.sheet(),
+            selected_name: .None,
+            tables: TablesUsed.of(cat_done.tables, inputs, origin),
+        })
+        .Err(error) => .Err(.Compile { error })
+    }
+}
+
+/// Preserve a reference result so the caller can inspect which cells were returned.
+pub fn DetachedFormula.with_reference_result(move f: DetachedFormula) -> DetachedFormula {
+    f.reference_result = true
+    f
+}
+
+priv fn any_callable_binding_invalid(
+    callables: calc_fml.CallableBindings,
+    proofs: [calc_fml.CallableBindingProof],
+) -> bool {
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        if !callables.validates(proofs[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn DetachedFormula.validate_inputs(
+    f: DetachedFormula,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    current: bool,
+) -> Result<(), NotModeled> {
+    let expired: bool = state.revision() != inputs.revision()
+        || inputs.lineage() != f.compiled_lineage
+        || (inputs.sheet_by_id(at.sheet()) is .None)
+        || (at.sheet() != f.caller_sheet && !f.plan.name_bindings().is_empty())
+        || (current
+            && (inputs.revision() != f.compiled_revision
+                || at.sheet() != f.caller_sheet
+                || inputs.edition() != f.compiled_edition
+                || inputs.definitions != f.compiled_definitions
+                || any_callable_binding_invalid(state.callables, f.plan.callable_bindings())))
+        || !name_bindings_valid(inputs, f.plan.name_bindings())
+        || !f.tables.stand(f.compiled_definitions.tables_view(), inputs, at)
+    if expired {
+        return .Err(detached_refused(
+            "a detached formula with expired model, caller, name, table or callable bindings",
+            "dc-hsa5.6",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn DetachedFormula.validate_context(
+    f: DetachedFormula,
+    context: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Result<(), NotModeled> {
+    if state.revision() != context.revision
+        || inputs.revision() != context.revision
+        || inputs.lineage() != context.lineage
+        || inputs.edition() != context.edition
+    {
+        return .Err(detached_refused(
+            "a diagnostic snapshot from another authored revision",
+            "dc-hsa5.6",
+        ))
+    }
+    f.validate_inputs(state, inputs, at, context.policy == .CurrentValues)
+}
+
+/// Core detached evaluation runner using ambient `RandomSource`, `WeekState`,
+/// `EvalObserver`, `UserEffectsSink`, and `ConditionalObserver` services.
+priv fn DetachedFormula.evaluate_with_services(
+    f: DetachedFormula,
+    context: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    placed: bool,
+    lotus: bool,
+) -> Result<calc_value.CalcValue, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_func.RandomSource,
+    calc_func.WeekState,
+    calc_func.ConditionalObserver,
+    calc_fml.EvalObserver,
+    calc_fml.UserEffectsSink,
+} {
+    match f.validate_context(context, state, inputs, at) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(move e)
+    }
+    let instance: calc_fml.FormulaInstance =
+        calc_fml.instantiate(f.plan, calc_fml.FormulaAnchor.from_cell(at))
+    let lctx: LiveReadContext = detached_make_live_ctx(context.displayed)
+    let eff: ReadEffects = ReadEffects.new(.None)
+    eff.caller_lotus = lotus
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(move eff)
+    let lines: Lines = Lines.new()
+    let eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        context.numeric,
+        state.environment(),
+        calc_fml.ReadRequest.diagnostic(),
+    )
+    if placed {
+        eval_ctx = eval_ctx.placed_in_cell()
+    }
+    if lotus {
+        eval_ctx = eval_ctx.with_lotus_evaluation()
+    }
+    if f.reference_result {
+        eval_ctx = eval_ctx.with_reference_result()
+    }
+    let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let waited: bool = false
+    let outcome: Result<calc_value.CalcValue, calc_fml.EvalFault> = provide {
+        SnapshotCatalog(inputs),
+        SheetRead.Live(state, inputs, context.progress, context.spills, lctx, eff_mtx, lines),
+        calc_fml.ReadTraceControl.Null,
+        calc_fml.SpillCheck.None,
+        calc_fml.RtdCut.Null,
+        calc_fml.RtdConnector.Null,
+        calc_fml.UserFunctionHost.Null,
+        calc_fml.UserFunctions.Null,
+        calc_fml.ReferenceHandlesService.Null,
+        calc_fml.CachedSheetRead.None,
+        EngineHostFacts(state, inputs),
+        calc_func.CubeProvider.Null,
+    } {
+        try {
+            calc_fml.evaluate(instance, mut scratch, eval_ctx)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                waited = true
+                .Err(.NotModelled {
+                    construct: "a detached formula that reads a formula cell with no published value",
+                    owner: "dc-hsa5",
+                })
+            }
+        }
+    }
+    lines.release()
+    let eff_done: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    if waited || (eff_done.uncomputed is .Some(_)) {
+        return .Err(detached_refused(
+            "a detached formula that reads a formula cell with no published value",
+            "dc-hsa5",
+        ))
+    }
+    if context.policy == .CurrentValues && eff_done.external {
+        return .Err(detached_refused(
+            "a detached current-value evaluation that consumes unresolved external-link cache values",
+            "dc-hsa5.6",
+        ))
+    }
+    match outcome {
+        .Ok(v) => .Ok(move v)
+        .Err(fault) => .Err(.Evaluation { fault })
+    }
+}
+
+/// Evaluates `f` placed at `at` against published values in `(state, inputs)`.
+pub fn DetachedFormula.evaluate(
+    f: DetachedFormula,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Result<calc_value.CalcValue, NotModeled> needs { calc_soft87.Fpu, calc_func.Collation } {
+    let ctx: DetachedEvaluationContext = match DetachedEvaluationContext.new(
+        state,
+        inputs,
+        .PublishedValues,
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    f.evaluate_in(ctx, state, inputs, at)
+}
+
+/// Evaluates `f` placed at `at` using a reusable `DetachedEvaluationContext`.
+pub fn DetachedFormula.evaluate_in(
+    f: DetachedFormula,
+    context: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Result<calc_value.CalcValue, NotModeled> needs { calc_soft87.Fpu, calc_func.Collation } {
+    provide {
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_fml.EvalObserver.Null,
+        calc_fml.UserEffectsSink.Null,
+    } {
+        f.evaluate_with_services(context, state, inputs, at, false, false)
+    }
+}
+
+priv fn detached_name_pass(
+    state: EngineState,
+    definition: calc_fml.BoundName,
+    at: calc_value.CellKey,
+) -> (NameInvocationId, RecordedRandom) {
+    let workbook: WorkbookInstanceId = state.workbook_instance()
+    let sequence: u64 = state.allocate_tick()
+    let inv: NameInvocationId = NameInvocationId {
+        pass: CalcPassId {
+            command: CalcCommandId {
+                domain_incarnation: workbook.document,
+                sequence,
+            },
+            ordinal: 0u32,
+            reason: .Initial,
+        },
+        workbook,
+        locus: NameEvaluationLocus {
+            definition,
+            caller: at,
+        },
+        evaluation: 0u64,
+        call_site: 0u32,
+        occurrence: [],
+        reason: .NewCommandDemand,
+    }
+    let rec: RecordedRandom = RecordedRandom.new(
+        RandomStream.new(state.random_seed(), sequence, at),
+    )
+    (move inv, move rec)
+}
+
+/// Evaluates `f` over `CurrentValues` while retaining bounded name-body invocation
+/// evidence and random draws (when `f` was compiled as a selected name).
+pub fn DetachedFormula.evaluate_with_name_evidence(
+    f: DetachedFormula,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    numeric: calc_value.NumericMode,
+) -> DetachedNameEvaluation needs { calc_soft87.Fpu, calc_func.Collation } {
+    let effects_mtx: std.sync.Mutex<calc_fml.UserFunctionEffects> =
+        std.sync.Mutex.new(calc_fml.UserFunctionEffects.new())
+    let root: Option<NameInvocationId> = .None
+    let random_draws: RandomDrawEvidence = RandomDrawEvidence.empty()
+    let outcome: Result<calc_value.CalcValue, NotModeled> = match DetachedEvaluationContext.new_with_numeric_mode(
+        state,
+        inputs,
+        .CurrentValues,
+        numeric,
+    ) {
+        .Err(e) => .Err(move e)
+        .Ok(context) => match f.validate_context(context, state, inputs, at) {
+            .Err(e) => .Err(move e)
+            .Ok(()) => match f.selected_name {
+                .Some(def) => {
+                    let (identity, rec): (NameInvocationId, RecordedRandom) =
+                        detached_name_pass(state, def, at)
+                    root = .Some(move identity)
+                    let rec_mtx: std.sync.Mutex<RecordedRandom> = std.sync.Mutex.new(move rec)
+                    let res: Result<calc_value.CalcValue, NotModeled> = provide {
+                        RecordedEngineRandom(rec_mtx),
+                        calc_func.WeekState.Null,
+                        calc_func.ConditionalObserver.Null,
+                        calc_fml.EvalObserver.Null,
+                        calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+                    } {
+                        f.evaluate_with_services(context, state, inputs, at, false, false)
+                    }
+                    let rec_done: RecordedRandom = std.sync.Mutex.into_inner(move rec_mtx)
+                    random_draws = rec_done.into_evidence()
+                    res
+                }
+                .None => provide {
+                    calc_func.RandomSource.Null,
+                    calc_func.WeekState.Null,
+                    calc_func.ConditionalObserver.Null,
+                    calc_fml.EvalObserver.Null,
+                    calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+                } {
+                    f.evaluate_with_services(context, state, inputs, at, false, false)
+                }
+            }
+        }
+    }
+    let eff_done: calc_fml.UserFunctionEffects = std.sync.Mutex.into_inner(move effects_mtx)
+    let clock: Option<f64> = match state.environment() {
+        .Some(env) => env.now
+        .None => .None
+    }
+    DetachedNameEvaluation {
+        outcome: move outcome,
+        numeric: numeric.clone(),
+        root: move root,
+        inputs: state.input_version(),
+        clock,
+        random_draws: move random_draws,
+        invocations: move eff_done.name_invocations,
+        omitted: eff_done.omitted_name_invocations,
+    }
+}
+
+/// Reads a bound cell formula over `CurrentValues` with conditional-aggregate observation,
+/// honoring the sheet's `lotus_evaluation` flag (`kept_results.rs:731`).
+/// The caller provides its `calc_func.ConditionalObserver` layer via Blood's service system.
+pub fn DetachedFormula.observe_conditional(
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    numeric: calc_value.NumericMode,
+) -> Result<calc_value.CalcValue, NotModeled> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_func.ConditionalObserver,
+} {
+    let plan_opt: Option<calc_fml.CompiledPlan> = match state.node_at(at) {
+        .Some(nid) => match state.bindings.get_view(nid) {
+            .Some(.Placed { instance, .. }) => .Some(instance.plan_view().to_owned())
+            _ => match state.node_view(nid) {
+                .Some(node) => match node.cached_instance() {
+                    .Some(inst) => .Some(inst.plan_view().to_owned())
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(plan) = plan_opt else {
+        return .Err(detached_refused(
+            "conditional inspection of an unbound formula",
+            "dc-b67gh",
+        ))
+    }
+    let formula: DetachedFormula = DetachedFormula {
+        reference_result: false,
+        plan: move plan,
+        compiled_revision: inputs.revision(),
+        compiled_lineage: inputs.lineage(),
+        compiled_edition: inputs.edition(),
+        compiled_definitions: inputs.definitions.clone(),
+        caller_sheet: at.sheet(),
+        selected_name: .None,
+        // Compiled by the state for this cell and this revision.
+        tables: TablesUsed.empty(),
+    }
+    let context: DetachedEvaluationContext = match DetachedEvaluationContext.new_with_numeric_mode(
+        state,
+        inputs,
+        .CurrentValues,
+        numeric,
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    let lotus: bool = match inputs.sheet_by_id(at.sheet()) {
+        .Some(sh) => sh.lotus_evaluation()
+        .None => false
+    }
+    provide {
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_fml.EvalObserver.Null,
+        calc_fml.UserEffectsSink.Null,
+    } {
+        formula.evaluate_with_services(context, state, inputs, at, false, lotus)
+    }
+}
+
+// ===========================================================================
+// 3. Detached Defined-Name Inspection (detached_name.rs)
+// ===========================================================================
+
+/// A spelling whose source identity would be lost if displayed only as its bound area.
+@derive(Eq, Hash, Show)
+pub struct DependencySpelling {
+    /// The area the ordinary reference binder placed for this source.
+    pub area: calc_value.GridArea
+    /// Worksheet spelling of the structured or spill reference.
+    pub spelling: str
+    /// Whether the area identifies a spill anchor.
+    pub spill: bool
+}
+
+priv const DETACHED_NAME_INSPECTION: str = "__DnaCalcNameInspection"
+
+priv fn detached_spill_operand(
+    tree: calc_syntax.SyntaxTree,
+    id: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.SyntaxNodeId> {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(id)
+    if node.kind == .PostfixExpr && node.children.len() == 2u64 {
+        match (node.children[0u64], node.children[1u64]) {
+            (.Node(operand), .Token(op_id)) => {
+                let op: view calc_syntax.Token = tree.token_view(op_id)
+                if op.kind == .Hash {
+                    return .Some(operand)
+                }
+            }
+            _ => {}
+        }
+    }
+    if node.kind == .CallExpr && node.children.len() == 2u64 {
+        match (node.children[0u64], node.children[1u64]) {
+            (.Token(callee_id), .Node(args_id)) => {
+                let callee: view calc_syntax.Token = tree.token_view(callee_id)
+                if std.text.eq_ignore_ascii_case(callee.text, "_xlfn.ANCHORARRAY") {
+                    let args: view calc_syntax.SyntaxNodeData = tree.node_view(args_id)
+                    let found: Option<calc_syntax.SyntaxNodeId> = .None
+                    let i: u64 = 0u64
+                    while i < args.children.len() {
+                        match args.children[i] {
+                            .Node(child_id) => {
+                                if found is .Some(_) {
+                                    return .None
+                                }
+                                found = .Some(child_id)
+                            }
+                            .Token(_) => {}
+                        }
+                        i = i + 1u64
+                    }
+                    return found
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Wrapping `ReferenceCatalog` binding `__DnaCalcNameInspection` to a specific `NameNode`
+/// by identity (even when a workbook-scoped name is shadowed on the caller sheet), while
+/// forwarding all other lookups and table-usage tracking to `SnapshotCatalogWith`.
+priv layer DetachedSelectedNameCatalog(
+    selected: view NameNode,
+    is_root: view std.sync.Mutex<bool>,
+): calc_fml.ReferenceCatalog needs { calc_fml.ReferenceCatalog } {
+    fn defined_name(name: str, scope: calc_fml.NameScope) -> calc_fml.NameDefinition {
+        let active: bool = std.sync.Mutex.with(is_root) { r => r }
+        if active && name == DETACHED_NAME_INSPECTION {
+            if selected.definition.function
+                || selected.definition.vb_procedure
+                || selected.definition.xlm
+            {
+                .NotModelled
+            } else {
+                .Formula { text: selected.definition.formula.clone() }
+            }
+        } else {
+            calc_fml.ReferenceCatalog.defined_name(name, scope)
+        }
+    }
+    fn name_binding(
+        name: str,
+        scope: calc_fml.NameScope,
+        parent: Option<calc_value.NameId>,
+    ) -> Option<calc_fml.NameBindingProof> {
+        let root_call: bool = name == DETACHED_NAME_INSPECTION && (parent is .None)
+        std.sync.Mutex.with(is_root) { mut r => r = root_call }
+        if root_call {
+            .Some(calc_fml.NameBindingProof {
+                resolved: .Some(calc_fml.BoundName {
+                    id: selected.id,
+                    version: selected.version,
+                    scope: selected.definition.scope,
+                }),
+                probes: [],
+                parent: .None,
+            })
+        } else {
+            calc_fml.ReferenceCatalog.name_binding(name, scope, parent)
+        }
+    }
+    ..
+}
+
+priv fn detached_span_plain(
+    span: calc_syntax.TextSpan,
+    spill_ranges: [calc_syntax.TextSpan],
+) -> bool {
+    let end: u64 = calc_syntax.TextSpan.end(span)
+    let i: u64 = 0u64
+    while i < spill_ranges.len() {
+        let sr: calc_syntax.TextSpan = spill_ranges[i]
+        if sr.start <= span.start && calc_syntax.TextSpan.end(sr) >= end {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn detached_decode_utf16_strict(units: [u16]) -> Option<str> {
+    try {
+        .Some(std.utf16.utf16_to_utf8_strict(units)?)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn detached_unwrap_grouping(
+    tree: calc_syntax.SyntaxTree,
+    start: calc_syntax.SyntaxNodeId,
+) -> Option<calc_syntax.SyntaxNodeId> {
+    let cur: calc_syntax.SyntaxNodeId = start
+    while tree.node_view(cur).kind == .GroupingExpr {
+        match tree.first_child_node(cur) {
+            .Some(child) => cur = child
+            .None => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn detached_push_child_nodes(
+    tree: calc_syntax.SyntaxTree,
+    id: calc_syntax.SyntaxNodeId,
+    mut stack: Vec<calc_syntax.SyntaxNodeId>,
+) {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(id)
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        match node.children[i] {
+            .Node(child_id) => stack.push(child_id)
+            .Token(_) => {}
+        }
+        i = i + 1u64
+    }
+}
+
+/// Scalar operands in `text` at `at` that can be replaced without changing their enclosing
+/// Excel expression (plain 1-cell worksheet refs and stable 1-cell non-spill defined names).
+pub fn DetachedFormula.scalar_reference_sites(
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    text: str,
+    callables: calc_fml.CallableBindings,
+) -> Vec<(calc_syntax.TextSpan, calc_value.CellKey)> needs { calc_soft87.Fpu } {
+    let form: calc_syntax.FormulaForm = match inputs.cell(at) {
+        .Some(.Formula { value }) => value.form()
+        _ => return []
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return []
+    }
+    let spill_ranges: Vec<calc_syntax.TextSpan> = []
+    let stack: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !stack.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { stack.pop()? } catch { std.NotFound => break }
+        if detached_spill_operand(tree, nid) is .Some(_) {
+            spill_ranges.push(tree.node_view(nid).span)
+        } else {
+            detached_push_child_nodes(tree, nid, mut stack)
+        }
+    }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let bound_sites: Vec<calc_fml.ReferenceSite> = provide {
+        SnapshotCatalog(inputs),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    let sites: Vec<(calc_syntax.TextSpan, calc_value.CellKey)> = []
+    let i: u64 = 0u64
+    while i < bound_sites.len() {
+        let site: view calc_fml.ReferenceSite = bound_sites[i]
+        if !site.structured
+            && !site.this_row
+            && detached_span_plain(site.span, spill_ranges.view_of())
+        {
+            match site.binding {
+                .Ok(op) => match op.instantiate(anchor) {
+                    .Ok(area) => {
+                        if area.cell_count() == 1u64 {
+                            sites.push((site.span, area.first()))
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                .Err(_) => {}
+            }
+        }
+        i = i + 1u64
+    }
+    let analysis_res: Result<calc_fml.NameAnalysis, calc_fml.CompileError> = provide {
+        SnapshotCatalog(inputs),
+    } {
+        calc_fml.analyze_loaded_names(tree, .A1, anchor, form, callables)
+    }
+    match analysis_res {
+        .Ok(analysis) => {
+            let ui: u64 = 0u64
+            while ui < analysis.uses.len() {
+                let usage: view calc_fml.NameUse = analysis.uses[ui]
+                if (usage.context.definition is .None)
+                    && detached_span_plain(usage.span, spill_ranges.view_of())
+                {
+                    match usage.resolved {
+                        .Some(bound) => {
+                            match DetachedFormula.stable_name_source(inputs, bound.id) {
+                                .Some((area, spill)) => {
+                                    if !spill && area.cell_count() == 1u64 {
+                                        sites.push((usage.span, area.first()))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                ui = ui + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    // Sort by (span.start, span.end()) and dedup
+    let n: u64 = sites.len()
+    let si: u64 = 1u64
+    while si < n {
+        let key: (calc_syntax.TextSpan, calc_value.CellKey) = sites[si]
+        let key_start: u64 = key.0.start
+        let key_end: u64 = calc_syntax.TextSpan.end(key.0)
+        let j: u64 = si
+        while j > 0u64 {
+            let prev: (calc_syntax.TextSpan, calc_value.CellKey) = sites[j - 1u64]
+            let ps: u64 = prev.0.start
+            let pe: u64 = calc_syntax.TextSpan.end(prev.0)
+            let greater: bool = ps > key_start
+                || (ps == key_start && pe > key_end)
+                || (ps == key_start && pe == key_end && prev.1 > key.1)
+            if greater {
+                sites[j] = prev
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        sites[j] = key
+        si = si + 1u64
+    }
+    let deduped: Vec<(calc_syntax.TextSpan, calc_value.CellKey)> = Vec.with_capacity(sites.len())
+    let di: u64 = 0u64
+    while di < sites.len() {
+        let cur: (calc_syntax.TextSpan, calc_value.CellKey) = sites[di]
+        let dup: bool = !deduped.is_empty() && deduped[deduped.len() - 1u64] == cur
+        if !dup {
+            deduped.push(cur)
+        }
+        di = di + 1u64
+    }
+    deduped
+}
+
+/// A bare single-cell worksheet reference whose value is the formula result of cell `at`.
+pub fn DetachedFormula.direct_reference(
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Option<calc_value.CellKey> {
+    let units: Vec<u16> = match inputs.cell(at) {
+        .Some(.Formula { value }) => std.slice.to_vec<u16>(value.rendered().utf16_code_units())
+        _ => return .None
+    }
+    let .Some(text) = detached_decode_utf16_strict(units.view_of()) else { return .None }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return .None
+    }
+    let .Some(expr_id) = tree.expression_id() else { return .None }
+    let .Some(expr_id) = detached_unwrap_grouping(tree, expr_id) else { return .None }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let sites: Vec<calc_fml.ReferenceSite> = provide {
+        SnapshotCatalog(inputs),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    if sites.len() != 1u64 {
+        return .None
+    }
+    let site: view calc_fml.ReferenceSite = sites[0u64]
+    if site.span != tree.node_view(expr_id).span || site.this_row {
+        return .None
+    }
+    match site.binding {
+        .Ok(op) => match op.instantiate(anchor) {
+            .Ok(area) => if area.cell_count() == 1u64 { .Some(area.first()) } else { .None }
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Binds explicit structured-table and spill (`A1#` / `_xlfn.ANCHORARRAY`) operands in the
+/// authored formula at `at` for graph display.
+pub fn DetachedFormula.dependency_spellings(
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Vec<DependencySpelling> {
+    let units: Vec<u16> = match inputs.cell(at) {
+        .Some(.Formula { value }) => std.slice.to_vec<u16>(value.rendered().utf16_code_units())
+        _ => return []
+    }
+    let .Some(text) = detached_decode_utf16_strict(units.view_of()) else { return [] }
+    let upper: str = std.text.ascii_upper_str(text)
+    if !std.text.contains(text, "[")
+        && !std.text.contains(text, "#")
+        && !std.text.contains(upper, "ANCHORARRAY")
+    {
+        return []
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return []
+    }
+    let spills: Set<calc_syntax.TextSpan> = Set.new()
+    let pending: Vec<calc_syntax.SyntaxNodeId> = [tree.root_id()]
+    while !pending.is_empty() {
+        let nid: calc_syntax.SyntaxNodeId = try { pending.pop()? } catch { std.NotFound => break }
+        match detached_spill_operand(tree, nid) {
+            .Some(operand_id) => {
+                let cur: calc_syntax.SyntaxNodeId = operand_id
+                while tree.node_view(cur).kind == .GroupingExpr {
+                    match tree.first_child_node(cur) {
+                        .Some(child) => cur = child
+                        .None => break
+                    }
+                }
+                let _ins: bool = spills.insert(tree.node_view(cur).span)
+            }
+            .None => {}
+        }
+        detached_push_child_nodes(tree, nid, mut pending)
+    }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let sites: Vec<calc_fml.ReferenceSite> = provide {
+        SnapshotCatalog(inputs),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    let out: Vec<DependencySpelling> = []
+    let i: u64 = 0u64
+    while i < sites.len() {
+        let site: view calc_fml.ReferenceSite = sites[i]
+        match site.binding {
+            .Ok(op) => match op.instantiate(anchor) {
+                .Ok(area) => {
+                    let is_spill: bool = area.cell_count() == 1u64 && spills.contains(site.span)
+                    if is_spill || site.structured {
+                        let start: u64 = site.span.start
+                        let end: u64 = calc_syntax.TextSpan.end(site.span)
+                        if end <= units.len() {
+                            match detached_decode_utf16_strict(units.view_of()[start..end]) {
+                                .Some(raw_sp) => {
+                                    let spelling: str = if is_spill {
+                                        "${raw_sp}#"
+                                    } else {
+                                        move raw_sp
+                                    }
+                                    out.push(DependencySpelling {
+                                        area,
+                                        spelling: move spelling,
+                                        spill: is_spill,
+                                    })
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// The areas an authored formula writes, bound as text (including arguments of calls that
+/// compile to `#NAME?` when no provider is registered).
+pub fn DetachedFormula.written_areas(
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+) -> Vec<calc_value.GridArea> {
+    let units: Vec<u16> = match inputs.cell(at) {
+        .Some(.Formula { value }) => std.slice.to_vec<u16>(value.rendered().utf16_code_units())
+        _ => return []
+    }
+    let .Some(text) = detached_decode_utf16_strict(units.view_of()) else { return [] }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let sites: Vec<calc_fml.ReferenceSite> = provide {
+        SnapshotCatalog(inputs),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    let out: Vec<calc_value.GridArea> = []
+    let i: u64 = 0u64
+    while i < sites.len() {
+        match sites[i].binding {
+            .Ok(op) => match op.instantiate(anchor) {
+                .Ok(area) => out.push(area)
+                .Err(_) => {}
+            }
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn axis_is_absolute(axis: calc_fml.AxisRef) -> bool {
+    axis is .Absolute { .. }
+}
+
+priv fn cell_ref_is_fixed(c: calc_fml.CellRef) -> bool {
+    axis_is_absolute(c.row) && axis_is_absolute(c.column)
+}
+
+/// The literal range or spill anchor named by a stable workbook definition (`(area, is_spill)`).
+/// Relative or calculated targets have no stable area and return `.None`.
+pub fn DetachedFormula.stable_name_source(
+    inputs: ModelRoot,
+    id: calc_value.NameId,
+) -> Option<(calc_value.GridArea, bool)> {
+    let .Some(selected) = inputs.definitions.name_table().get(id) else { return .None }
+    let def: view DefinedName = selected.definition()
+    if def.function || def.vb_procedure || def.xlm {
+        return .None
+    }
+    let local: Option<calc_value.SheetId> = match def.scope {
+        .Workbook => .None
+        .Sheet { sheet } => .Some(sheet)
+    }
+    let sheet: calc_value.SheetId = match local {
+        .Some(s) => s
+        .None => {
+            let shs: [SheetEntry] = inputs.sheets()
+            if shs.is_empty() {
+                return .None
+            }
+            shs[0u64].id()
+        }
+    }
+    let cell_opt: Option<calc_value.CellKey> = try {
+        .Some(calc_value.CellKey.new(sheet, 1u32, 1u32)?)
+    } catch {
+        calc_value.GridError.RowOutOfRange { .. }
+        | calc_value.GridError.ColumnOutOfRange { .. }
+        | calc_value.GridError.SheetMismatch { .. } => .None
+    }
+    let .Some(cell) = cell_opt else { return .None }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(cell)
+    let raw: str = def.formula
+    let body: str = if std.text.starts_with(raw, "=") {
+        let raw_bytes: [u8] = raw
+        try {
+            std.text.from_utf8_slice(raw_bytes[1u64..raw_bytes.len()])?
+        } catch {
+            std.Malformed => raw
+        }
+    } else {
+        raw
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=$body")
+    if !tree.diagnostics.is_empty() {
+        return .None
+    }
+    let .Some(expr_id) = tree.expression_id() else { return .None }
+    let .Some(ref_id) = detached_unwrap_grouping(tree, expr_id) else { return .None }
+    let is_spill: bool = false
+    match detached_spill_operand(tree, ref_id) {
+        .Some(operand_id) => {
+            ref_id = operand_id
+            is_spill = true
+        }
+        .None => {}
+    }
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.new())
+    let root_mtx: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let sites: Vec<calc_fml.ReferenceSite> = provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+        DetachedSelectedNameCatalog(selected, root_mtx),
+    } {
+        calc_fml.bind_references(tree, .A1, anchor)
+    }
+    let _cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let _root_done: bool = std.sync.Mutex.into_inner(move root_mtx)
+    if sites.len() != 1u64 {
+        return .None
+    }
+    let site: view calc_fml.ReferenceSite = sites[0u64]
+    if site.span != tree.node_view(ref_id).span || site.this_row {
+        return .None
+    }
+    let .Ok(operand) = site.binding else { return .None }
+    if operand.sheet == .Anchor && (local is .None) {
+        return .None
+    }
+    let fixed: bool = match operand.shape {
+        .Cell { cell: c } => cell_ref_is_fixed(c)
+        .Area { first, last } => cell_ref_is_fixed(first) && cell_ref_is_fixed(last)
+        .Rows { first, last } | .Columns { first, last } => {
+            axis_is_absolute(first) && axis_is_absolute(last)
+        }
+        .Deleted => false
+    }
+    if !fixed || (is_spill && !(operand.shape is .Cell { .. })) {
+        return .None
+    }
+    match operand.instantiate(anchor) {
+        .Ok(area) => .Some((area, is_spill))
+        .Err(_) => .None
+    }
+}
+
+/// Definition/caller-qualified source evidence from the ordinary name compiler.
+/// Compiles only; runs no user code and creates no evaluation or shared value.
+pub fn DetachedFormula.analyze_name(
+    inputs: ModelRoot,
+    id: calc_value.NameId,
+    anchor: calc_value.CellKey,
+    functions: calc_fml.CallableBindings,
+) -> Result<calc_fml.NameAnalysis, NotModeled> needs { calc_soft87.Fpu } {
+    let .Some(selected) = inputs.definitions.name_table().get(id) else {
+        return .Err(detached_refused("an explicit evaluation of a deleted name", "dc-971p"))
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${DETACHED_NAME_INSPECTION}")
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.new())
+    let root_mtx: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let res: Result<calc_fml.NameAnalysis, calc_fml.CompileError> = provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+        DetachedSelectedNameCatalog(selected, root_mtx),
+    } {
+        calc_fml.analyze_loaded_names(
+            tree,
+            .A1,
+            calc_fml.FormulaAnchor.from_cell(anchor),
+            .Dynamic,
+            functions,
+        )
+    }
+    let _cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let _root_done: bool = std.sync.Mutex.into_inner(move root_mtx)
+    match res {
+        .Ok(analysis) => .Ok(move analysis)
+        .Err(error) => .Err(.Compile { error })
+    }
+}
+
+/// Compiles a selected defined name by identity at `anchor` (resolving even a workbook-scoped
+/// name shadowed by a sheet-scoped name on the caller sheet).
+pub fn DetachedFormula.compile_name(
+    inputs: ModelRoot,
+    id: calc_value.NameId,
+    anchor: calc_value.CellKey,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_name_with_bindings(inputs, id, anchor, calc_fml.CallableBindings.new())
+}
+
+/// Compiles a selected defined name by identity with callable registration metadata.
+pub fn DetachedFormula.compile_name_with_bindings(
+    inputs: ModelRoot,
+    id: calc_value.NameId,
+    anchor: calc_value.CellKey,
+    functions: calc_fml.CallableBindings,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    let .Some(selected) = inputs.definitions.name_table().get(id) else {
+        return .Err(detached_refused("an explicit evaluation of a deleted name", "dc-971p"))
+    }
+    let bound: calc_fml.BoundName = calc_fml.BoundName {
+        id: selected.id(),
+        version: selected.binding_version(),
+        scope: selected.definition().scope,
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula("=${DETACHED_NAME_INSPECTION}")
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.new())
+    let root_mtx: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> = provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+        DetachedSelectedNameCatalog(selected, root_mtx),
+    } {
+        calc_fml.compile_loaded_with(
+            tree,
+            calc_fml.FormulaAnchor.from_cell(anchor),
+            .Dynamic,
+            functions,
+        )
+    }
+    let cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let _root_done: bool = std.sync.Mutex.into_inner(move root_mtx)
+    match compiled {
+        .Ok(plan) => .Ok(DetachedFormula {
+            reference_result: true,
+            plan: move plan,
+            compiled_revision: inputs.revision(),
+            compiled_lineage: inputs.lineage(),
+            compiled_edition: inputs.edition(),
+            compiled_definitions: inputs.definitions.clone(),
+            caller_sheet: anchor.sheet(),
+            selected_name: .Some(bound),
+            tables: TablesUsed.of(cat_done.tables, inputs, anchor),
+        })
+        .Err(error) => .Err(.Compile { error })
+    }
+}
+
+// ===========================================================================
+// 4. Formula-Bar F9 / Step Inspection (detached_inspection.rs)
+// ===========================================================================
+
+/// Why a part of a formula has no inspectable value of its own.
+@derive(Eq, Show)
+pub enum InspectionRefusal {
+    /// It calls a function of a VBA project or an add-in, which is not called again.
+    UserFunction
+    /// The engine has no value for it.
+    NotModeled { refusal: NotModeled }
+}
+
+/// Pass-local `WEEKNUM`/`ISOWEEKNUM` state for single-cell inspection (`PassWeek` equivalent).
+@derive(Copy)
+priv struct DetachedPassWeek {
+    left: Option<Option<Option<u8>>>
+    read_fresh: bool
+    set_after_fresh_read: bool
+}
+
+priv fn DetachedPassWeek.new() -> DetachedPassWeek {
+    DetachedPassWeek {
+        left: .None,
+        read_fresh: false,
+        set_after_fresh_read: false,
+    }
+}
+
+priv layer DetachedPassWeekLayer(
+    wk: view std.sync.Mutex<DetachedPassWeek>,
+): calc_func.WeekState {
+    fn is_present() -> bool { true }
+    fn week_start() -> Option<Option<u8>> {
+        std.sync.Mutex.with(wk) { mut w =>
+            match w.left {
+                .Some(held) => held
+                .None => {
+                    w.read_fresh = true
+                    .Some(.None)
+                }
+            }
+        }
+    }
+    fn set_week_start(start: Option<Option<u8>>) {
+        std.sync.Mutex.with(wk) { mut w =>
+            if w.read_fresh {
+                match start {
+                    .Some(.Some(_)) | .None => w.set_after_fresh_read = true
+                    .Some(.None) => {}
+                }
+            }
+            w.left = .Some(start)
+        }
+    }
+}
+
+/// One cell's formula, open for F9 / Evaluate Formula inspection over one workbook snapshot.
+pub struct FormulaInspection {
+    context: DetachedEvaluationContext
+    functions: calc_fml.CallableBindings
+    at: calc_value.CellKey
+}
+
+/// Opens `at` for formula-bar inspection using `DetachedReadPolicy.DisplayedValues`.
+pub fn FormulaInspection.new(
+    state: EngineState,
+    inputs: ModelRoot,
+    functions: calc_fml.CallableBindings,
+    at: calc_value.CellKey,
+) -> Result<FormulaInspection, NotModeled> {
+    let context: DetachedEvaluationContext = match DetachedEvaluationContext.new(
+        state,
+        inputs,
+        .DisplayedValues,
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    .Ok(FormulaInspection {
+        context: move context,
+        functions: functions.clone(),
+        at,
+    })
+}
+
+/// The cell's result as the sheet holds it, including the whole array of a spilled formula.
+pub fn FormulaInspection.published(
+    insp: FormulaInspection,
+    state: EngineState,
+) -> Option<calc_value.CalcValue> {
+    match state.spills.get(insp.at) {
+        .Some(sp) => return .Some(calc_value.CalcValue.array(sp.values().to_owned()))
+        .None => {}
+    }
+    match state.result(insp.at) {
+        .Some(.Calculated { value, .. }) => .Some(value.clone())
+        .Some(.FileCached { cache }) => .Some(cache.to_value())
+        .Some(.NotModeled { .. }) | .None => .None
+    }
+}
+
+/// Replays the exact `RandomStream` from the cell's last calculation (`seed`, `tick`,
+/// `pass.ordinal`, `evaluation`, `at`), or a stable `(seed, 0, at)` stream if uncalculated
+/// (`detached_inspection.rs:155-167`).
+pub fn FormulaInspection.random_stream(
+    insp: FormulaInspection,
+    state: EngineState,
+) -> RandomStream {
+    let seed: u64 = state.random_seed()
+    let tick: u64 = 0u64
+    match state.result(insp.at) {
+        .Some(.Calculated { calculation, .. }) => {
+            tick = calculation.tick().get()
+            match calculation.stamp() {
+                .Some(stamp) => match stamp.computed_by {
+                    .Evaluated { root } => {
+                        seed = evaluation_seed(seed, root.pass.ordinal, root.evaluation)
+                    }
+                    _ => {}
+                }
+                .None => {
+                    if calculation.pass != 0u32 || calculation.evaluation != 0u64 {
+                        seed = evaluation_seed(seed, calculation.pass, calculation.evaluation)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    RandomStream.new(seed, tick, insp.at)
+}
+
+/// Evaluates formula text as typed (with leading `=`) in dynamic form.
+pub fn FormulaInspection.evaluate(
+    insp: FormulaInspection,
+    state: EngineState,
+    inputs: ModelRoot,
+    formula: str,
+) -> Result<calc_value.CalcValue, InspectionRefusal> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+} {
+    match insp.run_inner(state, inputs, formula, .Dynamic, false, false) {
+        .Ok((val, _)) => .Ok(move val)
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Like `evaluate`, preserving a reference result (e.g. `=OFFSET(A1,1,0)`, `=Parts[Qty]`).
+pub fn FormulaInspection.evaluate_reference(
+    insp: FormulaInspection,
+    state: EngineState,
+    inputs: ModelRoot,
+    formula: str,
+) -> Result<calc_value.CalcValue, InspectionRefusal> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+} {
+    match insp.run_inner(state, inputs, formula, .Dynamic, false, true) {
+        .Ok((val, _)) => .Ok(move val)
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Runs the cell's own formula once with `NodeRecorder` tracing, returning both its value
+/// and every sub-expression value recorded as the evaluator ran it.
+pub fn FormulaInspection.trace(
+    insp: FormulaInspection,
+    state: EngineState,
+    inputs: ModelRoot,
+    formula: str,
+) -> Result<(calc_value.CalcValue, calc_fml.RecordedNodes), InspectionRefusal> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+} {
+    let form: calc_syntax.FormulaForm = match inputs.cell(insp.at) {
+        .Some(.Formula { value: f }) => {
+            if f.form() == .Legacy && (inputs.array_containing(insp.at) is .None) {
+                .Legacy
+            } else {
+                .Dynamic
+            }
+        }
+        _ => .Dynamic
+    }
+    insp.run_inner(state, inputs, formula, form, true, false)
+}
+
+priv fn FormulaInspection.run_inner(
+    insp: FormulaInspection,
+    state: EngineState,
+    inputs: ModelRoot,
+    formula_text: str,
+    form: calc_syntax.FormulaForm,
+    record_trace: bool,
+    reference_result: bool,
+) -> Result<(calc_value.CalcValue, calc_fml.RecordedNodes), InspectionRefusal> needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+} {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formula_text)
+    let cat_mtx: std.sync.Mutex<SnapshotCatalogState> =
+        std.sync.Mutex.new(SnapshotCatalogState.new())
+    let compiled: Result<calc_fml.CompiledPlan, calc_fml.CompileError> = provide {
+        SnapshotCatalogWith(inputs, cat_mtx),
+    } {
+        calc_fml.compile_traced_with_bindings(
+            tree,
+            .A1,
+            calc_fml.FormulaAnchor.from_cell(insp.at),
+            form,
+            insp.functions,
+        )
+    }
+    let cat_done: SnapshotCatalogState = std.sync.Mutex.into_inner(move cat_mtx)
+    let plan: calc_fml.CompiledPlan = match compiled {
+        .Ok(p) => move p
+        .Err(error) => return .Err(.NotModeled { refusal: .Compile { error } })
+    }
+    let formula: DetachedFormula = DetachedFormula {
+        reference_result,
+        plan: move plan,
+        compiled_revision: inputs.revision(),
+        compiled_lineage: inputs.lineage(),
+        compiled_edition: inputs.edition(),
+        compiled_definitions: inputs.definitions.clone(),
+        caller_sheet: insp.at.sheet(),
+        selected_name: .None,
+        tables: TablesUsed.of(cat_done.tables, inputs, insp.at),
+    }
+    let rand_mtx: std.sync.Mutex<RandomStream> =
+        std.sync.Mutex.new(insp.random_stream(state))
+    let use_week: bool = match state.node_at(insp.at) {
+        .Some(nid) => state.bindings.alone_with_week(nid)
+        .None => false
+    }
+    let lotus: bool = match inputs.sheet_by_id(insp.at.sheet()) {
+        .Some(sh) => sh.lotus_evaluation()
+        .None => false
+    }
+    let rec_mtx: std.sync.Mutex<calc_fml.NodeRecorder> =
+        std.sync.Mutex.new(calc_fml.NodeRecorder.new())
+    let res: Result<calc_value.CalcValue, NotModeled> = if use_week {
+        let week_mtx: std.sync.Mutex<DetachedPassWeek> =
+            std.sync.Mutex.new(DetachedPassWeek.new())
+        let r_wk: Result<calc_value.CalcValue, NotModeled> = if record_trace {
+            provide {
+                EngineRandom(rand_mtx),
+                DetachedPassWeekLayer(week_mtx),
+                calc_func.ConditionalObserver.Null,
+                calc_fml.EvalObserver.WithRecorder(rec_mtx),
+                calc_fml.UserEffectsSink.Null,
+            } {
+                formula.evaluate_with_services(insp.context, state, inputs, insp.at, true, lotus)
+            }
+        } else {
+            provide {
+                EngineRandom(rand_mtx),
+                DetachedPassWeekLayer(week_mtx),
+                calc_func.ConditionalObserver.Null,
+                calc_fml.EvalObserver.Null,
+                calc_fml.UserEffectsSink.Null,
+            } {
+                formula.evaluate_with_services(insp.context, state, inputs, insp.at, false, lotus)
+            }
+        }
+        let _wk_done: DetachedPassWeek = std.sync.Mutex.into_inner(move week_mtx)
+        r_wk
+    } else if record_trace {
+        provide {
+            EngineRandom(rand_mtx),
+            calc_func.WeekState.Null,
+            calc_func.ConditionalObserver.Null,
+            calc_fml.EvalObserver.WithRecorder(rec_mtx),
+            calc_fml.UserEffectsSink.Null,
+        } {
+            formula.evaluate_with_services(insp.context, state, inputs, insp.at, true, lotus)
+        }
+    } else {
+        provide {
+            EngineRandom(rand_mtx),
+            calc_func.WeekState.Null,
+            calc_func.ConditionalObserver.Null,
+            calc_fml.EvalObserver.Null,
+            calc_fml.UserEffectsSink.Null,
+        } {
+            formula.evaluate_with_services(insp.context, state, inputs, insp.at, false, lotus)
+        }
+    }
+    let _rand_done: RandomStream = std.sync.Mutex.into_inner(move rand_mtx)
+    let recorder_done: calc_fml.NodeRecorder = std.sync.Mutex.into_inner(move rec_mtx)
+    let recorded: calc_fml.RecordedNodes = if record_trace {
+        recorder_done.finish(formula.plan)
+    } else {
+        calc_fml.RecordedNodes { nodes: [], truncated: false }
+    }
+    match res {
+        .Ok(val) => .Ok((move val, move recorded))
+        .Err(refusal) => {
+            if formula.plan.has_user_calls() {
+                .Err(.UserFunction)
+            } else {
+                .Err(.NotModeled { refusal })
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// 5. Stepped Selected-Name Calculation Work (detached_work.rs)
+// ===========================================================================
+
+/// User-callable invocation recorded inside a selected-name calculation.
+@derive(Eq, Hash, Show)
+pub struct NameCallInvocation {
+    pub identity: NameInvocationId
+    pub runtime: u64
+    pub parent: Option<u64>
+    pub callable: calc_func.UserCallableIdentity
+    pub completed: bool
+    pub non_preemptible: bool
+}
+
+/// Execution evidence of one completed (or cancelled/expired) `NameCalculationWork`.
+/// This is execution evidence, not a published cell's freshness certificate.
+pub struct NameCalculationResult {
+    /// Authored revision captured for this calculation.
+    pub revision: AuthoredRevision
+    /// Result view captured for this calculation.
+    pub results: ReadViewId
+    /// Value or refusal together with detached evaluation evidence.
+    pub evaluation: DetachedNameEvaluation
+    /// User-callable invocations executed by this name calculation.
+    pub calls: Vec<NameCallInvocation>
+    /// Runtime identity of the root activation, if available.
+    pub runtime_root: Option<u64>
+    /// Cached reads observed during the calculation.
+    pub observations: Vec<CachedObservation>
+    /// Evaluator value requests and the regions they read.
+    pub value_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
+    /// Workbook facts queried by the evaluation.
+    pub facts: Vec<calc_fml.FactRead>
+    /// RTD topics and sequences observed by the evaluation.
+    pub external_inputs: Vec<calc_func.RtdRead>
+    /// What the user functions the evaluation ran asked of volatility.
+    pub udf_volatility: calc_fml.UdfVolatility
+}
+
+/// State of an owned selected-name calculation.
+@derive(Copy, Eq, Hash, Show)
+pub enum NameCalculationProgress {
+    /// The evaluation can advance with a work step.
+    Calculating
+    /// A terminal value or refusal is available, including cancellation or expiry.
+    Ready
+}
+
+/// A retained non-cell activation over a selected defined name. Edits, publication,
+/// input changes, reload, or a different numeric mode expire it before further user code
+/// can enter.
+pub struct NameCalculationWork {
+    formula: DetachedFormula
+    at: calc_value.CellKey
+    root: NameInvocationId
+    numeric: calc_value.NumericMode
+    inputs: CalculationInputVersion
+    results: ReadViewId
+    semantic: (u64, u64, u64, u64)
+    clock: Option<f64>
+    progress: Progress
+    spills: SpillIndex
+    observation: Option<CachedReadLease>
+    invocation: Option<calc_fml.UserInvocationFrame>
+    activation: Option<calc_fml.EvalContinuation>
+    random: Option<RecordedRandom>
+    effects: calc_fml.UserFunctionEffects
+    value_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
+    observation_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
+    facts: Vec<calc_fml.FactRead>
+    result: Option<NameCalculationResult>
+}
+
+priv fn work_refused(construct: str) -> NotModeled {
+    detached_refused(construct, "dc-hsa5.6")
+}
+
+/// Admission only: validates and pins before reserving a pass. No instruction, callback,
+/// producer, graph edit, or publication runs here.
+pub fn DetachedFormula.begin_name_calculation(
+    f: DetachedFormula,
+    state: EngineState,
+    inputs: ModelRoot,
+    at: calc_value.CellKey,
+    numeric: calc_value.NumericMode,
+) -> Result<NameCalculationWork, NotModeled> {
+    let context: DetachedEvaluationContext = match DetachedEvaluationContext.new_with_numeric_mode(
+        state,
+        inputs,
+        .CurrentValues,
+        numeric,
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(move e)
+    }
+    match f.validate_context(context, state, inputs, at) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(move e)
+    }
+    let .Some(definition) = f.selected_name else {
+        return .Err(work_refused(
+            "effect-capable calculation without a selected name identity",
+        ))
+    }
+    let (root, random): (NameInvocationId, RecordedRandom) =
+        detached_name_pass(state, definition, at)
+    let observation: Option<CachedReadLease> = if f.plan.has_user_calls() {
+        .Some(CachedReadLease.capture(
+            state,
+            inputs,
+            state.linked_workbooks,
+            context.progress,
+            context.spills,
+            state.volatile_input_version,
+            .None,
+            .None,
+            std.BTreeSet.new(),
+        ))
+    } else {
+        .None
+    }
+    let invocation: Option<calc_fml.UserInvocationFrame> = if observation is .Some(_) {
+        .Some(calc_fml.UserInvocationFrame.new(.None))
+    } else {
+        .None
+    }
+    let instance: calc_fml.FormulaInstance =
+        calc_fml.instantiate(f.plan, calc_fml.FormulaAnchor.from_cell(at))
+    let clock: Option<f64> = match state.environment() {
+        .Some(env) => env.now
+        .None => .None
+    }
+    .Ok(NameCalculationWork {
+        formula: f.clone_formula(),
+        at,
+        root: move root,
+        numeric: numeric.clone(),
+        inputs: state.input_version(),
+        results: state.result_view(),
+        semantic: (
+            state.contract.environment,
+            state.contract.bindings,
+            state.contract.coordinates,
+            state.contract.facts,
+        ),
+        clock,
+        progress: move context.progress,
+        spills: move context.spills,
+        observation: move observation,
+        invocation,
+        activation: .Some(calc_fml.EvalContinuation.new(instance, calc_fml.EvalScratch.new())),
+        random: .Some(move random),
+        effects: calc_fml.UserFunctionEffects.new(),
+        value_reads: [],
+        observation_reads: [],
+        facts: [],
+        result: .None,
+    })
+}
+
+pub fn NameCalculationWork.root(w: NameCalculationWork) -> view NameInvocationId { w.root }
+
+pub fn NameCalculationWork.result(w: NameCalculationWork) -> Option<view NameCalculationResult> {
+    match w.result {
+        .Some(r) => .Some(r)
+        .None => .None
+    }
+}
+
+pub fn NameCalculationWork.into_result(
+    move w: NameCalculationWork,
+) -> Result<NameCalculationResult, NameCalculationWork> {
+    match std.mem.take<Option<NameCalculationResult>>(mut w.result) {
+        .Some(res) => .Ok(move res)
+        .None => .Err(move w)
+    }
+}
+
+pub fn NameCalculationWork.progress(w: NameCalculationWork) -> NameCalculationProgress {
+    if w.result is .Some(_) { .Ready } else { .Calculating }
+}
+
+pub fn NameCalculationWork.cancel(mut w: NameCalculationWork) {
+    if w.result is .None {
+        w.complete(.Err(work_refused("a cancelled selected-name calculation")))
+    }
+}
+
+pub fn NameCalculationWork.expire(mut w: NameCalculationWork) {
+    if w.result is .None {
+        w.complete(.Err(work_refused(
+            "a selected-name calculation with expired owner authority",
+        )))
+    }
+}
+
+priv fn NameCalculationWork.complete(
+    mut w: NameCalculationWork,
+    move outcome: Result<calc_value.CalcValue, NotModeled>,
+) {
+    w.activation = .None
+    let calls: Vec<NameCallInvocation> = Vec.with_capacity(w.effects.invocations.len())
+    let ci: u64 = 0u64
+    while ci < w.effects.invocations.len() {
+        let call: view calc_fml.UserCallRecord = w.effects.invocations[ci]
+        let identity: NameInvocationId = NameInvocationId {
+            pass: w.root.pass,
+            workbook: w.root.workbook,
+            locus: w.root.locus,
+            evaluation: w.root.evaluation,
+            call_site: call.call_site,
+            occurrence: call.occurrence.clone(),
+            reason: w.root.reason,
+        }
+        calls.push(NameCallInvocation {
+            identity: move identity,
+            runtime: call.id,
+            parent: call.parent,
+            callable: call.callable,
+            completed: call.completed,
+            non_preemptible: call.non_preemptible,
+        })
+        ci = ci + 1u64
+    }
+    let observations: Vec<CachedObservation> = []
+    match w.observation {
+        .Some(pin) => {
+            let oi: u64 = 0u64
+            while oi < w.observation_reads.len() {
+                let pair: (calc_fml.ReadRequest, calc_value.GridArea) = w.observation_reads[oi]
+                let obs: CachedObservation = pin.observation(pair.0, pair.1)
+                let seen: bool = false
+                let j: u64 = 0u64
+                while j < observations.len() {
+                    if observations[j] == obs {
+                        seen = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if !seen {
+                    observations.push(move obs)
+                }
+                oi = oi + 1u64
+            }
+        }
+        .None => {}
+    }
+    let random_draws: RandomDrawEvidence = match std.mem.take<Option<RecordedRandom>>(mut w.random) {
+        .Some(rec) => rec.into_evidence()
+        .None => RandomDrawEvidence.empty()
+    }
+    let value_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)> =
+        std.mem.take<Vec<(calc_fml.ReadRequest, calc_value.GridArea)>>(mut w.value_reads)
+    let facts: Vec<calc_fml.FactRead> =
+        std.mem.take<Vec<calc_fml.FactRead>>(mut w.facts)
+    let invs: Vec<calc_fml.NameInvocation> =
+        std.mem.take<Vec<calc_fml.NameInvocation>>(mut w.effects.name_invocations)
+    let ext_inputs: Vec<calc_func.RtdRead> =
+        std.mem.take<Vec<calc_func.RtdRead>>(mut w.effects.external_inputs)
+    let runtime_root: Option<u64> = match w.invocation {
+        .Some(frame) => .Some(frame.id)
+        .None => .None
+    }
+    w.result = .Some(NameCalculationResult {
+        revision: w.formula.compiled_revision,
+        results: w.results,
+        evaluation: DetachedNameEvaluation {
+            outcome: move outcome,
+            numeric: w.numeric.clone(),
+            root: .Some(w.root.clone()),
+            inputs: w.inputs,
+            clock: w.clock,
+            random_draws: move random_draws,
+            invocations: move invs,
+            omitted: w.effects.omitted_name_invocations,
+        },
+        calls: move calls,
+        runtime_root,
+        observations: move observations,
+        value_reads: move value_reads,
+        facts: move facts,
+        external_inputs: move ext_inputs,
+        udf_volatility: w.effects.volatility_state(),
+    })
+}
+
+priv struct WorkReadLog {
+    pub value_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
+    pub facts: Vec<calc_fml.FactRead>
+    pub paused: bool
+}
+
+priv fn push_unique_value_read(
+    mut list: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>,
+    request: calc_fml.ReadRequest,
+    area: calc_value.GridArea,
+) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].0 == request && list[i].1 == area {
+            return
+        }
+        i = i + 1u64
+    }
+    list.push((request, area))
+}
+
+priv fn push_unique_fact_read(
+    mut list: Vec<calc_fml.FactRead>,
+    fact: calc_fml.FactRead,
+) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == fact {
+            return
+        }
+        i = i + 1u64
+    }
+    list.push(fact)
+}
+
+/// Wrapping `SheetRead` layer for `NameCalculationWork` recording exact `(ReadRequest, GridArea)`
+/// value reads and `FactRead` observations.
+priv layer DetachedWorkTraceReads(
+    log: view std.sync.Mutex<WorkReadLog>,
+): calc_fml.SheetRead needs { calc_fml.SheetRead } {
+    fn read_cell(
+        request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome fails { calc_fml.EvalWait } {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused {
+                push_unique_value_read(mut l.value_reads, request, calc_value.GridArea.cell(at))
+            }
+        }
+        calc_fml.SheetRead.read_cell(request, at)?
+    }
+    fn read_area(
+        request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.AreaReadOutcome fails { calc_fml.EvalWait } {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused {
+                push_unique_value_read(mut l.value_reads, request, area)
+            }
+        }
+        calc_fml.SheetRead.read_area(request, area)?
+    }
+    fn read_fact(fact: calc_fml.FactRead) {
+        std.sync.Mutex.with(log) { mut l =>
+            if !l.paused {
+                push_unique_fact_read(mut l.facts, fact)
+            }
+        }
+        calc_fml.SheetRead.read_fact(fact)
+    }
+    ..
+}
+
+/// Companion `ReadTraceControl` layer for `DetachedWorkTraceReads`.
+priv layer DetachedWorkTraceControl(
+    log: view std.sync.Mutex<WorkReadLog>,
+): calc_fml.ReadTraceControl {
+    fn set_paused(paused: bool) {
+        std.sync.Mutex.with(log) { mut l => l.paused = paused }
+    }
+    fn take_log() -> calc_fml.ReadTraceLog {
+        calc_fml.ReadTraceLog.empty()
+    }
+}
+
+/// Cached macro observation reader over a pinned `CachedReadLease`.
+priv layer DetachedCachedSheetRead(
+    state: view EngineState,
+    pin: view CachedReadLease,
+    empty_progress: view Progress,
+    empty_spills: view SpillIndex,
+    obs_ctx: view LiveReadContext,
+    obs_eff: view std.sync.Mutex<ReadEffects>,
+    obs_reads: view std.sync.Mutex<Vec<(calc_fml.ReadRequest, calc_value.GridArea)>>,
+): calc_fml.CachedSheetRead needs { calc_soft87.Fpu, calc_func.Collation } {
+    fn is_present() -> bool { true }
+    fn read_cell(
+        request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome {
+        std.sync.Mutex.with(obs_reads) { mut rs =>
+            push_unique_value_read(mut rs, request, calc_value.GridArea.cell(at))
+        }
+        std.sync.Mutex.with(obs_eff) { mut eff =>
+            try {
+                live_read_cell(
+                    state,
+                    pin.model,
+                    empty_progress,
+                    empty_spills,
+                    obs_ctx,
+                    mut eff,
+                    request,
+                    at,
+                )?
+            } catch {
+                calc_fml.EvalWait { target } => {
+                    eff.record_wait(target, state.node_at(target) ?? calc_value.NodeId.from_parts(0u32, 0u32))
+                    .Missing
+                }
+            }
+        }
+    }
+    fn read_area(
+        request: calc_fml.ReadRequest,
+        area: calc_value.GridArea,
+    ) -> calc_fml.AreaReadOutcome {
+        std.sync.Mutex.with(obs_reads) { mut rs =>
+            push_unique_value_read(mut rs, request, area)
+        }
+        std.sync.Mutex.with(obs_eff) { mut eff =>
+            try {
+                live_read_area(
+                    state,
+                    pin.model,
+                    empty_progress,
+                    empty_spills,
+                    obs_ctx,
+                    mut eff,
+                    request,
+                    area,
+                )?
+            } catch {
+                calc_fml.EvalWait { target } => {
+                    eff.record_wait(target, state.node_at(target) ?? calc_value.NodeId.from_parts(0u32, 0u32))
+                    .Missing { cell: target }
+                }
+            }
+        }
+    }
+}
+
+priv fn work_callable_bindings_valid(
+    state_bindings: calc_fml.CallableBindings,
+    fn_bindings: calc_fml.CallableBindings,
+    plan_proofs: [calc_fml.CallableBindingProof],
+    effect_proofs: [calc_fml.CallableBindingProof],
+) -> bool {
+    let i: u64 = 0u64
+    while i < plan_proofs.len() {
+        let p: view calc_fml.CallableBindingProof = plan_proofs[i]
+        if !state_bindings.validates(p) || !fn_bindings.validates(p) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < effect_proofs.len() {
+        let p: view calc_fml.CallableBindingProof = effect_proofs[j]
+        if !state_bindings.validates(p) || !fn_bindings.validates(p) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// Resumes the retained activation for up to `quantum` steps. Any edit, publication,
+/// input change, numeric mode change, or callable binding change expires the work before
+/// entering user code. Producer waits and external/async waits complete as explicit refusals.
+pub fn NameCalculationWork.advance(
+    mut w: NameCalculationWork,
+    state: EngineState,
+    inputs: ModelRoot,
+    numeric: calc_value.NumericMode,
+    functions: calc_fml.CallableTable,
+    quantum: u64,
+) -> NameCalculationProgress needs {
+    calc_soft87.Fpu,
+    calc_func.Collation,
+    calc_fml.RtdCut,
+    calc_fml.ReferenceHandlesService,
+} {
+    if w.result is .Some(_) {
+        return .Ready
+    }
+    let cur_semantic: (u64, u64, u64, u64) = (
+        state.contract.environment,
+        state.contract.bindings,
+        state.contract.coordinates,
+        state.contract.facts,
+    )
+    let fn_bindings: calc_fml.CallableBindings = functions.bindings()
+    let expired: bool = state.workbook_instance() != w.root.workbook
+        || state.input_version() != w.inputs
+        || state.revision() != w.formula.compiled_revision
+        || state.result_view() != w.results
+        || numeric != w.numeric
+        || cur_semantic != w.semantic
+        || (w.formula.validate_inputs(state, inputs, w.at, true) is .Err(_))
+        || !work_callable_bindings_valid(
+            state.callables,
+            fn_bindings,
+            w.formula.plan.callable_bindings(),
+            w.effects.callable_reads_view(),
+        )
+    if expired {
+        w.complete(.Err(work_refused(
+            "a selected-name continuation with expired owner, inputs or bindings",
+        )))
+        return .Ready
+    }
+    if quantum == 0u64 {
+        return .Calculating
+    }
+    let lctx: LiveReadContext = LiveReadContext.standard()
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.None))
+    let lines: Lines = Lines.new()
+    let log_mtx: std.sync.Mutex<WorkReadLog> = std.sync.Mutex.new(WorkReadLog {
+        value_reads: std.mem.take<Vec<(calc_fml.ReadRequest, calc_value.GridArea)>>(mut w.value_reads),
+        facts: std.mem.take<Vec<calc_fml.FactRead>>(mut w.facts),
+        paused: false,
+    })
+    let obs_reads_mtx: std.sync.Mutex<Vec<(calc_fml.ReadRequest, calc_value.GridArea)>> =
+        std.sync.Mutex.new(
+            std.mem.take<Vec<(calc_fml.ReadRequest, calc_value.GridArea)>>(mut w.observation_reads),
+        )
+    let obs_eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(ReadEffects.new(.None))
+    let effects_mtx: std.sync.Mutex<calc_fml.UserFunctionEffects> = std.sync.Mutex.new(
+        std.mem.take<calc_fml.UserFunctionEffects>(mut w.effects),
+    )
+    let rand_val: RecordedRandom = match std.mem.take<Option<RecordedRandom>>(mut w.random) {
+        .Some(r) => move r
+        .None => RecordedRandom.new(RandomStream.new(state.random_seed(), 0u64, w.at))
+    }
+    let rand_mtx: std.sync.Mutex<RecordedRandom> = std.sync.Mutex.new(move rand_val)
+
+    let eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        w.numeric,
+        state.environment(),
+        calc_fml.ReadRequest.dependency(),
+    )
+    match w.invocation {
+        .Some(frame) => eval_ctx = eval_ctx.with_invocation(frame)
+        .None => {}
+    }
+    if w.formula.reference_result {
+        eval_ctx = eval_ctx.with_reference_result()
+    }
+
+    let step_q: u64 = if quantum > 1u64 { quantum } else { 1u64 }
+    let act: calc_fml.EvalContinuation = match std.mem.take<Option<calc_fml.EvalContinuation>>(mut w.activation) {
+        .Some(a) => move a
+        .None => {
+            lines.release()
+            w.effects = std.sync.Mutex.into_inner(move effects_mtx)
+            w.random = .Some(std.sync.Mutex.into_inner(move rand_mtx))
+            let log_done: WorkReadLog = std.sync.Mutex.into_inner(move log_mtx)
+            w.value_reads = move log_done.value_reads
+            w.facts = move log_done.facts
+            w.observation_reads = std.sync.Mutex.into_inner(move obs_reads_mtx)
+            let _e1: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+            let _e2: ReadEffects = std.sync.Mutex.into_inner(move obs_eff_mtx)
+            w.complete(.Err(work_refused("a completed selected-name activation cannot resume")))
+            return .Ready
+        }
+    }
+
+    let step: calc_fml.EvalStep = match w.observation {
+        .Some(pin) => {
+            let empty_progress: Progress = Progress.new(0u64)
+            let empty_spills: SpillIndex = SpillIndex.new()
+            let obs_ctx: LiveReadContext = LiveReadContext.standard()
+            obs_ctx.cached_observation = true
+            obs_ctx.boundary_caches = .Some(pin.cache.clone_snapshot())
+            provide {
+                SnapshotCatalog(inputs),
+                SheetRead.Live(state, inputs, w.progress, w.spills, lctx, eff_mtx, lines),
+                DetachedWorkTraceReads(log_mtx),
+                DetachedWorkTraceControl(log_mtx),
+                calc_fml.SpillCheck.None,
+                calc_fml.EvalObserver.Null,
+                calc_fml.RtdConnector.Null,
+                calc_fml.UserFunctionHost.Null,
+                calc_fml.UserFunctions.FromTable(functions),
+                calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+                DetachedCachedSheetRead(
+                    state,
+                    pin,
+                    empty_progress,
+                    empty_spills,
+                    obs_ctx,
+                    obs_eff_mtx,
+                    obs_reads_mtx,
+                ),
+                EngineHostFacts(state, inputs),
+                RecordedEngineRandom(rand_mtx),
+                calc_func.WeekState.Null,
+                calc_func.ConditionalObserver.Null,
+                calc_func.CubeProvider.Null,
+            } {
+                act.advance(eval_ctx, step_q)
+            }
+        }
+        .None => {
+            provide {
+                SnapshotCatalog(inputs),
+                SheetRead.Live(state, inputs, w.progress, w.spills, lctx, eff_mtx, lines),
+                DetachedWorkTraceReads(log_mtx),
+                DetachedWorkTraceControl(log_mtx),
+                calc_fml.SpillCheck.None,
+                calc_fml.EvalObserver.Null,
+                calc_fml.RtdConnector.Null,
+                calc_fml.UserFunctionHost.Null,
+                calc_fml.UserFunctions.FromTable(functions),
+                calc_fml.UserEffectsSink.WithEffects(effects_mtx),
+                calc_fml.CachedSheetRead.None,
+                EngineHostFacts(state, inputs),
+                RecordedEngineRandom(rand_mtx),
+                calc_func.WeekState.Null,
+                calc_func.ConditionalObserver.Null,
+                calc_func.CubeProvider.Null,
+            } {
+                act.advance(eval_ctx, step_q)
+            }
+        }
+    }
+
+    lines.release()
+    let waits: bool = (act.waiting_input() is .Some(_)) || (act.pending_external() is .Some(_))
+    w.activation = .Some(move act)
+    w.effects = std.sync.Mutex.into_inner(move effects_mtx)
+    w.random = .Some(std.sync.Mutex.into_inner(move rand_mtx))
+    let log_done: WorkReadLog = std.sync.Mutex.into_inner(move log_mtx)
+    w.value_reads = move log_done.value_reads
+    w.facts = move log_done.facts
+    w.observation_reads = std.sync.Mutex.into_inner(move obs_reads_mtx)
+    let eff_done: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    let obs_eff_done: ReadEffects = std.sync.Mutex.into_inner(move obs_eff_mtx)
+
+    let external_cache: bool = eff_done.external || obs_eff_done.external
+    let uncomputed: bool = (eff_done.uncomputed is .Some(_))
+        || (obs_eff_done.uncomputed is .Some(_))
+
+    if w.effects.reevaluation_reason() is .Some(_) {
+        w.complete(.Err(work_refused(
+            "semantic reevaluation of an effect-capable selected-name calculation",
+        )))
+    } else if external_cache {
+        w.complete(.Err(work_refused(
+            "a selected-name calculation consuming unresolved external-link caches",
+        )))
+    } else if uncomputed || waits {
+        w.complete(.Err(work_refused(
+            "a selected-name calculation requiring producer or asynchronous provider work",
+        )))
+    } else {
+        match step {
+            .Complete { outcome } => {
+                let mapped: Result<calc_value.CalcValue, NotModeled> = match outcome {
+                    .Ok(v) => .Ok(move v)
+                    .Err(fault) => .Err(.Evaluation { fault })
+                }
+                w.complete(move mapped)
+            }
+            .Suspended { .. } => {}
+        }
+    }
+    w.progress()
+}
+
+/// Convenience wrapper for `NameCalculationWork.advance` providing default null `RtdCut`
+/// and `ReferenceHandlesService`.
+pub fn NameCalculationWork.advance_default(
+    mut w: NameCalculationWork,
+    state: EngineState,
+    inputs: ModelRoot,
+    numeric: calc_value.NumericMode,
+    functions: calc_fml.CallableTable,
+    quantum: u64,
+) -> NameCalculationProgress needs { calc_soft87.Fpu, calc_func.Collation } {
+    provide {
+        calc_fml.RtdCut.Null,
+        calc_fml.ReferenceHandlesService.Null,
+    } {
+        w.advance(state, inputs, numeric, functions, quantum)
+    }
+}

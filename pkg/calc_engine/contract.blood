@@ -1,0 +1,2413 @@
+namespace calc_engine
+
+// ---------------------------------------------------------------------------
+// SliceV1 Identities, Read Certificates, ContractState, Progress & RecalcTrace
+// Synced from $DNACALC_ROOT/crates/calc-engine/src/{contract.rs, schedule_trace.rs, work_count.rs}
+// ---------------------------------------------------------------------------
+
+/// Maximum execution diagnostic entries retained per `ExecutionObservation`.
+pub const EXECUTION_OBSERVATION_LIMIT: u64 = 200u64
+
+/// Progress status tag: scheduled in current recalc, not yet evaluated.
+pub const PROGRESS_SCHEDULED: u8 = 1u8
+
+/// Progress status tag: evaluated in current recalc, staged result present.
+pub const PROGRESS_EVALUATED: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// SliceV1 Identities & Envelopes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CommandId {
+    pub client_session: u64
+    pub sequence: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ResultDestination {
+    Live
+    PinnedSave { save: CommandId }
+}
+
+impl std.Default for ResultDestination {
+    fn default() -> ResultDestination { .Live }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CalcCommandId {
+    pub domain_incarnation: u64
+    pub sequence: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PassReason {
+    Initial
+    AsyncDependents
+    DependencyRepair
+    SpillShape
+    IterationSweep { sweep: u32 }
+    Scenario { scenario: u32 }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CalcPassId {
+    pub command: CalcCommandId
+    pub ordinal: u32
+    pub reason: PassReason
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkbookInstanceId {
+    pub document: u64
+    pub incarnation: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReevaluationReason {
+    DependencyRepair
+    CallableReload
+    XllUncalcedUnwind
+    ProvisionalArguments
+    NewCommandDemand
+    FormulaEntry
+    AuthoredOrInputChange
+    SpillShapePass
+    IterationSweep
+    TableScenario
+}
+
+@derive(Eq, Hash, Show)
+pub struct InvocationId {
+    pub pass: CalcPassId
+    pub workbook: WorkbookInstanceId
+    pub locus: calc_value.CellKey
+    pub evaluation: u64
+    pub call_site: u32
+    pub occurrence: Vec<u32>
+    pub reason: ReevaluationReason
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NameEvaluationLocus {
+    pub definition: calc_fml.BoundName
+    pub caller: calc_value.CellKey
+}
+
+@derive(Eq, Hash, Show)
+pub struct NameInvocationId {
+    pub pass: CalcPassId
+    pub workbook: WorkbookInstanceId
+    pub locus: NameEvaluationLocus
+    pub evaluation: u64
+    pub call_site: u32
+    pub occurrence: Vec<u32>
+    pub reason: ReevaluationReason
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EvaluationTarget {
+    pub workbook: WorkbookInstanceId
+    pub origin_revision: AuthoredRevision
+    pub formula_generation: u64
+    pub node: calc_value.NodeId
+    pub locus: calc_value.CellKey
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AdmissionFrontier {
+    pub model: AuthoredRevision
+    pub external_through: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ReadViewId {
+    pub id: u64
+}
+
+pub fn ReadViewId.new(id: u64) -> ReadViewId { ReadViewId { id } }
+pub fn ReadViewId.get(v: ReadViewId) -> u64 { v.id }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ObservationFrontier {
+    pub model: AuthoredRevision
+    pub results: ReadViewId
+    pub inputs: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ObservationView {
+    pub id: u64
+    pub frontier: ObservationFrontier
+}
+
+@derive(Eq, Hash, Show)
+pub enum CalcScope {
+    Workbook
+    Sheet { sheet: calc_value.SheetId }
+    Range { areas: Vec<calc_value.GridArea> }
+}
+
+pub fn CalcScope.contains(scope: CalcScope, at: calc_value.CellKey) -> bool {
+    match scope {
+        .Workbook => true
+        .Sheet { sheet } => at.sheet() == sheet
+        .Range { areas } => {
+            let i: u64 = 0u64
+            while i < areas.len() {
+                if areas[i].contains(at) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+}
+
+priv fn scope_area(area: calc_value.GridArea, edit: calc_fml.StructuralEdit) -> Vec<calc_value.GridArea> {
+    match edit {
+        .RemoveSheet { sheet, .. } => {
+            if sheet == area.sheet() {
+                return []
+            }
+            edit.tracked_areas(area)
+        }
+        .MoveCells { area: source, .. } => {
+            let destination: calc_value.GridArea = match edit.area(source) {
+                .Some(d) => d
+                .None => return []
+            }
+            let minus_src: Vec<calc_value.GridArea> = area.subtract(source)
+            let pieces: Vec<calc_value.GridArea> = []
+            let i: u64 = 0u64
+            while i < minus_src.len() {
+                let sub: Vec<calc_value.GridArea> = minus_src[i].subtract(destination)
+                let j: u64 = 0u64
+                while j < sub.len() {
+                    pieces.push(sub[j])
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+            match area.intersection(source) {
+                .Some(common) => {
+                    match edit.area(common) {
+                        .Some(moved) => pieces.push(moved)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            pieces
+        }
+        _ => edit.tracked_areas(area)
+    }
+}
+
+/// Retargets a `CalcScope` through an accepted `StructuralEdit`.
+/// A removed sheet or fully deleted range becomes `.Range { areas: [] }`, never `.Workbook`.
+pub fn CalcScope.transformed(scope: CalcScope, edit: calc_fml.StructuralEdit) -> CalcScope {
+    match scope {
+        .Workbook => .Workbook
+        .Sheet { sheet } => match edit {
+            .RemoveSheet { sheet: removed, .. } => {
+                if removed == sheet { .Range { areas: [] } } else { .Sheet { sheet } }
+            }
+            _ => .Sheet { sheet }
+        }
+        .Range { areas } => {
+            let out: Vec<calc_value.GridArea> = []
+            let i: u64 = 0u64
+            while i < areas.len() {
+                let moved: Vec<calc_value.GridArea> = scope_area(areas[i], edit)
+                let j: u64 = 0u64
+                while j < moved.len() {
+                    out.push(moved[j])
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+            .Range { areas: move out }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RangePostState {
+    Satisfied
+    StillRequired
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalSelection {
+    DirtyAndVolatile
+    ForceAll
+    FormulaEntry
+}
+
+pub fn EvalSelection.forces_all(s: EvalSelection) -> bool {
+    match s {
+        .ForceAll | .FormulaEntry => true
+        .DirtyAndVolatile => false
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct AsyncToken {
+    pub destination: ResultDestination
+    pub id: u64
+    pub invocation: InvocationId
+    pub runtime: u64
+    pub target: EvaluationTarget
+    pub provider: calc_func.UserCallableIdentity
+    pub request: u64
+    pub required: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AsyncRejection {
+    UnknownToken
+    IdentityMismatch
+    Revoked
+    TargetChanged
+    ProviderChanged
+    RequirementsChanged
+    ArgumentsChanged
+    ContinuationUnavailable
+    ConflictingDuplicate
+    InvalidValue
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AsyncDisposition {
+    Accepted
+    Duplicate
+    Rejected { reason: AsyncRejection }
+}
+
+@derive(Eq, Hash, Show)
+pub struct BoundaryReadSpan {
+    pub area: calc_value.GridArea
+    pub view: ReadViewId
+    pub values: u64
+    pub dirty: u64
+    pub imported: u64
+    pub imported_sources: Vec<SourcePart>
+}
+
+@derive(Eq, Hash, Show)
+pub struct CachedObservation {
+    pub external_cache: bool
+    pub view: ObservationView
+    pub request: calc_fml.ReadRequest
+    pub area: calc_value.GridArea
+    pub lineage: Option<BoundaryReadSpan>
+    pub provisional: bool
+}
+
+@derive(Eq, Hash, Show)
+pub struct CallInvocation {
+    pub identity: InvocationId
+    pub runtime: u64
+    pub parent: Option<u64>
+    pub callable: calc_func.UserCallableIdentity
+    pub completed: bool
+    pub non_preemptible: bool
+}
+
+@derive(Copy, Eq, Default, Hash, Show)
+pub struct RequirementState {
+    pub value_version: Option<CalcPassId>
+    pub required: u64
+    pub satisfied: u64
+    pub forced: u64
+}
+
+@derive(Copy, Eq, Default, Hash, Show)
+pub struct SpanVersions {
+    pub authored: u64
+    pub value: Option<CalcPassId>
+    pub required: u64
+    pub satisfied: u64
+    pub formulas: u64
+    pub pending: u64
+    pub uncertified: u64
+    pub legacy_tick: u64
+    pub boundary_cache: u64
+    pub imported_cache: u64
+    pub refused: u64
+}
+
+priv fn span_is_certified(s: SpanVersions) -> bool {
+    s.pending == 0u64
+        && s.uncertified == 0u64
+        && s.boundary_cache == 0u64
+        && s.imported_cache == 0u64
+}
+
+/// Whether `now` holds the exact same certified values as `earlier`.
+pub fn SpanVersions.same_values(now: SpanVersions, earlier: SpanVersions) -> bool {
+    span_is_certified(now)
+        && span_is_certified(earlier)
+        && now.authored == earlier.authored
+        && now.value == earlier.value
+        && now.formulas == earlier.formulas
+        && now.refused == earlier.refused
+}
+
+@derive(Eq, Hash, Show)
+pub struct ReadSpan {
+    pub area: calc_value.GridArea
+    pub request: calc_fml.ReadRequest
+    pub versions: SpanVersions
+    pub boundary_caches: Vec<BoundaryReadSpan>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FactStamp {
+    pub read: calc_fml.FactRead
+    pub version: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AbsenceKind {
+    ReadBlank
+    SpillReservation
+}
+
+/// One contiguous blank run within a rectangular read (row-major offset and count).
+@derive(Copy, Eq, Hash, Show)
+pub struct BlankRun {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Finds the first cell of `run` (within `read`) that intersects `area`, or `.None`.
+pub fn BlankRun.first_intersection(
+    run: BlankRun,
+    read: calc_value.GridArea,
+    area: calc_value.GridArea,
+) -> Option<calc_value.CellKey> {
+    if run.len == 0u64 || read.sheet() != area.sheet() {
+        return .None
+    }
+    let end_plus: u64 = try {
+        std.u64.checked_add(run.offset, run.len)?
+    } catch {
+        std.Overflow => return .None
+    }
+    if end_plus == 0u64 {
+        return .None
+    }
+    let end: u64 = end_plus - 1u64
+    if end >= read.cell_count() {
+        return .None
+    }
+    let left: u32 = if read.first().column() > area.first().column() {
+        read.first().column()
+    } else {
+        area.first().column()
+    }
+    let right: u32 = if read.last().column() < area.last().column() {
+        read.last().column()
+    } else {
+        area.last().column()
+    }
+    if left > right {
+        return .None
+    }
+    let width: u64 = read.column_count().to_u64()
+    let start_row: u32 = read.first().row() + (run.offset / width).to_u32()
+    let end_row: u32 = read.first().row() + (end / width).to_u32()
+    let row: u32 = if start_row > area.first().row() { start_row } else { area.first().row() }
+    let last_row: u32 = if end_row < area.last().row() { end_row } else { area.last().row() }
+    if row > last_row {
+        return .None
+    }
+    let start_col_off: u32 = read.first().column() + (run.offset % width).to_u32()
+    let end_col_off: u32 = read.first().column() + (end % width).to_u32()
+    let col: u32 = if row == start_row {
+        if left > start_col_off { left } else { start_col_off }
+    } else {
+        left
+    }
+    let row_right: u32 = if row == end_row {
+        if right < end_col_off { right } else { end_col_off }
+    } else {
+        right
+    }
+    if col > row_right {
+        let next_row: u32 = try {
+            std.u32.checked_add(row, 1u32)?
+        } catch {
+            std.Overflow => return .None
+        }
+        row = next_row
+        col = left
+        if row > last_row {
+            return .None
+        }
+        if row == end_row && col > end_col_off {
+            return .None
+        }
+    }
+    try_cell_key(read.sheet(), row, col)
+}
+
+@derive(Eq, Hash, Show)
+pub struct AbsenceProof {
+    pub area: calc_value.GridArea
+    pub kind: AbsenceKind
+    pub authored: u64
+    pub occupancy: u64
+    pub corridor: u64
+    pub producers: u64
+    pub pending_producers: u64
+    pub cached: Option<ReadViewId>
+    pub blanks: Vec<BlankRun>
+}
+
+/// Less frequent read certificate details (kept clean and inline without `Option<Box<...>>`).
+pub struct ReadDetails {
+    pub linked_inputs: Option<LinkedInputStamp>
+    pub observations: Vec<CachedObservation>
+    pub external_inputs: Vec<calc_func.RtdRead>
+    pub callables: Vec<calc_fml.CallableBindingProof>
+    pub invocations: Vec<CallInvocation>
+    pub name_invocations: Vec<calc_fml.NameInvocation>
+    pub omitted_name_invocations: u64
+    pub udf_volatility: Option<calc_fml.UdfVolatility>
+    pub boundary_caches: Vec<BoundaryReadSpan>
+    pub facts: Vec<FactStamp>
+    pub absences: Vec<AbsenceProof>
+    pub names: Vec<calc_fml.NameBindingProof>
+}
+
+pub fn ReadDetails.empty() -> ReadDetails {
+    ReadDetails {
+        linked_inputs: .None,
+        observations: [],
+        external_inputs: [],
+        callables: [],
+        invocations: [],
+        name_invocations: [],
+        omitted_name_invocations: 0u64,
+        udf_volatility: .None,
+        boundary_caches: [],
+        facts: [],
+        absences: [],
+        names: [],
+    }
+}
+
+impl std.Default for ReadDetails {
+    fn default() -> ReadDetails { ReadDetails.empty() }
+}
+
+impl std.Eq for ReadDetails {
+    fn eq(a: ReadDetails, b: ReadDetails) -> bool {
+        a.linked_inputs == b.linked_inputs
+            && a.observations == b.observations
+            && rtd_reads_eq(a.external_inputs.view_of(), b.external_inputs.view_of())
+            && a.callables == b.callables
+            && a.invocations == b.invocations
+            && a.name_invocations == b.name_invocations
+            && a.omitted_name_invocations == b.omitted_name_invocations
+            && a.udf_volatility == b.udf_volatility
+            && a.boundary_caches == b.boundary_caches
+            && a.facts == b.facts
+            && a.absences == b.absences
+            && a.names == b.names
+    }
+}
+
+impl std.Show for ReadDetails {
+    fn show(d: ReadDetails, mut s: str) {
+        s.push("ReadDetails { facts: ")
+        std.Show.show(d.facts.len(), mut s)
+        s.push(", absences: ")
+        std.Show.show(d.absences.len(), mut s)
+        s.push(", names: ")
+        std.Show.show(d.names.len(), mut s)
+        s.push(" }")
+    }
+}
+
+pub fn ReadDetails.clone_details(d: ReadDetails) -> ReadDetails {
+    let li: Option<LinkedInputStamp> = match d.linked_inputs {
+        .Some(x) => .Some(x.clone_stamp())
+        .None => .None
+    }
+    ReadDetails {
+        linked_inputs: move li,
+        observations: d.observations.clone(),
+        external_inputs: clone_rtd_reads(d.external_inputs.view_of()),
+        callables: d.callables.clone(),
+        invocations: d.invocations.clone(),
+        name_invocations: d.name_invocations.clone(),
+        omitted_name_invocations: d.omitted_name_invocations,
+        udf_volatility: d.udf_volatility,
+        boundary_caches: d.boundary_caches.clone(),
+        facts: d.facts.clone(),
+        absences: d.absences.clone(),
+        names: d.names.clone(),
+    }
+}
+
+@derive(Eq, Default, Show)
+pub struct ReadCertificate {
+    pub external_cache: bool
+    pub legacy_boundary: bool
+    pub uses_boundary_cache: bool
+    pub uses_imported_cache: bool
+    pub dependencies: Vec<ReadSpan>
+    pub semantic_environment: u64
+    pub bindings: u64
+    pub volatile_inputs: Option<u64>
+    pub details: ReadDetails
+}
+
+pub fn ReadCertificate.empty() -> ReadCertificate {
+    ReadCertificate {
+        external_cache: false,
+        legacy_boundary: false,
+        uses_boundary_cache: false,
+        uses_imported_cache: false,
+        dependencies: [],
+        semantic_environment: 0u64,
+        bindings: 0u64,
+        volatile_inputs: .None,
+        details: ReadDetails.empty(),
+    }
+}
+
+pub fn ReadCertificate.clone_cert(c: ReadCertificate) -> ReadCertificate {
+    ReadCertificate {
+        external_cache: c.external_cache,
+        legacy_boundary: c.legacy_boundary,
+        uses_boundary_cache: c.uses_boundary_cache,
+        uses_imported_cache: c.uses_imported_cache,
+        dependencies: c.dependencies.clone(),
+        semantic_environment: c.semantic_environment,
+        bindings: c.bindings,
+        volatile_inputs: c.volatile_inputs,
+        details: c.details.clone_details(),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TargetCompletion {
+    Value
+    WorksheetError
+    EngineRefusal
+}
+
+@derive(Eq, Hash, Show)
+pub enum ComputationOrigin {
+    Evaluated { root: InvocationId }
+    EngineRefusal
+    CircularRule
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FreshnessClaim {
+    pub command: CalcCommandId
+    pub pass: CalcPassId
+    pub frontier: AdmissionFrontier
+    pub required: u64
+}
+
+@derive(Eq, Show)
+pub struct ResultStamp {
+    pub destination: ResultDestination
+    pub target: EvaluationTarget
+    pub observed: ObservationFrontier
+    pub computed_by: ComputationOrigin
+    pub value_since: CalcPassId
+    pub reads: ReadCertificate
+    pub certification: FreshnessClaim
+    pub completion: TargetCompletion
+    pub mode: calc_value.NumericMode
+    pub random_seed: u64
+    pub tick: CalcTick
+    pub pass_ordinal: u32
+    pub evaluation: u64
+}
+
+pub fn ResultStamp.clone_stamp(s: ResultStamp) -> ResultStamp {
+    ResultStamp {
+        destination: s.destination,
+        target: s.target,
+        observed: s.observed,
+        computed_by: s.computed_by.clone(),
+        value_since: s.value_since,
+        reads: s.reads.clone_cert(),
+        certification: s.certification,
+        completion: s.completion,
+        mode: s.mode.clone(),
+        random_seed: s.random_seed,
+        tick: s.tick,
+        pass_ordinal: s.pass_ordinal,
+        evaluation: s.evaluation,
+    }
+}
+
+@derive(Eq, Show)
+pub struct AdmissionReceipt {
+    pub destination: ResultDestination
+    pub command: CalcCommandId
+    pub source: CommandId
+    pub pass: CalcPassId
+    pub scope: CalcScope
+    pub range_post_state: RangePostState
+    pub selection: EvalSelection
+    pub admitted: AdmissionFrontier
+    pub predecessor: Option<CalcCommandId>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionOutcome {
+    Complete
+    Incomplete
+    Superseded { by: CalcCommandId }
+    Cancelled
+    Failed
+}
+
+@derive(Copy, Eq, Default, Hash, Show)
+pub struct ScopeCoverage {
+    pub required: u64
+    pub calculated: u64
+    pub refused: u64
+    pub held: u64
+    pub uncertified: u64
+    pub boundary_cached: u64
+    pub imported_cached: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PublicationUnitId {
+    pub command: CalcCommandId
+    pub sequence: u64
+}
+
+@derive(Eq, Show)
+pub struct CompletionReceipt {
+    pub destination: ResultDestination
+    pub command: CalcCommandId
+    pub scope: CalcScope
+    pub admitted: AdmissionFrontier
+    pub outcome: CompletionOutcome
+    pub coverage: ScopeCoverage
+    pub results: ReadViewId
+    pub after_publication: Option<PublicationUnitId>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IterationStop {
+    MaximumIterations
+    Converged
+    NoNumericSample
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IterationReadKind {
+    PriorPass
+    CurrentPass
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct IterationRead {
+    pub reader: calc_value.CellKey
+    pub source: calc_value.CellKey
+    pub kind: IterationReadKind
+}
+
+@derive(Eq, Show)
+pub struct IterationObservation {
+    pub members: Vec<calc_value.CellKey>
+    pub omitted_members: u64
+    pub passes: u32
+    pub residual_bits: Option<u64>
+    pub max_change_bits: u64
+    pub stop: IterationStop
+    pub reads: Vec<IterationRead>
+    pub reads_limited: bool
+}
+
+@derive(Eq, Show)
+pub struct ExecutionBand {
+    pub pass: u32
+    pub cells: Vec<calc_value.CellKey>
+    pub workers: bool
+}
+
+@derive(Eq, Default, Show)
+pub struct ExecutionObservation {
+    pub total_entries: u64
+    pub bands: Vec<ExecutionBand>
+}
+
+pub fn ExecutionObservation.observe(
+    mut obs: ExecutionObservation,
+    pass: u32,
+    workers: bool,
+    cells: [calc_value.CellKey],
+) {
+    let retained: Vec<calc_value.CellKey> = []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if obs.total_entries < EXECUTION_OBSERVATION_LIMIT {
+            retained.push(cells[i])
+        }
+        obs.total_entries = obs.total_entries + 1u64
+        i = i + 1u64
+    }
+    if !retained.is_empty() {
+        obs.bands.push(ExecutionBand {
+            pass,
+            cells: move retained,
+            workers,
+        })
+    }
+}
+
+@derive(Eq, Show)
+pub enum CalcEvent {
+    ExecutionObserved { observation: ExecutionObservation }
+    Committed { revision: AuthoredRevision }
+    Admitted { receipt: AdmissionReceipt }
+    TargetsRefused {
+        command: CalcCommandId
+        targets: Vec<calc_value.CellKey>
+        construct: str
+        owner: str
+    }
+    Yielded { pass: CalcPassId, remaining: u64 }
+    Superseded { receipt: CompletionReceipt }
+    IterationObserved { observation: IterationObservation }
+    Reused {
+        at: calc_value.CellKey
+        computed_by: CalcCommandId
+        certified_for: CalcCommandId
+    }
+    Rejected { at: calc_value.CellKey }
+    Reevaluated {
+        previous: InvocationId
+        next: InvocationId
+        invocations: Vec<CallInvocation>
+    }
+    AwaitingAsync { token: AsyncToken }
+    AsyncReturned { token: u64, disposition: AsyncDisposition }
+    Published { unit: PublicationUnitId }
+    Completed { receipt: CompletionReceipt }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Generation-Checked NodeCut<T> & RequirementCut (Audit B3-2)
+// ---------------------------------------------------------------------------
+
+/// Generation-checked node metadata cut with monotonic identity for `SpanView`.
+pub struct NodeCut<T> {
+    id: u64
+    entries: Map<u32, (calc_value.NodeId, T)>
+}
+
+pub fn NodeCut.new<T>() -> NodeCut<T> {
+    NodeCut {
+        id: std.sync.next_unique_id(),
+        entries: Map.new(),
+    }
+}
+
+impl<T> std.Default for NodeCut<T> {
+    fn default() -> NodeCut<T> { NodeCut.new<T>() }
+}
+
+pub fn NodeCut.identity<T>(cut: NodeCut<T>) -> u64 { cut.id }
+pub fn NodeCut.len<T>(cut: NodeCut<T>) -> u64 { cut.entries.len() }
+pub fn NodeCut.is_empty<T>(cut: NodeCut<T>) -> bool { cut.entries.is_empty() }
+
+pub fn NodeCut.get<T: std.Copy>(cut: NodeCut<T>, node: calc_value.NodeId) -> Option<T> {
+    match cut.entries.get_view(node.slot()) {
+        .Some(pair) => {
+            if pair.0 == node { .Some(pair.1) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+pub fn NodeCut.insert<T>(mut cut: NodeCut<T>, node: calc_value.NodeId, move value: T) {
+    cut.entries.insert(node.slot(), (node, move value))
+    cut.id = std.sync.next_unique_id()
+}
+
+pub fn NodeCut.remove<T>(mut cut: NodeCut<T>, node: calc_value.NodeId) {
+    let matches_node: bool = match cut.entries.get_view(node.slot()) {
+        .Some(pair) => pair.0 == node
+        .None => false
+    }
+    if matches_node {
+        let _rm: Option<(calc_value.NodeId, T)> = cut.entries.remove(node.slot())
+        cut.id = std.sync.next_unique_id()
+    }
+}
+
+pub fn NodeCut.clone_cut<T: std.Copy>(cut: NodeCut<T>) -> NodeCut<T> {
+    let out: Map<u32, (calc_value.NodeId, T)> = Map.with_capacity(cut.entries.len())
+    cut.entries.for_each { k, v =>
+        out.insert(k, (v.0, v.1))
+    }
+    NodeCut { id: cut.id, entries: move out }
+}
+
+/// Snapshot of per-node `RequirementState` values with unique cut identity.
+pub struct RequirementCut {
+    inner: NodeCut<RequirementState>
+}
+
+pub fn RequirementCut.new() -> RequirementCut {
+    RequirementCut { inner: NodeCut.new<RequirementState>() }
+}
+
+impl std.Default for RequirementCut {
+    fn default() -> RequirementCut { RequirementCut.new() }
+}
+
+pub fn RequirementCut.identity(c: RequirementCut) -> u64 { c.inner.identity() }
+pub fn RequirementCut.get(c: RequirementCut, node: calc_value.NodeId) -> Option<RequirementState> {
+    c.inner.get(node)
+}
+pub fn RequirementCut.insert(mut c: RequirementCut, node: calc_value.NodeId, req: RequirementState) {
+    c.inner.insert(node, req)
+}
+pub fn RequirementCut.remove(mut c: RequirementCut, node: calc_value.NodeId) {
+    c.inner.remove(node)
+}
+pub fn RequirementCut.clone_cut(c: RequirementCut) -> RequirementCut {
+    RequirementCut { inner: c.inner.clone_cut() }
+}
+
+// ---------------------------------------------------------------------------
+// ContractState
+// ---------------------------------------------------------------------------
+
+pub struct ContractState {
+    pub workbook: WorkbookInstanceId
+    epoch: u64
+    generation: u64
+    pub environment: u64
+    pub bindings: u64
+    pub coordinates: u64
+    pub facts: u64
+    pub day: u64
+    pub external_inputs: u64
+    pub external_versions: Map<calc_func.TopicKey, (calc_func.RtdLease, u64)>
+    generations: NodeCut<u64>
+    requirements: RequirementCut
+    pub demanded: std.BTreeSet<calc_value.NodeId>
+    pub writes: Written
+    occupancy: Vec<(calc_value.GridArea, u64)>
+    pub facility_roots: std.BTreeSet<calc_value.NodeId>
+    pub force_all: bool
+}
+
+pub fn ContractState.new() -> ContractState {
+    ContractState {
+        workbook: WorkbookInstanceId {
+            document: std.sync.next_unique_id(),
+            incarnation: 1u64,
+        },
+        epoch: 1u64,
+        generation: 1u64,
+        environment: 1u64,
+        bindings: 1u64,
+        coordinates: 1u64,
+        facts: 1u64,
+        day: 0u64,
+        external_inputs: 0u64,
+        external_versions: Map.new(),
+        generations: NodeCut.new<u64>(),
+        requirements: RequirementCut.new(),
+        demanded: std.BTreeSet.new(),
+        writes: Written.new(),
+        occupancy: [],
+        facility_roots: std.BTreeSet.new(),
+        force_all: false,
+    }
+}
+
+pub fn ContractState.clone_state(cs: ContractState) -> ContractState {
+    let ext: Map<calc_func.TopicKey, (calc_func.RtdLease, u64)> = Map.with_capacity(cs.external_versions.len())
+    let eks: [calc_func.TopicKey] = cs.external_versions.keys_view()
+    let evs: [(calc_func.RtdLease, u64)] = cs.external_versions.values_view()
+    let i: u64 = 0u64
+    while i < eks.len() {
+        ext.insert(eks[i].clone(), evs[i])
+        i = i + 1u64
+    }
+    let dem: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    cs.demanded.for_each { id =>
+        let _ins: bool = dem.insert(id)
+    }
+    let fac: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    cs.facility_roots.for_each { id =>
+        let _ins: bool = fac.insert(id)
+    }
+    let occ: Vec<(calc_value.GridArea, u64)> = Vec.with_capacity(cs.occupancy.len())
+    let j: u64 = 0u64
+    while j < cs.occupancy.len() {
+        occ.push(cs.occupancy[j])
+        j = j + 1u64
+    }
+    ContractState {
+        workbook: cs.workbook,
+        epoch: cs.epoch,
+        generation: cs.generation,
+        environment: cs.environment,
+        bindings: cs.bindings,
+        coordinates: cs.coordinates,
+        facts: cs.facts,
+        day: cs.day,
+        external_inputs: cs.external_inputs,
+        external_versions: move ext,
+        generations: cs.generations.clone_cut(),
+        requirements: cs.requirements.clone_cut(),
+        demanded: move dem,
+        writes: cs.writes.clone(),
+        occupancy: move occ,
+        facility_roots: move fac,
+        force_all: cs.force_all,
+    }
+}
+
+pub fn ContractState.epoch(cs: ContractState) -> u64 { cs.epoch }
+
+pub fn ContractState.inherit_identity(
+    mut cs: ContractState,
+    previous: ContractState,
+    nodes: [calc_value.NodeId],
+) {
+    cs.workbook = previous.workbook
+    cs.epoch = previous.epoch + 1u64
+    cs.bindings = cs.epoch
+    cs.coordinates = cs.epoch
+    cs.environment = previous.environment
+    cs.facts = previous.facts
+    cs.external_inputs = previous.external_inputs
+    cs.external_versions.clear()
+    let eks: [calc_func.TopicKey] = previous.external_versions.keys_view()
+    let evs: [(calc_func.RtdLease, u64)] = previous.external_versions.values_view()
+    let i: u64 = 0u64
+    while i < eks.len() {
+        cs.external_versions.insert(eks[i].clone(), evs[i])
+        i = i + 1u64
+    }
+    cs.generation = previous.generation
+    cs.generations = NodeCut.new<u64>()
+    cs.requirements = RequirementCut.new()
+    cs.demanded.clear()
+    let j: u64 = 0u64
+    while j < nodes.len() {
+        cs.replace(nodes[j])
+        j = j + 1u64
+    }
+}
+
+pub fn ContractState.external_read_stands(cs: ContractState, read: calc_func.RtdRead) -> bool {
+    let seq: u64 = match cs.external_versions.get_cloned(read.topic) {
+        .Some((lease, sequence)) => if lease == read.lease { sequence } else { 0u64 }
+        .None => 0u64
+    }
+    seq == read.sequence
+}
+
+pub fn ContractState.snapshot(cs: ContractState) -> RequirementCut {
+    cs.requirements.clone_cut()
+}
+
+pub fn ContractState.advance(mut cs: ContractState) -> u64 {
+    cs.epoch = cs.epoch + 1u64
+    cs.epoch
+}
+
+pub fn ContractState.generation(cs: ContractState, node: calc_value.NodeId) -> u64 {
+    match cs.generations.get(node) {
+        .Some(g) => g
+        .None => 1u64
+    }
+}
+
+pub fn ContractState.replace(mut cs: ContractState, node: calc_value.NodeId) {
+    cs.generation = cs.generation + 1u64
+    cs.generations.insert(node, cs.generation)
+}
+
+pub fn ContractState.retire(mut cs: ContractState, node: calc_value.NodeId) {
+    cs.generations.remove(node)
+    cs.requirements.remove(node)
+    let _r1: bool = cs.demanded.remove(node)
+    let _r2: bool = cs.facility_roots.remove(node)
+}
+
+pub fn ContractState.requirement(cs: ContractState, node: calc_value.NodeId) -> RequirementState {
+    match cs.requirements.get(node) {
+        .Some(req) => req
+        .None => RequirementState {
+            value_version: .None,
+            required: 1u64,
+            satisfied: 0u64,
+            forced: 1u64,
+        }
+    }
+}
+
+priv fn contract_require_nodes(
+    mut cs: ContractState,
+    nodes: [calc_value.NodeId],
+    epoch: u64,
+    forced: bool,
+) {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node: calc_value.NodeId = nodes[i]
+        let cur: RequirementState = cs.requirement(node)
+        if epoch > cur.required {
+            cur.required = epoch
+        }
+        if forced {
+            cur.forced = cur.required
+        }
+        cs.requirements.insert(node, cur)
+        if cur.required != cur.satisfied {
+            let _ins: bool = cs.demanded.insert(node)
+        } else {
+            let _rm: bool = cs.demanded.remove(node)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn ContractState.require_at(mut cs: ContractState, nodes: [calc_value.NodeId], epoch: u64) {
+    contract_require_nodes(mut cs, nodes, epoch, true)
+}
+
+pub fn ContractState.reach_at(mut cs: ContractState, nodes: [calc_value.NodeId], epoch: u64) {
+    contract_require_nodes(mut cs, nodes, epoch, false)
+}
+
+pub fn ContractState.invalidate(mut cs: ContractState, nodes: [calc_value.NodeId]) {
+    let epoch: u64 = cs.advance()
+    cs.require_at(nodes, epoch)
+}
+
+pub fn ContractState.write(mut cs: ContractState, area: calc_value.GridArea, epoch: u64) {
+    cs.writes.note(area, epoch)
+}
+
+pub fn ContractState.record_occupancy(
+    mut cs: ContractState,
+    area: calc_value.GridArea,
+    version: u64,
+) {
+    let i: u64 = 0u64
+    while i < cs.occupancy.len() {
+        if cs.occupancy[i].0 == area {
+            vec_set(mut cs.occupancy, i, (area, version))
+            return
+        }
+        i = i + 1u64
+    }
+    cs.occupancy.push((area, version))
+}
+
+pub fn ContractState.occupancy(cs: ContractState, area: calc_value.GridArea) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cs.occupancy.len() {
+        if areas_meet(cs.occupancy[i].0, area) && cs.occupancy[i].1 > best {
+            best = cs.occupancy[i].1
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn ContractState.authored(cs: ContractState, area: calc_value.GridArea) -> u64 {
+    cs.writes.latest(area)
+}
+
+pub fn ContractState.satisfy_at(
+    mut cs: ContractState,
+    node: calc_value.NodeId,
+    stamp: Option<view ResultStamp>,
+    fallback: CalcPassId,
+) {
+    let cur: RequirementState = cs.requirement(node)
+    match stamp {
+        .Some(st) => {
+            if st.certification.required != cur.required {
+                return
+            }
+            cur.satisfied = st.certification.required
+            cur.value_version = .Some(st.value_since)
+        }
+        .None => {
+            cur.satisfied = cur.required
+            cur.value_version = .Some(fallback)
+        }
+    }
+    cs.requirements.insert(node, cur)
+    if cur.required != cur.satisfied {
+        let _ins: bool = cs.demanded.insert(node)
+    } else {
+        let _rm: bool = cs.demanded.remove(node)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress (shared recalculation standing, staged results, footprints & caches)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Standing {
+    Open
+    Staged
+}
+
+/// Active recalculation progress shared by `contract.blood`, `read.blood`, and `recalc.blood`.
+pub struct Progress {
+    status: Slots<u8>
+    staged: Slots<(calc_value.NodeId, FormulaResult)>
+    scheduled: u64
+    footprints: Footprints
+    pub spans: SpanMemo
+    pub lines: LinesInner
+    journal: Option<Vec<(calc_value.NodeId, Standing)>>
+}
+
+pub fn Progress.new(slots: u64) -> Progress {
+    Progress.with_capacity(slots, 0u64)
+}
+
+pub fn Progress.with_capacity(slots: u64, expected: u64) -> Progress {
+    Progress {
+        status: Slots.new<u8>(slots, expected),
+        staged: Slots.new<(calc_value.NodeId, FormulaResult)>(slots, expected),
+        scheduled: 0u64,
+        footprints: Footprints.new(),
+        spans: SpanMemo.new(),
+        lines: LinesInner.new(),
+        journal: .None,
+    }
+}
+
+impl std.Default for Progress {
+    fn default() -> Progress { Progress.new(0u64) }
+}
+
+pub fn Progress.keep_journal(mut p: Progress) {
+    if p.journal is .None {
+        p.journal = .Some([])
+    }
+}
+
+pub fn Progress.journal(p: Progress) -> Option<[(calc_value.NodeId, Standing)]> {
+    match p.journal {
+        .Some(j) => .Some(j.view_of())
+        .None => .None
+    }
+}
+
+priv fn progress_note(mut p: Progress, node: calc_value.NodeId, standing: Standing) {
+    let taken: Option<Vec<(calc_value.NodeId, Standing)>> = std.mem.take<Option<Vec<(calc_value.NodeId, Standing)>>>(mut p.journal)
+    match taken {
+        .Some(j) => {
+            j.push((node, standing))
+            p.journal = .Some(move j)
+        }
+        .None => {}
+    }
+}
+
+pub fn Progress.reserve_slots(mut p: Progress, slots: u64) {
+    p.staged.reserve_dense(slots)
+}
+
+pub fn Progress.forget_lines(mut p: Progress) {
+    p.lines.forget()
+}
+
+pub fn Progress.status_of(p: Progress, node: calc_value.NodeId) -> u8 {
+    match p.status.get_view(node.slot()) {
+        .Some(v) => v.to_owned()
+        .None => 0u8
+    }
+}
+
+pub fn Progress.is_scheduled(p: Progress, node: calc_value.NodeId) -> bool {
+    p.status_of(node) != 0u8
+}
+
+pub fn Progress.is_evaluated(p: Progress, node: calc_value.NodeId) -> bool {
+    p.status_of(node) == PROGRESS_EVALUATED
+}
+
+pub fn Progress.scheduled_count(p: Progress) -> u64 { p.scheduled }
+
+pub fn Progress.footprints(p: Progress) -> view Footprints { p.footprints }
+
+pub fn Progress.staged(p: Progress, node: calc_value.NodeId) -> Option<view FormulaResult> {
+    match p.staged.get_view(node.slot()) {
+        .Some(pair) => if pair.0 == node { .Some(pair.1) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Progress.staged_nodes(p: Progress) -> Vec<calc_value.NodeId> {
+    let out: Vec<calc_value.NodeId> = []
+    p.staged.for_each_view { _slot, pair =>
+        out.push(pair.0)
+    }
+    out
+}
+
+pub fn Progress.schedule(mut p: Progress, node: calc_value.NodeId) {
+    p.lines.forget()
+    if !p.is_scheduled(node) {
+        p.scheduled = p.scheduled + 1u64
+    }
+    if p.status_of(node) != PROGRESS_SCHEDULED {
+        p.spans.clear()
+    }
+    p.status.insert(node.slot(), PROGRESS_SCHEDULED)
+    progress_note(mut p, node, .Open)
+}
+
+pub fn Progress.set_footprint(
+    mut p: Progress,
+    node: calc_value.NodeId,
+    filled: Option<calc_value.GridArea>,
+) {
+    if p.footprints.remove(node) is .Some(_) {
+        p.spans.clear()
+    }
+    match filled {
+        .Some(area) => {
+            p.spans.drop_meeting(area)
+            p.footprints.insert(node, area)
+        }
+        .None => {}
+    }
+}
+
+pub fn Progress.stage(mut p: Progress, node: calc_value.NodeId, move result: FormulaResult) {
+    if p.status_of(node) != PROGRESS_SCHEDULED {
+        p.lines.forget()
+        p.spans.clear()
+    }
+    p.staged.insert(node.slot(), (node, move result))
+    p.status.insert(node.slot(), PROGRESS_EVALUATED)
+    progress_note(mut p, node, .Staged)
+}
+
+pub fn Progress.exclude(mut p: Progress, node: calc_value.NodeId) {
+    p.lines.forget()
+    if p.is_scheduled(node) && p.scheduled > 0u64 {
+        p.scheduled = p.scheduled - 1u64
+    }
+    p.spans.clear()
+    let _s: Option<u8> = p.status.remove(node.slot())
+    let _r: Option<(calc_value.NodeId, FormulaResult)> = p.staged.remove(node.slot())
+    let _f: Option<calc_value.GridArea> = p.footprints.remove(node)
+    progress_note(mut p, node, .Open)
+}
+
+// ---------------------------------------------------------------------------
+// Span Walking & Certificate Validation (`contract.rs:1080-2015`)
+// ---------------------------------------------------------------------------
+
+pub fn meets(a: calc_value.GridArea, b: calc_value.GridArea) -> bool {
+    areas_meet(a, b)
+}
+
+pub fn absence_corridor(area: calc_value.GridArea) -> calc_value.GridArea {
+    match try_grid_area_coords(
+        area.sheet(),
+        1u32,
+        1u32,
+        area.last().row(),
+        area.last().column(),
+    ) {
+        .Some(a) => a
+        .None => area
+    }
+}
+
+/// Validates only the defined names & namespace probes a plan actually bound.
+pub fn name_bindings_valid(
+    inputs: ModelRoot,
+    proofs: [calc_fml.NameBindingProof],
+) -> bool {
+    let table: view NameTable = inputs.definitions.name_table()
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        let proof: view calc_fml.NameBindingProof = proofs[i]
+        let j: u64 = 0u64
+        while j < proof.probes.len() {
+            let probe: view calc_fml.NameProbe = proof.probes[j]
+            let found_id: Option<calc_value.NameId> = match table.lookup_key(probe.key.clone()) {
+                .Some(n) => .Some(n.id)
+                .None => .None
+            }
+            if found_id != probe.found {
+                return false
+            }
+            j = j + 1u64
+        }
+        match proof.resolved {
+            .Some(bound) => {
+                match table.get(bound.id) {
+                    .Some(n) => {
+                        if n.version != bound.version || n.definition.scope != bound.scope {
+                            return false
+                        }
+                    }
+                    .None => return false
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn fact_version(state: EngineState, read: calc_fml.FactRead, facts: u64) -> u64 {
+    match read.subject {
+        .Cell { cell } => state.contract.authored(calc_value.GridArea.cell(cell))
+        .Area { area } => state.contract.authored(area)
+        .Sheet { .. } => state.contract.bindings
+        .Workbook => {
+            if read.invalidation == .OnNextAuthorizedCalculation {
+                facts
+            } else {
+                state.contract.bindings
+            }
+        }
+    }
+}
+
+priv fn potential_blank_area_free(
+    inputs: ModelRoot,
+    anchor: calc_value.CellKey,
+    at: calc_value.CellKey,
+) -> bool {
+    let .Some(area) = try_grid_area_cells(anchor, at) else { return false }
+    let cells: Vec<(calc_value.CellKey, CellInput)> = inputs.cells(area) ?? []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if cells[i].0 != anchor {
+            return false
+        }
+        i = i + 1u64
+    }
+    if !inputs.definitions.unloaded_in(area).is_empty() {
+        return false
+    }
+    let pivots: [CollapsedPivot] = inputs.definitions.collapsed_pivots(area.sheet())
+    let j: u64 = 0u64
+    while j < pivots.len() {
+        if areas_meet(pivots[j].area, area) {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+/// Checks whether a spill from `anchor` could physically reach `blank` in `read`.
+pub fn potential_blank(
+    inputs: ModelRoot,
+    anchor: calc_value.CellKey,
+    read: calc_value.GridArea,
+    blank: BlankRun,
+) -> Option<calc_value.CellKey> {
+    if anchor.sheet() != read.sheet()
+        || anchor.row() > read.last().row()
+        || anchor.column() > read.last().column()
+    {
+        return .None
+    }
+    let .Some(reach) = try_grid_area_cells(anchor, read.last()) else { return .None }
+    let .Some(first) = blank.first_intersection(read, reach) else { return .None }
+    if potential_blank_area_free(inputs, anchor, first) {
+        return .Some(first)
+    }
+    if first.row() < read.last().row() {
+        let .Some(next_cell) = try_cell_key(anchor.sheet(), first.row() + 1u32, anchor.column()) else {
+            return .None
+        }
+        let .Some(area2) = try_grid_area_cells(next_cell, read.last()) else { return .None }
+        let .Some(second) = blank.first_intersection(read, area2) else { return .None }
+        if potential_blank_area_free(inputs, anchor, second) {
+            return .Some(second)
+        }
+    }
+    .None
+}
+
+priv fn span_nodes_at(
+    state: EngineState,
+    progress: Progress,
+    area: calc_value.GridArea,
+) -> Vec<calc_value.NodeId> {
+    if area.first() == area.last()
+        && state.spills.is_empty()
+        && state.cached_arrays.is_empty()
+        && progress.footprints.is_empty()
+    {
+        return match state.node_at(area.first()) {
+            .Some(n) => [n]
+            .None => []
+        }
+    }
+    let nodes: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let anchored: Vec<calc_value.NodeId> = state.nodes_anchored_in(area)
+    let i: u64 = 0u64
+    while i < anchored.len() {
+        let _ins: bool = nodes.insert(anchored[i])
+        i = i + 1u64
+    }
+    let sp_anchors: Vec<calc_value.CellKey> = state.spills.meeting_anchors(area)
+    let j: u64 = 0u64
+    while j < sp_anchors.len() {
+        match state.node_at(sp_anchors[j]) {
+            .Some(node) => {
+                if !progress.is_evaluated(node) {
+                    let _ins: bool = nodes.insert(node)
+                }
+            }
+            .None => {}
+        }
+        j = j + 1u64
+    }
+    let ca_anchors: Vec<calc_value.CellKey> = state.cached_arrays.meeting_anchors(area)
+    let k: u64 = 0u64
+    while k < ca_anchors.len() {
+        match state.node_at(ca_anchors[k]) {
+            .Some(node) => {
+                if !progress.is_evaluated(node) {
+                    match state.results.of(node) {
+                        .Some(.FileCached { .. }) => {
+                            let _ins: bool = nodes.insert(node)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        k = k + 1u64
+    }
+    let fps: Vec<(calc_value.NodeId, calc_value.GridArea)> = progress.footprints.meeting(area)
+    let m: u64 = 0u64
+    while m < fps.len() {
+        let _ins: bool = nodes.insert(fps[m].0)
+        m = m + 1u64
+    }
+    nodes.to_vec_cloned()
+}
+
+priv fn requirement_in_cut(
+    state: EngineState,
+    cut: Option<view RequirementCut>,
+    node: calc_value.NodeId,
+) -> RequirementState {
+    match cut {
+        .Some(c) => match c.get(node) {
+            .Some(r) => r
+            .None => RequirementState {
+                value_version: .None,
+                required: 1u64,
+                satisfied: 0u64,
+                forced: 0u64,
+            }
+        }
+        .None => state.contract.requirement(node)
+    }
+}
+
+pub fn walk_span(
+    state: EngineState,
+    progress: Progress,
+    area: calc_value.GridArea,
+    cut: Option<view RequirementCut>,
+    reader: Option<calc_value.NodeId>,
+) -> SpanSummary {
+    let versions: SpanVersions = SpanVersions {
+        authored: state.contract.authored(area),
+        value: .None,
+        required: 0u64,
+        satisfied: 0u64,
+        formulas: 0u64,
+        pending: 0u64,
+        uncertified: 0u64,
+        legacy_tick: 0u64,
+        boundary_cache: 0u64,
+        imported_cache: 0u64,
+        refused: 0u64,
+    }
+    let observed: bool = false
+    let nodes: Vec<calc_value.NodeId> = span_nodes_at(state, progress, area)
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node: calc_value.NodeId = nodes[i]
+        match reader {
+            .Some(r) => {
+                if r == node {
+                    i = i + 1u64
+                    continue
+                }
+            }
+            .None => {}
+        }
+        let cur: RequirementState = requirement_in_cut(state, cut, node)
+        let is_eval: bool = progress.is_evaluated(node)
+        let is_sched: bool = progress.is_scheduled(node)
+        let res: Option<view FormulaResult> = if is_eval {
+            progress.staged(node)
+        } else if is_sched {
+            .None
+        } else {
+            state.results.of(node)
+        }
+        match res {
+            .Some(r) => match r {
+                .NotModeled { .. } => {
+                    match r.stamp() {
+                        .Some(st) => {
+                            if !st.reads.details.observations.is_empty() {
+                                observed = true
+                            }
+                            if is_eval || st.certification.required == cur.required {
+                                cur.satisfied = cur.required
+                            }
+                        }
+                        .None => {
+                            if is_eval {
+                                cur.satisfied = cur.required
+                            }
+                        }
+                    }
+                    cur.value_version = .None
+                    versions.refused = versions.refused + 1u64
+                }
+                _ => match r.stamp() {
+                    .Some(st) => {
+                        if !st.reads.details.observations.is_empty() {
+                            observed = true
+                        }
+                        if st.certification.required == cur.required {
+                            cur.satisfied = cur.required
+                            cur.value_version = .Some(st.value_since)
+                        }
+                        if st.reads.uses_boundary_cache {
+                            versions.boundary_cache = versions.boundary_cache + 1u64
+                        }
+                        if st.reads.uses_imported_cache {
+                            versions.imported_cache = versions.imported_cache + 1u64
+                        }
+                        if st.reads.legacy_boundary {
+                            versions.uncertified = versions.uncertified + 1u64
+                        }
+                    }
+                    .None => match r {
+                        .Calculated { calculation, .. } => {
+                            if is_eval {
+                                cur.satisfied = cur.required
+                            }
+                            cur.value_version = .None
+                            versions.uncertified = versions.uncertified + 1u64
+                            let t: u64 = calculation.tick().get()
+                            if t > versions.legacy_tick {
+                                versions.legacy_tick = t
+                            }
+                        }
+                        .NotModeled { .. } => {
+                            if is_eval {
+                                cur.satisfied = cur.required
+                            }
+                            cur.value_version = .None
+                            versions.refused = versions.refused + 1u64
+                        }
+                        .FileCached { .. } => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !is_eval && (cur.required != cur.satisfied || is_sched) {
+            versions.pending = versions.pending + 1u64
+        }
+        versions.formulas = versions.formulas + 1u64
+        versions.value = sm_opt_pass_max(versions.value, cur.value_version)
+        if cur.required > versions.required {
+            versions.required = cur.required
+        }
+        if cur.satisfied > versions.satisfied {
+            versions.satisfied = cur.satisfied
+        }
+        i = i + 1u64
+    }
+    SpanSummary { versions, observed }
+}
+
+pub fn span_versions_at(
+    state: EngineState,
+    progress: Progress,
+    area: calc_value.GridArea,
+    cut: Option<view RequirementCut>,
+    reader: Option<calc_value.NodeId>,
+) -> SpanVersions {
+    walk_span(state, progress, area, cut, reader).versions
+}
+
+priv fn may_produce(
+    state: EngineState,
+    progress: Progress,
+    area: calc_value.GridArea,
+    reader: calc_value.NodeId,
+) -> bool {
+    let .Some(at) = state.node_anchor(reader) else { return true }
+    if area.contains(at) {
+        return true
+    }
+    match state.spills.get(at) {
+        .Some(sp) => if areas_meet(sp.area(), area) { return true }
+        .None => {}
+    }
+    match state.cached_arrays.get(at) {
+        .Some(sp) => if areas_meet(sp.area(), area) { return true }
+        .None => {}
+    }
+    match progress.footprints.get(reader) {
+        .Some(fp_area) => areas_meet(fp_area, area)
+        .None => false
+    }
+}
+
+priv fn next_multiple_of_u32(v: u32, step: u32) -> u32 {
+    if step == 0u32 {
+        return v
+    }
+    let rem: u32 = v % step
+    if rem == 0u32 { v } else { v + (step - rem) }
+}
+
+priv fn try_grown_span(
+    state: EngineState,
+    mut progress: Progress,
+    area: calc_value.GridArea,
+    cut: Option<view RequirementCut>,
+    reader: calc_value.NodeId,
+    view: SpanView,
+) -> Option<SpanSummary> {
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let min_cells: u64 = progress.spans.thresholds.shared_cells
+    let held_and_end: Option<(SpanSummary, calc_value.GridArea)> = .None
+    if first.row() < last.row() {
+        let before_opt: Option<calc_value.GridArea> = try_grid_area_coords(
+            area.sheet(), first.row(), first.column(), last.row() - 1u32, last.column(),
+        )
+        let end_opt: Option<calc_value.GridArea> = try_grid_area_coords(
+            area.sheet(), last.row(), first.column(), last.row(), last.column(),
+        )
+        match (before_opt, end_opt) {
+            (.Some(before), .Some(end)) => {
+                if before.cell_count() >= min_cells {
+                    match progress.spans.get_area(view, before) {
+                        .Some(h) => held_and_end = .Some((h, end))
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if held_and_end is .None && first.column() < last.column() {
+        let before_opt: Option<calc_value.GridArea> = try_grid_area_coords(
+            area.sheet(), first.row(), first.column(), last.row(), last.column() - 1u32,
+        )
+        let end_opt: Option<calc_value.GridArea> = try_grid_area_coords(
+            area.sheet(), first.row(), last.column(), last.row(), last.column(),
+        )
+        match (before_opt, end_opt) {
+            (.Some(before), .Some(end)) => {
+                if before.cell_count() >= min_cells {
+                    match progress.spans.get_area(view, before) {
+                        .Some(h) => held_and_end = .Some((h, end))
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let .Some((held, end)) = held_and_end else { return .None }
+    if !state.spills.meeting_anchors(end).is_empty()
+        || !state.cached_arrays.meeting_anchors(end).is_empty()
+        || !progress.footprints.meeting(end).is_empty()
+    {
+        return .None
+    }
+    let tail: SpanSummary = walk_span(state, progress, end, cut, .Some(reader))
+    .Some(held.with(tail))
+}
+
+priv fn try_pieced_span(
+    state: EngineState,
+    mut progress: Progress,
+    area: calc_value.GridArea,
+    cut: Option<view RequirementCut>,
+    reader: calc_value.NodeId,
+    view: SpanView,
+) -> Option<SpanSummary> {
+    let piece_rows: u32 = progress.spans.thresholds.piece_rows
+    if piece_rows == 0u32 {
+        return .None
+    }
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let start: u32 = next_multiple_of_u32(first.row() - 1u32, piece_rows) + 1u32
+    if first.column() != last.column()
+        || start + piece_rows - 1u32 > last.row()
+        || !state.spills.meeting_anchors(area).is_empty()
+        || !state.cached_arrays.meeting_anchors(area).is_empty()
+        || !progress.footprints.meeting(area).is_empty()
+    {
+        return .None
+    }
+    let pieces_count: u32 = (last.row() + 1u32 - start) / piece_rows
+    let enough: u64 = (pieces_count * (piece_rows / 8u32)).to_u64()
+    if state.anchor_index.in_columns_bounded(area, enough).len() < enough {
+        return .None
+    }
+    let acc: Option<SpanSummary> = .None
+    if first.row() < start {
+        let .Some(head) = try_grid_area_coords(area.sheet(), first.row(), first.column(), start - 1u32, first.column()) else {
+            return .None
+        }
+        acc = .Some(walk_span(state, progress, head, cut, .Some(reader)))
+    }
+    let row: u32 = start
+    while row + piece_rows - 1u32 <= last.row() {
+        let .Some(piece) = try_grid_area_coords(area.sheet(), row, first.column(), row + piece_rows - 1u32, first.column()) else {
+            return .None
+        }
+        let part: SpanSummary = match progress.spans.get_piece(view, piece) {
+            .Some(cached) => cached
+            .None => {
+                let walked: SpanSummary = walk_span(state, progress, piece, cut, .Some(reader))
+                if walked.versions.pending == 0u64 {
+                    progress.spans.put_piece(view, piece, walked)
+                }
+                walked
+            }
+        }
+        acc = match acc {
+            .Some(prev) => .Some(prev.with(part))
+            .None => .Some(part)
+        }
+        row = row + piece_rows
+    }
+    if row <= last.row() {
+        let .Some(tail_area) = try_grid_area_coords(area.sheet(), row, first.column(), last.row(), first.column()) else {
+            return .None
+        }
+        let tail: SpanSummary = walk_span(state, progress, tail_area, cut, .Some(reader))
+        acc = match acc {
+            .Some(prev) => .Some(prev.with(tail))
+            .None => .Some(tail)
+        }
+    }
+    acc
+}
+
+/// Memoized `span_versions_at` using `progress.spans` (`SpanMemo`).
+pub fn shared_span_versions_at(
+    state: EngineState,
+    mut progress: Progress,
+    area: calc_value.GridArea,
+    cut: Option<view RequirementCut>,
+    reader: calc_value.NodeId,
+) -> SpanVersions {
+    if area.cell_count() < progress.spans.thresholds.shared_cells
+        || may_produce(state, progress, area, reader)
+    {
+        return span_versions_at(state, progress, area, cut, .Some(reader))
+    }
+    let view: SpanView = SpanView.of(state, cut)
+    match progress.spans.get_area(view, area) {
+        .Some(held) => return held.versions
+        .None => {}
+    }
+    let found: SpanSummary = match try_grown_span(state, mut progress, area, cut, reader, view) {
+        .Some(g) => g
+        .None => match try_pieced_span(state, mut progress, area, cut, reader, view) {
+            .Some(p) => p
+            .None => walk_span(state, progress, area, cut, .Some(reader))
+        }
+    }
+    let visits: u64 = found.versions.formulas
+        + state.spills.len()
+        + state.cached_arrays.len()
+        + progress.footprints.len()
+    if found.versions.pending == 0u64 && visits >= progress.spans.thresholds.shared_visits {
+        progress.spans.put_area(view, area, found)
+    }
+    found.versions
+}
+
+pub fn producer_version_at(
+    state: EngineState,
+    area: calc_value.GridArea,
+    except: calc_value.NodeId,
+    cut: Option<view RequirementCut>,
+) -> u64 {
+    let spills: Vec<calc_value.NodeId> = state.bindings.spill_nodes()
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spills.len() {
+        let node: calc_value.NodeId = spills[i]
+        if node != except {
+            match state.node_anchor(node) {
+                .Some(at) => {
+                    if at.sheet() == area.sheet()
+                        && at.row() <= area.last().row()
+                        && at.column() <= area.last().column()
+                    {
+                        let req: u64 = requirement_in_cut(state, cut, node).required
+                        if req > best {
+                            best = req
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn blank_producer_version_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    blanks: [BlankRun],
+    except: calc_value.NodeId,
+    cut: Option<view RequirementCut>,
+) -> u64 {
+    let spills: Vec<calc_value.NodeId> = state.spills_reaching(area)
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spills.len() {
+        let node: calc_value.NodeId = spills[i]
+        if node != except {
+            match state.node_anchor(node) {
+                .Some(at) => {
+                    if at.sheet() == area.sheet()
+                        && at.row() <= area.last().row()
+                        && at.column() <= area.last().column()
+                    {
+                        let reaches: bool = false
+                        let b: u64 = 0u64
+                        while b < blanks.len() {
+                            if potential_blank(inputs, at, area, blanks[b]) is .Some(_) {
+                                reaches = true
+                                break
+                            }
+                            b = b + 1u64
+                        }
+                        if reaches {
+                            let req: u64 = requirement_in_cut(state, cut, node).required
+                            if req > best {
+                                best = req
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn reservation_producer_version_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    area: calc_value.GridArea,
+    anchor: calc_value.NodeId,
+    cut: Option<view RequirementCut>,
+) -> u64 {
+    let own: Option<calc_value.CellKey> = state.node_anchor(anchor)
+    let ver: u64 = producer_version_at(state, area, anchor, cut)
+    if ver == 0u64 {
+        return 0u64
+    }
+    let cells: Vec<(calc_value.CellKey, CellInput)> = inputs.cells(area) ?? []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        match own {
+            .Some(o) => if cells[i].0 != o { return 0u64 }
+            .None => return 0u64
+        }
+        i = i + 1u64
+    }
+    ver
+}
+
+pub fn producer_pending_in(
+    state: EngineState,
+    inputs: ModelRoot,
+    progress: Progress,
+    area: calc_value.GridArea,
+    blanks: [BlankRun],
+    except: calc_value.NodeId,
+    cut: Option<view RequirementCut>,
+    includes: calc_value.CellKey -> bool,
+) -> u64 {
+    let spills: Vec<calc_value.NodeId> = state.spills_reaching(area)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spills.len() {
+        let node: calc_value.NodeId = spills[i]
+        if node == except {
+            i = i + 1u64
+            continue
+        }
+        let .Some(at) = state.node_anchor(node) else {
+            i = i + 1u64
+            continue
+        }
+        if !includes(at)
+            || at.sheet() != area.sheet()
+            || at.row() > area.last().row()
+            || at.column() > area.last().column()
+        {
+            i = i + 1u64
+            continue
+        }
+        let reaches: bool = false
+        match try_grid_area_cells(at, area.last()) {
+            .Some(reach) => {
+                let b: u64 = 0u64
+                while b < blanks.len() {
+                    if blanks[b].first_intersection(area, reach) is .Some(_)
+                        && potential_blank(inputs, at, area, blanks[b]) is .Some(_)
+                    {
+                        reaches = true
+                        break
+                    }
+                    b = b + 1u64
+                }
+            }
+            .None => {}
+        }
+        if !reaches {
+            i = i + 1u64
+            continue
+        }
+        let is_eval: bool = progress.is_evaluated(node)
+        let is_sched: bool = progress.is_scheduled(node)
+        let res: Option<view FormulaResult> = if is_eval {
+            progress.staged(node)
+        } else if is_sched {
+            .None
+        } else {
+            state.results.of(node)
+        }
+        match res {
+            .Some(.NotModeled { .. }) => {
+                count = count + 1u64
+                i = i + 1u64
+                continue
+            }
+            _ => {}
+        }
+        let cur: RequirementState = requirement_in_cut(state, cut, node)
+        match res {
+            .Some(r) => match r.stamp() {
+                .Some(st) => {
+                    if st.certification.required == cur.required {
+                        cur.satisfied = cur.required
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        if is_eval {
+            match progress.staged(node) {
+                .Some(.Calculated { .. }) => {
+                    cur.satisfied = cur.required
+                }
+                _ => {}
+            }
+        }
+        if cur.required != cur.satisfied || (is_sched && !is_eval) {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn blanks_still_absent(
+    state: EngineState,
+    progress: Progress,
+    proof: AbsenceProof,
+    except: calc_value.NodeId,
+) -> bool {
+    let fps: Vec<(calc_value.NodeId, calc_value.GridArea)> = progress.footprints.meeting(proof.area)
+    let i: u64 = 0u64
+    while i < fps.len() {
+        if fps[i].0 != except {
+            let b: u64 = 0u64
+            while b < proof.blanks.len() {
+                if proof.blanks[b].first_intersection(proof.area, fps[i].1) is .Some(_) {
+                    return false
+                }
+                b = b + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let sps: Vec<Spill> = state.spills.meeting(proof.area)
+    let j: u64 = 0u64
+    while j < sps.len() {
+        let sp: view Spill = sps[j]
+        match state.node_at(sp.anchor()) {
+            .Some(node) => {
+                if node != except && !progress.is_evaluated(node) {
+                    let b: u64 = 0u64
+                    while b < proof.blanks.len() {
+                        if proof.blanks[b].first_intersection(proof.area, sp.area()) is .Some(_) {
+                            return false
+                        }
+                        b = b + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn reads_stand_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut progress: Progress,
+    stamp: ResultStamp,
+    facts: u64,
+    cut: Option<view RequirementCut>,
+    volatile_inputs: u64,
+    provisional: calc_func.RtdRead -> bool,
+    awaited: calc_value.CellKey -> bool,
+    values_only: bool,
+) -> bool {
+    if inputs.revision() != state.revision() {
+        return false
+    }
+    let target: EvaluationTarget = stamp.target
+    let required: u64 = requirement_in_cut(state, cut, target.node).required
+    if target.workbook != state.contract.workbook {
+        return false
+    }
+    match state.node_anchor(target.node) {
+        .Some(anc) => if anc != target.locus { return false }
+        .None => return false
+    }
+    if target.formula_generation != state.contract.generation(target.node)
+        || (!values_only && stamp.certification.required != required)
+        || stamp.reads.semantic_environment != state.contract.environment
+        || stamp.reads.bindings != state.contract.bindings
+    {
+        return false
+    }
+    match stamp.reads.details.linked_inputs {
+        .Some(pin) => if pin.version != state.linked_input_version { return false }
+        .None => {}
+    }
+    let ei: u64 = 0u64
+    while ei < stamp.reads.details.external_inputs.len() {
+        let rd: view calc_func.RtdRead = stamp.reads.details.external_inputs[ei]
+        if !state.contract.external_read_stands(rd) && !provisional(rd) {
+            return false
+        }
+        ei = ei + 1u64
+    }
+    if !name_bindings_valid(inputs, stamp.reads.details.names.view_of()) {
+        return false
+    }
+    let ci: u64 = 0u64
+    while ci < stamp.reads.details.callables.len() {
+        if !state.callables.validates(stamp.reads.details.callables[ci]) {
+            return false
+        }
+        ci = ci + 1u64
+    }
+    match stamp.reads.volatile_inputs {
+        .Some(ver) => if ver != volatile_inputs { return false }
+        .None => {}
+    }
+    let di: u64 = 0u64
+    while di < stamp.reads.dependencies.len() {
+        let dep: view ReadSpan = stamp.reads.dependencies[di]
+        let now: SpanVersions = shared_span_versions_at(state, mut progress, dep.area, cut, target.node)
+        let ok: bool = if values_only {
+            now.same_values(dep.versions)
+        } else {
+            now == dep.versions
+        }
+        if !ok {
+            return false
+        }
+        di = di + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < stamp.reads.details.facts.len() {
+        let fact: FactStamp = stamp.reads.details.facts[fi]
+        if fact_version(state, fact.read, facts) != fact.version {
+            return false
+        }
+        fi = fi + 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < stamp.reads.details.absences.len() {
+        let proof: view AbsenceProof = stamp.reads.details.absences[ai]
+        if proof.authored != state.contract.authored(proof.area) {
+            return false
+        }
+        if proof.occupancy != state.contract.occupancy(proof.area) {
+            return false
+        }
+        let expected_corridor: u64 = if proof.kind == .ReadBlank && proof.producers == 0u64 {
+            0u64
+        } else if proof.kind == .ReadBlank {
+            state.contract.authored(absence_corridor(proof.area))
+        } else {
+            state.contract.authored(proof.area)
+        }
+        if proof.corridor != expected_corridor {
+            return false
+        }
+        let expected_producers: u64 = if proof.kind == .SpillReservation {
+            reservation_producer_version_at(state, inputs, proof.area, target.node, cut)
+        } else {
+            blank_producer_version_at(state, inputs, proof.area, proof.blanks.view_of(), target.node, cut)
+        }
+        if proof.producers != expected_producers {
+            return false
+        }
+        if proof.kind != .SpillReservation {
+            let pending_expected: u64 = match proof.cached {
+                .Some(_) => proof.pending_producers
+                .None => 0u64
+            }
+            let pending_now: u64 = producer_pending_in(
+                state,
+                inputs,
+                progress,
+                proof.area,
+                proof.blanks.view_of(),
+                target.node,
+                cut,
+                { at => !awaited(at) },
+            )
+            if pending_now != pending_expected || !blanks_still_absent(state, progress, proof, target.node) {
+                return false
+            }
+        }
+        ai = ai + 1u64
+    }
+    true
+}
+
+pub fn certificate_valid(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut progress: Progress,
+    stamp: ResultStamp,
+    facts: u64,
+) -> bool {
+    certificate_valid_at(
+        state,
+        inputs,
+        mut progress,
+        stamp,
+        facts,
+        .None,
+        state.volatile_input_version,
+        { _r => false },
+        { _c => false },
+    )
+}
+
+pub fn certificate_valid_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut progress: Progress,
+    stamp: ResultStamp,
+    facts: u64,
+    cut: Option<view RequirementCut>,
+    volatile_inputs: u64,
+    provisional: calc_func.RtdRead -> bool,
+    awaited: calc_value.CellKey -> bool,
+) -> bool {
+    reads_stand_at(state, inputs, mut progress, stamp, facts, cut, volatile_inputs, provisional, awaited, false)
+}
+
+pub fn reads_unchanged_at(
+    state: EngineState,
+    inputs: ModelRoot,
+    mut progress: Progress,
+    stamp: ResultStamp,
+    facts: u64,
+    cut: RequirementCut,
+    volatile_inputs: u64,
+) -> bool {
+    reads_stand_at(
+        state,
+        inputs,
+        mut progress,
+        stamp,
+        facts,
+        .Some(cut),
+        volatile_inputs,
+        { _r => false },
+        { _c => false },
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Blood 0.0.25 Compile-Time Service RecalcTrace (Audit B2-2) + Work Telemetry
+// ---------------------------------------------------------------------------
+
+/// Scheduler & dependency-graph trace event for S1–S8 and TLA+-style verification.
+@derive(Eq, Show)
+pub enum TraceEvent {
+    Begin { wave: u32, order_len: u64 }
+    Stage { node: calc_value.NodeId, anchor: calc_value.CellKey, wave: u32 }
+    Wait { reader: calc_value.NodeId, on: calc_value.NodeId, target: calc_value.CellKey }
+    Cycle { nodes: Vec<calc_value.NodeId> }
+    Stuck { nodes: Vec<calc_value.NodeId> }
+    Wave { wave: u32, rewave_len: u64 }
+    SkipRepeat { from_wave: u32, to_wave: u32 }
+    Kept { node: calc_value.NodeId }
+    Reused { node: calc_value.NodeId }
+    Refuse { node: calc_value.NodeId }
+    Dirty { nodes: Vec<calc_value.NodeId> }
+    Stale { cells: Vec<calc_value.CellKey> }
+}
+
+/// Zero-overhead compile-time recalculation tracing service (default `RecalcTrace.Null`).
+pub service RecalcTrace default RecalcTrace.Null {
+    fn emit(event: TraceEvent)
+    fn is_capturing() -> bool
+}
+
+/// Control handle for draining or clearing captured `TraceEvent`s from `RecalcTrace.Capture`.
+pub service RecalcTraceControl default RecalcTraceControl.Null {
+    fn take_events() -> Vec<TraceEvent>
+    fn clear_events()
+}
+
+pub layer RecalcTrace.Null: RecalcTrace {
+    fn emit(_event: TraceEvent) {}
+    fn is_capturing() -> bool { false }
+}
+
+pub layer RecalcTraceControl.Null: RecalcTraceControl {
+    fn take_events() -> Vec<TraceEvent> { [] }
+    fn clear_events() {}
+}
+
+/// Capturing `RecalcTrace` layer backed by `Shared<Mutex<Vec<TraceEvent>>>`.
+pub layer RecalcTrace.Capture: RecalcTrace, RecalcTraceControl {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<TraceEvent>>> =
+        std.sync.Shared.new_mutex<Vec<TraceEvent>>([])
+
+    fn emit(event: TraceEvent) {
+        std.sync.Shared.with_mutex(log) { mut xs => xs.push(event.clone()) }
+    }
+    fn is_capturing() -> bool { true }
+    fn take_events() -> Vec<TraceEvent> {
+        std.sync.Shared.with_mutex(log) { mut xs => std.mem.take<Vec<TraceEvent>>(mut xs) }
+    }
+    fn clear_events() {
+        std.sync.Shared.with_mutex(log) { mut xs => xs.clear() }
+    }
+}
+
+/// TLA+ `Waves` scheduler step mirror (`schedule_trace.rs`).
+@derive(Eq, Show)
+pub enum ScheduleStep {
+    Begin
+    Take { slot: u32 }
+    Yield { slot: u32 }
+    Wait { node: u32, on: u32 }
+    Cycle { slots: Vec<u32> }
+    Stuck { slots: Vec<u32> }
+    Stage { slot: u32 }
+    Wave
+    Skip { count: u32 }
+    Refuse { slots: Vec<u32> }
+    Reject { slots: Vec<u32> }
+    Spent
+    Repair
+}
+
+@derive(Eq, Show)
+pub struct ScheduleRecord {
+    pub step: ScheduleStep
+    pub left: Vec<u32>
+    pub ready: Vec<u32>
+    pub waits: Vec<(u32, u32)>
+    pub again: Vec<u32>
+    pub outside: Option<str>
+}
+
+/// Per-cell spill & lookup work telemetry counters (`work_count.rs`, explicit value, zero TLS).
+@derive(Copy, Eq, Default, Hash, Show)
+pub struct SpillWork {
+    pub evaluations: u64
+    pub anchor_reads: u64
+    pub lazy_anchor_reads: u64
+    pub prior_blank_reads: u64
+    pub placement_checks: u64
+    pub cell_reads: u64
+    pub indexed_searches: u64
+    pub shared_sums: u64
+    pub stamp_lookups: u64
+}
+
+/// Growth benchmark phase counters (`work_count.rs`, explicit value, zero TLS).
+@derive(Copy, Eq, Default, Hash, Show)
+pub struct GrowthWork {
+    pub visited: u64
+    pub compiled: u64
+}
+
+pub fn GrowthWork.merge(mut g: GrowthWork, other: GrowthWork) {
+    g.visited = g.visited + other.visited
+    g.compiled = g.compiled + other.compiled
+}
