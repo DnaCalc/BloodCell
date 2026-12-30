@@ -1,0 +1,1659 @@
+/// Write pass of the versioned custom XML view part (`urn:dnacalc:views:v1`): span-preserving
+/// updates to anchors, fingerprints, preferences, notes, skin, agent trail, and declarations.
+/// Uses `std.crypto.Sha256` (**C3-B2-3**), `xml.escape_attr` (**C3-B2-2**), and
+/// `save_parse_sheet_area_ref` from `save_types.blood`.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/view_part.rs` (write path; read path is
+/// hoisted in `load_view_part.blood`).
+namespace calc_doc
+
+priv const SVP_MAX_HEADING: u32 = 10_000u32
+
+priv struct SvpStoredAnchor {
+    anchor: calc_doc_model.ViewAnchor
+    fingerprint: Option<str>
+    by_name: Option<str>
+    place: Option<str>
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct SvpStoredNote {
+    note: calc_doc_model.ViewNote
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct SvpStoredDocument {
+    document: calc_doc_model.ViewDocument
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct SvpStoredSkin {
+    start: (u64, u64)
+    whole: (u64, u64)
+    id: str
+    body: Option<str>
+}
+
+priv struct SvpStoredTrail {
+    start: (u64, u64)
+    close: u64
+    enabled: bool
+    dropped: u64
+    events: Vec<(calc_doc_model.ViewTrailEvent, (u64, u64))>
+}
+
+priv struct SvpIndex {
+    trail: Option<SvpStoredTrail>
+    root: (u64, u64)
+    root_close: u64
+    prefs: Option<((u64, u64), Option<str>)>
+    anchors: Option<((u64, u64), u64)>
+    known: std.BTreeMap<calc_syntax.AnchorId, SvpStoredAnchor>
+    ids: std.BTreeSet<calc_syntax.AnchorId>
+    notes: Option<((u64, u64), u64)>
+    known_notes: std.BTreeMap<calc_syntax.NoteId, SvpStoredNote>
+    note_ids: std.BTreeSet<calc_syntax.NoteId>
+    skins: Option<((u64, u64), u64)>
+    skin: Option<SvpStoredSkin>
+    declarations: Option<((u64, u64), u64)>
+    known_documents: std.BTreeMap<calc_syntax.DocId, SvpStoredDocument>
+    document_ids: std.BTreeSet<calc_syntax.DocId>
+}
+
+@derive(Copy, Eq)
+priv enum SvpFormulaSpelling {
+    Stored
+    Display
+}
+
+priv struct SvpPartEdits {
+    edits: Vec<((u64, u64), Vec<u8>)>
+}
+
+priv fn SvpPartEdits.new() -> SvpPartEdits {
+    SvpPartEdits { edits: [] }
+}
+
+priv fn SvpPartEdits.replace(mut e: SvpPartEdits, span: (u64, u64), bytes: [u8]) {
+    e.edits.push((span, std.slice.to_vec(bytes)))
+}
+
+priv fn SvpPartEdits.finish(move e: SvpPartEdits, source: [u8]) -> Vec<u8> {
+    let items: Vec<((u64, u64), Vec<u8>)> = e.edits
+    // Stable insertion sort by (start, end)
+    let i: u64 = 1u64
+    while i < items.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let a: (u64, u64) = items[j - 1u64].0
+            let b: (u64, u64) = items[j].0
+            if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) {
+                items.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+    let splice: Splice = Splice.new(source)
+    let k: u64 = 0u64
+    while k < items.len() {
+        splice.replace(items[k].0, items[k].1.view_of())
+        k += 1u64
+    }
+    splice.finish()
+}
+
+priv fn svp_is(element: calc_xml.XmlElement, local: str) -> bool {
+    element.name.is(calc_doc_model.VIEW_PART_NAMESPACE, local)
+}
+
+priv fn svp_strip_dollars(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b != '$' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn svp_parse_u32(text: str) -> Option<u32> {
+    let parsed: Option<u32> = try std.num.parse_u32(text)
+    parsed
+}
+
+priv fn svp_parse_u64(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+priv fn svp_parse_area(
+    el: calc_xml.XmlElement,
+    model: calc_doc_model.ModelRoot,
+    reference_opt: Option<view str>,
+) -> Option<calc_value.GridArea> {
+    let .Some(key_view) = el.attribute("sheet_key") else { return .None }
+    let .Some(key_num) = svp_parse_u32(key_view.to_owned()) else { return .None }
+    let key: calc_doc_model.SheetKey = calc_doc_model.SheetKey.new(key_num)
+    let .Some(sheet_entry) = model.sheet_by_key(key) else { return .None }
+    let sheet: calc_value.SheetId = sheet_entry.id()
+    let .Some(ref_view) = reference_opt else { return .None }
+    let ref_full: str = ref_view.to_owned()
+    let reference: str = match try std.text.rsplit_once(ref_full, "!") {
+        .Ok(p) => p.after
+        .Err(_) => ref_full
+    }
+    let (first_s, last_s): (str, str) = match try std.text.split_once(reference, ":") {
+        .Ok(p) => (p.before, p.after)
+        .Err(_) => (reference.clone(), reference)
+    }
+    let .Some((r1, c1)) = cell_address(svp_strip_dollars(first_s)) else { return .None }
+    let .Some((r2, c2)) = cell_address(svp_strip_dollars(last_s)) else { return .None }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(sheet, r1, c1) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let k2: calc_value.CellKey = match try calc_value.CellKey.new(sheet, r2, c2) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match try calc_value.GridArea.new(k1, k2) {
+        .Ok(area) => .Some(area)
+        .Err(_) => .None
+    }
+}
+
+priv fn svp_parse_anchor(
+    el: calc_xml.XmlElement,
+    model: calc_doc_model.ModelRoot,
+    id: calc_syntax.AnchorId,
+) -> Option<calc_doc_model.ViewAnchor> {
+    let .Some(kind_view) = el.attribute("kind") else { return .None }
+    let kind: str = kind_view.to_owned()
+    let spill: bool = if kind == "cells" {
+        false
+    } else if kind == "spill" {
+        true
+    } else if kind == "object" {
+        let .Some(sk_view) = el.attribute("sheet_key") else { return .None }
+        let .Some(sk_num) = svp_parse_u32(sk_view.to_owned()) else { return .None }
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.object(id, calc_doc_model.SheetKey.new(sk_num), move name))
+    } else if kind == "name" {
+        let scope: Option<calc_doc_model.SheetKey> = match el.attribute("sheet_key") {
+            .Some(sk_view) => {
+                let .Some(sk_num) = svp_parse_u32(sk_view.to_owned()) else { return .None }
+                .Some(calc_doc_model.SheetKey.new(sk_num))
+            }
+            .None => .None
+        }
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.named(id, .Name { scope, name }))
+    } else if kind == "table" {
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.named(id, .Table { name }))
+    } else {
+        return .None
+    }
+    let saved: Option<calc_value.GridArea> = svp_parse_area(el, model, el.attribute("ref"))
+    if el.attribute("state") is .Some(st) && st == "orphan" {
+        return .Some(match saved {
+            .Some(area) => calc_doc_model.ViewAnchor.orphan_saved(id, spill, area)
+            .None => calc_doc_model.ViewAnchor.orphan(id, spill)
+        })
+    }
+    let anchor: calc_doc_model.ViewAnchor = match saved {
+        .Some(area) => {
+            if spill && area.cell_count() == 1u64 {
+                calc_doc_model.ViewAnchor.spill(id, area.first())
+            } else if !spill {
+                calc_doc_model.ViewAnchor.cells(id, area)
+            } else {
+                return .Some(calc_doc_model.ViewAnchor.orphan(id, spill))
+            }
+        }
+        .None => return .Some(calc_doc_model.ViewAnchor.orphan(id, spill))
+    }
+    let from: Option<calc_value.GridArea> = svp_parse_area(el, model, el.attribute("relocated_from"))
+    match from {
+        .Some(f) => .Some(calc_doc_model.ViewAnchor.from_relocation(move anchor, f))
+        .None => .Some(move anchor)
+    }
+}
+
+priv fn svp_parse_document(
+    el: calc_xml.XmlElement,
+    id: calc_syntax.DocId,
+) -> Option<calc_doc_model.ViewDocument> {
+    let .Some(view_v) = el.attribute("view") else { return .None }
+    let sheet: Option<calc_doc_model.SheetKey> = match el.attribute("sheet_key") {
+        .Some(sk_v) => {
+            let .Some(sk_num) = svp_parse_u32(sk_v.to_owned()) else { return .None }
+            .Some(calc_doc_model.SheetKey.new(sk_num))
+        }
+        .None => .None
+    }
+    let .Some(schema_v) = el.attribute("schema") else { return .None }
+    let .Some(schema) = svp_parse_u32(schema_v.to_owned()) else { return .None }
+    .Some(calc_doc_model.ViewDocument {
+        id,
+        view: view_v.to_owned(),
+        sheet,
+        schema,
+        body: "",
+    })
+}
+
+priv fn svp_trail_text(el: calc_xml.XmlElement, attr: str) -> Option<str> {
+    let .Some(val_v) = el.attribute(attr) else { return .None }
+    let units: Vec<u16> = decode_xstring(val_v.to_owned())
+    match try std.utf16.utf16_to_utf8_strict(units.view_of()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn svp_parse_trail_event(el: calc_xml.XmlElement) -> Option<calc_doc_model.ViewTrailEvent> {
+    let .Some(out_v) = el.attribute("outcome") else { return .None }
+    let out_s: str = out_v.to_owned()
+    let outcome: calc_doc_model.ViewTrailOutcome = if out_s == "accepted" {
+        .Accepted
+    } else if out_s == "rejected" {
+        .Rejected
+    } else if out_s == "undone" {
+        .Undone
+    } else {
+        return .None
+    }
+    let .Some(ts_v) = el.attribute("timestamp_millis") else { return .None }
+    let .Some(timestamp_millis) = svp_parse_u64(ts_v.to_owned()) else { return .None }
+    let .Some(agent) = svp_trail_text(el, "agent") else { return .None }
+    let .Some(proposal) = svp_trail_text(el, "proposal") else { return .None }
+    let .Some(unit) = svp_trail_text(el, "unit") else { return .None }
+    let .Some(intent) = svp_trail_text(el, "intent") else { return .None }
+    .Some(calc_doc_model.ViewTrailEvent {
+        timestamp_millis,
+        agent,
+        proposal,
+        unit,
+        intent,
+        targets: [],
+        outcome,
+    })
+}
+
+priv fn svp_index(xml: calc_xml.XmlPart, model: calc_doc_model.ModelRoot) -> Option<SvpIndex> {
+    let read: calc_xml.XmlReader = xml.reader()
+    let root_ev: Option<calc_xml.XmlEvent> = match try read.next_event() {
+        .Ok(ev) => ev
+        .Err(_) => return .None
+    }
+    let .Some(.Start(root_el)) = root_ev else { return .None }
+    if !svp_is(root_el, "dnaViews") {
+        return .None
+    }
+    match root_el.attribute("version") {
+        .Some(v) => {
+            if v != "1" { return .None }
+        }
+        .None => return .None
+    }
+    let root_span: (u64, u64) = read.span()
+    let idx: SvpIndex = SvpIndex {
+        trail: .None,
+        root: root_span,
+        root_close: root_span.1,
+        prefs: .None,
+        anchors: .None,
+        known: std.BTreeMap.new(),
+        ids: std.BTreeSet.new(),
+        notes: .None,
+        known_notes: std.BTreeMap.new(),
+        note_ids: std.BTreeSet.new(),
+        skins: .None,
+        skin: .None,
+        declarations: .None,
+        known_documents: std.BTreeMap.new(),
+        document_ids: std.BTreeSet.new(),
+    }
+    let depth: u64 = 1u64
+    let in_trail: bool = false
+    let pending_trail: Option<(calc_doc_model.ViewTrailEvent, (u64, u64))> = .None
+    let in_anchors: bool = false
+    let in_notes: bool = false
+    let pending_anchor: Option<SvpStoredAnchor> = .None
+    let pending_note: Option<SvpStoredNote> = .None
+    let in_skins: bool = false
+    let pending_skin: Option<SvpStoredSkin> = .None
+    let in_declarations: bool = false
+    let pending_document: Option<SvpStoredDocument> = .None
+    loop {
+        let ev_opt: Option<calc_xml.XmlEvent> = match try read.next_event() {
+            .Ok(ev) => ev
+            .Err(_) => return .None
+        }
+        let .Some(event) = ev_opt else { break }
+        let span: (u64, u64) = read.span()
+        match event {
+            .Start(el) => {
+                if depth == 1u64 && svp_is(el, "trail") {
+                    if idx.trail is .Some(_) { return .None }
+                    let enabled: bool = match el.attribute("enabled") {
+                        .Some(v) => v != "false" && v != "0"
+                        .None => true
+                    }
+                    let dropped: u64 = match el.attribute("dropped") {
+                        .Some(v) => svp_parse_u64(v.to_owned()) ?? 0u64
+                        .None => 0u64
+                    }
+                    idx.trail = .Some(SvpStoredTrail {
+                        start: span,
+                        close: span.1,
+                        enabled,
+                        dropped,
+                        events: [],
+                    })
+                    in_trail = true
+                } else if depth == 2u64 && in_trail && svp_is(el, "event") {
+                    pending_trail = match svp_parse_trail_event(el) {
+                        .Some(ev) => .Some((move ev, span))
+                        .None => .None
+                    }
+                } else if depth == 3u64 && in_trail && svp_is(el, "target") {
+                    if pending_trail is .Some((ev, ev_span)) {
+                        if svp_trail_text(el, "ref") is .Some(target) {
+                            let updated: calc_doc_model.ViewTrailEvent = ev.clone()
+                            updated.targets.push(move target)
+                            pending_trail = .Some((move updated, ev_span))
+                        }
+                    }
+                } else if depth == 1u64 && svp_is(el, "prefs") {
+                    if idx.prefs is .Some(_) { return .None }
+                    let preferred: Option<str> = match el.attribute("preferred") {
+                        .Some(p) => .Some(p.to_owned())
+                        .None => .None
+                    }
+                    idx.prefs = .Some((span, move preferred))
+                } else if depth == 1u64 && svp_is(el, "anchors") {
+                    if idx.anchors is .Some(_) { return .None }
+                    idx.anchors = .Some((span, span.1))
+                    in_anchors = true
+                } else if depth == 2u64 && in_anchors && svp_is(el, "anchor") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let aid_opt: Option<calc_syntax.AnchorId> = try calc_syntax.AnchorId.parse(id_v.to_owned())
+                        if aid_opt is .Some(aid) {
+                            if !idx.ids.insert(aid) { return .None }
+                            pending_anchor = match svp_parse_anchor(el, model, aid) {
+                                .Some(anchor) => {
+                                    let fp: Option<str> = match el.attribute("signature") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let bn: Option<str> = match el.attribute("by_name") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let pl: Option<str> = match el.attribute("place") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    .Some(SvpStoredAnchor {
+                                        anchor,
+                                        fingerprint: fp,
+                                        by_name: bn,
+                                        place: pl,
+                                        start: span,
+                                        whole: span,
+                                    })
+                                }
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth == 1u64 && svp_is(el, "notes") {
+                    if idx.notes is .Some(_) { return .None }
+                    idx.notes = .Some((span, span.1))
+                    in_notes = true
+                } else if depth == 2u64 && in_notes && svp_is(el, "note") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let nid_opt: Option<calc_syntax.NoteId> = try calc_syntax.NoteId.parse(id_v.to_owned())
+                        if nid_opt is .Some(nid) {
+                            if !idx.note_ids.insert(nid) { return .None }
+                            pending_note = match el.attribute("anchor") {
+                                .Some(a_v) => match try calc_syntax.AnchorId.parse(a_v.to_owned()) {
+                                    .Ok(aid) => .Some(SvpStoredNote {
+                                        note: calc_doc_model.ViewNote { id: nid, anchor: aid, text: "" },
+                                        start: span,
+                                        whole: span,
+                                    })
+                                    .Err(_) => .None
+                                }
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth == 1u64 && svp_is(el, "skins") {
+                    if idx.skins is .Some(_) { return .None }
+                    idx.skins = .Some((span, span.1))
+                    in_skins = true
+                } else if depth == 2u64 && in_skins && svp_is(el, "skin") && idx.skin is .None {
+                    let schema_ok: bool = match el.attribute("schema") {
+                        .None => true
+                        .Some(s) => s == "1"
+                    }
+                    if schema_ok {
+                        if el.attribute("id") is .Some(id_v) {
+                            let id_s: str = id_v.to_owned()
+                            if id_s.len() > 0u64 {
+                                pending_skin = .Some(SvpStoredSkin {
+                                    start: span,
+                                    whole: span,
+                                    id: move id_s,
+                                    body: .Some(""),
+                                })
+                            }
+                        }
+                    }
+                } else if depth >= 3u64 && in_skins {
+                    if pending_skin is .Some(sk) {
+                        let updated: SvpStoredSkin = sk.clone()
+                        updated.body = .None
+                        pending_skin = .Some(move updated)
+                    }
+                } else if depth == 1u64 && svp_is(el, "decls") {
+                    if idx.declarations is .Some(_) { return .None }
+                    idx.declarations = .Some((span, span.1))
+                    in_declarations = true
+                } else if depth == 2u64 && in_declarations && svp_is(el, "decl") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let did_opt: Option<calc_syntax.DocId> = try calc_syntax.DocId.parse(id_v.to_owned())
+                        if did_opt is .Some(did) {
+                            if !idx.document_ids.insert(did) { return .None }
+                            pending_document = match svp_parse_document(el, did) {
+                                .Some(doc) => .Some(SvpStoredDocument {
+                                    document: move doc,
+                                    start: span,
+                                    whole: span,
+                                })
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth >= 3u64 && in_declarations {
+                    pending_document = .None
+                } else if depth >= 3u64 && in_notes {
+                    pending_note = .None
+                }
+                depth += 1u64
+            }
+            .End(_) => {
+                depth -= 1u64
+                if depth == 2u64 {
+                    if pending_anchor is .Some(stored) {
+                        let finished: SvpStoredAnchor = stored.clone()
+                        pending_anchor = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let aid: calc_syntax.AnchorId = finished.anchor.id
+                        idx.known.insert(aid, move finished)
+                    }
+                    if pending_note is .Some(stored) {
+                        let finished: SvpStoredNote = stored.clone()
+                        pending_note = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let units: Vec<u16> = decode_xstring(finished.note.text)
+                        let dec_opt: Option<str> = try std.utf16.utf16_to_utf8_strict(units.view_of())
+                        if dec_opt is .Some(decoded) {
+                            finished.note.text = move decoded
+                            let nid: calc_syntax.NoteId = finished.note.id
+                            idx.known_notes.insert(nid, move finished)
+                        }
+                    }
+                    if pending_document is .Some(stored) {
+                        let finished: SvpStoredDocument = stored.clone()
+                        pending_document = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let did: calc_syntax.DocId = finished.document.id
+                        idx.known_documents.insert(did, move finished)
+                    }
+                    if pending_skin is .Some(stored) {
+                        let finished: SvpStoredSkin = stored.clone()
+                        pending_skin = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        idx.skin = .Some(move finished)
+                    }
+                    if in_trail {
+                        if pending_trail is .Some((ev, ev_start)) {
+                            let finished_ev: calc_doc_model.ViewTrailEvent = ev.clone()
+                            pending_trail = .None
+                            let .Some(tr) = idx.trail else { return .None }
+                            let updated_tr: SvpStoredTrail = tr.clone()
+                            updated_tr.events.push((move finished_ev, (ev_start.0, span.1)))
+                            idx.trail = .Some(move updated_tr)
+                        }
+                    }
+                }
+                if depth == 1u64 {
+                    if in_trail {
+                        let .Some(tr) = idx.trail else { return .None }
+                        let updated_tr: SvpStoredTrail = tr.clone()
+                        updated_tr.close = span.0
+                        idx.trail = .Some(move updated_tr)
+                        in_trail = false
+                    }
+                    if in_skins {
+                        if idx.skins is .Some((s_start, _)) {
+                            idx.skins = .Some((s_start, span.0))
+                        }
+                        in_skins = false
+                    }
+                    if in_declarations {
+                        if idx.declarations is .Some((d_start, _)) {
+                            idx.declarations = .Some((d_start, span.0))
+                        }
+                        in_declarations = false
+                    }
+                    if in_notes {
+                        if idx.notes is .Some((n_start, _)) {
+                            idx.notes = .Some((n_start, span.0))
+                        }
+                        in_notes = false
+                    }
+                    if in_anchors {
+                        if idx.anchors is .Some((a_start, _)) {
+                            idx.anchors = .Some((a_start, span.0))
+                        }
+                        in_anchors = false
+                    }
+                }
+                if depth == 0u64 {
+                    idx.root_close = span.0
+                }
+            }
+            .Text(text) => {
+                if pending_skin is .Some(sk) {
+                    if sk.body is .Some(b) {
+                        let updated: SvpStoredSkin = sk.clone()
+                        let next_body: str = b.clone()
+                        next_body.push(text)
+                        updated.body = .Some(move next_body)
+                        pending_skin = .Some(move updated)
+                    }
+                }
+                if pending_note is .Some(sn) {
+                    let updated: SvpStoredNote = sn.clone()
+                    updated.note.text.push(text)
+                    pending_note = .Some(move updated)
+                }
+                if pending_document is .Some(sd) {
+                    let updated: SvpStoredDocument = sd.clone()
+                    updated.document.body.push(text)
+                    pending_document = .Some(move updated)
+                }
+            }
+        }
+    }
+    .Some(move idx)
+}
+
+priv fn svp_sha_u8(mut h: std.crypto.Sha256, b: u8) {
+    let arr: [u8; 1] = [b]
+    h.update(arr)
+}
+
+priv fn svp_sha_u32_le(mut h: std.crypto.Sha256, v: u32) {
+    let arr: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    h.update(arr)
+}
+
+priv fn svp_sha_u64_le(mut h: std.crypto.Sha256, v: u64) {
+    let arr: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    h.update(arr)
+}
+
+priv fn svp_sha_str(mut h: std.crypto.Sha256, s: str) {
+    let bs: [u8] = s
+    h.update(bs)
+}
+
+priv fn svp_sha_sized(mut h: std.crypto.Sha256, bytes: [u8]) {
+    svp_sha_u64_le(mut h, bytes.len())
+    h.update(bytes)
+}
+
+priv fn svp_sha_sized_str(mut h: std.crypto.Sha256, s: str) {
+    let bs: [u8] = s
+    svp_sha_sized(mut h, bs)
+}
+
+priv fn svp_sha_text(mut h: std.crypto.Sha256, text: calc_value.ExcelText) {
+    let units: [u16] = text.utf16_code_units()
+    svp_sha_u64_le(mut h, units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u16 = units[i]
+        let arr: [u8; 2] = [(u & 0xFFu16).to_u8(), ((u >> 8u16) & 0xFFu16).to_u8()]
+        h.update(arr)
+        i += 1u64
+    }
+}
+
+priv fn svp_strip_leading_eq(s: str) -> str {
+    let pos: u64 = 0u64
+    while pos < s.len() && s.byte(pos) == '=' {
+        pos += 1u64
+    }
+    if pos == 0u64 {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    match try std.text.from_utf8_slice(bs[pos..bs.len()]) {
+        .Ok(r) => r
+        .Err(_) => ""
+    }
+}
+
+priv fn svp_sha_input(
+    mut h: std.crypto.Sha256,
+    inp: calc_doc_model.CellInput,
+    spelling: SvpFormulaSpelling,
+) {
+    match inp {
+        .Number { value } => {
+            svp_sha_u8(mut h, 1u8)
+            svp_sha_u64_le(mut h, value.to_bits())
+        }
+        .Text { value } => {
+            svp_sha_u8(mut h, 2u8)
+            svp_sha_text(mut h, value.text().to_owned())
+        }
+        .Logical { value } => {
+            let arr: [u8; 2] = [3u8, if value { 1u8 } else { 0u8 }]
+            h.update(arr)
+        }
+        .Error { code } => {
+            svp_sha_u8(mut h, 4u8)
+            svp_sha_sized_str(mut h, code.excel_spelling())
+        }
+        .Formula { value } => {
+            svp_sha_u8(mut h, 5u8)
+            let rendered: str = value.rendered().to_string_lossy()
+            let source: str = svp_strip_leading_eq(rendered)
+            match spelling {
+                .Stored => svp_sha_sized_str(mut h, source)
+                .Display => {
+                    let display: str = calc_fml.display_formula_functions("=${source}")
+                    let dbs: [u8] = display
+                    if dbs.len() >= 1u64 {
+                        svp_sha_sized(mut h, dbs[1u64..dbs.len()])
+                    } else {
+                        svp_sha_sized(mut h, dbs)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn svp_format_sha256(mut h: std.crypto.Sha256) -> str {
+    let digest: [u8; 32] = h.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256:")
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push_hex(digest[i].to_u64(), 2u64, .Lower)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn svp_model_digest(model: calc_doc_model.ModelRoot) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    svp_sha_str(mut h, "dnacalc-view-part-cells-v1")
+    let sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        svp_sha_u8(mut h, 1u8)
+        svp_sha_u32_le(mut h, sheets[si].key().get())
+        svp_sha_text(mut h, sheets[si].name().text().to_owned())
+        if model.sheet_cells(sheets[si].id()) is .Some(cells) {
+            let ci: u64 = 0u64
+            while ci < cells.len() {
+                svp_sha_u8(mut h, 2u8)
+                svp_sha_u32_le(mut h, cells[ci].0.row())
+                svp_sha_u32_le(mut h, cells[ci].0.column())
+                svp_sha_input(mut h, cells[ci].1, .Stored)
+                ci += 1u64
+            }
+        }
+        si += 1u64
+    }
+    let names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        svp_sha_u8(mut h, 3u8)
+        let scope: u64 = match names[ni].scope {
+            .Workbook => 0u64
+            .Sheet { sheet } => match model.sheet_by_id(sheet) {
+                .Some(se) => se.key().get().to_u64() + 1u64
+                .None => 0u64
+            }
+        }
+        svp_sha_u64_le(mut h, scope)
+        svp_sha_sized_str(mut h, names[ni].name)
+        svp_sha_sized_str(mut h, names[ni].formula)
+        ni += 1u64
+    }
+    svp_format_sha256(mut h)
+}
+
+priv fn svp_fingerprint(
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+    spelling: SvpFormulaSpelling,
+) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    svp_sha_str(mut h, "dnacalc-view-part-anchor-v1")
+    svp_sha_u32_le(mut h, area.row_count())
+    svp_sha_u32_le(mut h, area.column_count())
+    if model.cells(area) is .Some(cells) {
+        let first_row: u32 = area.first().row()
+        let first_col: u32 = area.first().column()
+        let i: u64 = 0u64
+        while i < cells.len() {
+            svp_sha_u32_le(mut h, cells[i].0.row() - first_row)
+            svp_sha_u32_le(mut h, cells[i].0.column() - first_col)
+            svp_sha_input(mut h, cells[i].1, spelling)
+            i += 1u64
+        }
+    }
+    svp_format_sha256(mut h)
+}
+
+priv fn svp_name_area(formula: str, model: calc_doc_model.ModelRoot) -> Option<calc_value.GridArea> {
+    let .Some((sheet, top, left, bottom, right)) = save_parse_sheet_area_ref(model, formula) else {
+        return .None
+    }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(sheet, top, left) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let k2: calc_value.CellKey = match try calc_value.CellKey.new(sheet, bottom, right) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match try calc_value.GridArea.new(k1, k2) {
+        .Ok(area) => .Some(area)
+        .Err(_) => .None
+    }
+}
+
+/// The visible defined name that stands for exactly `area`, a name of its own sheet before one of
+/// the workbook.
+priv fn svp_name_of(area: calc_value.GridArea, model: calc_doc_model.ModelRoot) -> Option<str> {
+    let names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+    let found: Option<str> = .None
+    let i: u64 = 0u64
+    while i < names.len() {
+        if !names[i].hidden {
+            let own: bool = match names[i].scope {
+                .Workbook => false
+                .Sheet { sheet } => {
+                    if sheet != area.sheet() {
+                        i += 1u64
+                        continue
+                    }
+                    true
+                }
+            }
+            if own || found is .None {
+                if svp_name_area(names[i].formula, model) is .Some(na) && na == area {
+                    found = .Some(names[i].name.clone())
+                    if own {
+                        break
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn svp_row_labels(
+    at: calc_value.CellKey,
+    model: calc_doc_model.ModelRoot,
+) -> Vec<(u32, calc_doc_model.CellInput)> {
+    if at.column() <= 1u32 {
+        return []
+    }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(at.sheet(), at.row(), 1u32) {
+        .Ok(k) => k
+        .Err(_) => return []
+    }
+    let k2: calc_value.CellKey =
+        match try calc_value.CellKey.new(at.sheet(), at.row(), at.column() - 1u32) {
+            .Ok(k) => k
+            .Err(_) => return []
+        }
+    let area: calc_value.GridArea = match try calc_value.GridArea.new(k1, k2) {
+        .Ok(a) => a
+        .Err(_) => return []
+    }
+    let .Some(cells) = model.cells(area) else { return [] }
+    let texts: Vec<(u32, calc_doc_model.CellInput)> = []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if cells[i].1 is .Text { .. } {
+            texts.push((at.column() - cells[i].0.column(), cells[i].1.clone()))
+        }
+        i += 1u64
+    }
+    if !texts.is_empty() {
+        return texts
+    }
+    let all: Vec<(u32, calc_doc_model.CellInput)> = Vec.with_capacity(cells.len())
+    i = 0u64
+    while i < cells.len() {
+        all.push((at.column() - cells[i].0.column(), cells[i].1.clone()))
+        i += 1u64
+    }
+    all
+}
+
+priv fn svp_cell_beside(
+    first: calc_value.CellKey,
+    drow: i64,
+    dcol: i64,
+    model: calc_doc_model.ModelRoot,
+) -> Option<calc_doc_model.CellInput> {
+    let r: i64 = first.row().to_i64() + drow
+    let c: i64 = first.column().to_i64() + dcol
+    if r < 1i64 || r > calc_value.MAX_ROWS.to_i64() || c < 1i64 || c > calc_value.MAX_COLUMNS.to_i64() {
+        return .None
+    }
+    let key: calc_value.CellKey = match try calc_value.CellKey.new(first.sheet(), r.to_u32(), c.to_u32()) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match model.cell(key) {
+        .Some(inp) => .Some(inp.to_owned())
+        .None => .None
+    }
+}
+
+priv fn svp_place(area: calc_value.GridArea, model: calc_doc_model.ModelRoot) -> Option<str> {
+    let first: calc_value.CellKey = area.first()
+    let labels: Vec<(u32, calc_doc_model.CellInput)> = svp_row_labels(first, model)
+    let last_above: Option<calc_doc_model.CellInput> = .None
+    let up: u32 = 1u32
+    while up <= SVP_MAX_HEADING {
+        match svp_cell_beside(first, -(up.to_i64()), 0i64, model) {
+            .Some(inp) => last_above = .Some(move inp)
+            .None => break
+        }
+        up += 1u32
+    }
+    let heading: Option<calc_doc_model.CellInput> = match last_above {
+        .Some(inp) => if inp is .Text { .. } { .Some(move inp) } else { .None }
+        .None => .None
+    }
+    if labels.is_empty() {
+        let above_is_text: bool = match svp_cell_beside(first, -1i64, 0i64, model) {
+            .Some(.Text { .. }) => true
+            _ => false
+        }
+        let below_empty: bool =
+            svp_cell_beside(first, area.row_count().to_i64(), 0i64, model) is .None
+        if !above_is_text || !below_empty {
+            return .None
+        }
+    }
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    svp_sha_str(mut h, "dnacalc-view-part-place-v1")
+    svp_sha_u32_le(mut h, area.row_count())
+    svp_sha_u32_le(mut h, area.column_count())
+    let li: u64 = 0u64
+    while li < labels.len() {
+        svp_sha_u8(mut h, 1u8)
+        svp_sha_u32_le(mut h, labels[li].0)
+        svp_sha_input(mut h, labels[li].1, .Display)
+        li += 1u64
+    }
+    if heading is .Some(hd) {
+        svp_sha_u8(mut h, 2u8)
+        svp_sha_input(mut h, hd, .Display)
+    }
+    let right_count: u64 = 0u64
+    let on: u32 = 0u32
+    while on < SVP_MAX_HEADING {
+        if svp_cell_beside(first, 0i64, area.column_count().to_i64() + on.to_i64(), model) is .Some(_) {
+            right_count += 1u64
+            on += 1u32
+        } else {
+            break
+        }
+    }
+    svp_sha_u8(mut h, 3u8)
+    svp_sha_u64_le(mut h, right_count)
+    if area.first() != area.last() {
+        if model.cells(area) is .Some(cells) {
+            let ci: u64 = 0u64
+            while ci < cells.len() {
+                svp_sha_u8(mut h, 4u8)
+                svp_sha_u32_le(mut h, cells[ci].0.row() - first.row())
+                svp_sha_u32_le(mut h, cells[ci].0.column() - first.column())
+                if cells[ci].1 is .Text { .. } || cells[ci].1 is .Formula { .. } {
+                    svp_sha_input(mut h, cells[ci].1, .Display)
+                }
+                ci += 1u64
+            }
+        }
+    }
+    .Some(svp_format_sha256(mut h))
+}
+
+priv fn svp_area_text(area: calc_value.GridArea) -> str {
+    let f: calc_value.CellKey = area.first()
+    let l: calc_value.CellKey = area.last()
+    let s: str = "${column_letters(f.column())}${f.row()}"
+    if f != l {
+        s.push(":${column_letters(l.column())}${l.row()}")
+    }
+    s
+}
+
+priv fn svp_attribute_fields(
+    anchor: calc_doc_model.ViewAnchor,
+    model: calc_doc_model.ModelRoot,
+) -> (Option<str>, Option<str>) {
+    if anchor.object_target() is .Some((sheet, _)) {
+        return (.Some("${sheet.get()}"), .None)
+    }
+    if anchor.named_target() is .Some(nt) {
+        match nt {
+            .Name { scope: .Some(sc), .. } => return (.Some("${sc.get()}"), .None)
+            _ => return (.None, .None)
+        }
+    }
+    let area_opt: Option<calc_value.GridArea> = match anchor.area() {
+        .Some(a) => .Some(a)
+        .None => anchor.saved_area()
+    }
+    let .Some(area) = area_opt else { return (.None, .None) }
+    match model.sheet_by_id(area.sheet()) {
+        .Some(se) => (.Some("${se.key().get()}"), .Some(svp_area_text(area)))
+        .None => (.None, .None)
+    }
+}
+
+priv fn svp_relocated_from(anchor: calc_doc_model.ViewAnchor) -> Option<str> {
+    match anchor.resolution() {
+        .Relocated { from } => .Some(svp_area_text(from))
+        _ => .None
+    }
+}
+
+priv fn svp_anchor_target_name(anchor: calc_doc_model.ViewAnchor) -> Option<str> {
+    if anchor.object_target() is .Some((_, name)) {
+        return .Some(move name)
+    }
+    match anchor.named_target() {
+        .Some(.Name { name, .. }) => .Some(name.clone())
+        .Some(.Table { name }) => .Some(name.clone())
+        .None => .None
+    }
+}
+
+priv fn svp_anchor_kind(anchor: calc_doc_model.ViewAnchor) -> str {
+    if anchor.object_target() is .Some(_) {
+        return "object"
+    }
+    match anchor.named_target() {
+        .Some(.Name { .. }) => "name"
+        .Some(.Table { .. }) => "table"
+        .None => if anchor.spill { "spill" } else { "cells" }
+    }
+}
+
+priv fn svp_anchor_state(anchor: calc_doc_model.ViewAnchor) -> Option<str> {
+    if anchor.area() is .None && anchor.object_target() is .None && anchor.named_target() is .None {
+        .Some("orphan")
+    } else {
+        .None
+    }
+}
+
+priv fn svp_evidence(
+    anchor: calc_doc_model.ViewAnchor,
+    model: calc_doc_model.ModelRoot,
+) -> (Option<str>, Option<str>) {
+    match anchor.area() {
+        .Some(area) if anchor.resolution() == .Bound => {
+            let bn: Option<str> = if !anchor.spill { svp_name_of(area, model) } else { .None }
+            (bn, svp_place(area, model))
+        }
+        _ => (.None, .None)
+    }
+}
+
+priv fn svp_new_anchor(
+    anchor: calc_doc_model.ViewAnchor,
+    model: calc_doc_model.ModelRoot,
+    mut out: Vec<u8>,
+) {
+    let (sheet, reference): (Option<str>, Option<str>) = svp_attribute_fields(anchor, model)
+    let signature: Option<str> = match anchor.area() {
+        .Some(area) => .Some(svp_fingerprint(area, model, .Display))
+        .None => .None
+    }
+    let (by_name, place): (Option<str>, Option<str>) = svp_evidence(anchor, model)
+    let relocated: Option<str> = svp_relocated_from(anchor)
+    let fields: [(str, Option<str>); 11] = [
+        ("xmlns", .Some(calc_doc_model.VIEW_PART_NAMESPACE)),
+        ("id", .Some(anchor.id.to_uuid_str())),
+        ("kind", .Some(svp_anchor_kind(anchor))),
+        ("sheet_key", move sheet),
+        ("ref", move reference),
+        ("signature", move signature),
+        ("by_name", move by_name),
+        ("place", move place),
+        ("name", svp_anchor_target_name(anchor)),
+        ("state", svp_anchor_state(anchor)),
+        ("relocated_from", move relocated),
+    ]
+    out.push_str("<anchor")
+    let i: u64 = 0u64
+    while i < 11u64 {
+        if fields[i].1 is .Some(val) {
+            out.push_byte(' ')
+            out.push_str(fields[i].0)
+            out.push_byte('=')
+            attribute_value(val, mut out)
+        }
+        i += 1u64
+    }
+    out.push_str("/>")
+}
+
+priv fn svp_insert(
+    mut splice: SvpPartEdits,
+    source: [u8],
+    start: (u64, u64),
+    close: u64,
+    body: [u8],
+) {
+    let tag: RawTag = RawTag.parse(source[start.0..start.1])
+    if tag.is_empty() {
+        let empty_changes: Vec<(str, Option<str>)> = []
+        let open: Vec<u8> = tag.rebuilt(empty_changes.view_of(), false)
+        open.push_bytes(body)
+        open.push_str("</")
+        open.push_bytes(tag.qualified_name())
+        open.push_byte('>')
+        splice.replace(start, open.view_of())
+    } else {
+        splice.replace((close, close), body)
+    }
+}
+
+priv fn svp_append_section(
+    mut splice: SvpPartEdits,
+    original: [u8],
+    mut sections: Vec<u8>,
+    name: str,
+    existing: Option<((u64, u64), u64)>,
+    new_bytes: [u8],
+) {
+    if new_bytes.len() == 0u64 {
+        return ()
+    }
+    match existing {
+        .Some((start, close)) => svp_insert(mut splice, original, start, close, new_bytes)
+        .None => {
+            sections.push_str("<${name} xmlns=\"${calc_doc_model.VIEW_PART_NAMESPACE}\">")
+            sections.push_bytes(new_bytes)
+            sections.push_str("</${name}>")
+        }
+    }
+}
+
+/// Escapes JSON text content identically to `quick_xml::escape::escape` using `xml.escape_attr`
+/// (**C3-B2-2**: escapes `&`, `<`, `>`, `"`, `'`) and appends the closing tag.
+priv fn svp_json_text(body: str, tag: [u8], mut out: Vec<u8>) {
+    let esc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len())
+    xml.escape_attr(mut esc, body)
+    out.push_bytes(esc.view_of())
+    out.push_str("</")
+    out.push_bytes(tag)
+    out.push_byte('>')
+}
+
+priv fn svp_write_skin(
+    part: calc_doc_model.ViewPart,
+    index: SvpIndex,
+    original: [u8],
+    mut edits: SvpPartEdits,
+    mut new_sections: Vec<u8>,
+) {
+    match part.skin() {
+        .Some(skin) => match index.skin {
+            .Some(stored) => {
+                let body_diff: bool = match stored.body {
+                    .Some(sb) => sb != skin.body
+                    .None => true
+                }
+                if skin.id != stored.id || body_diff {
+                    let tag: RawTag = RawTag.parse(original[stored.start.0..stored.start.1])
+                    let ch: [(str, Option<str>); 1] = [("id", .Some(skin.id.clone()))]
+                    let bytes: Vec<u8> = tag.rebuilt(ch[0u64..1u64], false)
+                    svp_json_text(skin.body, tag.qualified_name(), mut bytes)
+                    edits.replace(stored.whole, bytes.view_of())
+                }
+            }
+            .None => {
+                let bytes: Vec<u8> = std.bytes.of_str("<skin xmlns=")
+                attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut bytes)
+                bytes.push_str(" id=")
+                attribute_value(skin.id, mut bytes)
+                bytes.push_byte('>')
+                let tag_bs: [u8] = "skin"
+                svp_json_text(skin.body, tag_bs, mut bytes)
+                svp_append_section(
+                    mut edits,
+                    original,
+                    mut new_sections,
+                    "skins",
+                    index.skins,
+                    bytes.view_of(),
+                )
+            }
+        }
+        .None => {
+            if index.skin is .Some(stored) {
+                if stored.body is .Some(_) {
+                    let empty: Vec<u8> = []
+                    edits.replace(stored.whole, empty.view_of())
+                }
+            }
+        }
+    }
+}
+
+priv fn svp_write_documents(
+    part: calc_doc_model.ViewPart,
+    index: SvpIndex,
+    original: [u8],
+    mut edits: SvpPartEdits,
+    mut new_sections: Vec<u8>,
+) fails { SaveRefusal } {
+    let known_docs: Vec<(calc_syntax.DocId, SvpStoredDocument)> = index.known_documents.entries_cloned()
+    let ki: u64 = 0u64
+    while ki < known_docs.len() {
+        let stored: view SvpStoredDocument = known_docs[ki].1
+        let did: calc_syntax.DocId = stored.document.id
+        match part.document(did) {
+            .None => {
+                let empty: Vec<u8> = []
+                edits.replace(stored.whole, empty.view_of())
+            }
+            .Some(document) => {
+                if document != stored.document {
+                    let tag: RawTag = RawTag.parse(original[stored.start.0..stored.start.1])
+                    let sheet: Option<str> = match document.sheet {
+                        .Some(sk) => .Some("${sk.get()}")
+                        .None => .None
+                    }
+                    let ch: [(str, Option<str>); 3] = [
+                        ("view", .Some(document.view.clone())),
+                        ("schema", .Some("${document.schema}")),
+                        ("sheet_key", move sheet),
+                    ]
+                    let bytes: Vec<u8> = tag.rebuilt(ch[0u64..3u64], false)
+                    svp_json_text(document.body, tag.qualified_name(), mut bytes)
+                    edits.replace(stored.whole, bytes.view_of())
+                }
+            }
+        }
+        ki += 1u64
+    }
+    let new_bytes: Vec<u8> = []
+    let docs: Vec<calc_doc_model.ViewDocument> = part.documents()
+    let di: u64 = 0u64
+    while di < docs.len() {
+        let doc: view calc_doc_model.ViewDocument = docs[di]
+        if !index.known_documents.contains(doc.id) {
+            if index.document_ids.contains(doc.id) {
+                fail SaveRefusal.InvalidPart {
+                    part: calc_doc_model.VIEW_PART_NAMESPACE,
+                    detail: "a retained declaration already uses ${doc.id.to_uuid_str()}",
+                }
+            }
+            let sheet: Option<str> = match doc.sheet {
+                .Some(sk) => .Some("${sk.get()}")
+                .None => .None
+            }
+            new_bytes.push_str("<decl xmlns=")
+            attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut new_bytes)
+            let fields: [(str, Option<str>); 4] = [
+                ("id", .Some(doc.id.to_uuid_str())),
+                ("view", .Some(doc.view.clone())),
+                ("schema", .Some("${doc.schema}")),
+                ("sheet_key", move sheet),
+            ]
+            let fi: u64 = 0u64
+            while fi < 4u64 {
+                if fields[fi].1 is .Some(val) {
+                    new_bytes.push_byte(' ')
+                    new_bytes.push_str(fields[fi].0)
+                    new_bytes.push_byte('=')
+                    attribute_value(val, mut new_bytes)
+                }
+                fi += 1u64
+            }
+            new_bytes.push_byte('>')
+            let tag_bs: [u8] = "decl"
+            svp_json_text(doc.body, tag_bs, mut new_bytes)
+        }
+        di += 1u64
+    }
+    svp_append_section(
+        mut edits,
+        original,
+        mut new_sections,
+        "decls",
+        index.declarations,
+        new_bytes.view_of(),
+    )
+}
+
+priv fn svp_trail_event_bytes(event: calc_doc_model.ViewTrailEvent, mut bytes: Vec<u8>) {
+    let outcome: str = match event.outcome {
+        .Accepted => "accepted"
+        .Rejected => "rejected"
+        .Undone => "undone"
+    }
+    bytes.push_str("<event xmlns=")
+    attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut bytes)
+    let fields: [(str, str); 6] = [
+        ("timestamp_millis", "${event.timestamp_millis}"),
+        ("agent", event.agent.clone()),
+        ("proposal", event.proposal.clone()),
+        ("unit", event.unit.clone()),
+        ("intent", event.intent.clone()),
+        ("outcome", outcome),
+    ]
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        bytes.push_byte(' ')
+        bytes.push_str(fields[fi].0)
+        bytes.push_byte('=')
+        let units: Vec<u16> = std.utf16.utf8_to_utf16(fields[fi].1)
+        xstring_attribute(units.view_of(), mut bytes)
+        fi += 1u64
+    }
+    bytes.push_byte('>')
+    let ti: u64 = 0u64
+    while ti < event.targets.len() {
+        bytes.push_str("<target ref=")
+        let tunits: Vec<u16> = std.utf16.utf8_to_utf16(event.targets[ti])
+        xstring_attribute(tunits.view_of(), mut bytes)
+        bytes.push_str("/>")
+        ti += 1u64
+    }
+    bytes.push_str("</event>")
+}
+
+priv fn svp_write_trail(
+    part: calc_doc_model.ViewPart,
+    index: SvpIndex,
+    original: [u8],
+    mut edits: SvpPartEdits,
+    mut new_sections: Vec<u8>,
+) {
+    let .Some(trail) = part.trail() else { return () }
+    let enabled: str = if trail.enabled { "true" } else { "false" }
+    let dropped: str = "${trail.dropped}"
+    let events: [calc_doc_model.ViewTrailEvent] = trail.events()
+    let .Some(stored) = index.trail else {
+        new_sections.push_str("<trail xmlns=")
+        attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut new_sections)
+        new_sections.push_str(" enabled=")
+        attribute_value(enabled, mut new_sections)
+        new_sections.push_str(" dropped=")
+        attribute_value(dropped, mut new_sections)
+        new_sections.push_byte('>')
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            svp_trail_event_bytes(events[ei], mut new_sections)
+            ei += 1u64
+        }
+        new_sections.push_str("</trail>")
+        return ()
+    }
+    let max_overlap: u64 = if stored.events.len() < events.len() {
+        stored.events.len()
+    } else {
+        events.len()
+    }
+    let overlap: u64 = 0u64
+    let count: u64 = max_overlap
+    loop {
+        let eq: bool = true
+        let base_idx: u64 = stored.events.len() - count
+        let ci: u64 = 0u64
+        while ci < count {
+            if stored.events[base_idx + ci].0 != events[ci] {
+                eq = false
+                break
+            }
+            ci += 1u64
+        }
+        if eq {
+            overlap = count
+            break
+        }
+        if count == 0u64 {
+            break
+        }
+        count -= 1u64
+    }
+    let empty: Vec<u8> = []
+    let drop_n: u64 = stored.events.len() - overlap
+    let di: u64 = 0u64
+    while di < drop_n {
+        edits.replace(stored.events[di].1, empty.view_of())
+        di += 1u64
+    }
+    let appended: Vec<u8> = []
+    let ai: u64 = overlap
+    while ai < events.len() {
+        svp_trail_event_bytes(events[ai], mut appended)
+        ai += 1u64
+    }
+    let attributes_changed: bool = stored.enabled != trail.enabled || stored.dropped != trail.dropped
+    let tag: RawTag = RawTag.parse(original[stored.start.0..stored.start.1])
+    let attrs: [(str, Option<str>); 2] = [
+        ("enabled", .Some(enabled)),
+        ("dropped", .Some(dropped)),
+    ]
+    if tag.is_empty() && !appended.is_empty() {
+        let open: Vec<u8> = tag.rebuilt(attrs[0u64..2u64], false)
+        open.push_bytes(appended.view_of())
+        open.push_str("</")
+        open.push_bytes(tag.qualified_name())
+        open.push_byte('>')
+        edits.replace(stored.start, open.view_of())
+    } else {
+        if attributes_changed {
+            let rebuilt: Vec<u8> = tag.rebuilt(attrs[0u64..2u64], tag.is_empty())
+            edits.replace(stored.start, rebuilt.view_of())
+        }
+        if !appended.is_empty() {
+            edits.replace((stored.close, stored.close), appended.view_of())
+        }
+    }
+}
+
+/// Builds the custom XML view part (`urn:dnacalc:views:v1`) for `model` relative to `base`, or
+/// `.None` when the view part is opaque or unchanged.
+pub fn save_view_part_item(
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+) -> Option<CustomXmlItem> fails { SaveRefusal } {
+    let part: view calc_doc_model.ViewPart = model.view_part()
+    if part.is_opaque()
+        || (part == base.view_part()
+            && (part.source() is .None || model.revision() == base.revision()))
+    {
+        return .None
+    }
+    let fallback: str = "<dnaViews xmlns=\"${calc_doc_model.VIEW_PART_NAMESPACE}\" version=\"1\"/>"
+    let original: Vec<u8> = match base.view_part().source() {
+        .Some(bs) => std.slice.to_vec(bs)
+        .None => std.bytes.of_str(fallback)
+    }
+    let xml: calc_xml.XmlPart =
+        calc_xml.XmlPart.from_bytes(calc_doc_model.VIEW_PART_NAMESPACE, original.clone())
+    let .Some(index) = svp_index(xml, base) else {
+        fail SaveRefusal.InvalidPart {
+            part: calc_doc_model.VIEW_PART_NAMESPACE,
+            detail: "the retained view part is not editable",
+        }
+    }
+    let orig: [u8] = original.view_of()
+    let splice: SvpPartEdits = SvpPartEdits.new()
+    let digest: str = svp_model_digest(model)
+    let root: RawTag = RawTag.parse(orig[index.root.0..index.root.1])
+    if !root.is_empty() {
+        let root_ch: [(str, Option<str>); 1] = [("model", .Some(digest.clone()))]
+        let rebuilt: Vec<u8> = root.rebuilt(root_ch[0u64..1u64], false)
+        splice.replace(index.root, rebuilt.view_of())
+    }
+    // Anchors sorted by start offset.
+    let ordered: Vec<(calc_syntax.AnchorId, SvpStoredAnchor)> = index.known.entries_cloned()
+    let si: u64 = 1u64
+    while si < ordered.len() {
+        let sj: u64 = si
+        while sj > 0u64 {
+            if ordered[sj].1.start.0 < ordered[sj - 1u64].1.start.0 {
+                ordered.swap(sj - 1u64, sj)
+                sj -= 1u64
+            } else {
+                break
+            }
+        }
+        si += 1u64
+    }
+    let empty_bytes: Vec<u8> = []
+    let oi: u64 = 0u64
+    while oi < ordered.len() {
+        let id: calc_syntax.AnchorId = ordered[oi].0
+        let stored: view SvpStoredAnchor = ordered[oi].1
+        match part.anchor(id) {
+            .None => splice.replace(stored.whole, empty_bytes.view_of())
+            .Some(anchor) => {
+                let signature: Option<str> = match anchor.area() {
+                    .Some(area) => .Some(svp_fingerprint(area, model, .Display))
+                    .None => .None
+                }
+                let (by_name, place): (Option<str>, Option<str>) = svp_evidence(anchor, model)
+                if anchor == stored.anchor
+                    && signature == stored.fingerprint
+                    && by_name == stored.by_name
+                    && place == stored.place
+                {
+                    oi += 1u64
+                    continue
+                }
+                let tag: RawTag = RawTag.parse(orig[stored.start.0..stored.start.1])
+                let relocated: Option<str> = svp_relocated_from(anchor)
+                let (sheet, reference): (Option<str>, Option<str>) = svp_attribute_fields(anchor, model)
+                let changes: Vec<(str, Option<str>)> = [
+                    ("kind", .Some(svp_anchor_kind(anchor))),
+                    ("state", svp_anchor_state(anchor)),
+                    ("name", svp_anchor_target_name(anchor)),
+                    ("relocated_from", move relocated),
+                ]
+                if anchor.area() is .Some(_)
+                    || anchor.object_target() is .Some(_)
+                    || anchor.named_target() is .Some(_)
+                {
+                    changes.push(("sheet_key", move sheet))
+                    changes.push(("ref", move reference))
+                    changes.push(("signature", move signature))
+                    changes.push(("by_name", move by_name))
+                    changes.push(("place", move place))
+                }
+                let rebuilt: Vec<u8> = tag.rebuilt(changes.view_of(), tag.is_empty())
+                splice.replace(stored.start, rebuilt.view_of())
+            }
+        }
+        oi += 1u64
+    }
+    let new_anchors: Vec<u8> = []
+    let all_anchors: Vec<calc_doc_model.ViewAnchor> = part.anchors()
+    let ai: u64 = 0u64
+    while ai < all_anchors.len() {
+        let a: view calc_doc_model.ViewAnchor = all_anchors[ai]
+        if !index.known.contains(a.id) {
+            if index.ids.contains(a.id) {
+                fail SaveRefusal.InvalidPart {
+                    part: calc_doc_model.VIEW_PART_NAMESPACE,
+                    detail: "a retained anchor already uses ${a.id.to_uuid_str()}",
+                }
+            }
+            svp_new_anchor(a, model, mut new_anchors)
+        }
+        ai += 1u64
+    }
+    let new_sections: Vec<u8> = []
+    let preferred_opt: Option<str> = match part.preferred() {
+        .Some(p) => .Some(p.to_owned())
+        .None => .None
+    }
+    match index.prefs {
+        .Some((span, old_pref)) => {
+            if old_pref != preferred_opt {
+                let tag: RawTag = RawTag.parse(orig[span.0..span.1])
+                let pch: [(str, Option<str>); 1] = [("preferred", preferred_opt)]
+                let rebuilt: Vec<u8> = tag.rebuilt(pch[0u64..1u64], tag.is_empty())
+                splice.replace(span, rebuilt.view_of())
+            }
+        }
+        .None => {
+            if preferred_opt is .Some(pref) {
+                new_sections.push_str("<prefs xmlns=")
+                attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut new_sections)
+                new_sections.push_str(" preferred=")
+                attribute_value(pref, mut new_sections)
+                new_sections.push_str("/>")
+            }
+        }
+    }
+    svp_append_section(
+        mut splice,
+        orig,
+        mut new_sections,
+        "anchors",
+        index.anchors,
+        new_anchors.view_of(),
+    )
+    // Notes sorted by start offset.
+    let ordered_notes: Vec<(calc_syntax.NoteId, SvpStoredNote)> = index.known_notes.entries_cloned()
+    si = 1u64
+    while si < ordered_notes.len() {
+        let sj: u64 = si
+        while sj > 0u64 {
+            if ordered_notes[sj].1.start.0 < ordered_notes[sj - 1u64].1.start.0 {
+                ordered_notes.swap(sj - 1u64, sj)
+                sj -= 1u64
+            } else {
+                break
+            }
+        }
+        si += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < ordered_notes.len() {
+        let stored: view SvpStoredNote = ordered_notes[ni].1
+        match part.note(stored.note.id) {
+            .None => splice.replace(stored.whole, empty_bytes.view_of())
+            .Some(note) => {
+                if note != stored.note {
+                    let tag: RawTag = RawTag.parse(orig[stored.start.0..stored.start.1])
+                    let ach: [(str, Option<str>); 1] = [("anchor", .Some(note.anchor.to_uuid_str()))]
+                    let open: Vec<u8> = tag.rebuilt(ach[0u64..1u64], false)
+                    let units: Vec<u16> = std.utf16.utf8_to_utf16(note.text)
+                    xstring(units.view_of(), mut open)
+                    open.push_str("</")
+                    open.push_bytes(tag.qualified_name())
+                    open.push_byte('>')
+                    splice.replace(stored.whole, open.view_of())
+                }
+            }
+        }
+        ni += 1u64
+    }
+    let new_notes: Vec<u8> = []
+    let all_notes: Vec<calc_doc_model.ViewNote> = part.notes()
+    ni = 0u64
+    while ni < all_notes.len() {
+        let note: view calc_doc_model.ViewNote = all_notes[ni]
+        if !index.known_notes.contains(note.id) {
+            if index.note_ids.contains(note.id) {
+                fail SaveRefusal.InvalidPart {
+                    part: calc_doc_model.VIEW_PART_NAMESPACE,
+                    detail: "a retained note already uses ${note.id.to_uuid_str()}",
+                }
+            }
+            new_notes.push_str("<note xmlns=")
+            attribute_value(calc_doc_model.VIEW_PART_NAMESPACE, mut new_notes)
+            new_notes.push_str(" id=")
+            attribute_value(note.id.to_uuid_str(), mut new_notes)
+            new_notes.push_str(" anchor=")
+            attribute_value(note.anchor.to_uuid_str(), mut new_notes)
+            new_notes.push_byte('>')
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(note.text)
+            xstring(units.view_of(), mut new_notes)
+            new_notes.push_str("</note>")
+        }
+        ni += 1u64
+    }
+    svp_append_section(
+        mut splice,
+        orig,
+        mut new_sections,
+        "notes",
+        index.notes,
+        new_notes.view_of(),
+    )
+    svp_write_skin(part, index, orig, mut splice, mut new_sections)
+    svp_write_trail(part, index, orig, mut splice, mut new_sections)
+    svp_write_documents(part, index, orig, mut splice, mut new_sections)?
+    if root.is_empty() {
+        let rch: [(str, Option<str>); 1] = [("model", .Some(digest))]
+        let open: Vec<u8> = root.rebuilt(rch[0u64..1u64], new_sections.is_empty())
+        if !new_sections.is_empty() {
+            open.push_bytes(new_sections.view_of())
+            open.push_str("</")
+            open.push_bytes(root.qualified_name())
+            open.push_byte('>')
+        }
+        splice.replace(index.root, open.view_of())
+    } else if !new_sections.is_empty() {
+        svp_insert(mut splice, orig, index.root, index.root_close, new_sections.view_of())
+    }
+    let final_bytes: Vec<u8> = splice.finish(orig)
+    .Some(CustomXmlItem {
+        r#namespace: calc_doc_model.VIEW_PART_NAMESPACE,
+        content: move final_bytes,
+    })
+}

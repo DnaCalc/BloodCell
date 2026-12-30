@@ -1,0 +1,3381 @@
+/// A save after rows or columns were inserted or deleted (dc-jhn): the package's worksheets and
+/// the parts that name their cells, moved as Excel's own insertion and deletion moves them, before
+/// the authored rewrite (`save_sheet.blood`) writes the revision's cells.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/structural.rs` (reusing `SheetMoves`,
+/// `save_moved_from`, `save_moved_cell`, `save_moved_area`, and `save_bytes_find` from
+/// `save_types.blood`, and `SAVE_SPARKLINE_EXT`/`SAVE_SPARKLINE_X14` from `save_sparkline.blood`).
+namespace calc_doc
+
+priv const ST_SPREADSHEET_DRAWING: str =
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+priv const ST_THREADED_COMMENTS: str =
+    "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
+priv const ST_CHART_CONTENT_TYPE: str =
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+priv const ST_CHARTEX_CONTENT_TYPE: str = "application/vnd.ms-office.chartex+xml"
+priv const ST_RELATIONSHIPS: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+priv const ST_THREADED_COMMENT_KIND: str =
+    "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment"
+priv const ST_MARKUP_COMPATIBILITY: str =
+    "http://schemas.openxmlformats.org/markup-compatibility/2006"
+priv const ST_EXTENSION_MAIN: str =
+    "http://schemas.microsoft.com/office/excel/2006/main"
+priv const ST_CHART_NAMESPACE: str =
+    "http://schemas.openxmlformats.org/drawingml/2006/chart"
+priv const ST_CHARTEX_NAMESPACE: str =
+    "http://schemas.microsoft.com/office/drawing/2014/chartex"
+
+priv const ST_VML_CONTROLS: [str; 11] = [
+    "Button",
+    "Checkbox",
+    "Radio",
+    "Drop",
+    "List",
+    "Spin",
+    "Scroll",
+    "GBox",
+    "Label",
+    "Edit",
+    "Dialog",
+]
+
+priv fn st_is_chart_content_type(kind: str) -> bool {
+    kind == ST_CHART_CONTENT_TYPE || kind == ST_CHARTEX_CONTENT_TYPE
+}
+
+priv fn st_is_held_kind(kind: str) -> bool {
+    kind == "printerSettings"
+        || kind == "hyperlink"
+        || kind == "image"
+        || kind == "customProperty"
+        || kind == "pivotTable"
+        || kind == "oleObject"
+        || kind == "package"
+        || kind == "control"
+        || kind == "queryTable"
+}
+
+priv fn st_is_moved_kind(kind: str) -> bool {
+    kind == "comments"
+        || kind == "drawing"
+        || kind == "table"
+        || kind == "vmlDrawing"
+        || kind == "ctrlProp"
+}
+
+priv fn st_is_not_moved_element(local: str) -> bool {
+    local == "scenarios" || local == "smartTags" || local == "webPublishItems"
+}
+
+priv fn st_is_extension_item(name: str) -> bool {
+    name == "conditionalFormatting"
+        || name == "dataValidation"
+        || name == "sparkline"
+        || name == "ignoredError"
+        || name == "protectedRange"
+}
+
+priv fn st_is_extension_list(name: str) -> bool {
+    name == "conditionalFormattings"
+        || name == "dataValidations"
+        || name == "sparklines"
+        || name == "sparklineGroups"
+        || name == "ignoredErrors"
+        || name == "protectedRanges"
+        || name == "ext"
+}
+
+priv fn st_is_chart_formula_element(name: calc_xml.XmlName) -> bool {
+    name.is(ST_CHART_NAMESPACE, "f")
+        || name.is(ST_CHARTEX_NAMESPACE, "f")
+        || name.is(FILTER_CHART_NAMESPACE, "f")
+        || name.is(FILTER_CHART_NAMESPACE, "sqref")
+}
+
+priv fn st_not_moved(part: str, what: str) -> SaveRefusal {
+    .StructuralNotMoved {
+        part: part.clone(),
+        what: what.clone(),
+    }
+}
+
+priv fn st_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn st_split_ascii_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && st_is_ascii_ws(bs[i]) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !st_is_ascii_ws(bs[i]) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(std.text.from_utf8_lossy(bs[start..i]))
+        }
+    }
+    out
+}
+
+priv fn st_parse_u32_collapsed(text: str) -> Option<u32> {
+    let p: Option<u32> = try std.num.parse_u32(collapsed(text))
+    p
+}
+
+priv fn st_cell_key_a1(sheet: calc_value.SheetId) -> calc_value.CellKey {
+    match try calc_value.CellKey.new(sheet, 1u32, 1u32) {
+        .Ok(k) => k
+        .Err(_) => calc_value.GridArea.full_sheet(sheet).first()
+    }
+}
+
+priv fn st_cell_key_or_a1(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    match try calc_value.CellKey.new(sheet, row, col) {
+        .Ok(k) => k
+        .Err(_) => st_cell_key_a1(sheet)
+    }
+}
+
+priv fn st_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn st_max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+/// Whether the parts of a chart sheet or dialog sheet follow the rows and columns of the other
+/// sheets: they name cells in their charts and controls only, which move with those of every sheet.
+pub fn structural_follows_other_sheets(sheet: LoadedSheet) -> bool {
+    let matches_kind: bool = match sheet.preserved_kind() {
+        .Some(k) => k == "chart sheet" || k == DIALOG_SHEET_KIND
+        .None => false
+    }
+    matches_kind && sheet.charts().unread == 0u64
+}
+
+/// The row and column insertions and deletions that lead from the loaded workbook to the revision
+/// a save writes, in order. Formula rewriting is provided via `service calc_doc_model.FormulaRewriter`.
+@derive(Eq, Show)
+pub struct StructuralEdits {
+    pub edits: Vec<calc_doc_model.AxisEdit>
+}
+
+/// Create a structural edit plan from ordered row and column edits.
+pub fn StructuralEdits.new(move edits: Vec<calc_doc_model.AxisEdit>) -> StructuralEdits {
+    StructuralEdits { edits }
+}
+
+/// Borrow the ordered row and column edits in this plan.
+pub fn StructuralEdits.edits(s: StructuralEdits) -> [calc_doc_model.AxisEdit] from { s } {
+    s.edits.view_of()
+}
+
+/// Why rows or columns (`axis`) of the sheet of `part` cannot be inserted or deleted, judged before
+/// the edit: a query's result stands on it, whose columns the query's part lists, or a part that
+/// is not moved with the cells.
+pub fn structural_axis_edit_refusal(
+    package: Package,
+    part: str,
+    axis: calc_doc_model.Axis,
+) -> Option<SaveRefusal> {
+    let .Some(rels) = package.relationships_of(.Some(part.clone())) else { return .None }
+    let items: [Relationship] = rels.items()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].mode == .External {
+            i += 1u64
+            continue
+        }
+        let .Some(target_v) = items[i].resolved else {
+            i += 1u64
+            continue
+        }
+        let .Some(tpart) = package.part(target_v) else {
+            i += 1u64
+            continue
+        }
+        let kind: str = match try std.text.strip_prefix(items[i].kind, ST_RELATIONSHIPS) {
+            .Ok(stripped) => stripped
+            .Err(_) => items[i].kind.clone()
+        }
+        if tpart.content_type() is .Some(ct) {
+            if xlsb_unread(ct.to_owned()) is .Some(what) {
+                return .Some(st_not_moved(part, what))
+            }
+        }
+        if kind == "queryTable" && axis == .Columns {
+            return .Some(st_not_moved(part, "a query's columns"))
+        }
+        if !st_is_moved_kind(kind)
+            && !st_is_held_kind(kind)
+            && items[i].kind != ST_THREADED_COMMENT_KIND
+        {
+            return .Some(st_not_moved(part, "a relationship of type ${items[i].kind}"))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Where a position goes under `edit`, a deleted one to the position after the deleted band and
+/// one pushed past the end of the axis to its last: where a selection or an object's corner lands.
+priv fn st_clamped(edit: calc_doc_model.AxisEdit, index: u32) -> u32 {
+    match calc_doc_model.moved_position(edit, index) {
+        .Some(p) => p
+        .None => match edit.change() {
+            .Delete => st_min_u32(edit.first(), edit.axis().size())
+            .Insert => edit.axis().size()
+        }
+    }
+}
+
+/// Where a corner of a drawing's anchor goes, counted from 0; a file can state one past the sheet
+/// (`02-05`: checked without `u32` overflow).
+priv fn st_moved_corner(edit: calc_doc_model.AxisEdit, position: u32) -> u32 {
+    let last: u32 = edit.axis().size() - 1u32
+    if position > last {
+        position
+    } else {
+        std.u32.saturating_sub(st_clamped(edit, position + 1u32), 1u32)
+    }
+}
+
+/// The range of a filter or a sort. Some programs write it with `$`.
+priv fn st_filter_area(text: str) -> Option<(u32, u32, u32, u32)> {
+    let clean: str = std.text.replace(collapsed(text), "$", "")
+    area_address(clean)
+}
+
+priv fn st_area_text(area: (u32, u32, u32, u32)) -> str {
+    if area.0 == area.2 && area.1 == area.3 {
+        a1(area.0, area.1)
+    } else {
+        "${a1(area.0, area.1)}:${a1(area.2, area.3)}"
+    }
+}
+
+/// A `sqref` (areas separated by spaces) under `edit`: `.None` when every area is deleted.
+priv fn st_moved_sqref(edit: calc_doc_model.AxisEdit, text: str) -> Option<str> {
+    let items: Vec<str> = st_split_ascii_whitespace(text)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: str = items[i].clone()
+        match area_address(item) {
+            .Some(area) => {
+                if save_moved_area(edit, area) is .Some(moved) {
+                    out.push(st_area_text(moved))
+                }
+            }
+            // Not an area this reads (a whole row or column): kept as written.
+            .None => out.push(move item)
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(out, " "))
+    }
+}
+
+/// A rewriter of formula texts for one structural change, invoking `service calc_doc_model.FormulaRewriter`.
+pub struct StructuralRewrite {
+    pub root: calc_doc_model.ModelRoot
+    pub change: calc_doc_model.StructuralChange
+}
+
+/// A formula outside any cell that names cells by their position (a chart's series): as a
+/// defined name's formula of `scope`.
+pub fn StructuralRewrite.text(
+    r: StructuralRewrite,
+    formula: str,
+    scope: calc_value.NameScope,
+) -> Option<str> needs { calc_doc_model.FormulaRewriter } {
+    if calc_doc_model.FormulaRewriter.name(r.root, formula, scope, r.change) is .Some(rewritten) {
+        if rewritten != formula {
+            return .Some(move rewritten)
+        }
+    }
+    .None
+}
+
+/// A formula whose relative references are relative to the cell `at` (a conditional format's
+/// or a data validation's, to the top-left cell of its range): as the formula of that cell.
+pub fn StructuralRewrite.relative(
+    r: StructuralRewrite,
+    formula: str,
+    at: calc_value.CellKey,
+) -> Option<str> needs { calc_doc_model.FormulaRewriter } {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(formula)
+    let ftext: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.new(
+        calc_value.ExcelText.from_utf16_code_units(move units),
+    ) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    if calc_doc_model.FormulaRewriter.formula(r.root, ftext, at, r.change) is .Some(rewritten) {
+        let s: str = rewritten.text().to_string_lossy()
+        if s != formula {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+/// The top-left cell of the first area of a `sqref` on `sheet`; `A1` when it names none.
+priv fn st_anchor_of(sheet: calc_value.SheetId, sqref: Option<str>) -> calc_value.CellKey {
+    let (row, col): (u32, u32) = match sqref {
+        .Some(text) => {
+            let items: Vec<str> = st_split_ascii_whitespace(text)
+            if items.is_empty() {
+                (1u32, 1u32)
+            } else {
+                match area_address(items[0u64]) {
+                    .Some(area) => (area.0, area.1)
+                    .None => (1u32, 1u32)
+                }
+            }
+        }
+        .None => (1u32, 1u32)
+    }
+    st_cell_key_or_a1(sheet, row, col)
+}
+
+/// The row above an inserted band of rows, as read: its start tag's range and its styled cells.
+priv struct StAboveRow {
+    tag: (u64, u64)
+    styled: Vec<(u32, str)>
+}
+
+/// An element that is open while an extension list is read.
+priv struct StExtensionFrame {
+    name: str = ""
+    tag: (u64, u64)
+    counted: bool = false
+    formulas: Vec<(str, (u64, u64))> = []
+    sqref: Option<str> = .None
+    kept: u32 = 0u32
+    removed: u32 = 0u32
+    deleted: bool = false
+}
+
+/// One corner coordinate of a drawing's anchor.
+@derive(Copy, Eq, Show)
+priv struct StCorner {
+    from: bool
+    axis: calc_doc_model.Axis
+    position: u32
+    range: (u64, u64)
+}
+
+/// What one edit's pass over a worksheet part made.
+@derive(Eq, Show)
+pub struct SheetPass {
+    /// The part's new bytes; `.None` when the pass changed nothing.
+    pub bytes: Option<Vec<u8>> = .None
+    /// The cells holding a shared string that the edit deleted.
+    pub strings_removed: u64 = 0u64
+    /// The shared formula groups (`si`) whose area the edit cut or grew.
+    pub unshared: std.BTreeSet<u32> = std.BTreeSet.new()
+}
+
+pub fn SheetPass.default() -> SheetPass {
+    SheetPass {}
+}
+
+impl std.Default for SheetPass {
+    fn default() -> SheetPass {
+        SheetPass.default()
+    }
+}
+
+priv fn st_applied(source: [u8], move edits: Vec<((u64, u64), Vec<u8>)>) -> Option<Vec<u8>> {
+    if edits.is_empty() {
+        return .None
+    }
+    edits.sort_by { a, b =>
+        if a.0.0 < b.0.0 {
+            .Less
+        } else if a.0.0 > b.0.0 {
+            .Greater
+        } else if a.0.1 < b.0.1 {
+            .Less
+        } else if a.0.1 > b.0.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let splice: Splice = Splice.new(source)
+    let i: u64 = 0u64
+    while i < edits.len() {
+        splice.replace(edits[i].0, edits[i].1.view_of())
+        i += 1u64
+    }
+    .Some(splice.finish())
+}
+
+priv struct StChild {
+    local: Option<str>
+    element: calc_xml.XmlElement
+    tag: (u64, u64)
+    whole: (u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum StListedMode {
+    AllAreas
+    MergedOnly
+}
+
+@derive(Copy, Eq, Show)
+priv enum StRowInsertMode {
+    NotInserting
+    InsertingRows
+}
+
+priv struct StPass {
+    reader: Reader
+    edits: Vec<((u64, u64), Vec<u8>)>
+    part: str
+    sheet: calc_value.SheetId
+    edit: calc_doc_model.AxisEdit
+    on_sheet: bool
+    out: SheetPass
+}
+
+priv fn StPass.new(
+    xml: calc_xml.XmlPart,
+    sheet: calc_value.SheetId,
+    edit: calc_doc_model.AxisEdit,
+) -> StPass {
+    StPass {
+        reader: Reader.new(xml),
+        edits: [],
+        part: xml.name().to_owned(),
+        sheet,
+        edit,
+        on_sheet: edit.sheet() == sheet,
+        out: SheetPass.default(),
+    }
+}
+
+priv fn StPass.replace(mut p: StPass, range: (u64, u64), bytes: [u8]) {
+    p.edits.push((range, std.slice.to_vec(bytes)))
+}
+
+priv fn StPass.replace_owned(mut p: StPass, range: (u64, u64), move bytes: Vec<u8>) {
+    p.edits.push((range, move bytes))
+}
+
+priv fn StPass.replace_whole(mut p: StPass, range: (u64, u64), bytes: [u8]) {
+    p.edits.retain { item => !(range.0 <= item.0.0 && item.0.1 <= range.1) }
+    p.replace(range, bytes)
+}
+
+priv fn StPass.retag(
+    mut p: StPass,
+    source: [u8],
+    range: (u64, u64),
+    changes: [(str, Option<str>)],
+) {
+    let tag: RawTag = RawTag.parse(source[range.0..range.1])
+    let bytes: Vec<u8> = tag.rebuilt(changes, tag.is_empty())
+    p.replace_owned(range, move bytes)
+}
+
+priv fn StPass.expect(mut p: StPass) -> Spanned fails { SaveRefusal } {
+    match try p.reader.expect() {
+        .Ok(sp) => sp
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+}
+
+priv fn StPass.next(mut p: StPass) -> Option<Spanned> fails { SaveRefusal } {
+    match try p.reader.next() {
+        .Ok(o) => o
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+}
+
+priv fn StPass.element_end(mut p: StPass) -> u64 fails { SaveRefusal } {
+    match try p.reader.element_end() {
+        .Ok(end) => end
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+}
+
+priv fn StPass.end(mut p: StPass) fails { SaveRefusal } {
+    match try p.reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+}
+
+priv fn StPass.invalid(p: StPass, detail: str) -> SaveRefusal {
+    reader_error_to_refusal(p.reader.invalid(detail))
+}
+
+priv fn StPass.children(mut p: StPass) -> (Vec<StChild>, (u64, u64)) fails { SaveRefusal } {
+    let children: Vec<StChild> = []
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let end: u64 = p.element_end()?
+                let local: Option<str> = match element.name.namespace_str() {
+                    .Some(ns) => if ns == MAIN_NAMESPACE {
+                        .Some(element.name.local.as_str().to_owned())
+                    } else {
+                        .None
+                    }
+                    .None => .None
+                }
+                children.push(StChild {
+                    local,
+                    element,
+                    tag: sp.span,
+                    whole: (sp.span.0, end),
+                })
+            }
+            .Text(_) => {}
+            .End(_) => return (children, sp.span)
+        }
+    }
+}
+
+priv fn StPass.listed(
+    mut p: StPass,
+    source: [u8],
+    span: (u64, u64),
+    attribute: str,
+    mode: StListedMode,
+) fails { SaveRefusal } {
+    let container: RawTag = RawTag.parse(source[span.0..span.1])
+    if container.is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let (children, end_tag) = p.children()?
+    let kept: u64 = 0u64
+    let edits: Vec<((u64, u64), Vec<u8>)> = []
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        let attr_opt: Option<str> = match children[ci].element.attribute(attribute) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        let .Some(text) = attr_opt else {
+            kept += 1u64
+            ci += 1u64
+            continue
+        }
+        let col_text: str = collapsed(text)
+        let moved_opt: Option<str> = match st_moved_sqref(p.edit, col_text) {
+            .Some(m) => match mode {
+                .AllAreas => .Some(m)
+                .MergedOnly => match area_address(m) {
+                    .Some(a) => if a.0 != a.2 || a.1 != a.3 { .Some(m) } else { .None }
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        match moved_opt {
+            .Some(moved) => {
+                kept += 1u64
+                if moved != col_text {
+                    let ctag: (u64, u64) = children[ci].tag
+                    let tag: RawTag = RawTag.parse(source[ctag.0..ctag.1])
+                    let ch: Vec<(str, Option<str>)> = [(attribute.clone(), .Some(move moved))]
+                    edits.push((ctag, tag.rebuilt(ch.view_of(), tag.is_empty())))
+                }
+            }
+            .None => edits.push((children[ci].whole, []))
+        }
+        ci += 1u64
+    }
+    if kept == 0u64 {
+        p.replace((span.0, end_tag.1), [])
+        return
+    }
+    let removed: bool = false
+    let ei: u64 = 0u64
+    while ei < edits.len() {
+        if edits[ei].1.is_empty() {
+            removed = true
+            break
+        }
+        ei += 1u64
+    }
+    if removed && container.has("count") {
+        let ch: Vec<(str, Option<str>)> = [("count", .Some("${kept}"))]
+        p.replace_owned(span, container.rebuilt(ch.view_of(), false))
+    }
+    ei = 0u64
+    while ei < edits.len() {
+        p.replace(edits[ei].0, edits[ei].1.view_of())
+        ei += 1u64
+    }
+}
+
+priv fn StPass.content(
+    mut p: StPass,
+    source: [u8],
+    tag: (u64, u64),
+) -> (str, (u64, u64)) fails { SaveRefusal } {
+    let text: str = ""
+    if RawTag.parse(source[tag.0..tag.1]).is_empty() {
+        let _ = p.expect()?
+        return (text, (tag.1, tag.1))
+    }
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Text(more) => text.push(more)
+            .Start(_) => {
+                let _ = p.element_end()?
+            }
+            .End(_) => return (text, (tag.1, sp.span.0))
+        }
+    }
+}
+
+priv fn StPass.formula(
+    mut p: StPass,
+    source: [u8],
+    tag: (u64, u64),
+    at: calc_value.CellKey,
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let (raw_text, range) = p.content(source, tag)?
+    let units: Vec<u16> = decode_xstring(raw_text)
+    let text: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    if rewrite.relative(text, at) is .Some(rewritten) {
+        let bytes: Vec<u8> = []
+        let out_units: Vec<u16> = std.utf16.utf8_to_utf16(rewritten)
+        xstring(out_units.view_of(), mut bytes)
+        p.replace_owned(range, move bytes)
+    }
+}
+
+priv fn StPass.formulas_within(
+    mut p: StPass,
+    source: [u8],
+    at: calc_value.CellKey,
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let main: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == MAIN_NAMESPACE
+                    .None => false
+                }
+                let loc: view str = element.name.local.as_str()
+                if main && (loc == "formula" || loc == "formula1" || loc == "formula2") {
+                    p.formula(source, sp.span, at, rewrite)?
+                } else if RawTag.parse(source[sp.span.0..sp.span.1]).is_empty() {
+                    let _ = p.expect()?
+                } else {
+                    p.formulas_within(source, at, rewrite)?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => return
+        }
+    }
+}
+
+priv fn StPass.conditional_formatting(
+    mut p: StPass,
+    source: [u8],
+    element: calc_xml.XmlElement,
+    span: (u64, u64),
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let sqref_opt: Option<str> = match element.attribute("sqref") {
+        .Some(v) => .Some(collapsed(v.to_owned()))
+        .None => .None
+    }
+    let at: calc_value.CellKey = st_anchor_of(p.sheet, sqref_opt)
+    if p.on_sheet {
+        let sqref: str = match sqref_opt {
+            .Some(s) => s
+            .None => ""
+        }
+        match st_moved_sqref(p.edit, sqref) {
+            .None => {
+                let end: u64 = p.element_end()?
+                p.replace((span.0, end), [])
+                return
+            }
+            .Some(moved) => {
+                if moved != sqref {
+                    let ch: Vec<(str, Option<str>)> = [("sqref", .Some(move moved))]
+                    p.retag(source, span, ch.view_of())
+                }
+            }
+        }
+    }
+    if RawTag.parse(source[span.0..span.1]).is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    p.formulas_within(source, at, rewrite)?
+}
+
+priv fn StPass.data_validations(
+    mut p: StPass,
+    source: [u8],
+    span: (u64, u64),
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let container: RawTag = RawTag.parse(source[span.0..span.1])
+    if container.is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let kept: u64 = 0u64
+    let removed: bool = false
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let validation: bool = element.name.is(MAIN_NAMESPACE, "dataValidation")
+                let sqref_opt: Option<str> = match element.attribute("sqref") {
+                    .Some(v) => .Some(collapsed(v.to_owned()))
+                    .None => .None
+                }
+                let at: calc_value.CellKey = st_anchor_of(p.sheet, sqref_opt)
+                if validation && p.on_sheet {
+                    if sqref_opt is .Some(sqref) {
+                        match st_moved_sqref(p.edit, sqref) {
+                            .None => {
+                                let end: u64 = p.element_end()?
+                                p.replace((sp.span.0, end), [])
+                                removed = true
+                                continue
+                            }
+                            .Some(moved) => {
+                                if moved != sqref {
+                                    let ch: Vec<(str, Option<str>)> = [("sqref", .Some(move moved))]
+                                    p.retag(source, sp.span, ch.view_of())
+                                }
+                            }
+                        }
+                    }
+                }
+                kept += 1u64
+                if RawTag.parse(source[sp.span.0..sp.span.1]).is_empty() {
+                    let _ = p.expect()?
+                } else {
+                    p.formulas_within(source, at, rewrite)?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                if kept == 0u64 {
+                    p.replace_whole((span.0, sp.span.1), [])
+                } else if removed && container.has("count") {
+                    let ch: Vec<(str, Option<str>)> = [("count", .Some("${kept}"))]
+                    p.replace_owned(span, container.rebuilt(ch.view_of(), false))
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn StPass.breaks(
+    mut p: StPass,
+    source: [u8],
+    span: (u64, u64),
+) fails { SaveRefusal } {
+    let container: RawTag = RawTag.parse(source[span.0..span.1])
+    if container.is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let (children, end_tag) = p.children()?
+    let kept: u64 = 0u64
+    let manual: u64 = 0u64
+    let edits: Vec<((u64, u64), Vec<u8>)> = []
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        let id_opt: Option<u32> = match children[ci].element.attribute("id") {
+            .Some(v) => st_parse_u32_collapsed(v.to_owned())
+            .None => .None
+        }
+        let is_manual: bool = load_manifest_is_true(children[ci].element.attribute("man"))
+        let moved: Option<u32> = match id_opt {
+            .None => .None
+            .Some(0u32) => .Some(0u32)
+            .Some(id_v) => calc_doc_model.moved_position(p.edit, id_v)
+        }
+        match moved {
+            .Some(m) => {
+                kept += 1u64
+                if is_manual {
+                    manual += 1u64
+                }
+                if id_opt != .Some(m) {
+                    let ctag: (u64, u64) = children[ci].tag
+                    let tag: RawTag = RawTag.parse(source[ctag.0..ctag.1])
+                    let ch: Vec<(str, Option<str>)> = [("id", .Some("${m}"))]
+                    edits.push((ctag, tag.rebuilt(ch.view_of(), tag.is_empty())))
+                }
+            }
+            .None => edits.push((children[ci].whole, []))
+        }
+        ci += 1u64
+    }
+    let removed: bool = false
+    let ei: u64 = 0u64
+    while ei < edits.len() {
+        if edits[ei].1.is_empty() {
+            removed = true
+            break
+        }
+        ei += 1u64
+    }
+    if !removed {
+        ei = 0u64
+        while ei < edits.len() {
+            p.replace(edits[ei].0, edits[ei].1.view_of())
+            ei += 1u64
+        }
+        return
+    }
+    if kept == 0u64 {
+        p.replace((span.0, end_tag.1), [])
+        return
+    }
+    let ch: Vec<(str, Option<str>)> = [
+        ("count", .Some("${kept}")),
+        ("manualBreakCount", .Some("${manual}")),
+    ]
+    p.replace_owned(span, container.rebuilt(ch.view_of(), false))
+    ei = 0u64
+    while ei < edits.len() {
+        p.replace(edits[ei].0, edits[ei].1.view_of())
+        ei += 1u64
+    }
+}
+
+priv fn StPass.auto_filter(
+    mut p: StPass,
+    source: [u8],
+    element: calc_xml.XmlElement,
+    span: (u64, u64),
+) fails { SaveRefusal } {
+    let area_opt: Option<(u32, u32, u32, u32)> = match element.attribute("ref") {
+        .Some(v) => st_filter_area(v.to_owned())
+        .None => .None
+    }
+    let .Some(area) = area_opt else {
+        let _ = p.element_end()?
+        return
+    }
+    let .Some(moved) = save_moved_area(p.edit, area) else {
+        let end: u64 = p.element_end()?
+        p.replace((span.0, end), [])
+        return
+    }
+    if moved != area {
+        let ch: Vec<(str, Option<str>)> = [("ref", .Some(st_area_text(moved)))]
+        p.retag(source, span, ch.view_of())
+    }
+    if RawTag.parse(source[span.0..span.1]).is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(child) => {
+                if child.name.is(MAIN_NAMESPACE, "filterColumn") && p.edit.axis() == .Columns {
+                    let end: u64 = p.element_end()?
+                    let id_opt: Option<u32> = match child.attribute("colId") {
+                        .Some(v) => st_parse_u32_collapsed(v.to_owned())
+                        .None => .None
+                    }
+                    // A number past the filter's range names no column that could move, and stays.
+                    if id_opt is .Some(id) {
+                        let col_opt: Option<u32> = try {
+                            let c: u32 = std.u32.checked_add(area.1, id)?
+                            if c <= area.3 { .Some(c) } else { .None }
+                        } catch {
+                            std.Overflow => .None
+                        }
+                        if col_opt is .Some(column) {
+                            match calc_doc_model.moved_position(p.edit, column) {
+                                .Some(new_col) => {
+                                    if new_col >= moved.1 {
+                                        let new_id: u32 = new_col - moved.1
+                                        if new_id != id {
+                                            let ch: Vec<(str, Option<str>)> = [("colId", .Some("${new_id}"))]
+                                            p.retag(source, sp.span, ch.view_of())
+                                        }
+                                    } else {
+                                        p.replace((sp.span.0, end), [])
+                                    }
+                                }
+                                .None => p.replace((sp.span.0, end), [])
+                            }
+                        }
+                    }
+                } else if child.name.is(MAIN_NAMESPACE, "sortState") {
+                    p.sort_state(source, child, sp.span)?
+                } else {
+                    let _ = p.element_end()?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => return
+        }
+    }
+}
+
+priv fn StPass.sort_state(
+    mut p: StPass,
+    source: [u8],
+    element: calc_xml.XmlElement,
+    span: (u64, u64),
+) fails { SaveRefusal } {
+    let area_opt: Option<(u32, u32, u32, u32)> = match element.attribute("ref") {
+        .Some(v) => st_filter_area(v.to_owned())
+        .None => .None
+    }
+    if area_opt is .Some(area) {
+        match save_moved_area(p.edit, area) {
+            .None => {
+                let end: u64 = p.element_end()?
+                p.replace((span.0, end), [])
+                return
+            }
+            .Some(moved) => {
+                if moved != area {
+                    let ch: Vec<(str, Option<str>)> = [("ref", .Some(st_area_text(moved)))]
+                    p.retag(source, span, ch.view_of())
+                }
+            }
+        }
+    }
+    if RawTag.parse(source[span.0..span.1]).is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let (children, _) = p.children()?
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        let is_cond: bool = match children[ci].local {
+            .Some(l) => l == "sortCondition"
+            .None => false
+        }
+        if !is_cond {
+            ci += 1u64
+            continue
+        }
+        let cond_area_opt: Option<(u32, u32, u32, u32)> = match children[ci].element.attribute("ref") {
+            .Some(v) => st_filter_area(v.to_owned())
+            .None => .None
+        }
+        let .Some(carea) = cond_area_opt else {
+            ci += 1u64
+            continue
+        }
+        match save_moved_area(p.edit, carea) {
+            .Some(moved) => {
+                if moved != carea {
+                    let ch: Vec<(str, Option<str>)> = [("ref", .Some(st_area_text(moved)))]
+                    p.retag(source, children[ci].tag, ch.view_of())
+                }
+            }
+            .None => p.replace(children[ci].whole, [])
+        }
+        ci += 1u64
+    }
+}
+
+priv fn StPass.consolidation(
+    mut p: StPass,
+    source: [u8],
+    span: (u64, u64),
+    rewrite: StructuralRewrite,
+) fails { SaveRefusal } {
+    let end: u64 = p.element_end()?
+    let name_arr: Vec<str> = match rewrite.root.sheet_by_id(p.sheet) {
+        .Some(sh) => [sh.name().text().to_string_lossy()]
+        .None => []
+    }
+    let slice: [u8] = source[span.0..end]
+    let pos: u64 = 0u64
+    let slen: u64 = slice.len()
+    loop {
+        let next_lt: u64 = pos
+        while next_lt < slen && slice[next_lt] != '<' {
+            next_lt += 1u64
+        }
+        let tag: str = std.text.from_utf8_lossy(slice[pos..next_lt])
+        if std.text.contains(tag, "dataRef ") {
+            let own: bool = if !std.text.contains(tag, "sheet=") {
+                true
+            } else if !name_arr.is_empty() {
+                names_a_sheet(tag, name_arr.view_of())
+            } else {
+                false
+            }
+            if own {
+                fail st_not_moved(p.part, "the worksheet's dataConsolidate")
+            }
+        }
+        if next_lt >= slen {
+            break
+        }
+        pos = next_lt + 1u64
+    }
+}
+
+priv fn StPass.sheet_views(mut p: StPass, source: [u8]) fails { SaveRefusal } {
+    let depth: u32 = 1u32
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let empty: bool = RawTag.parse(source[sp.span.0..sp.span.1]).is_empty()
+                let main: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == MAIN_NAMESPACE
+                    .None => false
+                }
+                let local: view str = element.name.local.as_str()
+                // A custom view has page breaks and a filter of its own.
+                if main
+                    && ((local == "rowBreaks" && p.edit.axis() == .Rows)
+                        || (local == "colBreaks" && p.edit.axis() == .Columns))
+                {
+                    p.breaks(source, sp.span)?
+                    continue
+                }
+                if main && local == "autoFilter" {
+                    p.auto_filter(source, element, sp.span)?
+                    continue
+                }
+                if main && (local == "sheetView" || local == "customSheetView" || local == "pane") {
+                    if element.attribute("topLeftCell") is .Some(tl_v) {
+                        if cell_address(collapsed(tl_v.to_owned())) is .Some(at) {
+                            let moved_at: (u32, u32) = match p.edit.axis() {
+                                .Rows => (st_clamped(p.edit, at.0), at.1)
+                                .Columns => (at.0, st_clamped(p.edit, at.1))
+                            }
+                            if moved_at != at {
+                                let ch: Vec<(str, Option<str>)> = [
+                                    ("topLeftCell", .Some(a1(moved_at.0, moved_at.1))),
+                                ]
+                                p.retag(source, sp.span, ch.view_of())
+                            }
+                        }
+                    }
+                }
+                if empty {
+                    let _ = p.expect()?
+                } else {
+                    depth += 1u32
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                depth -= 1u32
+                if depth == 0u32 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn StPass.extensions(
+    mut p: StPass,
+    source: [u8],
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let frames: Vec<StExtensionFrame> = [StExtensionFrame { tag: (0u64, 0u64) }]
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let ours: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == ST_EXTENSION_MAIN
+                    .None => false
+                }
+                let local: str = element.name.local.as_str().to_owned()
+                if ours && local == "f" {
+                    let (text, range) = p.content(source, sp.span)?
+                    if !frames.is_empty() {
+                        let top: u64 = frames.len() - 1u64
+                        frames[top].formulas.push((move text, range))
+                    }
+                } else if ours && local == "sqref" {
+                    let (text, range) = p.content(source, sp.span)?
+                    let sqref: str = collapsed(text)
+                    if p.on_sheet {
+                        match st_moved_sqref(p.edit, sqref) {
+                            .Some(moved) => {
+                                if moved != sqref {
+                                    let mb: [u8] = moved
+                                    p.replace(range, mb)
+                                }
+                            }
+                            .None => {
+                                let can_delete: bool = if !frames.is_empty() {
+                                    let top: u64 = frames.len() - 1u64
+                                    st_is_extension_item(frames[top].name)
+                                } else {
+                                    false
+                                }
+                                if can_delete {
+                                    let top: u64 = frames.len() - 1u64
+                                    frames[top].deleted = true
+                                } else {
+                                    fail st_not_moved(
+                                        p.part,
+                                        "an extension's item whose cells the edit deletes",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if !frames.is_empty() {
+                        let top: u64 = frames.len() - 1u64
+                        frames[top].sqref = .Some(move sqref)
+                    }
+                } else {
+                    if RawTag.parse(source[sp.span.0..sp.span.1]).is_empty() {
+                        let _ = p.expect()?
+                        if !frames.is_empty() {
+                            let top: u64 = frames.len() - 1u64
+                            frames[top].kept += 1u32
+                        }
+                    } else {
+                        frames.push(StExtensionFrame {
+                            name: move local,
+                            tag: sp.span,
+                            counted: element.attribute("count") is .Some(_),
+                        })
+                    }
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                let .Some(frame) = frames.try_pop() else { return }
+                if !frames.is_empty() {
+                    let top: u64 = frames.len() - 1u64
+                    let emptied: bool = frame.removed > 0u32
+                        && (frame.name == "sparklineGroup"
+                            || (frame.kept == 0u32 && st_is_extension_list(frame.name)))
+                    if frame.deleted || emptied {
+                        frames[top].removed += 1u32
+                        p.replace_whole((frame.tag.0, sp.span.1), [])
+                        continue
+                    }
+                    frames[top].kept += 1u32
+                    if frame.removed > 0u32 && frame.counted {
+                        let ch: Vec<(str, Option<str>)> = [("count", .Some("${frame.kept}"))]
+                        p.retag(source, frame.tag, ch.view_of())
+                    }
+                }
+                let at: calc_value.CellKey = st_anchor_of(p.sheet, frame.sqref)
+                let fi: u64 = 0u64
+                while fi < frame.formulas.len() {
+                    let units: Vec<u16> = decode_xstring(frame.formulas[fi].0)
+                    let text: str = std.utf16.utf16_to_utf8_lossy(units.view_of())
+                    if rewrite.relative(text, at) is .Some(rewritten) {
+                        let bytes: Vec<u8> = []
+                        let out_units: Vec<u16> = std.utf16.utf8_to_utf16(rewritten)
+                        xstring(out_units.view_of(), mut bytes)
+                        p.replace_owned(frame.formulas[fi].1, move bytes)
+                    }
+                    fi += 1u64
+                }
+                if frames.is_empty() {
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn StPass.cols(mut p: StPass, source: [u8], span: (u64, u64)) fails { SaveRefusal } {
+    if p.edit.axis() != .Columns {
+        let _ = p.element_end()?
+        return
+    }
+    if RawTag.parse(source[span.0..span.1]).is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let (children, end_tag) = p.children()?
+    let first: u32 = p.edit.first()
+    let last: u32 = p.edit.last()
+    let count: u32 = p.edit.count()
+    let max_cols: u32 = calc_value.MAX_COLUMNS
+    // Each new span: (first, last, the source tag's range, whether `hidden` is dropped).
+    let spans: Vec<(u32, u32, (u64, u64), bool)> = []
+    let before_band: Option<(u64, u64)> = .None
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        let min_opt: Option<u32> = match children[ci].element.attribute("min") {
+            .Some(v) => st_parse_u32_collapsed(v.to_owned())
+            .None => .None
+        }
+        let max_opt: Option<u32> = match children[ci].element.attribute("max") {
+            .Some(v) => st_parse_u32_collapsed(v.to_owned())
+            .None => .None
+        }
+        let (min_c, max_c): (u32, u32) = match (min_opt, max_opt) {
+            (.Some(mn), .Some(mx)) => (mn, mx)
+            _ => fail p.invalid("a col without min and max")
+        }
+        let tag: (u64, u64) = children[ci].tag
+        if first > 1u32 {
+            let prev: u32 = first - 1u32
+            if prev >= min_c && prev <= max_c {
+                before_band = .Some(tag)
+            }
+        }
+        match p.edit.change() {
+            .Insert => {
+                if max_c < first {
+                    spans.push((min_c, max_c, tag, false))
+                } else if min_c >= first {
+                    let new_min: u64 = min_c.to_u64() + count.to_u64()
+                    if new_min <= max_cols.to_u64() {
+                        let new_max: u32 = st_min_u32(std.u32.saturating_add(max_c, count), max_cols)
+                        spans.push((new_min.to_u32(), new_max, tag, false))
+                    }
+                } else {
+                    spans.push((min_c, first - 1u32, tag, false))
+                    if last < max_cols {
+                        let new_max: u32 = st_min_u32(std.u32.saturating_add(max_c, count), max_cols)
+                        spans.push((last + 1u32, new_max, tag, false))
+                    }
+                }
+            }
+            .Delete => {
+                let has_before: bool = min_c < first
+                let has_after: bool = max_c > last
+                if has_before && has_after {
+                    spans.push((min_c, max_c - count, tag, false))
+                } else if has_before {
+                    spans.push((min_c, st_min_u32(max_c, first - 1u32), tag, false))
+                } else if has_after {
+                    let after_lo: u32 = st_max_u32(min_c, last + 1u32) - count
+                    spans.push((after_lo, max_c - count, tag, false))
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if p.edit.change() == .Insert {
+        if before_band is .Some(btag) {
+            spans.push((first, st_min_u32(last, max_cols), btag, true))
+        }
+    }
+    spans.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let bytes: Vec<u8> = []
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let min_c: u32 = spans[si].0
+        let max_c: u32 = spans[si].1
+        let tag: (u64, u64) = spans[si].2
+        let band: bool = spans[si].3
+        let raw: RawTag = RawTag.parse(source[tag.0..tag.1])
+        let changes: Vec<(str, Option<str>)> = [
+            ("min", .Some("${min_c}")),
+            ("max", .Some("${max_c}")),
+        ]
+        if band {
+            changes.push(("hidden", .None))
+            changes.push(("collapsed", .None))
+        }
+        let reb: Vec<u8> = raw.rebuilt(changes.view_of(), true)
+        bytes.push_bytes(reb.view_of())
+        si += 1u64
+    }
+    if spans.is_empty() {
+        // CT_Cols holds at least one col: the element goes.
+        p.replace((span.0, end_tag.1), [])
+    } else {
+        let first_child: u64 = if children.is_empty() { span.1 } else { children[0u64].whole.0 }
+        let last_child: u64 = if children.is_empty() {
+            span.1
+        } else {
+            children[children.len() - 1u64].whole.1
+        }
+        p.replace_owned((first_child, last_child), move bytes)
+    }
+}
+
+priv fn StPass.row_band(p: StPass, source: [u8], above: Option<StAboveRow>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(ab) = above else { return out }
+    let raw: RawTag = RawTag.parse(source[ab.tag.0..ab.tag.1])
+    let prefix: [u8] = raw.prefix()
+    let end_row: u32 = st_min_u32(p.edit.last(), calc_value.MAX_ROWS)
+    let row: u32 = p.edit.first()
+    while row <= end_row {
+        let ch: Vec<(str, Option<str>)> = [
+            ("r", .Some("${row}")),
+            ("spans", .None),
+            ("hidden", .None),
+            ("collapsed", .None),
+        ]
+        let reb: Vec<u8> = raw.rebuilt(ch.view_of(), ab.styled.is_empty())
+        out.push_bytes(reb.view_of())
+        if !ab.styled.is_empty() {
+            let si: u64 = 0u64
+            while si < ab.styled.len() {
+                out.push_byte('<')
+                out.push_bytes(prefix)
+                out.push_str("c r=\"${a1(row, ab.styled[si].0)}\" s=\"${ab.styled[si].1}\"/>")
+                si += 1u64
+            }
+            out.push_str("</")
+            out.push_bytes(prefix)
+            out.push_str("row>")
+        }
+        if row == end_row {
+            break
+        }
+        row += 1u32
+    }
+    out
+}
+
+priv fn StPass.column_band(p: StPass, prefix: [u8], row: u32, style_opt: Option<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(style) = style_opt else { return out }
+    let end_col: u32 = st_min_u32(p.edit.last(), calc_value.MAX_COLUMNS)
+    let col: u32 = p.edit.first()
+    while col <= end_col {
+        out.push_byte('<')
+        out.push_bytes(prefix)
+        out.push_str("c r=\"${a1(row, col)}\" s=\"${style}\"/>")
+        if col == end_col {
+            break
+        }
+        col += 1u32
+    }
+    out
+}
+
+priv fn StPass.deleted_cell_end(mut p: StPass) -> u64 fails { SaveRefusal } {
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(child) => {
+                if child.name.is(MAIN_NAMESPACE, "f") {
+                    let is_shared: bool = match child.attribute("t") {
+                        .Some(t) => t == "shared"
+                        .None => false
+                    }
+                    if is_shared && child.attribute("ref") is .Some(_) {
+                        if child.attribute("si") is .Some(si_v) {
+                            if st_parse_u32_collapsed(si_v.to_owned()) is .Some(group) {
+                                let _ = p.out.unshared.insert(group)
+                            }
+                        }
+                    }
+                }
+                let _ = p.element_end()?
+            }
+            .Text(_) => {}
+            .End(_) => return sp.span.1
+        }
+    }
+}
+
+priv fn StPass.count_strings_to_end(mut p: StPass) -> u64 fails { SaveRefusal } {
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(cell) => {
+                if cell.name.is(MAIN_NAMESPACE, "c") {
+                    let is_s: bool = match cell.attribute("t") {
+                        .Some(t) => t == "s"
+                        .None => false
+                    }
+                    if is_s {
+                        p.out.strings_removed += 1u64
+                    }
+                    let _ = p.deleted_cell_end()?
+                } else {
+                    let _ = p.element_end()?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => return sp.span.1
+        }
+    }
+}
+
+priv fn StPass.formula_areas(
+    mut p: StPass,
+    source: [u8],
+    formula: calc_xml.XmlElement,
+    tag: (u64, u64),
+) {
+    let kind_opt: Option<view str> = formula.attribute("t")
+    let area_opt: Option<(u32, u32, u32, u32)> = match formula.attribute("ref") {
+        .Some(v) => area_address(collapsed(v.to_owned()))
+        .None => .None
+    }
+    let changes: Vec<(str, Option<str>)> = []
+    if area_opt is .Some(area) {
+        let moved_opt: Option<(u32, u32, u32, u32)> = save_moved_area(p.edit, area)
+        let is_shared: bool = match kind_opt {
+            .Some(k) => k == "shared"
+            .None => false
+        }
+        if is_shared {
+            let cut: bool = match moved_opt {
+                .Some(m) => (m.2 - m.0 != area.2 - area.0) || (m.3 - m.1 != area.3 - area.1)
+                .None => true
+            }
+            if cut {
+                if formula.attribute("si") is .Some(si_v) {
+                    if st_parse_u32_collapsed(si_v.to_owned()) is .Some(group) {
+                        let _ = p.out.unshared.insert(group)
+                    }
+                }
+            }
+        }
+        if moved_opt is .Some(moved) {
+            if moved != area {
+                changes.push(("ref", .Some(st_area_text(moved))))
+            }
+        }
+    }
+    let is_data_table: bool = match kind_opt {
+        .Some(k) => k == "dataTable"
+        .None => false
+    }
+    if is_data_table {
+        let inputs: [(str, str); 2] = [("r1", "del1"), ("r2", "del2")]
+        let ii: u64 = 0u64
+        while ii < 2u64 {
+            let inp_name: str = inputs[ii].0.clone()
+            let del_name: str = inputs[ii].1.clone()
+            let gone: bool = match formula.attribute(del_name) {
+                .Some(flag) => {
+                    let c: str = collapsed(flag.to_owned())
+                    c == "1" || c == "true"
+                }
+                .None => false
+            }
+            if !gone {
+                if formula.attribute(inp_name) is .Some(inp_v) {
+                    if cell_address(collapsed(inp_v.to_owned())) is .Some(at) {
+                        match save_moved_cell(p.edit, at) {
+                            .Some(moved) => {
+                                if moved != at {
+                                    changes.push((inp_name, .Some(a1(moved.0, moved.1))))
+                                }
+                            }
+                            .None => changes.push((del_name, .Some("1")))
+                        }
+                    }
+                }
+            }
+            ii += 1u64
+        }
+    }
+    if !changes.is_empty() {
+        p.retag(source, tag, changes.view_of())
+    }
+}
+
+priv fn StPass.cell(
+    mut p: StPass,
+    source: [u8],
+    element: calc_xml.XmlElement,
+    tag: (u64, u64),
+    row: u32,
+    column: u32,
+) fails { SaveRefusal } {
+    let new_col_opt: Option<u32> = match p.edit.axis() {
+        .Columns => calc_doc_model.moved_position(p.edit, column)
+        .Rows => .Some(column)
+    }
+    let empty: bool = RawTag.parse(source[tag.0..tag.1]).is_empty()
+    let .Some(new_column) = new_col_opt else {
+        let end: u64 = if empty {
+            let _ = p.expect()?
+            tag.1
+        } else {
+            p.deleted_cell_end()?
+        }
+        let is_s: bool = match element.attribute("t") {
+            .Some(t) => t == "s"
+            .None => false
+        }
+        if is_s {
+            p.out.strings_removed += 1u64
+        }
+        p.replace((tag.0, end), [])
+        return
+    }
+    let at: str = a1(row, new_column)
+    let matches_r: bool = match element.attribute("r") {
+        .Some(v) => collapsed(v.to_owned()) == at
+        .None => false
+    }
+    if !matches_r {
+        let ch: Vec<(str, Option<str>)> = [("r", .Some(move at))]
+        p.retag(source, tag, ch.view_of())
+    }
+    if empty {
+        let _ = p.expect()?
+        return
+    }
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(child) => {
+                if child.name.is(MAIN_NAMESPACE, "f") {
+                    p.formula_areas(source, child, sp.span)
+                }
+                let _ = p.element_end()?
+            }
+            .Text(_) => {}
+            .End(_) => return
+        }
+    }
+}
+
+priv fn StPass.row(
+    mut p: StPass,
+    source: [u8],
+    element: calc_xml.XmlElement,
+    tag: (u64, u64),
+    number: u32,
+    row_insert: StRowInsertMode,
+    mut above: Option<StAboveRow>,
+) fails { SaveRefusal } {
+    let raw: RawTag = RawTag.parse(source[tag.0..tag.1])
+    let empty: bool = raw.is_empty()
+    let new_num_opt: Option<u32> = match p.edit.axis() {
+        .Rows => calc_doc_model.moved_position(p.edit, number)
+        .Columns => .Some(number)
+    }
+    let keep_above: bool = row_insert == .InsertingRows
+        && number.to_u64() + 1u64 == p.edit.first().to_u64()
+    let .Some(new_number) = new_num_opt else {
+        // A deleted row goes with its cells.
+        let end: u64 = if empty {
+            let _ = p.expect()?
+            tag.1
+        } else {
+            p.count_strings_to_end()?
+        }
+        p.replace((tag.0, end), [])
+        return
+    }
+    if new_number != number
+        || element.attribute("spans") is .Some(_)
+        || element.attribute("r") is .None
+    {
+        let ch: Vec<(str, Option<str>)> = [("r", .Some("${new_number}")), ("spans", .None)]
+        p.replace_owned(tag, raw.rebuilt(ch.view_of(), empty))
+    }
+    if empty {
+        let _ = p.expect()?
+        if keep_above {
+            above = .Some(StAboveRow { tag, styled: [] })
+        }
+        return
+    }
+    let prefix: Vec<u8> = std.slice.to_vec(raw.prefix())
+    let columns_insert: bool = p.edit.axis() == .Columns && p.edit.change() == .Insert
+    let left_style: Option<str> = .None
+    let band_written: bool = !columns_insert || p.edit.first() == 1u32
+    let styled: Vec<(u32, str)> = []
+    let previous: u32 = 0u32
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(cell) => {
+                if cell.name.is(MAIN_NAMESPACE, "c") {
+                    let column: u32 = match cell.attribute("r") {
+                        .Some(text) => match cell_address(collapsed(text.to_owned())) {
+                            .Some((r, c)) => if r == number {
+                                c
+                            } else {
+                                fail p.invalid("a cell outside its row")
+                            }
+                            .None => fail p.invalid("a cell outside its row")
+                        }
+                        .None => std.u32.saturating_add(previous, 1u32)
+                    }
+                    if column <= previous {
+                        fail p.invalid("a cell that is not after the cell before it")
+                    }
+                    previous = column
+                    if keep_above {
+                        if cell.attribute("s") is .Some(v) {
+                            styled.push((column, collapsed(v.to_owned())))
+                        }
+                    }
+                    if !band_written && column >= p.edit.first() {
+                        band_written = true
+                        let band: Vec<u8> = p.column_band(prefix.view_of(), new_number, left_style)
+                        if !band.is_empty() {
+                            p.replace_owned((sp.span.0, sp.span.0), move band)
+                        }
+                    }
+                    if columns_insert && column.to_u64() + 1u64 == p.edit.first().to_u64() {
+                        left_style = match cell.attribute("s") {
+                            .Some(v) => .Some(collapsed(v.to_owned()))
+                            .None => .None
+                        }
+                    }
+                    p.cell(source, cell, sp.span, new_number, column)?
+                } else {
+                    if !band_written {
+                        band_written = true
+                        let band: Vec<u8> = p.column_band(prefix.view_of(), new_number, left_style)
+                        if !band.is_empty() {
+                            p.replace_owned((sp.span.0, sp.span.0), move band)
+                        }
+                    }
+                    let _ = p.element_end()?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                if !band_written {
+                    let band: Vec<u8> = p.column_band(prefix.view_of(), new_number, left_style)
+                    if !band.is_empty() {
+                        p.replace_owned((sp.span.0, sp.span.0), move band)
+                    }
+                }
+                if keep_above {
+                    above = .Some(StAboveRow { tag, styled: move styled })
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn StPass.sheet_data(mut p: StPass, source: [u8], span: (u64, u64)) fails { SaveRefusal } {
+    if RawTag.parse(source[span.0..span.1]).is_empty() {
+        let _ = p.expect()?
+        return
+    }
+    let rows_insert: bool = p.edit.axis() == .Rows && p.edit.change() == .Insert
+    let row_mode: StRowInsertMode = if rows_insert { .InsertingRows } else { .NotInserting }
+    let above: Option<StAboveRow> = .None
+    let band_written: bool = !rows_insert || p.edit.first() == 1u32
+    let previous: u32 = 0u32
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                if element.name.is(MAIN_NAMESPACE, "row") {
+                    let number: u32 = match element.attribute("r") {
+                        .Some(text) => match row_number(collapsed(text.to_owned())) {
+                            .Some(n) => n
+                            .None => fail p.invalid("a row number outside the grid")
+                        }
+                        .None => std.u32.saturating_add(previous, 1u32)
+                    }
+                    if number <= previous {
+                        fail p.invalid("a row that is not after the row before it")
+                    }
+                    previous = number
+                    if !band_written && number >= p.edit.first() {
+                        band_written = true
+                        let band: Vec<u8> = p.row_band(source, above)
+                        if !band.is_empty() {
+                            p.replace_owned((sp.span.0, sp.span.0), move band)
+                        }
+                    }
+                    p.row(source, element, sp.span, number, row_mode, mut above)?
+                } else {
+                    fail p.invalid("an element other than row in sheetData")
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                if !band_written {
+                    let band: Vec<u8> = p.row_band(source, above)
+                    if !band.is_empty() {
+                        p.replace_owned((sp.span.0, sp.span.0), move band)
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn StPass.anchor(mut p: StPass, kind: str, corners: [StCorner]) {
+    if kind == "absolute" || kind == "absoluteAnchor" {
+        return
+    }
+    let axis: calc_doc_model.Axis = p.edit.axis()
+    let from_opt: Option<u32> = .None
+    let ci: u64 = 0u64
+    while ci < corners.len() {
+        if corners[ci].from && corners[ci].axis == axis {
+            from_opt = .Some(corners[ci].position)
+            break
+        }
+        ci += 1u64
+    }
+    let .Some(from) = from_opt else { return }
+    let new_from: u32 = st_moved_corner(p.edit, from)
+    ci = 0u64
+    while ci < corners.len() {
+        if corners[ci].axis == axis {
+            let moved: u32 = if corners[ci].from {
+                new_from
+            } else if kind == "oneCell" {
+                std.u32.saturating_add(new_from, std.u32.saturating_sub(corners[ci].position, from))
+            } else {
+                st_moved_corner(p.edit, corners[ci].position)
+            }
+            if moved != corners[ci].position {
+                let rep: str = "${moved}"
+                let rep_bytes: [u8] = rep
+                p.replace(corners[ci].range, rep_bytes)
+            }
+        }
+        ci += 1u64
+    }
+}
+
+priv fn StPass.control_anchors(
+    mut p: StPass,
+    source: [u8],
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let depth: u32 = 1u32
+    let anchor_active: bool = false
+    let anchor_depth: u32 = 0u32
+    let anchor_kind: str = ""
+    let anchor_corners: Vec<StCorner> = []
+    let corner_active: bool = false
+    let corner_is_from: bool = false
+    let origin: calc_value.CellKey = st_cell_key_a1(p.sheet)
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                depth += 1u32
+                let main: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == MAIN_NAMESPACE
+                    .None => false
+                }
+                let drawing: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == ST_SPREADSHEET_DRAWING
+                    .None => false
+                }
+                let local: view str = element.name.local.as_str()
+                if main && local == "controlPr" {
+                    let changes: Vec<(str, Option<str>)> = []
+                    let link_attrs: [str; 2] = ["linkedCell", "listFillRange"]
+                    let li: u64 = 0u64
+                    while li < 2u64 {
+                        let aname: str = link_attrs[li].clone()
+                        if element.attribute(aname) is .Some(formula) {
+                            if rewrite.relative(formula.to_owned(), origin) is .Some(moved) {
+                                changes.push((aname, .Some(move moved)))
+                            }
+                        }
+                        li += 1u64
+                    }
+                    if !changes.is_empty() {
+                        p.retag(source, sp.span, changes.view_of())
+                    }
+                }
+                if !p.on_sheet {
+                    continue
+                }
+                if main && local == "anchor" {
+                    let move_with: bool = match element.attribute("moveWithCells") {
+                        .Some(v) => v == "1" || v == "true"
+                        .None => false
+                    }
+                    let size_with: bool = match element.attribute("sizeWithCells") {
+                        .Some(v) => v == "1" || v == "true"
+                        .None => false
+                    }
+                    anchor_active = true
+                    anchor_depth = depth
+                    anchor_kind = if move_with && size_with {
+                        "twoCell"
+                    } else if move_with {
+                        "oneCell"
+                    } else {
+                        "absolute"
+                    }
+                    anchor_corners = []
+                } else if main
+                    && (local == "from" || local == "to")
+                    && anchor_active
+                    && anchor_depth + 1u32 == depth
+                {
+                    corner_active = true
+                    corner_is_from = local == "from"
+                } else if drawing && (local == "col" || local == "row") && corner_active {
+                    let axis: calc_doc_model.Axis = if local == "row" { .Rows } else { .Columns }
+                    let (text, range) = p.content(source, sp.span)?
+                    depth -= 1u32
+                    let .Some(position) = st_parse_u32_collapsed(text) else {
+                        fail p.invalid("a control anchor position that is not a number")
+                    }
+                    if anchor_active {
+                        anchor_corners.push(StCorner {
+                            from: corner_is_from,
+                            axis,
+                            position,
+                            range,
+                        })
+                    }
+                }
+            }
+            .End(_) => {
+                if anchor_active {
+                    if depth == anchor_depth + 1u32 {
+                        corner_active = false
+                    } else if depth == anchor_depth {
+                        anchor_active = false
+                        p.anchor(anchor_kind, anchor_corners.view_of())
+                        anchor_corners = []
+                    }
+                }
+                depth -= 1u32
+                if depth == 0u32 {
+                    return
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+}
+
+priv fn StPass.run(
+    mut p: StPass,
+    source: [u8],
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let roots: [str; 3] = ["worksheet", "chartsheet", "dialogsheet"]
+    match try p.reader.root_of(roots[0u64..3u64]) {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                let main: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == MAIN_NAMESPACE
+                    .None => false
+                }
+                let is_mc: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == ST_MARKUP_COMPATIBILITY
+                    .None => false
+                }
+                let local: view str = element.name.local.as_str()
+                if main && p.on_sheet && local == "sheetData" {
+                    p.sheet_data(source, sp.span)?
+                } else if main && p.on_sheet && local == "cols" {
+                    p.cols(source, sp.span)?
+                } else if main && local == "conditionalFormatting" {
+                    p.conditional_formatting(source, element, sp.span, rewrite)?
+                } else if main && local == "dataValidations" {
+                    p.data_validations(source, sp.span, rewrite)?
+                } else if main && p.on_sheet && local == "mergeCells" {
+                    p.listed(source, sp.span, "ref", .MergedOnly)?
+                } else if main && p.on_sheet && local == "hyperlinks" {
+                    p.listed(source, sp.span, "ref", .AllAreas)?
+                } else if main && p.on_sheet && local == "ignoredErrors" {
+                    p.listed(source, sp.span, "sqref", .AllAreas)?
+                } else if main && p.on_sheet && local == "protectedRanges" {
+                    p.listed(source, sp.span, "sqref", .AllAreas)?
+                } else if main && p.on_sheet && local == "rowBreaks" && p.edit.axis() == .Rows {
+                    p.breaks(source, sp.span)?
+                } else if main && p.on_sheet && local == "colBreaks" && p.edit.axis() == .Columns {
+                    p.breaks(source, sp.span)?
+                } else if main && p.on_sheet && local == "autoFilter" {
+                    p.auto_filter(source, element, sp.span)?
+                } else if main && p.on_sheet && local == "sortState" {
+                    p.sort_state(source, element, sp.span)?
+                } else if main && p.on_sheet && (local == "sheetViews" || local == "customSheetViews") {
+                    p.sheet_views(source)?
+                } else if main && p.on_sheet && local == "dataConsolidate" {
+                    p.consolidation(source, sp.span, rewrite)?
+                } else if main && local == "extLst" {
+                    p.extensions(source, rewrite)?
+                } else if main && (local == "controls" || local == "oleObjects") {
+                    p.control_anchors(source, rewrite)?
+                } else if is_mc && local == "AlternateContent" {
+                    p.control_anchors(source, rewrite)?
+                } else if main && p.on_sheet && st_is_not_moved_element(local.to_owned()) {
+                    fail st_not_moved(p.part, "the worksheet's ${local}")
+                } else {
+                    let _ = p.element_end()?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => break
+        }
+    }
+    p.end()?
+}
+
+priv fn StPass.table(mut p: StPass, source: [u8]) fails { SaveRefusal } {
+    let (root, span) = match try p.reader.root("table") {
+        .Ok(pair) => pair
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let area_opt: Option<(u32, u32, u32, u32)> = match root.attribute("ref") {
+        .Some(v) => area_address(collapsed(v.to_owned()))
+        .None => .None
+    }
+    let .Some(area) = area_opt else {
+        fail p.invalid("a table without a ref that is an area")
+    }
+    let .Some(moved) = save_moved_area(p.edit, area) else {
+        fail st_not_moved(p.part, "a table the edit deletes")
+    }
+    if moved != area {
+        let ch: Vec<(str, Option<str>)> = [("ref", .Some(st_area_text(moved)))]
+        p.retag(source, span, ch.view_of())
+    }
+    loop {
+        let sp: Spanned = p.expect()?
+        match sp.event {
+            .Start(element) => {
+                if element.name.is(MAIN_NAMESPACE, "autoFilter") {
+                    p.auto_filter(source, element, sp.span)?
+                } else if element.name.is(MAIN_NAMESPACE, "sortState") {
+                    p.sort_state(source, element, sp.span)?
+                } else {
+                    let _ = p.element_end()?
+                }
+            }
+            .Text(_) => {}
+            .End(_) => break
+        }
+    }
+    p.end()?
+}
+
+priv fn StPass.references(
+    mut p: StPass,
+    source: [u8],
+    namespace_uri: str,
+    local: str,
+) fails { SaveRefusal } {
+    loop {
+        let .Some(sp) = p.next()? else { return }
+        let .Start(element) = sp.event else { continue }
+        if !element.name.is(namespace_uri, local) {
+            continue
+        }
+        let area_opt: Option<(u32, u32, u32, u32)> = match element.attribute("ref") {
+            .Some(v) => area_address(collapsed(v.to_owned()))
+            .None => .None
+        }
+        let .Some(area) = area_opt else { continue }
+        match save_moved_area(p.edit, area) {
+            .Some(moved) => {
+                if moved != area {
+                    let ch: Vec<(str, Option<str>)> = [("ref", .Some(st_area_text(moved)))]
+                    p.retag(source, sp.span, ch.view_of())
+                }
+            }
+            .None => {
+                let end: u64 = if RawTag.parse(source[sp.span.0..sp.span.1]).is_empty() {
+                    let _ = p.expect()?
+                    sp.span.1
+                } else {
+                    p.element_end()?
+                }
+                p.replace((sp.span.0, end), [])
+            }
+        }
+    }
+}
+
+priv fn StPass.drawing(
+    mut p: StPass,
+    source: [u8],
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let depth: u32 = 0u32
+    let anchor_depth: u32 = 2u32
+    let alternate: bool = false
+    let anchor_active: bool = false
+    let anchor_kind: str = ""
+    let anchor_corners: Vec<StCorner> = []
+    let corner_active: bool = false
+    let corner_is_from: bool = false
+    loop {
+        let .Some(sp) = p.next()? else { return }
+        match sp.event {
+            .Start(element) => {
+                depth += 1u32
+                let ours: bool = match element.name.namespace_str() {
+                    .Some(ns) => ns == ST_SPREADSHEET_DRAWING
+                    .None => false
+                }
+                let local: view str = element.name.local.as_str()
+                // The cell whose text a shape shows is moved as a formula of the sheet is.
+                if ours && local == "sp" {
+                    if element.attribute("textlink") is .Some(link) {
+                        if link.len() > 0u64 {
+                            if rewrite.text(link.to_owned(), .Sheet { sheet: p.sheet }) is .Some(moved) {
+                                let ch: Vec<(str, Option<str>)> = [("textlink", .Some(move moved))]
+                                p.retag(source, sp.span, ch.view_of())
+                            }
+                        }
+                    }
+                }
+                if depth == 2u32 {
+                    let is_mc: bool = match element.name.namespace_str() {
+                        .Some(ns) => ns == ST_MARKUP_COMPATIBILITY
+                        .None => false
+                    }
+                    alternate = local == "AlternateContent" && is_mc
+                }
+                if ours && (depth == 2u32 || (alternate && depth == 4u32)) {
+                    anchor_depth = depth
+                    anchor_active = true
+                    anchor_kind = if local == "twoCellAnchor" {
+                        match element.attribute("editAs") {
+                            .Some(v) => v.to_owned()
+                            .None => "twoCell"
+                        }
+                    } else {
+                        local.to_owned()
+                    }
+                    anchor_corners = []
+                } else if ours
+                    && depth == anchor_depth + 1u32
+                    && anchor_active
+                    && (local == "from" || local == "to")
+                {
+                    corner_active = true
+                    corner_is_from = local == "from"
+                } else if ours
+                    && depth == anchor_depth + 2u32
+                    && (local == "col" || local == "row")
+                    && corner_active
+                {
+                    let axis: calc_doc_model.Axis = if local == "row" { .Rows } else { .Columns }
+                    let (text, range) = p.content(source, sp.span)?
+                    depth -= 1u32
+                    let .Some(position) = st_parse_u32_collapsed(text) else {
+                        fail p.invalid("an anchor position that is not a number")
+                    }
+                    if anchor_active {
+                        anchor_corners.push(StCorner {
+                            from: corner_is_from,
+                            axis,
+                            position,
+                            range,
+                        })
+                    }
+                }
+            }
+            .End(_) => {
+                depth -= 1u32
+                if depth == anchor_depth {
+                    corner_active = false
+                }
+                if depth + 1u32 == anchor_depth && anchor_active {
+                    anchor_active = false
+                    if p.on_sheet {
+                        p.anchor(anchor_kind, anchor_corners.view_of())
+                    }
+                    anchor_corners = []
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+}
+
+priv fn st_renamed_pivot_with(
+    root: calc_doc_model.ModelRoot,
+    change: calc_doc_model.StructuralChange,
+    text: str,
+) -> Option<str> {
+    let .RenameSheet { sheet, name } = change else { return .None }
+    let old: str = match root.sheet_by_id(sheet) {
+        .Some(sh) => sh.name().text().to_string_lossy()
+        .None => return .None
+    }
+    let pair: std.text.Pair = match try std.text.rsplit_once(text, "!") {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    let place: str = pair.before
+    let table: str = pair.after
+    let quoted: bool = false
+    let inner: str = match try std.text.strip_prefix(place, "'") {
+        .Ok(after_q) => match try std.text.strip_suffix(after_q, "'") {
+            .Ok(mid) => {
+                quoted = true
+                std.text.replace(mid, "''", "'")
+            }
+            .Err(_) => place.clone()
+        }
+        .Err(_) => place.clone()
+    }
+    let at: u64 = match try std.text.rfind(inner, "]") {
+        .Ok(pos) => pos + 1u64
+        .Err(_) => 0u64
+    }
+    let ibs: [u8] = inner
+    let tail_name: str = std.text.from_utf8_lossy(ibs[at..ibs.len()])
+    if !calc_value.workbook_names_equal(tail_name, old) {
+        return .None
+    }
+    let head_prefix: str = std.text.from_utf8_lossy(ibs[0u64..at])
+    let next: str = "${head_prefix}${name.text().to_string_lossy()}"
+    if quoted {
+        let escaped: str = std.text.replace(next, "'", "''")
+        .Some("'${escaped}'!${table}")
+    } else {
+        .Some("${next}!${table}")
+    }
+}
+
+priv fn st_rewrite_text_with(
+    root: calc_doc_model.ModelRoot,
+    change: calc_doc_model.StructuralChange,
+    formula: str,
+    scope: calc_value.NameScope,
+) -> Option<str> needs { calc_doc_model.FormulaRewriter } {
+    if calc_doc_model.FormulaRewriter.name(root, formula, scope, change) is .Some(rewritten) {
+        if rewritten != formula {
+            return .Some(move rewritten)
+        }
+    }
+    .None
+}
+
+priv fn StPass.chart_formulas_with(
+    mut p: StPass,
+    source: [u8],
+    root: calc_doc_model.ModelRoot,
+    change: calc_doc_model.StructuralChange,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let pivot_source: bool = false
+    loop {
+        let .Some(sp) = p.next()? else { return }
+        let .Start(element) = sp.event else { continue }
+        let was_pivot: bool = pivot_source
+        pivot_source = element.name.is(ST_CHART_NAMESPACE, "pivotSource")
+        let pivot: bool = was_pivot && element.name.is(ST_CHART_NAMESPACE, "name")
+        if !pivot && !st_is_chart_formula_element(element.name) {
+            continue
+        }
+        let (text, range) = p.content(source, sp.span)?
+        let rewritten_opt: Option<str> = if pivot {
+            st_renamed_pivot_with(root, change, text)
+        } else {
+            st_rewrite_text_with(root, change, text, .Workbook)
+        }
+        if rewritten_opt is .Some(rewritten) {
+            let bytes: Vec<u8> = []
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(rewritten)
+            xstring(units.view_of(), mut bytes)
+            p.replace_owned(range, move bytes)
+        }
+    }
+}
+
+priv fn StPass.chart_formulas(
+    mut p: StPass,
+    source: [u8],
+    rewrite: StructuralRewrite,
+) needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    p.chart_formulas_with(source, rewrite.root, rewrite.change)?
+}
+
+/// One pass of `edit` over the worksheet part `xml` of the sheet `sheet`.
+pub fn structural_worksheet(
+    xml: calc_xml.XmlPart,
+    sheet: calc_value.SheetId,
+    edit: calc_doc_model.AxisEdit,
+    rewrite: StructuralRewrite,
+) -> SheetPass needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let src: [u8] = xml.bytes()
+    let pass: StPass = StPass.new(xml, sheet, edit)
+    pass.run(src, rewrite)?
+    let bytes: Option<Vec<u8>> = st_applied(src, move pass.edits)
+    let out: SheetPass = pass.out
+    out.bytes = move bytes
+    out
+}
+
+/// What a pass over a part other than a worksheet does.
+@derive(Copy, Eq, Show)
+priv enum StPartPass {
+    Table
+    Comments
+    ThreadedComments
+    Drawing
+    Vml
+    CtrlProp
+}
+
+priv fn st_control_properties(
+    xml: calc_xml.XmlPart,
+    rewrite: StructuralRewrite,
+    origin: calc_value.CellKey,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let element_opt: Option<(calc_xml.XmlElement, (u64, u64))> = .None
+    loop {
+        let next_opt: Option<Spanned> = match try reader.next() {
+            .Ok(o) => o
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match next_opt {
+            .Some(sp) => match sp.event {
+                .Start(el) => {
+                    element_opt = .Some((el, sp.span))
+                    break
+                }
+                _ => {}
+            }
+            .None => return .None
+        }
+    }
+    let .Some((element, span)) = element_opt else { return .None }
+    if !element.name.local.eq_str("formControlPr") {
+        return .None
+    }
+    let changes: Vec<(str, Option<str>)> = []
+    let fmla_attrs: [str; 4] = ["fmlaLink", "fmlaRange", "fmlaGroup", "fmlaTxbx"]
+    let ai: u64 = 0u64
+    while ai < 4u64 {
+        let aname: str = fmla_attrs[ai].clone()
+        if element.attribute(aname) is .Some(formula) {
+            if rewrite.relative(formula.to_owned(), origin) is .Some(moved) {
+                changes.push((aname, .Some(move moved)))
+            }
+        }
+        ai += 1u64
+    }
+    if changes.is_empty() {
+        return .None
+    }
+    let src: [u8] = xml.bytes()
+    let tag: RawTag = RawTag.parse(src[span.0..span.1])
+    let edits: Vec<((u64, u64), Vec<u8>)> = [(span, tag.rebuilt(changes.view_of(), tag.is_empty()))]
+    st_applied(src, move edits)
+}
+
+priv fn st_part_pass_of(
+    xml: calc_xml.XmlPart,
+    sheet: calc_value.SheetId,
+    edit: calc_doc_model.AxisEdit,
+    rewrite: StructuralRewrite,
+    kind: StPartPass,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let origin: calc_value.CellKey = st_cell_key_a1(sheet)
+    if kind == .Vml {
+        return st_vml(xml.bytes(), edit, rewrite, origin)
+    }
+    if kind == .CtrlProp {
+        return st_control_properties(xml, rewrite, origin)?
+    }
+    let src: [u8] = xml.bytes()
+    let pass: StPass = StPass.new(xml, sheet, edit)
+    match kind {
+        .Table => pass.table(src)?
+        .Comments => pass.references(src, MAIN_NAMESPACE, "comment")?
+        .ThreadedComments => pass.references(src, ST_THREADED_COMMENTS, "threadedComment")?
+        .Drawing => pass.drawing(src, rewrite)?
+        .Vml | .CtrlProp => {}
+    }
+    st_applied(src, move pass.edits)
+}
+
+/// Move newly authored frames of `sheet` through the same anchor pass as imported drawing parts.
+pub fn structural_drawing_pass(
+    xml: calc_xml.XmlPart,
+    sheet: calc_value.SheetId,
+    edit: calc_doc_model.AxisEdit,
+    rewrite: StructuralRewrite,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    st_part_pass_of(xml, sheet, edit, rewrite, .Drawing)?
+}
+
+/// A chart part's series formulas (`c:f`) rewritten for `edit`; `.None` when none changes.
+pub fn structural_chart_pass(
+    xml: calc_xml.XmlPart,
+    edit: calc_doc_model.AxisEdit,
+    rewrite: StructuralRewrite,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let src: [u8] = xml.bytes()
+    let pass: StPass = StPass.new(xml, edit.sheet(), edit)
+    pass.chart_formulas(src, rewrite)?
+    st_applied(src, move pass.edits)
+}
+
+/// Leaves every formula as it is: for a root of which only the sheet names are read.
+priv layer KeepText: calc_doc_model.FormulaRewriter {
+    fn relocate(
+        _root: calc_doc_model.ModelRoot,
+        _formula: calc_doc_model.FormulaText,
+        _from: calc_value.CellKey,
+        _to: calc_value.CellKey,
+    ) -> Option<calc_doc_model.FormulaText> {
+        .None
+    }
+    fn formula(
+        _root: calc_doc_model.ModelRoot,
+        _formula: calc_doc_model.FormulaText,
+        _at: calc_value.CellKey,
+        _change: calc_doc_model.StructuralChange,
+    ) -> Option<calc_doc_model.FormulaText> {
+        .None
+    }
+    fn name(
+        _root: calc_doc_model.ModelRoot,
+        _formula: str,
+        _scope: calc_value.NameScope,
+        _change: calc_doc_model.StructuralChange,
+    ) -> Option<str> {
+        .None
+    }
+}
+
+priv fn st_folded_sheet_name(name: calc_doc_model.SheetName) -> str {
+    std.text.lower(name.text().to_string_lossy())
+}
+
+priv struct StPendingRename {
+    root: Option<calc_doc_model.ModelRoot>
+    sheet: calc_value.SheetId
+    from: calc_doc_model.SheetName
+    to: calc_doc_model.SheetName
+}
+
+priv fn st_name_changes(
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+) -> Vec<(Option<calc_doc_model.ModelRoot>, calc_doc_model.StructuralChange)> fails { SaveRefusal } {
+    let changes: Vec<(Option<calc_doc_model.ModelRoot>, calc_doc_model.StructuralChange)> = []
+    let renames: Vec<StPendingRename> = []
+    let base_sheets: [calc_doc_model.SheetEntry] = base.sheets()
+    let bsi: u64 = 0u64
+    while bsi < base_sheets.len() {
+        let bid: calc_value.SheetId = base_sheets[bsi].id()
+        match model.sheet_by_id(bid) {
+            .None => changes.push((.None, .RemoveSheet { sheet: bid }))
+            .Some(after) => {
+                if after.name() != base_sheets[bsi].name() {
+                    renames.push(StPendingRename {
+                        root: .None,
+                        sheet: bid,
+                        from: base_sheets[bsi].name().to_owned(),
+                        to: after.name().to_owned(),
+                    })
+                }
+            }
+        }
+        bsi += 1u64
+    }
+    let model_sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    while !renames.is_empty() {
+        let free_opt: Option<u64> = .None
+        let ri: u64 = 0u64
+        while ri < renames.len() {
+            let target_folded: str = st_folded_sheet_name(renames[ri].to)
+            let blocked: bool = false
+            let oj: u64 = 0u64
+            while oj < renames.len() {
+                if renames[oj].sheet != renames[ri].sheet
+                    && renames[oj].root is .None
+                    && st_folded_sheet_name(renames[oj].from) == target_folded
+                {
+                    blocked = true
+                    break
+                }
+                oj += 1u64
+            }
+            if !blocked {
+                free_opt = .Some(ri)
+                break
+            }
+            ri += 1u64
+        }
+        if free_opt is .Some(at) {
+            let removed_opt: Option<StPendingRename> = match try renames.remove(at) {
+                .Ok(r) => .Some(r)
+                .Err(_) => .None
+            }
+            match move removed_opt {
+                .Some(item) => {
+                    changes.push((move item.root, .RenameSheet { sheet: item.sheet, name: move item.to }))
+                }
+                .None => {}
+            }
+            continue
+        }
+        let aside_opt: Option<calc_doc_model.SheetName> = .None
+        let idx: u64 = 1u64
+        loop {
+            let cand_str: str = "Renamed${idx}"
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(cand_str)
+            let cand_res: Option<calc_doc_model.SheetName> = match try calc_doc_model.SheetName.new(
+                calc_value.ExcelText.from_utf16_code_units(move units),
+            ) {
+                .Ok(sn) => .Some(sn)
+                .Err(_) => .None
+            }
+            match move cand_res {
+                .Some(cand) => {
+                    let cf: str = st_folded_sheet_name(cand)
+                    let taken: bool = false
+                    let bi: u64 = 0u64
+                    while bi < base_sheets.len() {
+                        if std.text.lower(base_sheets[bi].name().text().to_string_lossy()) == cf {
+                            taken = true
+                            break
+                        }
+                        bi += 1u64
+                    }
+                    if !taken {
+                        let mi: u64 = 0u64
+                        while mi < model_sheets.len() {
+                            if std.text.lower(model_sheets[mi].name().text().to_string_lossy()) == cf {
+                                taken = true
+                                break
+                            }
+                            mi += 1u64
+                        }
+                    }
+                    if !taken {
+                        aside_opt = .Some(move cand)
+                        break
+                    }
+                }
+                .None => {}
+            }
+            idx += 1u64
+        }
+        let aside: calc_doc_model.SheetName = match move aside_opt {
+            .Some(a) => a
+            .None => fail st_not_moved("xl/workbook.xml", "no free temporary sheet name")
+        }
+        let target_sheet: calc_value.SheetId = renames[0u64].sheet
+        let batch: calc_doc_model.OpBatch = calc_doc_model.OpBatch {
+            base: base.revision(),
+            operations: [.EditSheet { edit: .Rename { sheet: target_sheet, name: aside.clone() } }],
+        }
+        let named: calc_doc_model.ModelRoot = provide { KeepText } {
+            match try base.apply_structural(batch, || calc_value.SheetId.from_parts(0u32, 0u32)) {
+                .Ok(r) => r
+                .Err(err) => fail st_not_moved("xl/workbook.xml", std.text.show(err))
+            }
+        }
+        changes.push((.None, .RenameSheet { sheet: target_sheet, name: move aside }))
+        renames[0u64].root = .Some(move named)
+    }
+    changes
+}
+
+/// The sheet renames and removals since the load, as they change what a chart says.
+pub struct StructuralSheetNames {
+    priv base: calc_doc_model.ModelRoot
+    priv changes: Vec<(Option<calc_doc_model.ModelRoot>, calc_doc_model.StructuralChange)>
+}
+
+pub fn StructuralSheetNames.new(
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+) -> StructuralSheetNames fails { SaveRefusal } {
+    StructuralSheetNames {
+        base: base.clone(),
+        changes: st_name_changes(base, model)?,
+    }
+}
+
+priv fn st_chart_rewrite_with(
+    xml: calc_xml.XmlPart,
+    root: calc_doc_model.ModelRoot,
+    change: calc_doc_model.StructuralChange,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let unused: calc_doc_model.AxisEdit = match try calc_doc_model.AxisEdit.new(
+        calc_value.SheetId.from_parts(0u32, 0u32),
+        .Rows,
+        .Insert,
+        1u32,
+        1u32,
+    ) {
+        .Ok(e) => e
+        .Err(_) => return .None
+    }
+    let src: [u8] = xml.bytes()
+    let pass: StPass = StPass.new(xml, unused.sheet(), unused)
+    pass.chart_formulas_with(src, root, change)?
+    st_applied(src, move pass.edits)
+}
+
+/// A chart's part with the names of the sheets as they are now; `.None` when none changes.
+pub fn StructuralSheetNames.part(
+    s: StructuralSheetNames,
+    xml: calc_xml.XmlPart,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let current_opt: Option<calc_xml.XmlPart> = .None
+    let ci: u64 = 0u64
+    while ci < s.changes.len() {
+        let next_opt: Option<Vec<u8>> = match current_opt {
+            .Some(cur) => match s.changes[ci].0 {
+                .Some(r) => st_chart_rewrite_with(cur, r, s.changes[ci].1)?
+                .None => st_chart_rewrite_with(cur, s.base, s.changes[ci].1)?
+            }
+            .None => match s.changes[ci].0 {
+                .Some(r) => st_chart_rewrite_with(xml, r, s.changes[ci].1)?
+                .None => st_chart_rewrite_with(xml, s.base, s.changes[ci].1)?
+            }
+        }
+        match move next_opt {
+            .Some(next) => {
+                current_opt = .Some(xml.with_bytes(move next))
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    match current_opt {
+        .Some(part) => .Some(std.slice.to_vec(part.bytes()))
+        .None => .None
+    }
+}
+
+priv fn st_rewrite_chart_formula(
+    s: StructuralSheetNames,
+    formula: str,
+) -> str needs { calc_doc_model.FormulaRewriter } {
+    let cur: str = formula.clone()
+    let ci: u64 = 0u64
+    while ci < s.changes.len() {
+        let next_opt: Option<str> = match s.changes[ci].0 {
+            .Some(r) => st_rewrite_text_with(r, s.changes[ci].1, cur, .Workbook)
+            .None => st_rewrite_text_with(s.base, s.changes[ci].1, cur, .Workbook)
+        }
+        match move next_opt {
+            .Some(next) => {
+                cur = move next
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    cur
+}
+
+priv fn st_rewrite_chart_data(
+    s: StructuralSheetNames,
+    move opt: Option<calc_doc_model.ChartData>,
+) -> Option<calc_doc_model.ChartData> needs { calc_doc_model.FormulaRewriter } {
+    match move opt {
+        .Some(d) => {
+            let next_f: Option<str> = match d.formula {
+                .Some(f) => .Some(st_rewrite_chart_formula(s, f))
+                .None => .None
+            }
+            match move next_f {
+                .Some(nf) => d.formula = .Some(move nf)
+                .None => {}
+            }
+            .Some(move d)
+        }
+        .None => .None
+    }
+}
+
+/// The chart as it reads in that part after sheet renames/removals.
+pub fn StructuralSheetNames.chart(
+    s: StructuralSheetNames,
+    move chart: calc_doc_model.Chart,
+) -> calc_doc_model.Chart needs { calc_doc_model.FormulaRewriter } {
+    let next_tf: Option<str> = match chart.title_formula {
+        .Some(f) => .Some(st_rewrite_chart_formula(s, f))
+        .None => .None
+    }
+    match move next_tf {
+        .Some(nf) => chart.title_formula = .Some(move nf)
+        .None => {}
+    }
+    let ai: u64 = 0u64
+    while ai < chart.axes.len() {
+        let next_af: Option<str> = match chart.axes[ai].title_formula {
+            .Some(f) => .Some(st_rewrite_chart_formula(s, f))
+            .None => .None
+        }
+        match move next_af {
+            .Some(nf) => chart.axes[ai].title_formula = .Some(move nf)
+            .None => {}
+        }
+        ai += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < chart.plots.len() {
+        let si: u64 = 0u64
+        while si < chart.plots[pi].series.len() {
+            let n_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].name)
+            chart.plots[pi].series[si].name = st_rewrite_chart_data(s, move n_opt)
+            let c_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].categories)
+            chart.plots[pi].series[si].categories = st_rewrite_chart_data(s, move c_opt)
+            let v_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].values)
+            chart.plots[pi].series[si].values = st_rewrite_chart_data(s, move v_opt)
+            let b_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].bubble_sizes)
+            chart.plots[pi].series[si].bubble_sizes = st_rewrite_chart_data(s, move b_opt)
+            let ei: u64 = 0u64
+            while ei < chart.plots[pi].series[si].error_bars.len() {
+                let p_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].error_bars[ei].plus)
+                chart.plots[pi].series[si].error_bars[ei].plus = st_rewrite_chart_data(s, move p_opt)
+                let m_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].error_bars[ei].minus)
+                chart.plots[pi].series[si].error_bars[ei].minus = st_rewrite_chart_data(s, move m_opt)
+                ei += 1u64
+            }
+            let lbl_opt: Option<calc_doc_model.ChartLabels> = std.mem.take(mut chart.plots[pi].series[si].labels)
+            match move lbl_opt {
+                .Some(lbl_mut) => {
+                    let li: u64 = 0u64
+                    while li < lbl_mut.points.len() {
+                        let src_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut lbl_mut.points[li].1.source)
+                        lbl_mut.points[li].1.source = st_rewrite_chart_data(s, move src_opt)
+                        li += 1u64
+                    }
+                    chart.plots[pi].series[si].labels = .Some(move lbl_mut)
+                }
+                .None => {}
+            }
+            let lc_opt: Option<calc_doc_model.ChartData> = std.mem.take(mut chart.plots[pi].series[si].label_cells)
+            chart.plots[pi].series[si].label_cells = st_rewrite_chart_data(s, move lc_opt)
+            si += 1u64
+        }
+        pi += 1u64
+    }
+    let ki: u64 = 0u64
+    while ki < chart.kept_formulas.len() {
+        let nf: str = st_rewrite_chart_formula(s, chart.kept_formulas[ki])
+        chart.kept_formulas[ki] = move nf
+        ki += 1u64
+    }
+    chart
+}
+
+/// The chart parts whose series formulas (`c:f`) a sheet rename or removal since the load
+/// rewrites, with their new bytes.
+pub fn structural_sheet_charts(
+    package: Package,
+    names: StructuralSheetNames,
+    current: std.BTreeMap<str, Vec<u8>>,
+) -> std.BTreeMap<str, Vec<u8>> needs { ExternalPackageSource, calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let out: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    let parts: [Part] = package.parts()
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let is_chart: bool = match parts[pi].content_type() {
+            .Some(ct) => st_is_chart_content_type(ct.to_owned())
+            .None => false
+        }
+        if !is_chart {
+            pi += 1u64
+            continue
+        }
+        let pname: str = parts[pi].name().to_owned()
+        let part: calc_xml.XmlPart = save_strings_read_part(package, pname)?
+        if current.get_cloned(pname) is .Some(bytes) {
+            part = part.with_bytes(move bytes)
+        }
+        if names.part(part)? is .Some(bytes) {
+            out.insert(move pname, move bytes)
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// The range of the text between the first `from` in `bytes` and the first `to` after it.
+priv fn st_between(bytes: [u8], from: [u8], to: [u8]) -> Option<(u64, u64)> {
+    let .Some(s0) = save_bytes_find(bytes, 0u64, from) else { return .None }
+    let start: u64 = s0 + from.len()
+    let .Some(end) = save_bytes_find(bytes, start, to) else { return .None }
+    .Some((start, end))
+}
+
+/// The prefix, with its colon, that a VML part declares for `namespace`, or Excel's own.
+priv fn st_vml_prefix(bytes: [u8], namespace_uri: str, usual: str) -> str {
+    let quotes: [str; 2] = ["\"", "'"]
+    let qi: u64 = 0u64
+    while qi < 2u64 {
+        let q: str = quotes[qi]
+        let needle: str = "=${q}${namespace_uri}${q}"
+        let needle_bytes: [u8] = needle
+        if save_bytes_find(bytes, 0u64, needle_bytes) is .Some(at) {
+            let ws_pos: Option<u64> = .None
+            let j: u64 = at
+            while j > 0u64 {
+                j -= 1u64
+                if st_is_ascii_ws(bytes[j]) {
+                    ws_pos = .Some(j)
+                    break
+                }
+            }
+            if ws_pos is .Some(wp) {
+                let start: u64 = wp + 1u64
+                match try std.text.from_utf8_slice(bytes[start..at]) {
+                    .Ok(name) => {
+                        if name == "xmlns" {
+                            return ""
+                        }
+                        match try std.text.strip_prefix(name, "xmlns:") {
+                            .Ok(pref) => return "${pref}:"
+                            .Err(_) => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        qi += 1u64
+    }
+    "${usual}:"
+}
+
+/// A VML `x:Anchor` text (column, offset, row, offset of the top-left corner, then of the
+/// bottom-right) moved by `edit` as a drawing anchor of `kind` is (`twoCell`: each corner with
+/// its cell; `oneCell`: the top left, the span kept); `.None` when it does not change or is not
+/// eight numbers. Uses checked/saturating arithmetic (`02-05`).
+priv fn st_vml_anchor_moved(
+    text: [u8],
+    edit: calc_doc_model.AxisEdit,
+    kind: str,
+) -> Option<Vec<u8>> {
+    let text_str: str = match try std.text.from_utf8_slice(text) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    // Some files hold an offset below zero, which stays; cells are never negative.
+    let .Some(values) = load_drawing_vml_anchor(text_str) else { return .None }
+    let (first, last): (u64, u64) = match edit.axis() {
+        .Rows => (2u64, 6u64)
+        .Columns => (0u64, 4u64)
+    }
+    let max_u32_i64: i64 = std.u32.MAX.to_i64()
+    let moved: [i64; 8] = values
+    let first_clamped: u32 = if values[first] <= 0i64 {
+        0u32
+    } else if values[first] > max_u32_i64 {
+        std.u32.MAX
+    } else {
+        values[first].to_u32()
+    }
+    moved[first] = st_moved_corner(edit, first_clamped).to_i64()
+    if kind == "oneCell" {
+        let span_diff: i64 = std.i64.saturating_sub(values[last], values[first])
+        let sum: i64 = std.i64.saturating_add(moved[first], span_diff)
+        moved[last] = if sum < max_u32_i64 { sum } else { max_u32_i64 }
+    } else {
+        let last_clamped: u32 = if values[last] <= 0i64 {
+            0u32
+        } else if values[last] > max_u32_i64 {
+            std.u32.MAX
+        } else {
+            values[last].to_u32()
+        }
+        moved[last] = st_moved_corner(edit, last_clamped).to_i64()
+    }
+    if moved == values {
+        return .None
+    }
+    let parts: Vec<str> = Vec.with_capacity(8u64)
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        parts.push("${moved[mi]}")
+        mi += 1u64
+    }
+    let joined: str = std.text.join(parts, ", ")
+    .Some(std.bytes.of_str(joined))
+}
+
+priv fn st_vml_number(
+    shape: [u8],
+    shape_start: u64,
+    from: [u8],
+    to: [u8],
+) -> Option<(u32, (u64, u64))> {
+    let .Some(range) = st_between(shape, from, to) else { return .None }
+    let text: str = match try std.text.from_utf8_slice(shape[range.0..range.1]) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let n_opt: Option<u32> = try std.num.parse_u32(std.text.trim(text))
+    let .Some(n) = n_opt else { return .None }
+    .Some((n, (shape_start + range.0, shape_start + range.1)))
+}
+
+/// A VML drawing of the sheet `origin` is on.
+priv fn st_vml(
+    bytes: [u8],
+    edit: calc_doc_model.AxisEdit,
+    rewrite: StructuralRewrite,
+    origin: calc_value.CellKey,
+) -> Option<Vec<u8>> needs { calc_doc_model.FormulaRewriter } {
+    let on_sheet: bool = edit.sheet() == origin.sheet()
+    let v: str = st_vml_prefix(bytes, "urn:schemas-microsoft-com:vml", "v")
+    let x: str = st_vml_prefix(bytes, "urn:schemas-microsoft-com:office:excel", "x")
+    let shape_start_str: str = "<${v}shape "
+    let shape_end_str: str = "</${v}shape>"
+    let shape_start: [u8] = shape_start_str
+    let shape_end: [u8] = shape_end_str
+    let move_with_str: str = "<${x}MoveWithCells"
+    let size_with_str: str = "<${x}SizeWithCells"
+    let open_anchor_str: str = "<${x}Anchor>"
+    let close_anchor_str: str = "</${x}Anchor>"
+    let open_row_str: str = "<${x}Row>"
+    let close_row_str: str = "</${x}Row>"
+    let open_col_str: str = "<${x}Column>"
+    let close_col_str: str = "</${x}Column>"
+    let fmla_names: [str; 4] = ["FmlaLink", "FmlaRange", "FmlaGroup", "FmlaTxbx"]
+    let edits: Vec<((u64, u64), Vec<u8>)> = []
+    let at: u64 = 0u64
+    while save_bytes_find(bytes, at, shape_start) is .Some(start) {
+        let .Some(end_pos) = save_bytes_find(bytes, start, shape_end) else { break }
+        let end: u64 = end_pos + shape_end.len()
+        at = end
+        let shape: [u8] = bytes[start..end]
+        let note: bool = save_bytes_find(shape, 0u64, "ObjectType=\"Note\"") is .Some(_)
+        let control: bool = false
+        let ci: u64 = 0u64
+        while ci < 11u64 {
+            let pat_str: str = "ObjectType=\"${ST_VML_CONTROLS[ci]}\""
+            let pat: [u8] = pat_str
+            if save_bytes_find(shape, 0u64, pat) is .Some(_) {
+                control = true
+                break
+            }
+            ci += 1u64
+        }
+        // An OLE object's or an ActiveX control's picture (`Pict`).
+        let picture: bool = save_bytes_find(shape, 0u64, "ObjectType=\"Pict\"") is .Some(_)
+        if control || picture {
+            let fi: u64 = 0u64
+            while fi < 4u64 {
+                let open_str: str = "<${x}${fmla_names[fi]}>"
+                let close_str: str = "</${x}${fmla_names[fi]}>"
+                let open_b: [u8] = open_str
+                let close_b: [u8] = close_str
+                if st_between(shape, open_b, close_b) is .Some(range) {
+                    match try std.text.from_utf8_slice(shape[range.0..range.1]) {
+                        .Ok(text) => {
+                            if rewrite.relative(std.text.trim(text), origin) is .Some(moved) {
+                                let escaped: Vec<u8> = []
+                                let units: Vec<u16> = std.utf16.utf8_to_utf16(moved)
+                                xstring(units.view_of(), mut escaped)
+                                edits.push(((start + range.0, start + range.1), move escaped))
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                fi += 1u64
+            }
+            if on_sheet {
+                let mw_b: [u8] = move_with_str
+                let sw_b: [u8] = size_with_str
+                let has_move: bool = save_bytes_find(shape, 0u64, mw_b) is .Some(_)
+                let has_size: bool = save_bytes_find(shape, 0u64, sw_b) is .Some(_)
+                let kind_opt: Option<str> = if !has_move && !has_size {
+                    .Some("twoCell")
+                } else if !has_move && has_size {
+                    .Some("oneCell")
+                } else {
+                    .None
+                }
+                if kind_opt is .Some(kind) {
+                    let oa_b: [u8] = open_anchor_str
+                    let ca_b: [u8] = close_anchor_str
+                    if st_between(shape, oa_b, ca_b) is .Some(range) {
+                        if st_vml_anchor_moved(shape[range.0..range.1], edit, kind) is .Some(moved) {
+                            edits.push(((start + range.0, start + range.1), move moved))
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if !note || !on_sheet {
+            continue
+        }
+        let or_b: [u8] = open_row_str
+        let cr_b: [u8] = close_row_str
+        let oc_b: [u8] = open_col_str
+        let cc_b: [u8] = close_col_str
+        let row_opt: Option<(u32, (u64, u64))> = st_vml_number(shape, start, or_b, cr_b)
+        let col_opt: Option<(u32, (u64, u64))> = st_vml_number(shape, start, oc_b, cc_b)
+        let ((row, row_range), (column, column_range)) = match (row_opt, col_opt) {
+            (.Some(r), .Some(c)) => (r, c)
+            _ => continue
+        }
+        let .Some((new_row, new_column)) = save_moved_cell(
+            edit,
+            (std.u32.saturating_add(row, 1u32), std.u32.saturating_add(column, 1u32)),
+        ) else {
+            edits.push(((start, end), []))
+            continue
+        }
+        if std.u32.saturating_sub(new_row, 1u32) != row {
+            let nr: u32 = new_row - 1u32
+            edits.push((row_range, std.bytes.of_str("${nr}")))
+        }
+        if std.u32.saturating_sub(new_column, 1u32) != column {
+            let nc: u32 = new_column - 1u32
+            edits.push((column_range, std.bytes.of_str("${nc}")))
+        }
+        let oa_b: [u8] = open_anchor_str
+        let ca_b: [u8] = close_anchor_str
+        if st_between(shape, oa_b, ca_b) is .Some(range) {
+            if st_vml_anchor_moved(shape[range.0..range.1], edit, "twoCell") is .Some(moved) {
+                edits.push(((start + range.0, start + range.1), move moved))
+            }
+        }
+    }
+    st_applied(bytes, move edits)
+}
+
+/// The cells of `sheet` whose input in `model` is not the input the loaded cell it moved from
+/// held in `base`, by their position in `model`.
+pub fn structural_sheet_changes(
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    sheet: calc_value.SheetId,
+    moves: SheetMoves,
+) -> SheetChanges {
+    let changes: SheetChanges = SheetChanges.new()
+    let now: std.BTreeMap<(u32, u32), calc_doc_model.CellInput> = std.BTreeMap.new()
+    let model_cells_opt: Option<Vec<(calc_value.CellKey, calc_doc_model.CellInput)>> = model.sheet_cells(sheet)
+    match move model_cells_opt {
+        .Some(cells) => {
+            while cells.try_pop() is .Some((at, input)) {
+                now.insert((at.row(), at.column()), move input)
+            }
+        }
+        .None => {}
+    }
+    now.for_each { pos, input =>
+        let same: bool = match moves.back(pos) {
+            .Some((br, bc)) => match try calc_value.CellKey.new(sheet, br, bc) {
+                .Ok(key) => match base.cell(key) {
+                    .Some(prev) => prev == input
+                    .None => false
+                }
+                .Err(_) => false
+            }
+            .None => false
+        }
+        if !same {
+            changes.insert(pos, .Some(input.clone()))
+        }
+    }
+    if base.sheet_cells(sheet) is .Some(base_cells) {
+        let i: u64 = 0u64
+        while i < base_cells.len() {
+            let at: calc_value.CellKey = base_cells[i].0
+            if moves.forward((at.row(), at.column())) is .Some(position) {
+                if !now.contains(position) {
+                    changes.insert(position, .None)
+                }
+            }
+            i += 1u64
+        }
+    }
+    changes
+}
+
+/// A sheet's sparkline groups as a save after row or column inserts and deletes writes them
+/// (dc-zjsg.7): `groups`, an `x14:sparklineGroups` element in the loaded workbook's positions,
+/// moved by each edit in order through the same pass that moves a worksheet's stored extensions.
+pub fn structural_moved_sparklines(
+    groups: [u8],
+    sheet: calc_value.SheetId,
+    base: calc_doc_model.ModelRoot,
+    structural: StructuralEdits,
+    part: str,
+) -> Vec<u8> needs { calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let head: str =
+        "<worksheet xmlns=\"${MAIN_NAMESPACE}\"><extLst><ext uri=\"${SAVE_SPARKLINE_EXT}\" xmlns:x14=\"${SAVE_SPARKLINE_X14}\">"
+    let tail: str = "</ext></extLst></worksheet>"
+    let whole: Vec<u8> = std.bytes.of_str(head)
+    whole.push_bytes(groups)
+    whole.push_str(tail)
+    let current: calc_xml.XmlPart = calc_xml.XmlPart.from_bytes(part, move whole)
+    let edits: [calc_doc_model.AxisEdit] = structural.edits()
+    if !edits.is_empty() {
+        let rewrite: StructuralRewrite = StructuralRewrite {
+            root: base.clone(),
+            change: .Axis { edit: edits[0u64] },
+        }
+        let ei: u64 = 0u64
+        while ei < edits.len() {
+            let edit: calc_doc_model.AxisEdit = edits[ei]
+            rewrite.change = .Axis { edit }
+            let pass: SheetPass = structural_worksheet(current, sheet, edit, rewrite)?
+            match move pass.bytes {
+                .Some(bytes) => {
+                    current = current.with_bytes(move bytes)
+                }
+                .None => {}
+            }
+            ei += 1u64
+        }
+    }
+    let bytes: [u8] = current.bytes()
+    std.slice.to_vec(bytes[head.len()..bytes.len() - tail.len()])
+}
+
+/// A sheet's form controls, which the model holds in the loaded workbook's positions, as the
+/// edits leave them: each where its cells went, with the cells that it is linked to and lists.
+pub fn structural_moved_controls(
+    controls: [calc_doc_model.FormControl],
+    sheet: calc_value.SheetId,
+    base: calc_doc_model.ModelRoot,
+    structural: StructuralEdits,
+) -> Vec<calc_doc_model.FormControl> needs { calc_doc_model.FormulaRewriter } {
+    let out: Vec<calc_doc_model.FormControl> = std.slice.to_vec(controls)
+    let edits: [calc_doc_model.AxisEdit] = structural.edits()
+    if edits.is_empty() {
+        return out
+    }
+    let origin: calc_value.CellKey = st_anchor_of(sheet, .None)
+    let rewrite: StructuralRewrite = StructuralRewrite {
+        root: base.clone(),
+        change: .Axis { edit: edits[0u64] },
+    }
+    let ei: u64 = 0u64
+    while ei < edits.len() {
+        let edit: calc_doc_model.AxisEdit = edits[ei]
+        rewrite.change = .Axis { edit }
+        let ci: u64 = 0u64
+        while ci < out.len() {
+            let next_link: Option<str> = match out[ci].link {
+                .Some(f) => rewrite.relative(f, origin)
+                .None => .None
+            }
+            match move next_link {
+                .Some(moved) => out[ci].link = .Some(move moved)
+                .None => {}
+            }
+            let next_range: Option<str> = match out[ci].range {
+                .Some(f) => rewrite.relative(f, origin)
+                .None => .None
+            }
+            match move next_range {
+                .Some(moved) => out[ci].range = .Some(move moved)
+                .None => {}
+            }
+            if edit.sheet() == sheet {
+                let next_anchor: Option<calc_doc_model.ChartAnchor> =
+                    calc_doc_model.moved_anchor(edit, out[ci].anchor, out[ci].edit_as)
+                if next_anchor is .Some(anchor) {
+                    out[ci].anchor = anchor
+                }
+            }
+            ci += 1u64
+        }
+        ei += 1u64
+    }
+    out
+}
+
+/// What the edits' passes made of the package, before the authored rewrite.
+pub struct Moved {
+    /// Each sheet's worksheet part after the passes, by the sheet's position among the loaded
+    /// sheets; `.None` when the passes left it as it is.
+    pub sheets: Vec<Option<calc_xml.XmlPart>> = []
+    /// Where each sheet's positions went; `.None` for a sheet no edit is on.
+    pub moves: Vec<Option<SheetMoves>> = []
+    /// The shared formula groups of each sheet written as individual formulas.
+    pub unshared: Vec<std.BTreeSet<u32>> = []
+    /// The cells holding a shared string that the edits deleted.
+    pub strings_removed: u64 = 0u64
+    /// The other parts the passes changed, with their new content.
+    pub parts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+}
+
+pub fn Moved.default() -> Moved {
+    Moved {}
+}
+
+impl std.Default for Moved {
+    fn default() -> Moved {
+        Moved.default()
+    }
+}
+
+/// Runs the edits' passes over the package, each edit's against the parts the edits before it
+/// left; `base` is the loaded model, against which every formula is rewritten.
+pub fn structural_moved(
+    package: Package,
+    sheets: [LoadedSheet],
+    base: calc_doc_model.ModelRoot,
+    structural: StructuralEdits,
+) -> Moved needs { ExternalPackageSource, calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let edits: [calc_doc_model.AxisEdit] = structural.edits()
+    let moves_vec: Vec<Option<SheetMoves>> = Vec.with_capacity(sheets.len())
+    let unshared_vec: Vec<std.BTreeSet<u32>> = Vec.with_capacity(sheets.len())
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        moves_vec.push(SheetMoves.of(edits, sheets[si].id()))
+        unshared_vec.push(std.BTreeSet.new())
+        si += 1u64
+    }
+    let out: Moved = Moved {
+        sheets: Vec.with_capacity(sheets.len()),
+        moves: move moves_vec,
+        unshared: move unshared_vec,
+        strings_removed: 0u64,
+        parts: std.BTreeMap.new(),
+    }
+    // The parts of each edited sheet that the passes move: (part, pass, sheet). A form control's
+    // ctrlProp part and the drawings of any sheet also pass, for the formulas they hold (dc-zjsg.8).
+    let related: Vec<(str, StPartPass, calc_value.SheetId)> = []
+    si = 0u64
+    while si < sheets.len() {
+        let part: str = sheets[si].part().name().to_owned()
+        let has_moves: bool = out.moves[si] is .Some(_)
+        if package.relationships_of(.Some(part.clone())) is .Some(rels) {
+            let items: [Relationship] = rels.items()
+            let ri: u64 = 0u64
+            while ri < items.len() {
+                if items[ri].mode == .External {
+                    ri += 1u64
+                    continue
+                }
+                let target_opt: Option<str> = match items[ri].resolved {
+                    .Some(t) => if package.part(t) is .Some(_) { .Some(t.clone()) } else { .None }
+                    .None => .None
+                }
+                let target: str = match move target_opt {
+                    .Some(t) => t
+                    .None => {
+                        ri += 1u64
+                        continue
+                    }
+                }
+                let kind: str = match try std.text.strip_prefix(items[ri].kind, ST_RELATIONSHIPS) {
+                    .Ok(stripped) => stripped
+                    .Err(_) => items[ri].kind.clone()
+                }
+                if !has_moves {
+                    let pass_opt: Option<StPartPass> = if kind == "ctrlProp" {
+                        .Some(.CtrlProp)
+                    } else if kind == "vmlDrawing" {
+                        .Some(.Vml)
+                    } else if kind == "drawing" {
+                        .Some(.Drawing)
+                    } else {
+                        .None
+                    }
+                    if pass_opt is .Some(pass_kind) {
+                        related.push((move target, pass_kind, sheets[si].id()))
+                    }
+                    ri += 1u64
+                    continue
+                }
+                let pass_kind: StPartPass = if kind == "comments" {
+                    .Comments
+                } else if kind == "drawing" {
+                    .Drawing
+                } else if kind == "table" {
+                    .Table
+                } else if kind == "vmlDrawing" {
+                    .Vml
+                } else if kind == "ctrlProp" {
+                    .CtrlProp
+                } else if items[ri].kind == ST_THREADED_COMMENT_KIND {
+                    .ThreadedComments
+                } else if st_is_held_kind(kind) {
+                    ri += 1u64
+                    continue
+                } else {
+                    fail st_not_moved(part, "a relationship of type ${items[ri].kind}")
+                }
+                related.push((move target, pass_kind, sheets[si].id()))
+                ri += 1u64
+            }
+        }
+        si += 1u64
+    }
+    // A pivot cache over an edited sheet: its source range moved in the model
+    // (`ModelRoot.pivots_after_axis_edit`) and the pivot writer rewrites `cacheSource`.
+    if edits.is_empty() {
+        si = 0u64
+        while si < sheets.len() {
+            out.sheets.push(.None)
+            si += 1u64
+        }
+        return out
+    }
+    let rewrite: StructuralRewrite = StructuralRewrite {
+        root: base.clone(),
+        change: .Axis { edit: edits[0u64] },
+    }
+    si = 0u64
+    while si < sheets.len() {
+        let part_name: str = sheets[si].part().name().to_owned()
+        let current: calc_xml.XmlPart = save_strings_read_part(package, part_name)?
+        let changed: bool = false
+        let cur_bytes: [u8] = current.bytes()
+        let formulas: bool = save_bytes_find(cur_bytes, 0u64, "conditionalFormatting") is .Some(_)
+            || save_bytes_find(cur_bytes, 0u64, "dataValidation") is .Some(_)
+            || save_bytes_find(cur_bytes, 0u64, "extLst") is .Some(_)
+            || save_bytes_find(cur_bytes, 0u64, "linkedCell=") is .Some(_)
+            || save_bytes_find(cur_bytes, 0u64, "listFillRange=") is .Some(_)
+        let ei: u64 = 0u64
+        while ei < edits.len() {
+            let edit: calc_doc_model.AxisEdit = edits[ei]
+            if edit.sheet() != sheets[si].id() && !formulas {
+                ei += 1u64
+                continue
+            }
+            rewrite.change = .Axis { edit }
+            let pass: SheetPass = structural_worksheet(current, sheets[si].id(), edit, rewrite)?
+            out.strings_removed += pass.strings_removed
+            pass.unshared.for_each { group =>
+                let _ = out.unshared[si].insert(group)
+            }
+            match move pass.bytes {
+                .Some(bytes) => {
+                    current = current.with_bytes(move bytes)
+                    changed = true
+                }
+                .None => {}
+            }
+            ei += 1u64
+        }
+        if changed {
+            out.sheets.push(.Some(move current))
+        } else {
+            out.sheets.push(.None)
+        }
+        si += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < related.len() {
+        let part: str = related[ri].0.clone()
+        let pass_kind: StPartPass = related[ri].1
+        let sheet_id: calc_value.SheetId = related[ri].2
+        let current: calc_xml.XmlPart = save_strings_read_part(package, part)?
+        let changed: bool = false
+        let every: bool = pass_kind == .CtrlProp || pass_kind == .Vml || pass_kind == .Drawing
+        let ei: u64 = 0u64
+        while ei < edits.len() {
+            let edit: calc_doc_model.AxisEdit = edits[ei]
+            if every || edit.sheet() == sheet_id {
+                rewrite.change = .Axis { edit }
+                if st_part_pass_of(current, sheet_id, edit, rewrite, pass_kind)? is .Some(next) {
+                    current = current.with_bytes(move next)
+                    changed = true
+                }
+            }
+            ei += 1u64
+        }
+        if changed {
+            out.parts.insert(move part, std.slice.to_vec(current.bytes()))
+        }
+        ri += 1u64
+    }
+    let pkg_parts: [Part] = package.parts()
+    let pi: u64 = 0u64
+    while pi < pkg_parts.len() {
+        let is_chart: bool = match pkg_parts[pi].content_type() {
+            .Some(ct) => st_is_chart_content_type(ct.to_owned())
+            .None => false
+        }
+        if !is_chart {
+            pi += 1u64
+            continue
+        }
+        let cname: str = pkg_parts[pi].name().to_owned()
+        let current: calc_xml.XmlPart = save_strings_read_part(package, cname)?
+        let changed: bool = false
+        let ei: u64 = 0u64
+        while ei < edits.len() {
+            let edit: calc_doc_model.AxisEdit = edits[ei]
+            rewrite.change = .Axis { edit }
+            if structural_chart_pass(current, edit, rewrite)? is .Some(next) {
+                current = current.with_bytes(move next)
+                changed = true
+            }
+            ei += 1u64
+        }
+        if changed {
+            out.parts.insert(move cname, std.slice.to_vec(current.bytes()))
+        }
+        pi += 1u64
+    }
+    out
+}
+
+test "structural: a_drawing_anchored_past_the_sheet_is_moved_without_overflow" {
+    let edit_res: Result<calc_doc_model.AxisEdit, calc_doc_model.AxisEditError> = try calc_doc_model.AxisEdit.new(
+        calc_value.SheetId.from_parts(0u32, 1u32),
+        .Rows,
+        .Insert,
+        1u32,
+        5u32,
+    )
+    let .Ok(edit) = edit_res else {
+        assert false
+        return
+    }
+    assert st_moved_corner(edit, 3u32) == 8u32
+    assert st_moved_corner(edit, std.u32.MAX) == std.u32.MAX
+    let sample: [u8] = "1, 0, 0, 0, 2, 0, 4294967295, 0"
+    let one_opt: Option<str> = match st_vml_anchor_moved(sample, edit, "oneCell") {
+        .Some(out) => match try std.text.from_utf8(out) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    let two_opt: Option<str> = match st_vml_anchor_moved(sample, edit, "twoCell") {
+        .Some(out) => match try std.text.from_utf8(out) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+    assert one_opt == .Some("1, 0, 5, 0, 2, 0, 4294967295, 0")
+    assert two_opt == .Some("1, 0, 5, 0, 2, 0, 4294967295, 0")
+}

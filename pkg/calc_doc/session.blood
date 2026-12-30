@@ -1,0 +1,1170 @@
+/// The constrained workbook a formula session is kept in: an ordinary `.xlsx` (or `.xlsm` with
+/// VBA) with one sheet, at most one formula cell, and constants in the other cells, read and
+/// written strictly through `open` → `load` → `prepare_edit` → `prepare_save` → `write`.
+///
+/// Reuses `SessionRefusal` (from `session_look.blood`) and `SessionVba` (from `vba_write.blood`).
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/session.rs` (+ all 8 unit tests).
+namespace calc_doc
+
+/// How the session's formula is stored.
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionArray {
+    /// An ordinary formula, written with no array marker.
+    Plain
+    /// A dynamic-array formula.
+    Dynamic
+    /// A legacy array formula over its one cell: `{=...}`.
+    Legacy
+}
+
+/// The session's one formula and where it is entered.
+@derive(Eq, Show)
+pub struct SessionFormula {
+    /// Row of the formula cell.
+    pub row: u32
+    /// Column of the formula cell.
+    pub column: u32
+    /// Text after `=`. Read from a file, it is the file's spelling; given to `write_session`, it
+    /// is the entry spelling and gets the prefixes Excel writes.
+    pub text: str
+    /// Array storage form selected for the formula.
+    pub array: SessionArray
+}
+
+/// Whether the plain formula `text` (after `=`, as a file stores it) gives a different result
+/// entered in the dynamic form than in the legacy form of an older Excel.
+pub fn plain_formula_needs_legacy(text: str) -> bool {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let entered: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.with_form(
+        calc_value.ExcelText.from_utf16_code_units(move units),
+        .Dynamic,
+    ) {
+        .Ok(f) => f
+        .Err(_) => return false
+    }
+    match try file_form(entered, []) {
+        .Ok(form) => form.dynamic
+        .Err(_) => false
+    }
+}
+
+/// A constant a cell holds.
+@derive(Eq, Show)
+pub enum SessionValue {
+    /// Numeric worksheet value.
+    Number(f64)
+    /// Text worksheet value.
+    Text(str)
+    /// Logical worksheet value.
+    Logical(bool)
+    /// Worksheet error value.
+    Error(calc_value.WorksheetErrorCode)
+}
+
+/// One constant cell.
+@derive(Eq, Show)
+pub struct SessionConstant {
+    /// Row of the stored cell.
+    pub row: u32
+    /// Column of the stored cell.
+    pub column: u32
+    /// Value associated with the stored cell.
+    pub value: SessionValue
+}
+
+/// The content of a session file.
+@derive(Eq, Show)
+pub struct SessionFile {
+    /// The one sheet's name.
+    pub sheet: str
+    /// Formula attached to the cell, if present.
+    pub formula: Option<SessionFormula>
+    /// The constants, in row-major order.
+    pub constants: Vec<SessionConstant>
+    /// Application custom XML item of its own namespace, if present.
+    pub custom: Option<CustomXmlItem>
+    /// Whether the workbook counts serial dates from 1904 (`workbookPr date1904`).
+    pub date_1904: bool
+    /// Optional calculated result stored as the formula's cached result (`read_session` leaves
+    /// `.None`).
+    pub cached: Option<SessionValue>
+    /// Optional VBA project (`.xlsm`).
+    pub vba: Option<SessionVba>
+    /// Cell format and conditional formats over the formula's cell and spilled result cells.
+    pub look: Option<SessionLook>
+}
+
+priv fn sess_open_bytes(
+    move bytes: Vec<u8>,
+) -> LoadedWorkbook needs { calc_ovba_api.OvbaBridge } fails { SessionRefusal } {
+    provide { ExternalPackageSource.None } {
+        let source: PackageSource = PackageSource.memory(move bytes)
+        let document: OpenedDocument = match try open(move source, OpenPolicy.default()) {
+            .Ok(d) => d
+            .Err(err) => fail .Unreadable { detail: err.display() }
+        }
+        let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+        match try load(document, mut ids) {
+            .Ok(wb) => wb
+            .Err(err) => fail .Unreadable { detail: err.display() }
+        }
+    }
+}
+
+priv fn sess_read_vba(
+    loaded: LoadedWorkbook,
+) -> Option<SessionVba> fails { SessionRefusal } {
+    provide { ExternalPackageSource.None } {
+        let part_opt: Option<VbaProjectPart> = match try loaded.vba_project(VbaReadPolicy.default()) {
+            .Ok(p) => p
+            .Err(err) => fail .VbaProject { detail: err.display() }
+        }
+        let .Some(part) = part_opt else {
+            return .None
+        }
+        let vba: SessionVba = SessionVba {
+            project: move part.bytes,
+            workbook_code_name: .None,
+            sheet_code_name: .None,
+        }
+        let doc_names: Vec<(str, Option<calc_value.SheetId>)> = match try loaded.vba_document_names() {
+            .Ok(ns) => ns
+            .Err(err) => fail .VbaProject { detail: err.display() }
+        }
+        let i: u64 = 0u64
+        while i < doc_names.len() {
+            match doc_names[i].1 {
+                .None => vba.workbook_code_name = .Some(doc_names[i].0.clone())
+                .Some(_) => vba.sheet_code_name = .Some(doc_names[i].0.clone())
+            }
+            i += 1u64
+        }
+        .Some(move vba)
+    }
+}
+
+priv fn sess_sort_rules_by_priority(mut rules: Vec<SessionRule>) {
+    let i: u64 = 1u64
+    while i < rules.len() {
+        let j: u64 = i
+        while j > 0u64 && rules[j - 1u64].rule.priority > rules[j].rule.priority {
+            rules.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sess_read_look(
+    loaded: LoadedWorkbook,
+    sheet: calc_value.SheetId,
+    formula: Option<SessionFormula>,
+    constants: [SessionConstant],
+) -> Option<SessionLook> fails { SessionRefusal } {
+    let styles: calc_doc_model.StyleTable = loaded.model().definitions().styles()
+    let .Some(loaded_sheet) = loaded.sheet(sheet) else {
+        return .None
+    }
+    let look: SessionLook = SessionLook.default()
+    let area: Option<(u32, u32, u32, u32)> = .None
+    let blocks: [ConditionalFormat] = loaded_sheet.conditional_formats()
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        if blocks[bi].unread_container {
+            fail .Content { what: "conditional formats with extensions" }
+        }
+        if blocks[bi].areas.len() != 1u64 {
+            fail .Content { what: "conditional formats over several ranges" }
+        }
+        let one: (u32, u32, u32, u32) = blocks[bi].areas[0u64]
+        match area {
+            .None => area = .Some(one)
+            .Some(prev) => if prev != one {
+                fail .Content { what: "conditional formats over different ranges" }
+            }
+        }
+        let ri: u64 = 0u64
+        while ri < blocks[bi].rules.len() {
+            let rule: ConditionalRule = blocks[bi].rules[ri].clone()
+            let extension_only: bool = rule.kind == "dataBar"
+                && rule.extension_id is .Some(_)
+                && rule.data_bar is .Some(_)
+            if (rule.unread && !extension_only) || rule.format is .Some(_) {
+                fail .Content { what: "conditional formats this version does not read" }
+            }
+            let dxf: Option<SessionDxf> = match rule.dxf {
+                .Some(index) => {
+                    let idx: u64 = index.to_u64()
+                    if idx >= styles.differential_formats.len() {
+                        fail .Content { what: "a conditional format with a missing differential format" }
+                    }
+                    let d: view calc_doc_model.DifferentialFormat = styles.differential_formats[idx]
+                    if d.border is .Some(_) || d.alignment is .Some(_) || d.protection is .Some(_) {
+                        fail .Content { what: "conditional formats with borders or alignment" }
+                    }
+                    session_read_dxf(styles, index)
+                }
+                .None => .None
+            }
+            rule.dxf = .None
+            look.rules.push(SessionRule { rule: move rule, dxf: move dxf })
+            ri += 1u64
+        }
+        bi += 1u64
+    }
+    sess_sort_rules_by_priority(mut look.rules)
+    if area is .Some((top, left, bottom, right)) {
+        look.row = top
+        look.column = left
+        look.rows = bottom - top + 1u32
+        look.columns = right - left + 1u32
+    }
+
+    let anchor: Option<(u32, u32)> = match formula {
+        .Some(f) => .Some((f.row, f.column))
+        .None => {
+            let styled: Vec<(u32, u32, u32)> = loaded_sheet.styled_cells()
+            let best: Option<(u32, u32)> = .None
+            let si: u64 = 0u64
+            while si < styled.len() {
+                let r: u32 = styled[si].0
+                let c: u32 = styled[si].1
+                let is_const: bool = false
+                let ci: u64 = 0u64
+                while ci < constants.len() {
+                    if constants[ci].row == r && constants[ci].column == c {
+                        is_const = true
+                        break
+                    }
+                    ci += 1u64
+                }
+                if !is_const {
+                    let better: bool = match best {
+                        .None => true
+                        .Some((br, bc)) => r < br || (r == br && c < bc)
+                    }
+                    if better {
+                        best = .Some((r, c))
+                    }
+                }
+                si += 1u64
+            }
+            best
+        }
+    }
+
+    if anchor is .Some((row, column)) {
+        let explicit: Vec<(u32, u32, u32)> = loaded_sheet.explicit_styles()
+        let style: u32 = loaded_sheet.default_style(row, column)
+        let ei: u64 = 0u64
+        while ei < explicit.len() {
+            if explicit[ei].0 == row && explicit[ei].1 == column {
+                style = explicit[ei].2
+                break
+            }
+            ei += 1u64
+        }
+        look.format = session_read_format(styles, style)
+        if look.format is .Some(_) && area is .None {
+            let rows: u32 = 1u32
+            let columns: u32 = 1u32
+            loop {
+                let target_r: u32 = row + rows
+                let found: bool = false
+                let ki: u64 = 0u64
+                while ki < explicit.len() {
+                    if explicit[ki].0 == target_r && explicit[ki].1 == column && explicit[ki].2 == style {
+                        found = true
+                        break
+                    }
+                    ki += 1u64
+                }
+                if !found { break }
+                rows += 1u32
+            }
+            loop {
+                let target_c: u32 = column + columns
+                let found: bool = false
+                let ki: u64 = 0u64
+                while ki < explicit.len() {
+                    if explicit[ki].0 == row && explicit[ki].1 == target_c && explicit[ki].2 == style {
+                        found = true
+                        break
+                    }
+                    ki += 1u64
+                }
+                if !found { break }
+                columns += 1u32
+            }
+            look.row = row
+            look.column = column
+            look.rows = rows
+            look.columns = columns
+        }
+    }
+
+    if look.format is .Some(_) || !look.rules.is_empty() {
+        .Some(move look)
+    } else {
+        .None
+    }
+}
+
+/// Reads the session a workbook holds, refusing a workbook outside the constraints.
+/// `namespace` names the application's custom XML item, returned when the file holds one.
+pub fn read_session(
+    move bytes: Vec<u8>,
+    ns: str,
+) -> SessionFile needs { calc_ovba_api.OvbaBridge } fails { SessionRefusal } {
+    let loaded: LoadedWorkbook = sess_open_bytes(move bytes)?
+    let vba: Option<SessionVba> = sess_read_vba(loaded)?
+    let model: view calc_doc_model.ModelRoot = loaded.model()
+    let sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    if sheets.len() != 1u64 {
+        fail .Sheets { count: sheets.len() }
+    }
+    let sheet: calc_value.SheetId = sheets[0u64].id()
+    let sheet_name: str = sheets[0u64].name().text().to_string_lossy()
+    let definitions: view calc_doc_model.Definitions = model.definitions()
+    if !definitions.names().is_empty() || loaded.defined_names_not_loaded() > 0u64 {
+        fail .Content { what: "defined names" }
+    }
+    if !definitions.tables().is_empty() {
+        fail .Content { what: "tables" }
+    }
+    if !definitions.pivots().tables().is_empty() {
+        fail .Content { what: "pivot tables" }
+    }
+    if loaded.sheet(sheet) is .Some(loaded_sheet) {
+        if !loaded_sheet.merged_areas().is_empty() {
+            fail .Content { what: "merged cells" }
+        }
+        if !loaded_sheet.validations().is_empty() {
+            fail .Content { what: "data validation" }
+        }
+        if !loaded_sheet.charts().charts.is_empty() || loaded_sheet.charts().unread > 0u64 {
+            fail .Content { what: "charts" }
+        }
+    }
+
+    let formula: Option<SessionFormula> = .None
+    let formulas: u64 = 0u64
+    let filled: Vec<calc_value.GridArea> = []
+    let constants: Vec<SessionConstant> = []
+    let cells: Vec<(calc_value.CellKey, calc_doc_model.CellInput)> = model.sheet_cells(sheet) ?? []
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        let at: calc_value.CellKey = cells[ci].0
+        let row: u32 = at.row()
+        let column: u32 = at.column()
+        match cells[ci].1 {
+            .Formula(text) => {
+                formulas += 1u64
+                let array: SessionArray = match definitions.array(at) {
+                    .None => .Plain
+                    .Some(arr) => {
+                        let area: calc_value.GridArea = arr.area()
+                        let rows: u32 = area.last().row() - area.first().row() + 1u32
+                        let columns: u32 = area.last().column() - area.first().column() + 1u32
+                        match arr.kind() {
+                            .Legacy => {
+                                if rows != 1u32 || columns != 1u32 {
+                                    fail .ArrayArea { rows, columns }
+                                }
+                                .Legacy
+                            }
+                            .Dynamic { .. } => {
+                                filled.push(area)
+                                .Dynamic
+                            }
+                        }
+                    }
+                }
+                formula = .Some(SessionFormula {
+                    row,
+                    column,
+                    text: text.rendered().to_string_lossy(),
+                    array,
+                })
+            }
+            .Number(number) => constants.push(SessionConstant {
+                row,
+                column,
+                value: .Number(number.get()),
+            })
+            .Text(text) => constants.push(SessionConstant {
+                row,
+                column,
+                value: .Text(text.text().to_string_lossy()),
+            })
+            .Logical(value) => constants.push(SessionConstant {
+                row,
+                column,
+                value: .Logical(value),
+            })
+            .Error(code) => constants.push(SessionConstant {
+                row,
+                column,
+                value: .Error(code),
+            })
+        }
+        ci += 1u64
+    }
+    if formulas > 1u64 {
+        fail .Formulas { count: formulas }
+    }
+
+    // A dynamic array's spilled cells hold the result it last had, not constants.
+    let kept_constants: Vec<SessionConstant> = Vec.with_capacity(constants.len())
+    ci = 0u64
+    while ci < constants.len() {
+        let in_filled: bool = false
+        let fi: u64 = 0u64
+        while fi < filled.len() {
+            match try calc_value.CellKey.new(
+                filled[fi].sheet(),
+                constants[ci].row,
+                constants[ci].column,
+            ) {
+                .Ok(ck) => {
+                    if filled[fi].contains(ck) {
+                        in_filled = true
+                        break
+                    }
+                }
+                .Err(_) => {}
+            }
+            fi += 1u64
+        }
+        if !in_filled {
+            kept_constants.push(constants[ci].clone())
+        }
+        ci += 1u64
+    }
+
+    let look: Option<SessionLook> = sess_read_look(
+        loaded,
+        sheet,
+        formula,
+        kept_constants.view_of(),
+    )?
+    let custom_items: Vec<(str, Vec<u8>)> = provide { ExternalPackageSource.None } {
+        match try loaded.custom_xml(ns) {
+            .Ok(list) => list
+            .Err(err) => fail .Unreadable { detail: err.display() }
+        }
+    }
+    let custom: Option<CustomXmlItem> = if !custom_items.is_empty() {
+        .Some(CustomXmlItem {
+            r#namespace: ns.clone(),
+            content: custom_items[0u64].1.clone(),
+        })
+    } else {
+        .None
+    }
+
+    SessionFile {
+        sheet: move sheet_name,
+        formula: move formula,
+        constants: move kept_constants,
+        custom: move custom,
+        date_1904: loaded.date_system() == .Date1904,
+        cached: .None,
+        vba: move vba,
+        look: move look,
+    }
+}
+
+/// The VBA project of an add-in or workbook file (`.xlam`, `.xlsm`) that is not a session: the
+/// project part as bytes and the workbook's code name. `.None` when the file has no project.
+pub fn read_vba_file(
+    move bytes: Vec<u8>,
+) -> Option<SessionVba> needs { calc_ovba_api.OvbaBridge } fails { SessionRefusal } {
+    provide { ExternalPackageSource.None } {
+        let source: PackageSource = PackageSource.memory(move bytes)
+        let document: OpenedDocument = match try open(move source, OpenPolicy.default()) {
+            .Ok(d) => d
+            .Err(err) => fail .Unreadable { detail: err.display() }
+        }
+        let package: view Package = document.package()
+        let wb_opt: Option<str> = .None
+        if package.relationships_of(.None) is .Some(rels) {
+            let items: [Relationship] = rels.items()
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].kind == OFFICE_DOCUMENT {
+                    wb_opt = items[i].resolved.clone()
+                    break
+                }
+                i += 1u64
+            }
+        }
+        let .Some(workbook) = wb_opt else {
+            fail .Unreadable { detail: "the package names no workbook part" }
+        }
+        let part_opt: Option<VbaProjectPart> = match try vba_read(
+            package,
+            workbook,
+            VbaReadPolicy.default(),
+        ) {
+            .Ok(p) => p
+            .Err(err) => fail .VbaProject { detail: err.display() }
+        }
+        let .Some(part) = part_opt else {
+            return .None
+        }
+        let xml: calc_xml.XmlPart = match try package.read_xml(workbook) {
+            .Ok(x) => x
+            .Err(err) => {
+                let vba_err: VbaReadError = .Part { error: err }
+                fail .VbaProject { detail: vba_err.display() }
+            }
+        }
+        let reader: calc_xml.XmlReader = xml.reader()
+        let workbook_code_name: Option<str> = .None
+        loop {
+            let ev_opt: Option<calc_xml.XmlEvent> = match try reader.next_event() {
+                .Ok(o) => o
+                .Err(e) => {
+                    let vba_err: VbaReadError = .CodeName { why: e.display() }
+                    fail .VbaProject { detail: vba_err.display() }
+                }
+            }
+            let .Some(ev) = ev_opt else { break }
+            if ev is .Start(el) {
+                if el.name.is(MAIN_NAMESPACE, "workbookPr") {
+                    workbook_code_name = match el.attribute("codeName") {
+                        .Some(v) => .Some(v.to_owned())
+                        .None => .None
+                    }
+                }
+            }
+        }
+        .Some(SessionVba {
+            project: move part.bytes,
+            workbook_code_name: move workbook_code_name,
+            sheet_code_name: .None,
+        })
+    }
+}
+
+priv fn sess_cell_input(
+    value: SessionValue,
+    row: u32,
+    column: u32,
+) -> calc_doc_model.CellInput fails { SessionRefusal } {
+    match value {
+        .Number(n) => {
+            let .Some(f) = calc_doc_model.FiniteNumber.new(n) else {
+                fail .Cell { row, column, detail: "a number a cell cannot hold" }
+            }
+            .Number(f)
+        }
+        .Text(t) => {
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(t)
+            let .Some(ct) = calc_doc_model.CellText.new(
+                calc_value.ExcelText.from_utf16_code_units(move units),
+            ) else {
+                fail .Cell { row, column, detail: "text longer than a cell holds" }
+            }
+            .Text(move ct)
+        }
+        .Logical(b) => .Logical(b)
+        .Error(code) => .Error(code)
+    }
+}
+
+/// The bytes of the workbook `session` is kept in, written strictly through
+/// `open` → `load` → `prepare_edit` → `prepare_save` → `write`.
+pub fn write_session(
+    session: SessionFile,
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { SessionRefusal } {
+    let sheet_units: Vec<u16> = std.utf16.utf8_to_utf16(session.sheet)
+    match try calc_doc_model.SheetName.new(calc_value.ExcelText.from_utf16_code_units(move sheet_units)) {
+        .Ok(_) => {}
+        .Err(err) => fail .Write { detail: "the sheet name: ${err}" }
+    }
+    let blank_bytes: Vec<u8> = match session.vba {
+        .Some(vba) => vba.blank_package(session.sheet, [], session.date_1904)
+        .None => blank_package_named_in(session.sheet, session.date_1904)
+    }
+    let loaded: LoadedWorkbook = sess_open_bytes(move blank_bytes)?
+    let model: calc_doc_model.ModelRoot = loaded.model().to_owned()
+    let sheet: calc_value.SheetId = model.sheets()[0u64].id()
+
+    let operations: Vec<calc_doc_model.WorkbookOp> = []
+    let ci: u64 = 0u64
+    while ci < session.constants.len() {
+        let row: u32 = session.constants[ci].row
+        let col: u32 = session.constants[ci].column
+        let at: calc_value.CellKey = match try calc_value.CellKey.new(sheet, row, col) {
+            .Ok(k) => k
+            .Err(_) => fail .Cell { row, column: col, detail: "outside the sheet" }
+        }
+        let input: calc_doc_model.CellInput = sess_cell_input(session.constants[ci].value, row, col)?
+        operations.push(.SetCell { at, input: move input })
+        ci += 1u64
+    }
+
+    let cached: std.BTreeMap<calc_value.CellKey, calc_doc_model.CachedValue> = std.BTreeMap.new()
+    if session.formula is .Some(formula) {
+        let at: calc_value.CellKey = match try calc_value.CellKey.new(
+            sheet,
+            formula.row,
+            formula.column,
+        ) {
+            .Ok(k) => k
+            .Err(_) => fail .Cell {
+                row: formula.row,
+                column: formula.column,
+                detail: "outside the sheet",
+            }
+        }
+        let f_units: Vec<u16> = std.utf16.utf8_to_utf16(formula.text)
+        let entered: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.with_form(
+            calc_value.ExcelText.from_utf16_code_units(move f_units),
+            .Dynamic,
+        ) {
+            .Ok(f) => f
+            .Err(err) => fail .Write { detail: "${err}" }
+        }
+        let model_names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+        let form: FileForm = match try file_form(entered, model_names.view_of()) {
+            .Ok(f) => f
+            .Err(err) => fail .Write { detail: "the formula has no file form: ${err}" }
+        }
+        let text: calc_value.ExcelText = calc_value.ExcelText.from_utf16_code_units(move form.text)
+        let kind: Option<calc_doc_model.ArrayKind> = match formula.array {
+            .Legacy => .Some(.Legacy)
+            .Plain => .None
+            .Dynamic => if form.dynamic { .Some(.Dynamic { collapsed: false }) } else { .None }
+        }
+        let f_form: calc_syntax.FormulaForm = match kind {
+            .Some(.Dynamic { .. }) => .Dynamic
+            _ => .Legacy
+        }
+        let f_text: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.with_form(
+            move text,
+            f_form,
+        ) {
+            .Ok(f) => f
+            .Err(err) => fail .Write { detail: "${err}" }
+        }
+        let input: calc_doc_model.CellInput = .Formula(move f_text)
+        match kind {
+            .Some(k) => operations.push(.SetArray {
+                array: calc_doc_model.ArrayFormula.new(calc_value.GridArea.cell(at), k),
+                input: move input,
+            })
+            .None => operations.push(.SetCell { at, input: move input })
+        }
+        if session.cached is .Some(val) {
+            let cv: calc_doc_model.CachedValue = match sess_cell_input(
+                val,
+                formula.row,
+                formula.column,
+            )? {
+                .Number(n) => .Number(n)
+                .Text(t) => .Text(move t)
+                .Logical(b) => .Logical(b)
+                .Error(code) => .Error(code)
+                .Formula(_) => fail .Write { detail: "a cached value is never a formula" }
+            }
+            cached.insert(at, move cv)
+        }
+    }
+
+    if session.look is .Some(look) {
+        let look_ops: Vec<calc_doc_model.WorkbookOp> = session_look_operations(
+            look,
+            model.definitions().styles(),
+            sheet,
+        )?
+        let li: u64 = 0u64
+        while li < look_ops.len() {
+            operations.push(look_ops[li].clone())
+            li += 1u64
+        }
+    }
+
+    let prepared: PreparedEdit = match try prepare_edit(
+        model,
+        calc_doc_model.OpBatch {
+            base: model.revision(),
+            operations: move operations,
+        },
+    ) {
+        .Ok(p) => p
+        .Err(err) => fail .Write { detail: err.display() }
+    }
+    let edited: calc_doc_model.ModelRoot = prepared.into_model()
+    let snapshot: DocumentSnapshot = if cached.is_empty() {
+        loaded.snapshot(edited)
+    } else {
+        loaded.snapshot_with_values(edited, move cached)
+    }
+    if session.custom is .Some(item) {
+        snapshot = snapshot.with_custom_xml([item.clone()])
+    }
+    provide {
+        ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let plan: SavePlan = match try prepare_save(snapshot, SavePolicy.default()) {
+            .Ok(p) => p
+            .Err(refusal) => fail .Write { detail: refusal.display() }
+        }
+        match try write_to_vec(move plan) {
+            .Ok((out_bytes, _)) => out_bytes
+            .Err(err) => fail .Write { detail: err.display() }
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests (All 8 tests from $DNACALC_ROOT/crates/calc-doc/src/session.rs)
+// ============================================================================
+
+priv const SESS_TEST_NS: str = "urn:example:session-options"
+
+priv fn sess_test_custom(text: str) -> Option<CustomXmlItem> {
+    let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<options xmlns=\"${SESS_TEST_NS}\">${text}</options>"
+    .Some(CustomXmlItem {
+        r#namespace: SESS_TEST_NS,
+        content: std.bytes.of_str(xml),
+    })
+}
+
+priv fn sess_test_session() -> SessionFile {
+    SessionFile {
+        sheet: "Sheet1",
+        formula: .Some(SessionFormula {
+            row: 1u32,
+            column: 8u32,
+            text: "SUM(A1:A3)+LEN(B1)",
+            array: .Plain,
+        }),
+        constants: [
+            SessionConstant { row: 1u32, column: 1u32, value: .Number(1.5f64) },
+            SessionConstant { row: 1u32, column: 2u32, value: .Text("é & < >") },
+            SessionConstant { row: 2u32, column: 1u32, value: .Number(2.0f64) },
+            SessionConstant { row: 2u32, column: 2u32, value: .Logical(true) },
+            SessionConstant { row: 3u32, column: 2u32, value: .Error(.NA) },
+        ],
+        custom: sess_test_custom("<locale>de-DE</locale>"),
+        date_1904: false,
+        cached: .None,
+        vba: .None,
+        look: .None,
+    }
+}
+
+priv fn sess_test_rule(kind: str, priority: i64) -> ConditionalRule {
+    ConditionalRule {
+        unread: false,
+        kind: kind.clone(),
+        priority,
+        stop_if_true: false,
+        dxf: .None,
+        format: .None,
+        operator: .None,
+        formulas: [],
+        text: .None,
+        rank: .None,
+        percent: false,
+        bottom: false,
+        above_average: true,
+        equal_average: false,
+        std_dev: .None,
+        time_period: .None,
+        color_scale: .None,
+        data_bar: .None,
+        icon_set: .None,
+        extension_id: .None,
+    }
+}
+
+priv fn sess_test_rgb(hex: str) -> calc_doc_model.StyleColor {
+    let c: calc_doc_model.StyleColor = calc_doc_model.StyleColor.default()
+    c.rgb = .Some("FF${hex}")
+    c
+}
+
+priv fn sess_test_threshold(kind: str, value: Option<str>) -> Threshold {
+    Threshold {
+        kind: kind.clone(),
+        value: value.clone(),
+        gte: true,
+    }
+}
+
+test "session: a_session_survives_its_own_file" {
+    provide { calc_ovba_api.Null } {
+        let original: SessionFile = sess_test_session()
+        let bytes: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read: SessionFile = match try read_session(move bytes, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read == original
+    }
+}
+
+test "session: the_formula_form_and_entry_spelling_reach_the_file" {
+    provide { calc_ovba_api.Null } {
+        let original: SessionFile = sess_test_session()
+        original.formula = .Some(SessionFormula {
+            row: 4u32,
+            column: 2u32,
+            text: "SEQUENCE(2,2)",
+            array: .Dynamic,
+        })
+        let bytes: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read: SessionFile = match try read_session(move bytes, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read.formula is .Some(_)
+        if read.formula is .Some(f) {
+            assert f.text == "_xlfn.SEQUENCE(2,2)"
+            assert f.array == .Dynamic
+            assert f.row == 4u32
+            assert f.column == 2u32
+        }
+        assert read.constants.len() == 5u64
+
+        original.formula = .Some(SessionFormula {
+            row: 1u32,
+            column: 8u32,
+            text: "A1:A2*2",
+            array: .Legacy,
+        })
+        let bytes2: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read2: SessionFile = match try read_session(move bytes2, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read2.formula is .Some(_)
+        if read2.formula is .Some(f2) {
+            assert f2.text == "A1:A2*2"
+            assert f2.array == .Legacy
+        }
+    }
+}
+
+test "session: a_cached_result_is_written_and_never_read_as_a_value" {
+    provide { calc_ovba_api.Null, ExternalPackageSource.None } {
+        let original: SessionFile = sess_test_session()
+        original.cached = .Some(.Number(5.0f64))
+        let bytes: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let doc: OpenedDocument = match try open(
+            PackageSource.memory(bytes.clone()),
+            OpenPolicy.default(),
+        ) {
+            .Ok(d) => d
+            .Err(_) => { assert false; return }
+        }
+        let sheet_bytes: Vec<u8> = match try doc.package().read_part("xl/worksheets/sheet1.xml") {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let sheet: str = match try std.text.from_utf8_slice(sheet_bytes.view_of()) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert std.text.contains(sheet, "<f>SUM(A1:A3)+LEN(B1)</f><v>5</v>")
+        let read: SessionFile = match try read_session(move bytes, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read.cached is .None
+    }
+}
+
+test "session: the_custom_item_is_replaced_not_duplicated_on_a_second_save" {
+    provide { calc_ovba_api.Null, ExternalPackageSource.None } {
+        let first: Vec<u8> = match try write_session(sess_test_session()) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let loaded: LoadedWorkbook = match try sess_open_bytes(move first) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let items: Vec<(str, Vec<u8>)> = match try loaded.custom_xml(SESS_TEST_NS) {
+            .Ok(v) => v
+            .Err(_) => { assert false; [] }
+        }
+        assert items.len() == 1u64
+
+        let again: SessionFile = sess_test_session()
+        again.custom = sess_test_custom("<locale>fr-FR</locale>")
+        let bytes2: Vec<u8> = match try write_session(again) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read2: SessionFile = match try read_session(move bytes2, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read2.custom is .Some(_)
+        if read2.custom is .Some(c) {
+            let text: str = match try std.text.from_utf8_slice(c.content.view_of()) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+            assert std.text.contains(text, "fr-FR")
+        }
+
+        let bare: SessionFile = sess_test_session()
+        bare.custom = .None
+        let bytes3: Vec<u8> = match try write_session(bare) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read3: SessionFile = match try read_session(move bytes3, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read3.custom is .None
+    }
+}
+
+test "session: a_workbook_outside_the_constraints_is_refused_with_its_reason" {
+    provide { calc_ovba_api.Null } {
+        let bad_res: std.Result<SessionFile, SessionRefusal> =
+            try read_session(std.bytes.of_str("not a zip"), SESS_TEST_NS)
+        assert bad_res is .Err(.Unreadable { .. })
+
+        let empty: SessionFile = SessionFile {
+            sheet: "Data",
+            formula: .None,
+            constants: [],
+            custom: .None,
+            date_1904: false,
+            cached: .None,
+            vba: .None,
+            look: .None,
+        }
+        let bytes: Vec<u8> = match try write_session(empty) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read: SessionFile = match try read_session(move bytes, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; empty.clone() }
+        }
+        assert read == empty
+    }
+}
+
+test "session: a_look_is_ordinary_cell_formats_and_conditional_formats_and_survives_the_file" {
+    provide { calc_ovba_api.Null, ExternalPackageSource.None } {
+        let original: SessionFile = sess_test_session()
+        let cell_is: ConditionalRule = sess_test_rule("cellIs", 1i64)
+        cell_is.operator = .Some("greaterThan")
+        cell_is.formulas = ["10"]
+        cell_is.stop_if_true = true
+
+        let text_rule: ConditionalRule = sess_test_rule("containsText", 2i64)
+        text_rule.operator = .Some("containsText")
+        text_rule.text = .Some("a \"b\" & c")
+        text_rule.formulas = ["NOT(ISERROR(SEARCH(\"a \"\"b\"\" & c\",H1)))"]
+
+        let top_rule: ConditionalRule = sess_test_rule("top10", 3i64)
+        top_rule.rank = .Some(3u32)
+        top_rule.bottom = true
+
+        let average: ConditionalRule = sess_test_rule("aboveAverage", 4i64)
+        average.above_average = false
+        average.equal_average = true
+
+        let scale: ConditionalRule = sess_test_rule("colorScale", 5i64)
+        scale.color_scale = .Some(ColorScale {
+            thresholds: [
+                sess_test_threshold("min", .None),
+                sess_test_threshold("percentile", .Some("50")),
+                sess_test_threshold("max", .None),
+            ],
+            colors: [
+                sess_test_rgb("F8696B"),
+                sess_test_rgb("FFEB84"),
+                sess_test_rgb("63BE7B"),
+            ],
+        })
+
+        let bar: ConditionalRule = sess_test_rule("dataBar", 6i64)
+        bar.data_bar = .Some(DataBar {
+            thresholds: [
+                sess_test_threshold("min", .None),
+                sess_test_threshold("max", .None),
+            ],
+            color: sess_test_rgb("638EC6"),
+            min_length: 0u32,
+            max_length: 100u32,
+            gradient: true,
+            show_value: true,
+            extension: .None,
+        })
+
+        let icons: ConditionalRule = sess_test_rule("iconSet", 7i64)
+        icons.icon_set = .Some(IconSet {
+            name: "3Arrows",
+            thresholds: [
+                sess_test_threshold("percent", .Some("0")),
+                sess_test_threshold("percent", .Some("33")),
+                sess_test_threshold("percent", .Some("67")),
+            ],
+            reverse: true,
+            show_value: true,
+            icons: [],
+        })
+
+        let dxf: SessionDxf = SessionDxf {
+            fill: .Some("#ffc7ce"),
+            font_color: .Some("#9c0006"),
+            bold: true,
+            italic: true,
+            underline: true,
+            strike: true,
+            number_format: .Some("0.00\"x\""),
+        }
+        let bold_dxf: SessionDxf = SessionDxf.default()
+        bold_dxf.bold = true
+
+        original.look = .Some(SessionLook {
+            row: 1u32,
+            column: 8u32,
+            rows: 3u32,
+            columns: 2u32,
+            format: .Some(SessionFormat {
+                font_family: "Consolas",
+                font_size: 14u32,
+                bold: true,
+                italic: true,
+                underline: true,
+                strike: true,
+                text_color: "#336699",
+                fill: "#ffee99",
+                horizontal: "center",
+                wrap: true,
+                border_top: true,
+                border_bottom: false,
+                border_left: true,
+                border_right: true,
+                border_color: "#112233",
+            }),
+            rules: [
+                SessionRule { rule: move cell_is, dxf: .Some(dxf.clone()) },
+                SessionRule { rule: move text_rule, dxf: .Some(move bold_dxf) },
+                SessionRule { rule: move top_rule, dxf: .Some(move dxf) },
+                SessionRule { rule: move average, dxf: .None },
+                SessionRule { rule: move scale, dxf: .None },
+                SessionRule { rule: move bar, dxf: .None },
+                SessionRule { rule: move icons, dxf: .None },
+            ],
+        })
+
+        let bytes: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read: SessionFile = match try read_session(bytes.clone(), SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read == original
+
+        let doc: OpenedDocument = match try open(PackageSource.memory(move bytes), OpenPolicy.default()) {
+            .Ok(d) => d
+            .Err(_) => { assert false; return }
+        }
+        let sheet_bytes: Vec<u8> = match try doc.package().read_part("xl/worksheets/sheet1.xml") {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let sheet: str = match try std.text.from_utf8_slice(sheet_bytes.view_of()) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert std.text.contains(sheet, "<conditionalFormatting sqref=\"H1:I3\"")
+        assert std.text.contains(sheet, "type=\"cellIs\"")
+        let expected_cells: [str; 6] = ["H1", "I1", "H2", "I2", "H3", "I3"]
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            assert std.text.contains(sheet, "<c r=\"${expected_cells[ci]}\" s=\"1\"")
+            ci += 1u64
+        }
+    }
+}
+
+test "session: a_data_bar_without_a_gradient_is_refused_with_its_reason_not_dropped" {
+    provide { calc_ovba_api.Null } {
+        let original: SessionFile = sess_test_session()
+        let bar: ConditionalRule = sess_test_rule("dataBar", 1i64)
+        bar.data_bar = .Some(DataBar {
+            thresholds: [
+                sess_test_threshold("min", .None),
+                sess_test_threshold("max", .None),
+            ],
+            color: sess_test_rgb("638EC6"),
+            min_length: 0u32,
+            max_length: 100u32,
+            gradient: false,
+            show_value: true,
+            extension: .None,
+        })
+        original.look = .Some(SessionLook {
+            row: 1u32,
+            column: 8u32,
+            rows: 1u32,
+            columns: 1u32,
+            format: .None,
+            rules: [SessionRule { rule: move bar, dxf: .None }],
+        })
+        match try write_session(original) {
+            .Ok(_) => assert false
+            .Err(refusal) => assert std.text.contains(refusal.display(), "gradient")
+        }
+    }
+}
+
+test "session: the_1904_date_system_is_the_workbooks_own_setting_and_survives_the_file" {
+    provide { calc_ovba_api.Null } {
+        let original: SessionFile = sess_test_session()
+        original.date_1904 = true
+        let bytes: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read: SessionFile = match try read_session(move bytes, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert read.date_1904
+        assert read == original
+
+        original.date_1904 = false
+        let bytes2: Vec<u8> = match try write_session(original) {
+            .Ok(b) => b
+            .Err(_) => { assert false; [] }
+        }
+        let read2: SessionFile = match try read_session(move bytes2, SESS_TEST_NS) {
+            .Ok(s) => s
+            .Err(_) => { assert false; sess_test_session() }
+        }
+        assert !read2.date_1904
+    }
+}

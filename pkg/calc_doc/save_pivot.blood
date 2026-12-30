@@ -1,0 +1,2332 @@
+/// Rewrite refreshed PivotTable caches, records, and table definitions, retaining unrelated XML
+/// and relationships.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/pivot.rs` (+ 1 unit test).
+namespace calc_doc
+
+priv const SPV_M: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const SPV_X14: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+priv const SPV_X15: str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+priv const SPV_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const SPV_SHOW_AS_URI: str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}"
+priv const SPV_FILL_DOWN_URI: str = "{2946ED86-A175-432a-8AC1-64E0C546D7DE}"
+priv const SPV_CACHE_NUMBER: str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}"
+
+/// The children of `CT_pivotTableDefinition`, in their schema order (ECMA-376 Part 1, 18.10.1.73).
+priv const SPV_TABLE_CHILDREN: [str; 17] = [
+    "location",
+    "pivotFields",
+    "rowFields",
+    "rowItems",
+    "colFields",
+    "colItems",
+    "pageFields",
+    "dataFields",
+    "formats",
+    "conditionalFormats",
+    "chartFormats",
+    "pivotHierarchies",
+    "pivotTableStyleInfo",
+    "filters",
+    "rowHierarchiesUsage",
+    "colHierarchiesUsage",
+    "extLst",
+]
+
+priv fn spv_bad(part: str, detail: str) -> SaveRefusal {
+    .PivotNotModelled {
+        part: part.clone(),
+        detail: detail.clone(),
+        owner: "dc-8wp",
+    }
+}
+
+/// Refusal when pivot output values are missing during save.
+pub fn save_pivot_missing_output(detail: str) -> SaveRefusal {
+    spv_bad("pivot outputs", detail)
+}
+
+priv fn spv_attr(name: str, value: str, mut out: Vec<u8>) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_byte('=')
+    attribute_value(value, mut out)
+}
+
+priv fn spv_string_attr(name: str, value: str, mut out: Vec<u8>) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_byte('=')
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(value)
+    xstring_attribute(units.view_of(), mut out)
+}
+
+priv fn spv_attrs(values: std.BTreeMap<str, str>, mut out: Vec<u8>) {
+    let entries: Vec<(str, str)> = values.entries_cloned()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, v) = entries[i]
+        if load_pivot_is_text(k) {
+            spv_string_attr(k, v, mut out)
+        } else {
+            spv_attr(k, v, mut out)
+        }
+        i += 1u64
+    }
+}
+
+priv fn spv_f64_str(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn spv_f64_is_int(x: f64) -> bool {
+    std.f64.is_finite(x) && (x - std.f64.trunc(x)) == 0.0
+}
+
+priv fn spv_utf16_len(s: str) -> u64 {
+    let units: u64 = 0u64
+    let at: u64 = 0u64
+    let n: u64 = s.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        units += if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        at += d.len
+    }
+    units
+}
+
+priv fn spv_contains_u32(list: [u32], val: u32) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn spv_is_non_db_field(field: calc_doc_model.PivotCacheField) -> bool {
+    match field.attributes.get_cloned("databaseField") {
+        .Some(v) => v == "0" || v == "false"
+        .None => false
+    }
+}
+
+priv fn spv_item(
+    item: calc_doc_model.PivotItem,
+    unused: bool,
+    calculated: bool,
+    mut out: Vec<u8>,
+) fails { SaveRefusal } {
+    let (kind, value): (str, Option<str>) = match item {
+        .Missing => ("m", .None)
+        .Number { text } => ("n", .Some(text.clone()))
+        .Text { text } => ("s", .Some(text.clone()))
+        .Boolean { value } => ("b", .Some(if value { "1" } else { "0" }))
+        .Date { text } => ("d", .Some(text.clone()))
+        .Error { text } => ("e", .Some(text.clone()))
+        .Index { value } => ("x", .Some("${value}"))
+        .Other { .. } => fail spv_bad("pivot cache", "Unknown cache items cannot be rewritten")
+    }
+    out.push_byte('<')
+    out.push_str(kind)
+    if value is .Some(v) {
+        if kind == "s" {
+            spv_string_attr("v", v, mut out)
+        } else {
+            spv_attr("v", v, mut out)
+        }
+    }
+    if unused {
+        spv_attr("u", "1", mut out)
+    }
+    if calculated {
+        spv_attr("f", "1", mut out)
+    }
+    out.push_str("/>")
+}
+
+priv fn spv_cache_group(
+    field: calc_doc_model.PivotCacheField,
+    mut out: Vec<u8>,
+) fails { SaveRefusal } {
+    let .Some(group) = field.group else { return () }
+    out.push_str("<fieldGroup")
+    spv_attrs(group.attributes, mut out)
+    if group.range is .Some(_) || group.discrete is .Some(_) {
+        out.push_byte('>')
+        if group.range is .Some(range) {
+            out.push_str("<rangePr")
+            spv_attrs(range, mut out)
+            out.push_str("/>")
+        }
+        if group.discrete is .Some(discrete) {
+            out.push_str("<discretePr")
+            spv_attr("count", "${discrete.len()}", mut out)
+            out.push_byte('>')
+            let di: u64 = 0u64
+            while di < discrete.len() {
+                out.push_str("<x v=\"${discrete[di]}\"/>")
+                di += 1u64
+            }
+            out.push_str("</discretePr>")
+        }
+        let items: [calc_doc_model.PivotItem] = match group.numeric_items {
+            .Some(ni) => ni.view_of()
+            .None => field.items.view_of()
+        }
+        out.push_str("<groupItems")
+        spv_attr("count", "${items.len()}", mut out)
+        out.push_byte('>')
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            spv_item(items[ii], false, false, mut out)?
+            ii += 1u64
+        }
+        out.push_str("</groupItems></fieldGroup>")
+    } else {
+        out.push_str("/>")
+    }
+}
+
+priv fn spv_cache_fields(cache: calc_doc_model.PivotCache) -> Vec<u8> fails { SaveRefusal } {
+    let out: Vec<u8> = std.bytes.of_str(
+        "<cacheFields xmlns=\"${SPV_M}\" count=\"${cache.fields.len()}\">",
+    )
+    let fi: u64 = 0u64
+    while fi < cache.fields.len() {
+        let field: view calc_doc_model.PivotCacheField = cache.fields[fi]
+        out.push_str("<cacheField")
+        let a: std.BTreeMap<str, str> = field.attributes.clone()
+        let _ = a.remove("name")
+        spv_attrs(a, mut out)
+        spv_string_attr("name", field.name, mut out)
+        out.push_byte('>')
+        if spv_is_non_db_field(field) {
+            spv_cache_group(field, mut out)?
+            out.push_str("</cacheField>")
+            fi += 1u64
+            continue
+        }
+        out.push_str("<sharedItems")
+        spv_attr("count", "${field.items.len()}", mut out)
+        let missing: bool = false
+        let text: bool = false
+        let number: bool = false
+        let logical: bool = false
+        let err_item: bool = false
+        let long_text: bool = false
+        let all_int: bool = true
+        let min_num: Option<f64> = .None
+        let max_num: Option<f64> = .None
+        let min_date: Option<str> = .None
+        let max_date: Option<str> = .None
+        let ii: u64 = 0u64
+        while ii < field.items.len() {
+            match field.items[ii] {
+                .Missing => missing = true
+                .Text { text: t } => {
+                    text = true
+                    if spv_utf16_len(t) > 255u64 {
+                        long_text = true
+                    }
+                }
+                .Number { text: n } => {
+                    number = true
+                    match try std.num.parse_f64(n) {
+                        .Ok(v) => {
+                            if !spv_f64_is_int(v) {
+                                all_int = false
+                            }
+                            min_num = match min_num {
+                                .Some(cur) => .Some(std.f64.min(cur, v))
+                                .None => .Some(v)
+                            }
+                            max_num = match max_num {
+                                .Some(cur) => .Some(std.f64.max(cur, v))
+                                .None => .Some(v)
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Boolean { .. } => logical = true
+                .Error { .. } => err_item = true
+                .Date { text: d } => {
+                    min_date = match min_date {
+                        .Some(cur) => if d < cur { .Some(d.clone()) } else { .Some(cur) }
+                        .None => .Some(d.clone())
+                    }
+                    max_date = match max_date {
+                        .Some(cur) => if d > cur { .Some(d.clone()) } else { .Some(cur) }
+                        .None => .Some(d.clone())
+                    }
+                }
+                _ => {}
+            }
+            ii += 1u64
+        }
+        let date: bool = min_date is .Some(_)
+        let non_date: bool = missing || text || number || logical || err_item || !date
+        let type_kinds: u32 = (if text { 1u32 } else { 0u32 })
+            + (if number { 1u32 } else { 0u32 })
+            + (if logical { 1u32 } else { 0u32 })
+            + (if err_item { 1u32 } else { 0u32 })
+            + (if date { 1u32 } else { 0u32 })
+        let mixed: bool = type_kinds > 1u32
+        spv_attr("containsInteger", if number && !mixed && all_int { "1" } else { "0" }, mut out)
+        spv_attr("containsBlank", if missing { "1" } else { "0" }, mut out)
+        spv_attr("containsString", if text { "1" } else { "0" }, mut out)
+        spv_attr("containsNumber", if number { "1" } else { "0" }, mut out)
+        spv_attr("containsNonDate", if non_date { "1" } else { "0" }, mut out)
+        spv_attr("containsDate", if date { "1" } else { "0" }, mut out)
+        spv_attr("containsMixedTypes", if mixed { "1" } else { "0" }, mut out)
+        spv_attr("containsSemiMixedTypes", if text || missing { "1" } else { "0" }, mut out)
+        spv_attr("longText", if long_text { "1" } else { "0" }, mut out)
+        if min_num is .Some(mn) {
+            spv_attr("minValue", spv_f64_str(mn), mut out)
+        }
+        if max_num is .Some(mx) {
+            spv_attr("maxValue", spv_f64_str(mx), mut out)
+        }
+        match (min_date, max_date) {
+            (.Some(dmin), .Some(dmax)) => {
+                spv_attr("minDate", dmin, mut out)
+                let max_item: calc_doc_model.PivotItem = calc_doc_model.PivotItem.Date { text: dmax.clone() }
+                let end_str: str = match max_item.date_serial() {
+                    .Some(serial) if spv_f64_is_int(serial) => {
+                        match calc_doc_model.PivotItem.of_date_serial(serial + 1.0) {
+                            .Some(.Date { text: next_d }) => next_d
+                            _ => dmax
+                        }
+                    }
+                    _ => dmax
+                }
+                spv_attr("maxDate", end_str, mut out)
+            }
+            _ => {}
+        }
+        out.push_byte('>')
+        ii = 0u64
+        while ii < field.items.len() {
+            let idx32: u32 = ii.to_u32()
+            spv_item(
+                field.items[ii],
+                spv_contains_u32(field.unused_items.view_of(), idx32),
+                spv_contains_u32(field.formula_items.view_of(), idx32),
+                mut out,
+            )?
+            ii += 1u64
+        }
+        out.push_str("</sharedItems>")
+        spv_cache_group(field, mut out)?
+        out.push_str("</cacheField>")
+        fi += 1u64
+    }
+    out.push_str("</cacheFields>")
+    out
+}
+
+priv fn spv_calculated_items(cache: calc_doc_model.PivotCache) -> Vec<u8> {
+    if cache.calculated_items.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str(
+        "<calculatedItems xmlns=\"${SPV_M}\" count=\"${cache.calculated_items.len()}\">",
+    )
+    let i: u64 = 0u64
+    while i < cache.calculated_items.len() {
+        let ci: view calc_doc_model.PivotCalculatedItem = cache.calculated_items[i]
+        out.push_str("<calculatedItem")
+        if !ci.formula.is_empty() {
+            spv_string_attr("formula", ci.formula, mut out)
+        }
+        out.push_str(
+            "><pivotArea cacheIndex=\"1\" outline=\"0\" fieldPosition=\"0\"><references count=\"1\"><reference field=\"${ci.field}\" count=\"1\"><x v=\"${ci.item}\"/></reference></references></pivotArea></calculatedItem>",
+        )
+        i += 1u64
+    }
+    out.push_str("</calculatedItems>")
+    out
+}
+
+priv fn spv_fields(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str(
+        "<pivotFields xmlns=\"${SPV_M}\" count=\"${table.fields.len()}\">",
+    )
+    let fi: u64 = 0u64
+    while fi < table.fields.len() {
+        let field: view calc_doc_model.PivotField = table.fields[fi]
+        out.push_str("<pivotField")
+        let a: std.BTreeMap<str, str> = field.attributes.clone()
+        let fill_down: Option<str> = a.remove("fillDownLabels")
+        spv_attrs(a, mut out)
+        let ext_opt: Option<Vec<u8>> = match fill_down {
+            .Some(v) => {
+                let ext: Vec<u8> = std.bytes.of_str(
+                    "<extLst><ext uri=\"${SPV_FILL_DOWN_URI}\" xmlns:x14=\"${SPV_X14}\"><x14:pivotField",
+                )
+                spv_attr("fillDownLabels", v, mut ext)
+                ext.push_str("/></ext></extLst>")
+                .Some(move ext)
+            }
+            .None => .None
+        }
+        if field.items.is_empty() && field.sort_measure is .None {
+            match ext_opt {
+                .Some(ext) => {
+                    out.push_byte('>')
+                    out.push_bytes(ext.view_of())
+                    out.push_str("</pivotField>")
+                }
+                .None => out.push_str("/>")
+            }
+            fi += 1u64
+            continue
+        }
+        out.push_byte('>')
+        if !field.items.is_empty() {
+            out.push_str("<items count=\"${field.items.len()}\">")
+            let ii: u64 = 0u64
+            while ii < field.items.len() {
+                let item: view calc_doc_model.PivotFieldItem = field.items[ii]
+                out.push_str("<item")
+                if item.index is .Some(idx) {
+                    spv_attr("x", "${idx}", mut out)
+                }
+                if item.kind != "data" {
+                    spv_attr("t", item.kind, mut out)
+                }
+                if item.hidden { spv_attr("h", "1", mut out) }
+                if item.collapsed { spv_attr("sd", "0", mut out) }
+                if item.missing { spv_attr("m", "1", mut out) }
+                if item.calculated { spv_attr("f", "1", mut out) }
+                if item.caption is .Some(cap) {
+                    spv_string_attr("n", cap, mut out)
+                }
+                out.push_str("/>")
+                ii += 1u64
+            }
+            out.push_str("</items>")
+        }
+        if field.sort_measure is .Some(measure) {
+            let others: Vec<(u32, u64)> = []
+            let all_ok: bool = true
+            let si: u64 = 0u64
+            while si < field.sort_at.len() {
+                let (other, item_id) = field.sort_at[si]
+                let oidx: u64 = other.to_u64()
+                if oidx >= table.fields.len() {
+                    all_ok = false
+                    break
+                }
+                let place_opt: Option<u64> = .None
+                let oitems: [calc_doc_model.PivotFieldItem] = table.fields[oidx].items.view_of()
+                let oi: u64 = 0u64
+                while oi < oitems.len() {
+                    if oitems[oi].kind == "data" && oitems[oi].index == .Some(item_id) {
+                        place_opt = .Some(oi)
+                        break
+                    }
+                    oi += 1u64
+                }
+                match place_opt {
+                    .Some(pl) => others.push((other, pl))
+                    .None => {
+                        all_ok = false
+                        break
+                    }
+                }
+                si += 1u64
+            }
+            if all_ok {
+                out.push_str(
+                    "<autoSortScope><pivotArea dataOnly=\"0\" outline=\"0\" fieldPosition=\"0\"><references count=\"${others.len() + 1u64}\">",
+                )
+                out.push_str(
+                    "<reference field=\"4294967294\" count=\"1\" selected=\"0\"><x v=\"${measure}\"/></reference>",
+                )
+                let oi: u64 = 0u64
+                while oi < others.len() {
+                    out.push_str(
+                        "<reference field=\"${others[oi].0}\" count=\"1\" selected=\"0\"><x v=\"${others[oi].1}\"/></reference>",
+                    )
+                    oi += 1u64
+                }
+                out.push_str("</references></pivotArea></autoSortScope>")
+            }
+        }
+        if ext_opt is .Some(ext) {
+            out.push_bytes(ext.view_of())
+        }
+        out.push_str("</pivotField>")
+        fi += 1u64
+    }
+    out.push_str("</pivotFields>")
+    out
+}
+
+priv fn spv_data_fields(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    if table.data_fields.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str(
+        "<dataFields xmlns=\"${SPV_M}\" count=\"${table.data_fields.len()}\">",
+    )
+    let i: u64 = 0u64
+    while i < table.data_fields.len() {
+        let data: view calc_doc_model.PivotDataField = table.data_fields[i]
+        out.push_str("<dataField")
+        let a: std.BTreeMap<str, str> = data.attributes.clone()
+        let _ = a.remove("name")
+        spv_attrs(a, mut out)
+        if data.name is .Some(name) {
+            spv_string_attr("name", name, mut out)
+        }
+        match data.extended_show {
+            .Some(show) => {
+                out.push_str(
+                    "><extLst><ext uri=\"${SPV_SHOW_AS_URI}\" xmlns:x14=\"${SPV_X14}\"><x14:dataField",
+                )
+                spv_attr("pivotShowAs", show, mut out)
+                out.push_str("/></ext></extLst></dataField>")
+            }
+            .None => out.push_str("/>")
+        }
+        i += 1u64
+    }
+    out.push_str("</dataFields>")
+    out
+}
+
+priv fn spv_axis_fields(name: str, fields: [i32]) -> Vec<u8> {
+    if fields.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str("<${name} xmlns=\"${SPV_M}\" count=\"${fields.len()}\">")
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push_str("<field x=\"${fields[i]}\"/>")
+        i += 1u64
+    }
+    out.push_str("</${name}>")
+    out
+}
+
+priv fn spv_page_fields(pages: [calc_doc_model.PivotPageField]) -> Vec<u8> {
+    if pages.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str("<pageFields xmlns=\"${SPV_M}\" count=\"${pages.len()}\">")
+    let i: u64 = 0u64
+    while i < pages.len() {
+        out.push_str("<pageField fld=\"${pages[i].field}\"")
+        if pages[i].selected_item is .Some(item_idx) {
+            out.push_str(" item=\"${item_idx}\"")
+        }
+        out.push_str(" hier=\"-1\"/>")
+        i += 1u64
+    }
+    out.push_str("</pageFields>")
+    out
+}
+
+priv fn spv_has_wildcard(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '*' || b == '?' || b == '~' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn spv_criteria(condition: calc_doc_model.PivotCondition, label: bool, mut out: Vec<u8>) {
+    let text: str = condition.operand
+    if label && condition.r#test == .Equal && !spv_has_wildcard(text) {
+        out.push_str("<filters><filter")
+        spv_string_attr("val", text, mut out)
+        out.push_str("/></filters>")
+        return ()
+    }
+    let (op1, val1, op2): (Option<str>, str, Option<str>) = match condition.r#test {
+        .Equal => (.None, text.clone(), .None)
+        .NotEqual => (.Some("notEqual"), text.clone(), .None)
+        .Begins => (.None, "${text}*", .None)
+        .NotBegins => (.Some("notEqual"), "${text}*", .None)
+        .Ends => (.None, "*${text}", .None)
+        .NotEnds => (.Some("notEqual"), "*${text}", .None)
+        .Contains => (.None, "*${text}*", .None)
+        .NotContains => (.Some("notEqual"), "*${text}*", .None)
+        .Greater => (.Some("greaterThan"), text.clone(), .None)
+        .GreaterOrEqual => (.Some("greaterThanOrEqual"), text.clone(), .None)
+        .Less => (.Some("lessThan"), text.clone(), .None)
+        .LessOrEqual => (.Some("lessThanOrEqual"), text.clone(), .None)
+        .Between => (.Some("greaterThanOrEqual"), text.clone(), .Some("lessThanOrEqual"))
+        .NotBetween => (.Some("lessThan"), text.clone(), .Some("greaterThan"))
+    }
+    out.push_str("<customFilters")
+    if condition.r#test == .Between {
+        spv_attr("and", "1", mut out)
+    }
+    out.push_byte('>')
+    out.push_str("<customFilter")
+    if op1 is .Some(op) {
+        spv_attr("operator", op, mut out)
+    }
+    spv_string_attr("val", val1, mut out)
+    out.push_str("/>")
+    match (op2, condition.upper) {
+        (.Some(op), .Some(upper)) => {
+            out.push_str("<customFilter")
+            spv_attr("operator", op, mut out)
+            spv_string_attr("val", upper, mut out)
+            out.push_str("/>")
+        }
+        _ => {}
+    }
+    out.push_str("</customFilters>")
+}
+
+priv fn spv_filters(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    if table.filters.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str(
+        "<filters xmlns=\"${SPV_M}\" count=\"${table.filters.len()}\">",
+    )
+    let i: u64 = 0u64
+    while i < table.filters.len() {
+        let filter: view calc_doc_model.PivotFilter = table.filters[i]
+        out.push_str("<filter")
+        spv_attr("fld", "${filter.field}", mut out)
+        let kind: str = match filter.kind {
+            .Label { condition } => "caption${condition.r#test.name()}"
+            .Date { condition } => "date${condition.r#test.date_name()}"
+            .Period { period, .. } => period.clone()
+            .Value { condition } => "value${condition.r#test.name()}"
+            .Top { by, .. } => match by {
+                .Items => "count"
+                .Percent => "percent"
+                .Sum => "sum"
+            }
+            .Unsupported => "unknown"
+        }
+        spv_attr("type", kind, mut out)
+        spv_attr("evalOrder", "-1", mut out)
+        spv_attr("id", "${filter.id}", mut out)
+        if filter.measure is .Some(m) {
+            spv_attr("iMeasureFld", "${m}", mut out)
+        }
+        if filter.kind is .Label { condition } {
+            spv_string_attr("stringValue1", condition.operand, mut out)
+            if condition.upper is .Some(up) {
+                spv_string_attr("stringValue2", up, mut out)
+            }
+        }
+        out.push_str("><autoFilter ref=\"A1\"><filterColumn colId=\"0\">")
+        match filter.kind {
+            .Label { condition } => spv_criteria(condition, true, mut out)
+            .Date { condition } => spv_criteria(condition, false, mut out)
+            .Value { condition } => spv_criteria(condition, false, mut out)
+            .Period { period, days } => {
+                out.push_str("<dynamicFilter")
+                spv_attr("type", period, mut out)
+                if days is .Some((first, end)) {
+                    spv_attr("val", "${first}", mut out)
+                    spv_attr("maxVal", "${end}", mut out)
+                }
+                out.push_str("/>")
+            }
+            .Top { by, smallest, amount } => {
+                out.push_str("<top10")
+                if smallest { spv_attr("top", "0", mut out) }
+                if by == .Percent { spv_attr("percent", "1", mut out) }
+                spv_attr("val", amount, mut out)
+                spv_attr("filterVal", amount, mut out)
+                out.push_str("/>")
+            }
+            .Unsupported => {}
+        }
+        out.push_str("</filterColumn></autoFilter>")
+        if filter.kind is .Date { condition } && condition.whole_days {
+            out.push_str(
+                "<extLst><ext uri=\"{0605FD5F-26C8-4aeb-8148-2DB25E43C511}\" xmlns:x15=\"${SPV_X15}\"><x15:pivotFilter useWholeDay=\"1\"/></ext></extLst>",
+            )
+        }
+        out.push_str("</filter>")
+        i += 1u64
+    }
+    out.push_str("</filters>")
+    out
+}
+
+priv fn spv_col_items(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    if table.col_items.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str(
+        "<colItems xmlns=\"${SPV_M}\" count=\"${table.col_items.len()}\">",
+    )
+    let i: u64 = 0u64
+    while i < table.col_items.len() {
+        let item: view calc_doc_model.PivotAxisItem = table.col_items[i]
+        out.push_str("<i")
+        if item.kind != "data" { spv_attr("t", item.kind, mut out) }
+        if item.repeat != 0u32 { spv_attr("r", "${item.repeat}", mut out) }
+        if item.data_index != 0u32 { spv_attr("i", "${item.data_index}", mut out) }
+        if item.indexes.is_empty() {
+            out.push_str("/>")
+        } else {
+            out.push_byte('>')
+            let xi: u64 = 0u64
+            while xi < item.indexes.len() {
+                out.push_str("<x v=\"${item.indexes[xi]}\"/>")
+                xi += 1u64
+            }
+            out.push_str("</i>")
+        }
+        i += 1u64
+    }
+    out.push_str("</colItems>")
+    out
+}
+
+priv fn spv_row_items(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    if table.row_items.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = std.bytes.of_str(
+        "<rowItems xmlns=\"${SPV_M}\" count=\"${table.row_items.len()}\">",
+    )
+    let i: u64 = 0u64
+    while i < table.row_items.len() {
+        let item: view calc_doc_model.PivotAxisItem = table.row_items[i]
+        out.push_str("<i")
+        if item.kind != "data" { spv_attr("t", item.kind, mut out) }
+        if item.repeat != 0u32 { spv_attr("r", "${item.repeat}", mut out) }
+        if item.data_index != 0u32 { spv_attr("i", "${item.data_index}", mut out) }
+        out.push_byte('>')
+        let xi: u64 = 0u64
+        while xi < item.indexes.len() {
+            out.push_str("<x v=\"${item.indexes[xi]}\"/>")
+            xi += 1u64
+        }
+        out.push_str("</i>")
+        i += 1u64
+    }
+    out.push_str("</rowItems>")
+    out
+}
+
+priv fn spv_location(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("<location xmlns=\"${SPV_M}\"")
+    let a: std.BTreeMap<str, str> = table.location.clone()
+    if table.collapsed {
+        a.insert("firstHeaderRow", "0")
+        a.insert("firstDataRow", "0")
+        a.insert("firstDataCol", "0")
+    }
+    let area: calc_value.GridArea = table.area
+    let ref_str: str = if area.first() == area.last() {
+        a1(area.first().row(), area.first().column())
+    } else {
+        "${a1(area.first().row(), area.first().column())}:${a1(area.last().row(), area.last().column())}"
+    }
+    a.insert("ref", move ref_str)
+    spv_attrs(a, mut out)
+    out.push_str("/>")
+    out
+}
+
+priv fn spv_slice_contains_str(list: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn spv_preflight_allowed_child(parent: str, local: str) -> bool {
+    if parent == "pivotTableDefinition" {
+        return local == "location"
+            || local == "pivotFields"
+            || local == "rowItems"
+            || local == "colItems"
+            || local == "rowFields"
+            || local == "colFields"
+            || local == "pageFields"
+            || local == "dataFields"
+            || local == "pivotTableStyleInfo"
+    }
+    if parent == "dataField" { return local == "extLst" }
+    if parent == "dataFields" { return local == "dataField" }
+    if parent == "pageFields" { return local == "pageField" }
+    if parent == "pivotFields" { return local == "pivotField" }
+    if parent == "pivotField" { return local == "items" || local == "extLst" || local == "autoSortScope" }
+    if parent == "autoSortScope" { return local == "pivotArea" }
+    if parent == "pivotArea" { return local == "references" }
+    if parent == "references" { return local == "reference" }
+    if parent == "reference" { return local == "x" }
+    if parent == "extLst" { return local == "ext" }
+    if parent == "items" { return local == "item" }
+    if parent == "rowFields" || parent == "colFields" { return local == "field" }
+    if parent == "rowItems" || parent == "colItems" { return local == "i" }
+    if parent == "i" { return local == "x" }
+    if parent == "pivotCacheDefinition" { return local == "cacheFields" || local == "cacheSource" }
+    if parent == "cacheSource" { return local == "worksheetSource" }
+    if parent == "cacheFields" { return local == "cacheField" }
+    if parent == "cacheField" { return local == "sharedItems" || local == "fieldGroup" }
+    if parent == "fieldGroup" { return local == "rangePr" || local == "groupItems" || local == "discretePr" }
+    if parent == "discretePr" { return local == "x" }
+    if parent == "sharedItems" || parent == "groupItems" {
+        return local == "n" || local == "s" || local == "b" || local == "e" || local == "m" || local == "d"
+    }
+    if parent == "pivotCacheRecords" { return local == "r" }
+    if parent == "r" {
+        return local == "x" || local == "n" || local == "s" || local == "b" || local == "e" || local == "m" || local == "d"
+    }
+    false
+}
+
+priv fn spv_preflight_allowed_attr(
+    local: str,
+    parent: str,
+    attr: calc_xml.XmlAttribute,
+) -> bool {
+    let attr_local: str = attr.name.local.as_str().to_owned()
+    let attr_val: str = attr.value
+    if local == "location" || local == "pivotField" || local == "cacheField" || local == "dataField" || local == "pivotTableStyleInfo" {
+        return true
+    }
+    if local == "pivotFields"
+        || local == "rowFields"
+        || local == "colFields"
+        || local == "rowItems"
+        || local == "colItems"
+        || local == "items"
+        || local == "cacheFields"
+        || local == "dataFields"
+        || local == "pageFields"
+        || local == "references"
+        || local == "groupItems"
+        || local == "discretePr"
+    {
+        return attr_local == "count"
+    }
+    if local == "cacheSource" { return attr_local == "type" }
+    if local == "worksheetSource" { return attr_local == "ref" || attr_local == "sheet" || attr_local == "name" }
+    if local == "pageField" { return attr_local == "fld" || attr_local == "item" || attr_local == "hier" }
+    if local == "sharedItems" {
+        return attr_local == "count"
+            || attr_local == "containsBlank"
+            || attr_local == "containsString"
+            || attr_local == "containsNumber"
+            || attr_local == "containsNonDate"
+            || attr_local == "containsDate"
+            || attr_local == "containsMixedTypes"
+            || attr_local == "containsSemiMixedTypes"
+            || attr_local == "containsInteger"
+            || attr_local == "minValue"
+            || attr_local == "maxValue"
+            || attr_local == "minDate"
+            || attr_local == "maxDate"
+            || attr_local == "longText"
+    }
+    if local == "autoSortScope" || local == "extLst" { return false }
+    if local == "pivotArea" { return attr_local == "dataOnly" || attr_local == "outline" || attr_local == "fieldPosition" }
+    if local == "reference" { return attr_local == "field" || attr_local == "count" || attr_local == "selected" }
+    if local == "fieldGroup" { return attr_local == "base" || attr_local == "par" }
+    if local == "rangePr" {
+        return attr_local == "groupBy"
+            || attr_local == "startDate"
+            || attr_local == "endDate"
+            || attr_local == "autoStart"
+            || attr_local == "autoEnd"
+            || attr_local == "groupInterval"
+            || attr_local == "startNum"
+            || attr_local == "endNum"
+    }
+    if local == "ext" {
+        return attr_local == "uri" && (attr_val == SPV_FILL_DOWN_URI || attr_val == SPV_SHOW_AS_URI)
+    }
+    if local == "field" { return attr_local == "x" }
+    if local == "item" {
+        return attr_local == "x"
+            || attr_local == "t"
+            || attr_local == "h"
+            || attr_local == "sd"
+            || attr_local == "m"
+            || attr_local == "f"
+            || attr_local == "n"
+    }
+    if local == "i" { return attr_local == "t" || attr_local == "r" || attr_local == "i" }
+    if local == "x" || local == "n" || local == "s" || local == "b" || local == "e" || local == "d" {
+        return attr_local == "v" || (parent == "sharedItems" && (attr_local == "u" || attr_local == "f"))
+    }
+    false
+}
+
+/// Refuse nested metadata the replacement containers cannot conserve. Root siblings stay raw.
+priv fn spv_preflight(xml: calc_xml.XmlPart, containers: [str]) fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let path: Vec<str> = []
+    let active: bool = false
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(v) => v
+            .Err(err) => fail reader_error_to_refusal(err)
+        }
+        let .Some(sp) = sp_opt else { break }
+        match sp.event {
+            .Start(e) => {
+                let local: str = e.name.local.as_str().to_owned()
+                let ns_opt: Option<str> = match e.name.namespace_str() {
+                    .Some(s) => .Some(s.to_owned())
+                    .None => .None
+                }
+                if path.len() == 1u64 {
+                    active = ns_opt == .Some(SPV_M) && spv_slice_contains_str(containers, local)
+                }
+                let in_field_ext: bool = active
+                    && path.len() >= 3u64
+                    && path[path.len() - 1u64] == "ext"
+                    && path[path.len() - 2u64] == "extLst"
+                    && path[path.len() - 3u64] == "pivotField"
+                    && ns_opt == .Some(SPV_X14)
+                    && local == "pivotField"
+                    && {
+                        let ok: bool = true
+                        let ai: u64 = 0u64
+                        while ai < e.attributes.len() {
+                            if !e.attributes[ai].name.local.eq_str("fillDownLabels") {
+                                ok = false
+                                break
+                            }
+                            ai += 1u64
+                        }
+                        ok
+                    }
+                let in_data_ext: bool = active
+                    && path.len() >= 3u64
+                    && path[path.len() - 1u64] == "ext"
+                    && path[path.len() - 2u64] == "extLst"
+                    && path[path.len() - 3u64] == "dataField"
+                    && ns_opt == .Some(SPV_X14)
+                    && local == "dataField"
+                    && {
+                        let ok: bool = true
+                        let ai: u64 = 0u64
+                        while ai < e.attributes.len() {
+                            if !e.attributes[ai].name.local.eq_str("pivotShowAs") {
+                                ok = false
+                                break
+                            }
+                            ai += 1u64
+                        }
+                        ok
+                    }
+                if active && !in_field_ext && !in_data_ext {
+                    let parent: str = if path.is_empty() { "" } else { path[path.len() - 1u64] }
+                    if !spv_preflight_allowed_child(parent, local) || ns_opt != .Some(SPV_M) {
+                        fail spv_bad(
+                            xml.name().to_owned(),
+                            "Nested pivot extensions need a preserving writer before refresh",
+                        )
+                    }
+                    let ai: u64 = 0u64
+                    while ai < e.attributes.len() {
+                        let a: view calc_xml.XmlAttribute = e.attributes[ai]
+                        let alocal: str = a.name.local.as_str().to_owned()
+                        if !spv_preflight_allowed_attr(local, parent, a)
+                            || a.name.namespace_str() is .Some(_)
+                        {
+                            fail spv_bad(
+                                xml.name().to_owned(),
+                                "Nested pivot attribute ${local}@${alocal} cannot be discarded during refresh",
+                            )
+                        }
+                        ai += 1u64
+                    }
+                }
+                path.push(move local)
+            }
+            .End(_) => {
+                let _ = path.try_pop()
+                if path.len() == 1u64 {
+                    active = false
+                }
+            }
+            .Text(t) => {
+                if active && !std.text.trim(t).is_empty() {
+                    fail spv_bad(
+                        xml.name().to_owned(),
+                        "Nested pivot text cannot be discarded during refresh",
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn spv_rewrite(
+    xml: calc_xml.XmlPart,
+    root_name: str,
+    attributes: [(str, Option<str>)],
+    children: std.BTreeMap<str, Vec<u8>>,
+) -> Vec<u8> fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let (_, root_span) = match try reader.root(root_name) {
+        .Ok(r) => r
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    let splice: Splice = Splice.new(xml.bytes())
+    let root: RawTag = RawTag.parse(xml.bytes()[root_span.0..root_span.1])
+    if root.is_empty() {
+        fail spv_bad(xml.name().to_owned(), "An empty pivot definition cannot be rewritten")
+    }
+    let rebuilt_root: Vec<u8> = root.rebuilt(attributes, false)
+    splice.replace(root_span, rebuilt_root.view_of())
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(v) => v
+            .Err(err) => fail reader_error_to_refusal(err)
+        }
+        match sp.event {
+            .Start(e) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(v) => v
+                    .Err(e2) => fail reader_error_to_refusal(e2)
+                }
+                let is_m: bool = match e.name.namespace_str() {
+                    .Some(ns) => ns == SPV_M
+                    .None => false
+                }
+                let local: str = e.name.local.as_str().to_owned()
+                if root_name == "pivotTableDefinition" && is_m {
+                    let here: u64 = 0u64
+                    let found_here: bool = false
+                    while here < 17u64 {
+                        if SPV_TABLE_CHILDREN[here] == local {
+                            found_here = true
+                            break
+                        }
+                        here += 1u64
+                    }
+                    let lim: u64 = if found_here { here } else { 0u64 }
+                    let mi: u64 = 0u64
+                    while mi < lim {
+                        let missing: str = SPV_TABLE_CHILDREN[mi]
+                        if !seen.contains(missing) {
+                            if children.get_cloned(missing) is .Some(bytes) {
+                                splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                                let _ = seen.insert(missing)
+                            }
+                        }
+                        mi += 1u64
+                    }
+                }
+                if root_name == "pivotCacheDefinition"
+                    && !seen.contains("calculatedItems")
+                    && is_m
+                    && (local == "calculatedMembers"
+                        || local == "dimensions"
+                        || local == "measureGroups"
+                        || local == "maps"
+                        || local == "extLst")
+                {
+                    if children.get_cloned("calculatedItems") is .Some(bytes) {
+                        splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                        let _ = seen.insert("calculatedItems")
+                    }
+                }
+                if is_m {
+                    if children.get_cloned(local) is .Some(bytes) {
+                        if !seen.insert(local) {
+                            fail spv_bad(xml.name().to_owned(), "Duplicate pivot metadata containers")
+                        }
+                        splice.replace((sp.span.0, end), bytes.view_of())
+                    }
+                }
+            }
+            .End(_) => {
+                if root_name == "pivotTableDefinition" {
+                    let mi: u64 = 0u64
+                    while mi < 17u64 {
+                        let missing: str = SPV_TABLE_CHILDREN[mi]
+                        if !seen.contains(missing) {
+                            if children.get_cloned(missing) is .Some(bytes) {
+                                splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                                let _ = seen.insert(missing)
+                            }
+                        }
+                        mi += 1u64
+                    }
+                }
+                if root_name == "pivotCacheDefinition" && !seen.contains("calculatedItems") {
+                    if children.get_cloned("calculatedItems") is .Some(bytes) {
+                        splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                        let _ = seen.insert("calculatedItems")
+                    }
+                }
+                break
+            }
+            .Text(_) => {}
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    let ch_entries: Vec<(str, Vec<u8>)> = children.entries_cloned()
+    let ci: u64 = 0u64
+    while ci < ch_entries.len() {
+        if !seen.contains(ch_entries[ci].0) {
+            fail spv_bad(xml.name().to_owned(), "A required pivot metadata container is missing")
+        }
+        ci += 1u64
+    }
+    splice.finish()
+}
+
+priv fn spv_records(
+    xml: calc_xml.XmlPart,
+    cache: calc_doc_model.PivotCache,
+) -> Vec<u8> fails { SaveRefusal } {
+    let .Some(snap_box) = cache.snapshot else {
+        fail spv_bad(cache.part, "No refreshed source records")
+    }
+    let snapshot: view calc_doc_model.PivotSnapshot = snap_box.view()
+    let body_full: Vec<u8> = std.bytes.of_str("<pivotCacheRecords xmlns=\"${SPV_M}\"")
+    spv_attr("count", "${snapshot.records.len()}", mut body_full)
+    body_full.push_byte('>')
+    let body_start: u64 = body_full.len()
+    let ri: u64 = 0u64
+    while ri < snapshot.records.len() {
+        let row: [calc_doc_model.PivotItem] = snapshot.records[ri].view_of()
+        if row.len() != cache.fields.len() {
+            fail spv_bad(cache.part, "A record has an invalid field count")
+        }
+        body_full.push_str("<r xmlns=\"${SPV_M}\">")
+        let ci: u64 = 0u64
+        while ci < row.len() {
+            if !spv_is_non_db_field(cache.fields[ci]) {
+                spv_item(row[ci], false, false, mut body_full)?
+            }
+            ci += 1u64
+        }
+        body_full.push_str("</r>")
+        ri += 1u64
+    }
+    let body_end: u64 = body_full.len()
+    let body: [u8] = body_full.view_range(body_start, body_end)
+    let reader: Reader = Reader.new(xml)
+    let (_, span) = match try reader.root("pivotCacheRecords") {
+        .Ok(r) => r
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    let raw: RawTag = RawTag.parse(xml.bytes()[span.0..span.1])
+    let cnt_ch: [(str, Option<str>); 1] = [("count", .Some("${snapshot.records.len()}"))]
+    let splice: Splice = Splice.new(xml.bytes())
+    let rebuilt_open: Vec<u8> = raw.rebuilt(cnt_ch[0u64..1u64], false)
+    splice.replace(span, rebuilt_open.view_of())
+    if raw.is_empty() {
+        splice.put(body)
+        splice.put(std.bytes.of_str("</").view_of())
+        splice.put(raw.qualified_name())
+        splice.put(std.bytes.of_str(">").view_of())
+        return splice.finish()
+    }
+    let inserted: bool = false
+    let empty_bytes: Vec<u8> = []
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(v) => v
+            .Err(err) => fail reader_error_to_refusal(err)
+        }
+        match sp.event {
+            .Start(e) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(v) => v
+                    .Err(e2) => fail reader_error_to_refusal(e2)
+                }
+                if e.name.is(SPV_M, "r") {
+                    if inserted {
+                        splice.replace((sp.span.0, end), empty_bytes.view_of())
+                    } else {
+                        inserted = true
+                        splice.replace((sp.span.0, end), body)
+                    }
+                } else if !inserted {
+                    splice.replace((sp.span.0, sp.span.0), body)
+                    inserted = true
+                }
+            }
+            .End(_) => {
+                if !inserted {
+                    splice.replace((sp.span.0, sp.span.0), body)
+                }
+                break
+            }
+            .Text(_) => {}
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    splice.finish()
+}
+
+priv fn spv_find_table(tables: [calc_doc_model.PivotTable], part: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].part == part {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spv_count_table_part(tables: [calc_doc_model.PivotTable], part: str) -> u64 {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].part == part {
+            cnt += 1u64
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+priv fn spv_cache_used(
+    after_tables: [calc_doc_model.PivotTable],
+    sliced: std.BTreeSet<u32>,
+    cache: calc_doc_model.PivotCache,
+) -> bool {
+    let i: u64 = 0u64
+    while i < after_tables.len() {
+        if after_tables[i].cache_id == cache.id {
+            return true
+        }
+        i += 1u64
+    }
+    match cache.slicer_id {
+        .Some(sid) => sliced.contains(sid)
+        .None => false
+    }
+}
+
+/// Rewrites changed PivotTables and caches, adds new caches/tables, writes slicer cache IDs,
+/// and drops removed tables and unused caches.
+pub fn save_pivot_finish(
+    package: Package,
+    before: calc_doc_model.PivotState,
+    after: calc_doc_model.PivotState,
+    mut out: Changes,
+    workbook: str,
+    sheets: [LoadedSheet],
+    sliced: std.BTreeSet<u32>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    if before == after {
+        return ()
+    }
+    let before_caches: Vec<(u32, calc_doc_model.PivotCache)> = before.caches.caches.entries_cloned()
+    let bci: u64 = 0u64
+    while bci < before_caches.len() {
+        if !after.caches.caches.contains(before_caches[bci].0) {
+            fail spv_bad("pivot tables", "Removing imported pivot caches is not modelled")
+        }
+        bci += 1u64
+    }
+    let before_tables: Vec<calc_doc_model.PivotTable> = before.tables()
+    let after_tables: Vec<calc_doc_model.PivotTable> = after.tables()
+    spv_remove_tables(package, before_tables.view_of(), after_tables.view_of(), mut out, sheets)?
+    let after_caches: Vec<(u32, calc_doc_model.PivotCache)> = after.caches.caches.entries_cloned()
+    let aci: u64 = 0u64
+    while aci < after_caches.len() {
+        let cache: view calc_doc_model.PivotCache = after_caches[aci].1
+        if cache.snapshot is .Some(_) {
+            let ocj: u64 = 0u64
+            while ocj < after_caches.len() {
+                let other: view calc_doc_model.PivotCache = after_caches[ocj].1
+                if other.id != cache.id {
+                    let same_rec: bool = match cache.records_part {
+                        .Some(p) => other.records_part == .Some(p.clone())
+                        .None => false
+                    }
+                    if other.part == cache.part || same_rec {
+                        fail spv_bad(
+                            cache.part,
+                            "Aliased cache definition or records parts cannot be refreshed independently",
+                        )
+                    }
+                }
+                ocj += 1u64
+            }
+        }
+        aci += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < after_tables.len() {
+        let table: view calc_doc_model.PivotTable = after_tables[ti]
+        let .Some(old_idx) = spv_find_table(before_tables.view_of(), table.part) else {
+            ti += 1u64
+            continue
+        }
+        let old: view calc_doc_model.PivotTable = before_tables[old_idx]
+        if after.caches.caches.get_cloned(table.cache_id) is .Some(cache) {
+            if cache.snapshot is .Some(_) {
+                if spv_count_table_part(after_tables.view_of(), table.part) != 1u64 {
+                    fail spv_bad(table.part, "A pivot definition is shared between worksheets")
+                }
+                let links: Vec<Relationship> = []
+                if package.relationships_of(.Some(table.part.clone())) is .Some(rels) {
+                    let items: [Relationship] = rels.items()
+                    let li: u64 = 0u64
+                    while li < items.len() {
+                        if items[li].kind == "${SPV_REL}/pivotCacheDefinition" {
+                            links.push(items[li].clone())
+                        }
+                        li += 1u64
+                    }
+                }
+                let linked_opt: Option<calc_doc_model.PivotCache> =
+                    if old.cache_id != table.cache_id && !before.caches.caches.contains(table.cache_id) {
+                        before.caches.caches.get_cloned(old.cache_id)
+                    } else {
+                        .Some(cache.clone())
+                    }
+                let link_ok: bool = links.len() == 1u64
+                    && links[0u64].mode == .Internal
+                    && match linked_opt {
+                        .Some(lk) => links[0u64].resolved == .Some(lk.part.clone())
+                        .None => false
+                    }
+                if !link_ok {
+                    fail spv_bad(table.part, "The pivot cache ID and definition relationship disagree")
+                }
+                if linked_opt is .Some(lk) && lk.part != cache.part {
+                    let rm_ids: std.BTreeSet<str> = std.BTreeSet.new()
+                    let _ = rm_ids.insert(links[0u64].id.clone())
+                    save_parts_remove_relationship_ids(package, mut out, table.part, rm_ids)?
+                    let _ = save_parts_ensure_relationship(
+                        package,
+                        mut out,
+                        table.part,
+                        "${SPV_REL}/pivotCacheDefinition",
+                        cache.part,
+                    )?
+                }
+                let pre_xml: calc_xml.XmlPart = save_strings_read_part(package, table.part)?
+                let pre_c: [str; 4] = ["location", "pivotFields", "rowItems", "colItems"]
+                spv_preflight(pre_xml, pre_c[0u64..4u64])?
+            }
+        }
+        if old == table {
+            ti += 1u64
+            continue
+        }
+        let retained: calc_doc_model.PivotTable = table.to_owned()
+        retained.area = old.area
+        retained.collapsed = old.collapsed
+        retained.location = old.location.clone()
+        retained.fields = old.fields.clone()
+        retained.row_items = old.row_items.clone()
+        retained.col_items = old.col_items.clone()
+        retained.row_fields = old.row_fields.clone()
+        retained.column_fields = old.column_fields.clone()
+        let pages_changed: bool = old.page_fields != table.page_fields
+        retained.page_fields = old.page_fields.clone()
+        let filters_changed: bool = old.filters != table.filters
+        retained.filters = old.filters.clone()
+        let data_changed: bool = old.data_fields != table.data_fields
+        if data_changed {
+            retained.data_fields = old.data_fields.clone()
+        }
+        retained.name = old.name.clone()
+        retained.attributes = old.attributes.clone()
+        retained.style = old.style.clone()
+        retained.slicers = old.slicers.clone()
+        let own_cache: bool = !before.caches.caches.contains(table.cache_id)
+        if own_cache {
+            retained.cache_id = old.cache_id
+        }
+        if retained != old
+            || (!own_cache && old.attributes.get_cloned("cacheId") != table.attributes.get_cloned("cacheId"))
+        {
+            fail spv_bad(table.part, "Changing these pivot properties is not modelled")
+        }
+        let ui: u64 = 0u64
+        while ui < old.unsupported.len() {
+            if old.unsupported[ui] == "unsupported value sort" {
+                fail spv_bad(table.part, "An unsupported value-sort scope cannot be rewritten")
+            }
+            if filters_changed && old.unsupported[ui].starts_with("unsupported pivot filter") {
+                fail spv_bad(table.part, "A filter that is not modelled cannot be rewritten")
+            }
+            ui += 1u64
+        }
+        let xml: calc_xml.XmlPart = save_strings_read_part(package, table.part)?
+        let containers: Vec<str> = ["location", "pivotFields", "rowItems", "colItems"]
+        if data_changed { containers.push("dataFields") }
+        if old.row_fields != table.row_fields { containers.push("rowFields") }
+        if old.column_fields != table.column_fields { containers.push("colFields") }
+        if pages_changed { containers.push("pageFields") }
+        spv_preflight(xml, containers.view_of())?
+        let replacements: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+        replacements.insert("location", spv_location(table))
+        replacements.insert("pivotFields", spv_fields(table))
+        replacements.insert("rowItems", spv_row_items(table))
+        if !old.col_items.is_empty() || !table.col_items.is_empty() {
+            replacements.insert("colItems", spv_col_items(table))
+        }
+        if data_changed {
+            replacements.insert("dataFields", spv_data_fields(table))
+        }
+        if old.row_fields != table.row_fields {
+            replacements.insert("rowFields", spv_axis_fields("rowFields", table.row_fields.view_of()))
+        }
+        if old.column_fields != table.column_fields {
+            replacements.insert("colFields", spv_axis_fields("colFields", table.column_fields.view_of()))
+        }
+        if pages_changed {
+            replacements.insert("pageFields", spv_page_fields(table.page_fields.view_of()))
+        }
+        if filters_changed {
+            replacements.insert("filters", spv_filters(table))
+        }
+        if old.style != table.style {
+            replacements.insert("pivotTableStyleInfo", spv_style_info(table))
+        }
+        let attr_keys: std.BTreeSet<str> = std.BTreeSet.new()
+        let old_ae: Vec<(str, str)> = old.attributes.entries_cloned()
+        let ai: u64 = 0u64
+        while ai < old_ae.len() {
+            let _ = attr_keys.insert(old_ae[ai].0.clone())
+            ai += 1u64
+        }
+        let new_ae: Vec<(str, str)> = table.attributes.entries_cloned()
+        ai = 0u64
+        while ai < new_ae.len() {
+            let _ = attr_keys.insert(new_ae[ai].0.clone())
+            ai += 1u64
+        }
+        let settings: Vec<(str, Option<str>)> = []
+        let akeys: Vec<str> = attr_keys.to_vec_cloned()
+        ai = 0u64
+        while ai < akeys.len() {
+            let k: str = akeys[ai]
+            if old.attributes.get_cloned(k) != table.attributes.get_cloned(k) {
+                settings.push((k.clone(), table.attributes.get_cloned(k)))
+            }
+            ai += 1u64
+        }
+        let rewritten: Vec<u8> =
+            spv_rewrite(xml, "pivotTableDefinition", settings.view_of(), replacements)?
+        out.rewritten.insert(table.part.clone(), move rewritten)
+        ti += 1u64
+    }
+
+    // Rewrite existing caches.
+    aci = 0u64
+    while aci < after_caches.len() {
+        let id: u32 = after_caches[aci].0
+        let cache: view calc_doc_model.PivotCache = after_caches[aci].1
+        let .Some(old) = before.caches.caches.get_cloned(id) else {
+            aci += 1u64
+            continue
+        }
+        if old == cache {
+            aci += 1u64
+            continue
+        }
+        let source_changed: bool = cache.source_range != old.source_range
+            || cache.source_sheet != old.source_sheet
+            || cache.source_name != old.source_name
+        let cache_source: Option<Vec<u8>> = if source_changed {
+            if cache.source_sheet is .None && cache.source_name is .None {
+                fail spv_bad(cache.part, "A changed cache source needs a worksheet or a name")
+            }
+            let src: Vec<u8> = std.bytes.of_str(
+                "<cacheSource xmlns=\"${SPV_M}\" type=\"${cache.source_type}\"><worksheetSource",
+            )
+            if cache.source_sheet is .Some(s) { spv_string_attr("sheet", s, mut src) }
+            if cache.source_range is .Some(r) { spv_attr("ref", r, mut src) }
+            if cache.source_name is .Some(n) { spv_string_attr("name", n, mut src) }
+            src.push_str("/></cacheSource>")
+            .Some(move src)
+        } else {
+            .None
+        }
+        let settings_names: [str; 3] = ["refreshOnLoad", "enableRefresh", "missingItemsLimit"]
+        let settled: calc_doc_model.PivotCache = cache.to_owned()
+        let settings: Vec<(str, Option<str>)> = []
+        let sni: u64 = 0u64
+        while sni < 3u64 {
+            let sname: str = settings_names[sni].clone()
+            match old.attributes.get_cloned(sname) {
+                .Some(v) => settled.attributes.insert(sname.clone(), move v)
+                .None => { let _ = settled.attributes.remove(sname) }
+            }
+            if cache.attributes.get_cloned(sname) != old.attributes.get_cloned(sname) {
+                settings.push((sname.clone(), cache.attributes.get_cloned(sname)))
+            }
+            sni += 1u64
+        }
+        settled.slicer_id = old.slicer_id
+        settled.source_range = old.source_range.clone()
+        settled.source_sheet = old.source_sheet.clone()
+        settled.source_name = old.source_name.clone()
+        if settled == old {
+            let xml: calc_xml.XmlPart = save_strings_read_part(package, cache.part)?
+            let ch_map: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+            if cache_source is .Some(cs) {
+                let pre_cs: [str; 1] = ["cacheSource"]
+                spv_preflight(xml, pre_cs[0u64..1u64])?
+                ch_map.insert("cacheSource", move cs)
+            }
+            let bytes: Vec<u8> = spv_rewrite(xml, "pivotCacheDefinition", settings.view_of(), ch_map)?
+            out.rewritten.insert(cache.part.clone(), move bytes)
+            aci += 1u64
+            continue
+        }
+        let .Some(snap_box) = cache.snapshot else {
+            fail spv_bad(cache.part, "Discarding refreshed cache records is not modelled")
+        }
+        let snapshot: view calc_doc_model.PivotSnapshot = snap_box.view()
+        if snapshot.origin is .DataModel { .. } {
+            let retained: calc_doc_model.PivotCache = cache.to_owned()
+            retained.snapshot = old.snapshot.clone()
+            if retained != old {
+                fail spv_bad(cache.part, "Changing this model-pivot cache is not modelled")
+            }
+            aci += 1u64
+            continue
+        }
+        let retained: calc_doc_model.PivotCache = cache.to_owned()
+        retained.record_count = old.record_count
+        retained.fields = old.fields.clone()
+        retained.snapshot = old.snapshot.clone()
+        retained.slicer_id = old.slicer_id
+        retained.source_range = old.source_range.clone()
+        retained.source_sheet = old.source_sheet.clone()
+        retained.source_name = old.source_name.clone()
+        retained.calculated_items = old.calculated_items.clone()
+        let rnames: [str; 2] = ["refreshOnLoad", "enableRefresh"]
+        let rni: u64 = 0u64
+        while rni < 2u64 {
+            let rn: str = rnames[rni].clone()
+            match old.attributes.get_cloned(rn) {
+                .Some(v) => retained.attributes.insert(rn.clone(), move v)
+                .None => { let _ = retained.attributes.remove(rn) }
+            }
+            rni += 1u64
+        }
+        if retained.attributes.get_cloned("missingItemsLimit") != old.attributes.get_cloned("missingItemsLimit") {
+            let lim_ok: bool = match retained.attributes.get_cloned("missingItemsLimit") {
+                .None => true
+                .Some(v) => v == "0" || v == "32500"
+            }
+            if !lim_ok {
+                fail spv_bad(cache.part, "This item retention setting is not modelled")
+            }
+            match old.attributes.get_cloned("missingItemsLimit") {
+                .Some(v) => retained.attributes.insert("missingItemsLimit", move v)
+                .None => { let _ = retained.attributes.remove("missingItemsLimit") }
+            }
+        }
+        if retained != old {
+            fail spv_bad(cache.part, "Changing this cache source is not modelled")
+        }
+        let xml: calc_xml.XmlPart = save_strings_read_part(package, cache.part)?
+        if cache_source is .Some(_) {
+            let pre2: [str; 2] = ["cacheFields", "cacheSource"]
+            spv_preflight(xml, pre2[0u64..2u64])?
+        } else {
+            let pre1: [str; 1] = ["cacheFields"]
+            spv_preflight(xml, pre1[0u64..1u64])?
+        }
+        let ch_map: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+        ch_map.insert("cacheFields", spv_cache_fields(cache)?)
+        if cache_source is .Some(cs) {
+            ch_map.insert("cacheSource", move cs)
+        }
+        if cache.calculated_items != old.calculated_items {
+            ch_map.insert("calculatedItems", spv_calculated_items(cache))
+        }
+        let refresh_on_load: str = cache.attributes.get_cloned("refreshOnLoad") ?? "0"
+        let root_attrs: [(str, Option<str>); 8] = [
+            ("recordCount", .Some("${snapshot.records.len()}")),
+            ("missingItemsLimit", cache.attributes.get_cloned("missingItemsLimit")),
+            ("refreshOnLoad", .Some(move refresh_on_load)),
+            ("enableRefresh", cache.attributes.get_cloned("enableRefresh")),
+            ("invalid", .Some("0")),
+            ("refreshedBy", .None),
+            ("refreshedDate", .None),
+            ("refreshedDateIso", .None),
+        ]
+        let bytes: Vec<u8> =
+            spv_rewrite(xml, "pivotCacheDefinition", root_attrs[0u64..8u64], ch_map)?
+        out.rewritten.insert(cache.part.clone(), move bytes)
+        let .Some(rec_part_v) = cache.records_part else {
+            fail spv_bad(cache.part, "Creating a missing records relationship is not modelled")
+        }
+        let rec_part: str = rec_part_v.clone()
+        let rec_xml: calc_xml.XmlPart = save_strings_read_part(package, rec_part)?
+        let pre_r: [str; 1] = ["r"]
+        spv_preflight(rec_xml, pre_r[0u64..1u64])?
+        out.rewritten.insert(rec_part, spv_records(rec_xml, cache)?)
+        aci += 1u64
+    }
+
+    spv_add_new(package, before, after, before_tables.view_of(), after_tables.view_of(), mut out, workbook, sheets, sliced)?
+
+    // Slicer cache number extension.
+    let empty_fb: Vec<u8> = []
+    aci = 0u64
+    while aci < after_caches.len() {
+        let id: u32 = after_caches[aci].0
+        let cache: view calc_doc_model.PivotCache = after_caches[aci].1
+        let known: Option<u32> = match before.caches.caches.get_cloned(id) {
+            .Some(oc) => oc.slicer_id
+            .None => .None
+        }
+        if cache.slicer_id is .Some(num) {
+            if known != .Some(num) && spv_cache_used(after_tables.view_of(), sliced, cache) {
+                let cxml: calc_xml.XmlPart =
+                    save_parts_current_part(package, out, cache.part, empty_fb.view_of())?
+                let body: Vec<u8> =
+                    std.bytes.of_str("<x14:pivotCacheDefinition pivotCacheId=\"${num}\"/>")
+                let bytes: Vec<u8> = save_sparkline_extension(
+                    cxml,
+                    "pivotCacheDefinition",
+                    SPV_CACHE_NUMBER,
+                    "xmlns:x14=\"${SPV_X14}\"",
+                    .Some(move body),
+                )?
+                save_parts_put_part(package, mut out, cache.part, move bytes)
+            }
+        }
+        aci += 1u64
+    }
+    spv_drop_unused_caches(
+        package,
+        before,
+        after,
+        before_tables.view_of(),
+        after_tables.view_of(),
+        mut out,
+        workbook,
+        sliced,
+    )?
+}
+
+priv fn spv_drop_unused_caches(
+    package: Package,
+    before: calc_doc_model.PivotState,
+    after: calc_doc_model.PivotState,
+    before_tables: [calc_doc_model.PivotTable],
+    after_tables: [calc_doc_model.PivotTable],
+    mut out: Changes,
+    workbook: str,
+    sliced: std.BTreeSet<u32>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let before_caches: Vec<(u32, calc_doc_model.PivotCache)> = before.caches.caches.entries_cloned()
+    let unused: Vec<(u32, calc_doc_model.PivotCache)> = []
+    let bi: u64 = 0u64
+    while bi < before_caches.len() {
+        let id: u32 = before_caches[bi].0
+        let read_before: bool = false
+        let ti: u64 = 0u64
+        while ti < before_tables.len() {
+            if before_tables[ti].cache_id == id {
+                read_before = true
+                break
+            }
+            ti += 1u64
+        }
+        let still_used: bool = match after.caches.caches.get_cloned(id) {
+            .Some(c) => spv_cache_used(after_tables, sliced, c)
+            .None => false
+        }
+        if read_before && !still_used {
+            unused.push((id, before_caches[bi].1.clone()))
+        }
+        bi += 1u64
+    }
+    if unused.is_empty() {
+        return ()
+    }
+    let parts_list: [Part] = package.parts()
+    let pi: u64 = 0u64
+    while pi < parts_list.len() {
+        let lower: str = std.text.ascii_lower_str(parts_list[pi].name().to_owned())
+        if std.text.contains(lower, "/slicercaches/") || std.text.contains(lower, "/timelinecaches/") {
+            return ()
+        }
+        pi += 1u64
+    }
+    let empty_fb: Vec<u8> = []
+    let empty_bytes: Vec<u8> = []
+    let ui: u64 = 0u64
+    while ui < unused.len() {
+        let id: u32 = unused[ui].0
+        let cache: view calc_doc_model.PivotCache = unused[ui].1
+        let shared: bool = false
+        let oi: u64 = 0u64
+        while oi < before_caches.len() {
+            let oid: u32 = before_caches[oi].0
+            let held: view calc_doc_model.PivotCache = before_caches[oi].1
+            if oid != id {
+                if held.part == cache.part || (cache.records_part is .Some(_) && held.records_part == cache.records_part) {
+                    shared = true
+                    break
+                }
+            }
+            oi += 1u64
+        }
+        if shared {
+            ui += 1u64
+            continue
+        }
+        let links: std.BTreeSet<str> = std.BTreeSet.new()
+        if package.relationships_of(.Some(workbook.clone())) is .Some(wrels) {
+            let items: [Relationship] = wrels.items()
+            let li: u64 = 0u64
+            while li < items.len() {
+                if items[li].resolved == .Some(cache.part.clone()) {
+                    let _ = links.insert(items[li].id.clone())
+                }
+                li += 1u64
+            }
+        }
+        let xml: calc_xml.XmlPart = save_parts_current_part(package, out, workbook, empty_fb.view_of())?
+        let reader: Reader = Reader.new(xml)
+        let splice: Splice = Splice.new(xml.bytes())
+        let list_start: Option<u64> = .None
+        let entries: u64 = 0u64
+        let gone: Vec<(u64, u64)> = []
+        loop {
+            let sp_opt: Option<Spanned> = match try reader.next() {
+                .Ok(v) => v
+                .Err(err) => fail reader_error_to_refusal(err)
+            }
+            let .Some(sp) = sp_opt else { break }
+            if sp.event is .Start(e) {
+                if e.name.is(SPV_M, "pivotCaches") {
+                    list_start = .Some(sp.span.0)
+                } else if e.name.is(SPV_M, "pivotCache") {
+                    let ours: bool = false
+                    let ai: u64 = 0u64
+                    while ai < e.attributes.len() {
+                        if e.attributes[ai].name.is(SPV_REL, "id") && links.contains(e.attributes[ai].value) {
+                            ours = true
+                            break
+                        }
+                        ai += 1u64
+                    }
+                    let end: u64 = match try reader.element_end() {
+                        .Ok(v) => v
+                        .Err(e2) => fail reader_error_to_refusal(e2)
+                    }
+                    entries += 1u64
+                    if ours {
+                        gone.push((sp.span.0, end))
+                    }
+                }
+            }
+        }
+        if list_start is .Some(start) && !gone.is_empty() {
+            if entries == gone.len() {
+                let r2: Reader = Reader.new(xml)
+                loop {
+                    let sp_opt: Option<Spanned> = match try r2.next() {
+                        .Ok(v) => v
+                        .Err(err) => fail reader_error_to_refusal(err)
+                    }
+                    let .Some(sp) = sp_opt else { break }
+                    if sp.span.0 == start && sp.event is .Start(_) {
+                        let end: u64 = match try r2.element_end() {
+                            .Ok(v) => v
+                            .Err(e2) => fail reader_error_to_refusal(e2)
+                        }
+                        splice.replace((start, end), empty_bytes.view_of())
+                        break
+                    }
+                }
+            } else {
+                let gi: u64 = 0u64
+                while gi < gone.len() {
+                    splice.replace(gone[gi], empty_bytes.view_of())
+                    gi += 1u64
+                }
+            }
+            save_parts_put_part(package, mut out, workbook, splice.finish())
+            save_parts_remove_relationship_ids(package, mut out, workbook, links)?
+            let parts_to_rm: Vec<str> = [cache.part.clone()]
+            if cache.records_part is .Some(rp) {
+                parts_to_rm.push(rp.clone())
+            }
+            let rmi: u64 = 0u64
+            while rmi < parts_to_rm.len() {
+                let p: str = parts_to_rm[rmi]
+                if package.relationships_of(.Some(p.clone())) is .Some(own) {
+                    let own_part: str = own.part().to_owned()
+                    out.removed.push(own_part.clone())
+                    let _ = out.rewritten.remove(own_part)
+                }
+                save_controls_remove_part(package, mut out, p)?
+                rmi += 1u64
+            }
+        }
+        ui += 1u64
+    }
+}
+
+priv fn spv_remove_tables(
+    package: Package,
+    before_tables: [calc_doc_model.PivotTable],
+    after_tables: [calc_doc_model.PivotTable],
+    mut out: Changes,
+    sheets: [LoadedSheet],
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let empty_bytes: Vec<u8> = []
+    let empty_add: Vec<(str, str)> = []
+    let bi: u64 = 0u64
+    while bi < before_tables.len() {
+        let old: view calc_doc_model.PivotTable = before_tables[bi]
+        if spv_find_table(after_tables, old.part) is .Some(_) {
+            bi += 1u64
+            continue
+        }
+        if spv_count_table_part(before_tables, old.part) != 1u64 {
+            fail spv_bad(old.part, "A pivot definition shared between worksheets cannot be removed")
+        }
+        if out.contains_removed(old.part) {
+            bi += 1u64
+            continue
+        }
+        let sheet_part_opt: Option<str> = .None
+        let si: u64 = 0u64
+        while si < sheets.len() {
+            if sheets[si].id() == old.area.sheet() {
+                sheet_part_opt = .Some(sheets[si].part().name().to_owned())
+                break
+            }
+            si += 1u64
+        }
+        let .Some(sheet_part) = sheet_part_opt else {
+            fail spv_bad(old.part, "The removed pivot's worksheet is unavailable")
+        }
+        let rels: str = match try std.text.rsplit_once(sheet_part, "/") {
+            .Ok(p) => "${p.before}/_rels/${p.after}.rels"
+            .Err(_) => "_rels/${sheet_part}.rels"
+        }
+        let empty_rels: Vec<u8> = std.bytes.of_str(
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+        )
+        let xml: calc_xml.XmlPart = save_parts_current_part(package, out, rels, empty_rels.view_of())?
+        let reader: Reader = Reader.new(xml)
+        let splice: Splice = Splice.new(xml.bytes())
+        let found: bool = false
+        loop {
+            let sp_opt: Option<Spanned> = match try reader.next() {
+                .Ok(v) => v
+                .Err(err) => fail reader_error_to_refusal(err)
+            }
+            let .Some(sp) = sp_opt else { break }
+            if sp.event is .Start(e) && e.name.local.eq_str("Relationship") {
+                let not_ext: bool = match e.attribute("TargetMode") {
+                    .Some(v) => v != "External"
+                    .None => true
+                }
+                let is_pt: bool = match e.attribute("Type") {
+                    .Some(t) => t.ends_with("/pivotTable")
+                    .None => false
+                }
+                let matches_target: bool = match e.attribute("Target") {
+                    .Some(tv) => {
+                        let target: str = tv.to_owned()
+                        let ok: bool = false
+                        if package.relationships_of(.Some(sheet_part.clone())) is .Some(srels) {
+                            let ritems: [Relationship] = srels.items()
+                            let ri: u64 = 0u64
+                            while ri < ritems.len() {
+                                if ritems[ri].target == target && ritems[ri].resolved == .Some(old.part.clone()) {
+                                    ok = true
+                                    break
+                                }
+                                ri += 1u64
+                            }
+                        }
+                        ok
+                    }
+                    .None => false
+                }
+                if not_ext && is_pt && matches_target {
+                    let end: u64 = match try reader.element_end() {
+                        .Ok(v) => v
+                        .Err(e2) => fail reader_error_to_refusal(e2)
+                    }
+                    splice.replace((sp.span.0, end), empty_bytes.view_of())
+                    found = true
+                }
+            }
+        }
+        if !found {
+            fail spv_bad(old.part, "The worksheet has no relationship to the removed pivot")
+        }
+        save_parts_put_part(package, mut out, rels, splice.finish())
+        let content: calc_xml.XmlPart = match out.content_types {
+            .Some(bytes) => calc_xml.XmlPart.new(
+                CONTENT_TYPES_ENTRY,
+                bytes.clone(),
+                calc_xml.XmlLimits.default(),
+            )
+            .None => match try package.content_types_xml() {
+                .Ok(x) => x
+                .Err(error) => fail SaveRefusal.Part { part: CONTENT_TYPES_ENTRY, error }
+            }
+        }
+        let ct_bytes: Vec<u8> = save_parts_content_types(content, .Some(old.part.clone()), empty_add.view_of())?
+        out.content_types = .Some(move ct_bytes)
+        if package.relationships_of(.Some(old.part.clone())) is .Some(own) {
+            out.removed.push(own.part().to_owned())
+        }
+        let _ = out.rewritten.remove(old.part)
+        out.removed.push(old.part.clone())
+        bi += 1u64
+    }
+}
+
+/// Validates that `after` can be serialized cleanly relative to `before`.
+pub fn save_pivot_check(
+    package: Package,
+    before: calc_doc_model.PivotState,
+    after: calc_doc_model.PivotState,
+    workbook: str,
+    sheets: [LoadedSheet],
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let known: calc_doc_model.PivotState = calc_doc_model.PivotState {
+        caches: after.caches.clone(),
+        sheets: std.BTreeMap.new(),
+    }
+    let after_sheets: Vec<(calc_value.SheetId, calc_doc_model.SheetPivots)> =
+        after.sheets.entries_cloned()
+    let i: u64 = 0u64
+    while i < after_sheets.len() {
+        let (sid, sp) = after_sheets[i]
+        let keep: bool = before.sheets.contains(sid) || sp.tables.is_empty() || {
+            let found: bool = false
+            let si: u64 = 0u64
+            while si < sheets.len() {
+                if sheets[si].id() == sid {
+                    found = true
+                    break
+                }
+                si += 1u64
+            }
+            found
+        }
+        if keep {
+            known.sheets.insert(sid, sp.clone())
+        }
+        i += 1u64
+    }
+    let dummy: Changes = Changes.default()
+    let empty_sliced: std.BTreeSet<u32> = std.BTreeSet.new()
+    save_pivot_finish(package, before, known, mut dummy, workbook, sheets, empty_sliced)?
+}
+
+priv fn spv_append_collection(
+    package: Package,
+    mut out: Changes,
+    part: str,
+    root: str,
+    name: str,
+    entry: [u8],
+    before: [str],
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let empty_fb: Vec<u8> = []
+    let xml: calc_xml.XmlPart = save_parts_current_part(package, out, part, empty_fb.view_of())?
+    let reader: Reader = Reader.new(xml)
+    let (_, root_span) = match try reader.root(root) {
+        .Ok(r) => r
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    let root_tag: RawTag = RawTag.parse(xml.bytes()[root_span.0..root_span.1])
+    let children: Vec<Vec<u8>> = []
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(v) => v
+            .Err(err) => fail reader_error_to_refusal(err)
+        }
+        match sp.event {
+            .Start(e) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(v) => v
+                    .Err(e2) => fail reader_error_to_refusal(e2)
+                }
+                if e.name.is(SPV_M, name) {
+                    let child: Vec<u8> =
+                        RawTag.parse(xml.bytes()[sp.span.0..sp.span.1]).with_inherited_namespaces(root_tag)
+                    child.push_bytes(xml.bytes()[sp.span.1..end])
+                    children.push(move child)
+                }
+            }
+            .End(_) => break
+            .Text(_) => {}
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+    if children.len() > 1u64 {
+        fail spv_bad(part, "Duplicate pivot collections cannot be extended")
+    }
+    let bytes: Vec<u8> = if !children.is_empty() {
+        let container: calc_xml.XmlPart =
+            calc_xml.XmlPart.new(part, children[0u64].clone(), calc_xml.XmlLimits.default())
+        save_parts_append_root(container, entry)?
+    } else {
+        let b: Vec<u8> = std.bytes.of_str("<${name} xmlns=\"${SPV_M}\">")
+        b.push_bytes(entry)
+        b.push_str("</${name}>")
+        b
+    }
+    let final_bytes: Vec<u8> = save_parts_root_child(xml, root, name, bytes.view_of(), before)?
+    save_parts_put_part(package, mut out, part, move final_bytes)
+}
+
+priv fn spv_fresh_cache(
+    cache: calc_doc_model.PivotCache,
+    records_id: Option<str>,
+) -> Vec<u8> fails { SaveRefusal } {
+    let out: Vec<u8> = std.bytes.of_str(
+        "<pivotCacheDefinition xmlns=\"${SPV_M}\" xmlns:r=\"${SPV_REL}\"",
+    )
+    if records_id is .Some(rid) {
+        let .Some(snap_box) = cache.snapshot else {
+            fail spv_bad(cache.part, "A new cache needs actual source records")
+        }
+        spv_attr("r:id", rid, mut out)
+        spv_attr("recordCount", "${snap_box.view().records.len()}", mut out)
+    }
+    let base_attrs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    base_attrs.insert("saveData", if records_id is .Some(_) { "1" } else { "0" })
+    let rol: bool = match cache.attributes.get_cloned("refreshOnLoad") {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+    base_attrs.insert("refreshOnLoad", if rol { "1" } else { "0" })
+    base_attrs.insert("createdVersion", "6")
+    base_attrs.insert("refreshedVersion", "6")
+    base_attrs.insert("minRefreshableVersion", "3")
+    spv_attrs(base_attrs, mut out)
+    if cache.attributes.get_cloned("refreshedBy") is .Some(user) {
+        spv_string_attr("refreshedBy", user, mut out)
+    }
+    if cache.attributes.get_cloned("refreshedDate") is .Some(date) {
+        spv_attr("refreshedDate", date, mut out)
+    }
+    if cache.attributes.get_cloned("enableRefresh") is .Some(er) && (er == "0" || er == "false") {
+        spv_attr("enableRefresh", "0", mut out)
+    }
+    if cache.attributes.get_cloned("missingItemsLimit") is .Some(lim) {
+        spv_attr("missingItemsLimit", lim, mut out)
+    }
+    out.push_str("><cacheSource type=\"worksheet\"><worksheetSource")
+    match (cache.source_sheet, cache.source_range) {
+        (.Some(sheet), .Some(range)) => {
+            spv_string_attr("sheet", sheet, mut out)
+            spv_attr("ref", range, mut out)
+        }
+        _ => {
+            if cache.source_name is .Some(name) {
+                spv_string_attr("name", name, mut out)
+                if cache.source_sheet is .Some(sheet) {
+                    spv_string_attr("sheet", sheet, mut out)
+                }
+            } else {
+                fail spv_bad(cache.part, "New pivots need an explicit worksheet source")
+            }
+        }
+    }
+    out.push_str("/></cacheSource>")
+    let cf: Vec<u8> = spv_cache_fields(cache)?
+    out.push_bytes(cf.view_of())
+    let ci: Vec<u8> = spv_calculated_items(cache)
+    out.push_bytes(ci.view_of())
+    out.push_str("</pivotCacheDefinition>")
+    out
+}
+
+/// Serialize a legacy source cache through the same definition and record writers used on save.
+pub fn save_pivot_legacy_cache_parts(
+    cache: calc_doc_model.PivotCache,
+) -> (Vec<u8>, Option<Vec<u8>>) fails { SaveRefusal } {
+    let .Some(part) = cache.records_part else {
+        return (spv_fresh_cache(cache, .None)?, .None)
+    }
+    let definition: Vec<u8> = spv_fresh_cache(cache, .Some("rId1"))?
+    let empty: calc_xml.XmlPart = calc_xml.XmlPart.new(
+        part,
+        std.bytes.of_str("<pivotCacheRecords xmlns=\"${SPV_M}\" count=\"0\"/>"),
+        calc_xml.XmlLimits.default(),
+    )
+    let rec: Vec<u8> = spv_records(empty, cache)?
+    (move definition, .Some(move rec))
+}
+
+priv fn spv_style_info(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    let .Some(style) = table.style else { return [] }
+    let out: Vec<u8> = std.bytes.of_str("<pivotTableStyleInfo xmlns=\"${SPV_M}\"")
+    let settings: std.BTreeMap<str, str> = style.attributes.clone()
+    let name: Option<str> = settings.remove("name")
+    spv_attrs(settings, mut out)
+    if name is .Some(n) {
+        spv_string_attr("name", n, mut out)
+    }
+    out.push_str("/>")
+    out
+}
+
+priv fn spv_fresh_table(table: calc_doc_model.PivotTable) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("<pivotTableDefinition xmlns=\"${SPV_M}\"")
+    let a: std.BTreeMap<str, str> = table.attributes.clone()
+    let _ = a.remove("name")
+    spv_attrs(a, mut out)
+    spv_string_attr("name", table.name, mut out)
+    out.push_byte('>')
+    let loc: Vec<u8> = spv_location(table)
+    out.push_bytes(loc.view_of())
+    let flds: Vec<u8> = spv_fields(table)
+    out.push_bytes(flds.view_of())
+    if !table.row_fields.is_empty() {
+        let rf: Vec<u8> = spv_axis_fields("rowFields", table.row_fields.view_of())
+        out.push_bytes(rf.view_of())
+    }
+    let ri: Vec<u8> = spv_row_items(table)
+    out.push_bytes(ri.view_of())
+    if !table.column_fields.is_empty() {
+        let cf: Vec<u8> = spv_axis_fields("colFields", table.column_fields.view_of())
+        out.push_bytes(cf.view_of())
+    }
+    if !table.col_items.is_empty() {
+        let ci: Vec<u8> = spv_col_items(table)
+        out.push_bytes(ci.view_of())
+    }
+    let pf: Vec<u8> = spv_page_fields(table.page_fields.view_of())
+    out.push_bytes(pf.view_of())
+    let df: Vec<u8> = spv_data_fields(table)
+    out.push_bytes(df.view_of())
+    let st: Vec<u8> = spv_style_info(table)
+    out.push_bytes(st.view_of())
+    let flt: Vec<u8> = spv_filters(table)
+    out.push_bytes(flt.view_of())
+    out.push_str("</pivotTableDefinition>")
+    out
+}
+
+priv fn spv_add_new(
+    package: Package,
+    before: calc_doc_model.PivotState,
+    after: calc_doc_model.PivotState,
+    before_tables: [calc_doc_model.PivotTable],
+    after_tables: [calc_doc_model.PivotTable],
+    mut out: Changes,
+    workbook: str,
+    sheets: [LoadedSheet],
+    sliced: std.BTreeSet<u32>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let after_caches: Vec<(u32, calc_doc_model.PivotCache)> = after.caches.caches.entries_cloned()
+    let after_pc: [str; 6] = [
+        "smartTagPr",
+        "smartTagTypes",
+        "webPublishing",
+        "fileRecoveryPr",
+        "webPublishObjects",
+        "extLst",
+    ]
+    let ci: u64 = 0u64
+    while ci < after_caches.len() {
+        let id: u32 = after_caches[ci].0
+        let cache: view calc_doc_model.PivotCache = after_caches[ci].1
+        if !before.caches.caches.contains(id) && spv_cache_used(after_tables, sliced, cache) {
+            if package.part(cache.part) is .Some(_) {
+                fail spv_bad(cache.part, "The new cache part name is already used")
+            }
+            let .Some(records_part_v) = cache.records_part else {
+                fail spv_bad(cache.part, "A new cache needs a records part")
+            }
+            let records_part: str = records_part_v.clone()
+            if package.part(records_part) is .Some(_) {
+                fail spv_bad(records_part, "The new records part name is already used")
+            }
+            let record_id: str = save_parts_ensure_relationship(
+                package,
+                mut out,
+                cache.part,
+                "${SPV_REL}/pivotCacheRecords",
+                records_part,
+            )?
+            let def_bytes: Vec<u8> = spv_fresh_cache(cache, .Some(move record_id))?
+            save_parts_put_part(package, mut out, cache.part, move def_bytes)
+            let empty_rec: calc_xml.XmlPart = calc_xml.XmlPart.new(
+                records_part,
+                std.bytes.of_str("<pivotCacheRecords xmlns=\"${SPV_M}\" count=\"0\"/>"),
+                calc_xml.XmlLimits.default(),
+            )
+            let rec_bytes: Vec<u8> = spv_records(empty_rec, cache)?
+            save_parts_put_part(package, mut out, records_part, move rec_bytes)
+            save_parts_ensure_content_type(
+                package,
+                mut out,
+                cache.part,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml",
+            )?
+            save_parts_ensure_content_type(
+                package,
+                mut out,
+                records_part,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml",
+            )?
+            let rel: str = save_parts_ensure_relationship(
+                package,
+                mut out,
+                workbook,
+                "${SPV_REL}/pivotCacheDefinition",
+                cache.part,
+            )?
+            let entry: Vec<u8> = std.bytes.of_str(
+                "<pivotCache xmlns=\"${SPV_M}\" xmlns:r=\"${SPV_REL}\" cacheId=\"${id}\"",
+            )
+            spv_attr("r:id", rel, mut entry)
+            entry.push_str("/>")
+            spv_append_collection(
+                package,
+                mut out,
+                workbook,
+                "workbook",
+                "pivotCaches",
+                entry.view_of(),
+                after_pc[0u64..6u64],
+            )?
+        }
+        ci += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < after_tables.len() {
+        let table: view calc_doc_model.PivotTable = after_tables[ti]
+        if spv_find_table(before_tables, table.part) is .None {
+            let source_part_opt: Option<str> = .None
+            let si: u64 = 0u64
+            while si < sheets.len() {
+                if sheets[si].id() == table.area.sheet() {
+                    source_part_opt = .Some(sheets[si].part().name().to_owned())
+                    break
+                }
+                si += 1u64
+            }
+            let .Some(source_part) = source_part_opt else {
+                fail spv_bad(table.part, "The destination worksheet is unavailable")
+            }
+            let share_count: u64 = 0u64
+            si = 0u64
+            while si < sheets.len() {
+                if sheets[si].part().name() == source_part {
+                    share_count += 1u64
+                }
+                si += 1u64
+            }
+            if share_count != 1u64 || package.part(table.part) is .Some(_) {
+                fail spv_bad(table.part, "A pivot definition or destination part is shared")
+            }
+            let .Some(cache) = after.caches.caches.get_cloned(table.cache_id) else {
+                fail spv_bad(table.part, "The new pivot cache is unavailable")
+            }
+            if cache.snapshot is .None {
+                fail spv_bad(table.part, "The new pivot cache has no records")
+            }
+            save_parts_put_part(package, mut out, table.part, spv_fresh_table(table))
+            let _ = save_parts_ensure_relationship(
+                package,
+                mut out,
+                table.part,
+                "${SPV_REL}/pivotCacheDefinition",
+                cache.part,
+            )?
+            save_parts_ensure_content_type(
+                package,
+                mut out,
+                table.part,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml",
+            )?
+            let _ = save_parts_ensure_relationship(
+                package,
+                mut out,
+                source_part,
+                "${SPV_REL}/pivotTable",
+                table.part,
+            )?
+        }
+        ti += 1u64
+    }
+}
+
+test "date_items_are_flagged_as_dates" {
+    let field: calc_doc_model.PivotCacheField = calc_doc_model.PivotCacheField {
+        name: "Month",
+        shared_items: .None,
+        group: .None,
+        unused_items: [],
+        formula_items: [],
+        items: [
+            .Date { text: "2024-02-15T00:00:00" },
+            .Date { text: "2024-01-15T00:00:00" },
+        ],
+        attributes: std.BTreeMap.new(),
+    }
+    let cache: calc_doc_model.PivotCache = calc_doc_model.PivotCache {
+        id: 1u32,
+        part: "",
+        records_part: .None,
+        record_count: .None,
+        source_type: "worksheet",
+        source_connection_id: .None,
+        source_sheet: .None,
+        source_range: .None,
+        source_name: .None,
+        source_part: .None,
+        fields: [move field],
+        calculated_items: [],
+        attributes: std.BTreeMap.new(),
+        unsupported: [],
+        slicer_id: .None,
+        snapshot: .None,
+    }
+    let bytes: Vec<u8> = match try spv_cache_fields(cache) {
+        .Ok(b) => b
+        .Err(_) => { assert false; [] }
+    }
+    let xml: str = bytes.into_str_lossy()
+    assert std.text.contains(xml, "containsDate=\"1\"")
+    assert std.text.contains(xml, "containsNonDate=\"0\"")
+    assert std.text.contains(xml, "containsNumber=\"0\"")
+    assert std.text.contains(xml, "containsMixedTypes=\"0\"")
+    assert std.text.contains(xml, "minDate=\"2024-01-15T00:00:00\"")
+    assert std.text.contains(xml, "maxDate=\"2024-02-16T00:00:00\"")
+}

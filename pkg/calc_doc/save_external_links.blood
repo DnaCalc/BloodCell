@@ -1,0 +1,428 @@
+/// Preserve the link parts and relationship identities while rewriting their saved targets.
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/external_links.rs`.
+namespace calc_doc
+
+priv const SEL_LINK_PATH: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath"
+priv const SEL_OFFICE: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const SEL_CONTENT: str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"
+priv const SEL_RELATIONSHIPS: str =
+    "http://schemas.openxmlformats.org/package/2006/relationships"
+
+priv fn sel_invalid(part: str, message: str) -> SaveRefusal {
+    SaveRefusal.InvalidPart {
+        part: part.clone(),
+        detail: message.clone(),
+    }
+}
+
+priv fn sel_contains_str(list: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The link's part with the values of `book` in place of the ones it had.
+priv fn sel_with_values(
+    xml: calc_xml.XmlPart,
+    part: str,
+    book: calc_doc_model.ExternalBook,
+) -> Vec<u8> fails { SaveRefusal } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_str("<sheetDataSet>")
+    let idx: u64 = 0u64
+    while idx < book.sheets.len() {
+        let sheet: calc_doc_model.ExternalSheet = book.sheets[idx]
+        if sheet.cached {
+            let failed: str = if sheet.refresh_error { " refreshError=\"1\"" } else { "" }
+            data.push_str("<sheetData sheetId=\"${idx}\"${failed}>")
+            let places: Vec<(u32, u32)> = sheet.cells.keys_cloned()
+            let blanks: Vec<(u32, u32)> = sheet.blanks.to_vec_cloned()
+            let bi: u64 = 0u64
+            while bi < blanks.len() {
+                places.push(blanks[bi])
+                bi += 1u64
+            }
+            places.sort_by({ a, b =>
+                if a.0 != b.0 {
+                    std.Ord.cmp(a.0, b.0)
+                } else {
+                    std.Ord.cmp(a.1, b.1)
+                }
+            })
+            let pi: u64 = 0u64
+            while pi < places.len() {
+                let row_num: u32 = places[pi].0
+                data.push_str("<row r=\"${row_num}\">")
+                while pi < places.len() && places[pi].0 == row_num {
+                    let at: (u32, u32) = places[pi]
+                    let place: str = a1(at.0, at.1)
+                    match sheet.cells.get_cloned(at) {
+                        .None => {
+                            data.push_str("<cell r=\"${place}\"/>")
+                        }
+                        .Some(val) => {
+                            let (kind, text) = match val {
+                                .Number { value } => ("", xml_number(value.get()))
+                                .Text { value } => {
+                                    let encoded: Vec<u8> = []
+                                    xstring(value.text().utf16_code_units(), mut encoded)
+                                    (" t=\"str\"", encoded.into_str_lossy())
+                                }
+                                .Logical { value } => {
+                                    (" t=\"b\"", if value { "1" } else { "0" })
+                                }
+                                .Error { code } => {
+                                    (" t=\"e\"", code.excel_spelling())
+                                }
+                                .Image { .. } => {
+                                    (" t=\"e\"", "#VALUE!")
+                                }
+                            }
+                            data.push_str("<cell r=\"${place}\"${kind}><v>${text}</v></cell>")
+                        }
+                    }
+                    pi += 1u64
+                }
+                data.push_str("</row>")
+            }
+            data.push_str("</sheetData>")
+        }
+        idx += 1u64
+    }
+    data.push_str("</sheetDataSet>")
+    let data_bytes: Vec<u8> = data.into_vec()
+    let reader: Reader = Reader.new(xml)
+    let splice: Splice = Splice.new(xml.bytes())
+    let after: Option<u64> = .None
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        let .Start(element) = sp.event else { continue }
+        if element.name.is(MAIN_NAMESPACE, "sheetDataSet") {
+            let end: u64 = match try reader.element_end() {
+                .Ok(v) => v
+                .Err(e2) => fail reader_error_to_refusal(e2)
+            }
+            splice.replace((sp.span.0, end), data_bytes.view_of())
+            return splice.finish()
+        }
+        if element.name.is(MAIN_NAMESPACE, "sheetNames")
+            || element.name.is(MAIN_NAMESPACE, "definedNames")
+        {
+            let end: u64 = match try reader.element_end() {
+                .Ok(v) => v
+                .Err(e2) => fail reader_error_to_refusal(e2)
+            }
+            after = .Some(end)
+        }
+    }
+    let .Some(at) = after else {
+        fail sel_invalid(part, "External book names no sheets")
+    }
+    splice.replace((at, at), data_bytes.view_of())
+    splice.finish()
+}
+
+priv fn sel_any_cached(sheets: [calc_doc_model.ExternalSheet]) -> bool {
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if sheets[i].cached {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn save_external_links_rewrite(
+    package: Package,
+    workbook: str,
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    mut parts_map: std.BTreeMap<str, Vec<u8>>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let model_books: Vec<(u32, calc_doc_model.ExternalBook)> = model.definitions().external_books()
+    let changes: Vec<(u32, calc_doc_model.ExternalBook, calc_doc_model.ExternalBook)> = []
+    let mi: u64 = 0u64
+    while mi < model_books.len() {
+        let number: u32 = model_books[mi].0
+        let new_book: calc_doc_model.ExternalBook = model_books[mi].1.clone()
+        if base.definitions().external_book(number) is .Some(old_v) {
+            let old_book: calc_doc_model.ExternalBook = old_v.to_owned()
+            if old_book.target != new_book.target
+                || old_book.absolute_target != new_book.absolute_target
+                || old_book.sheets != new_book.sheets
+            {
+                changes.push((number, move old_book, move new_book))
+            }
+        }
+        mi += 1u64
+    }
+    if changes.len() == 0u64 {
+        return
+    }
+    let link_parts: Vec<Option<str>> = match try external_link_parts(package, workbook) {
+        .Ok(lp) => lp
+        .Err(error) => fail sel_invalid(workbook, error.display())
+    }
+    let ci: u64 = 0u64
+    while ci < changes.len() {
+        let number: u32 = changes[ci].0
+        let old: calc_doc_model.ExternalBook = changes[ci].1.clone()
+        let new_book: calc_doc_model.ExternalBook = changes[ci].2.clone()
+        let idx: u64 = (number - 1u32).to_u64()
+        let part: str = if idx < link_parts.len() {
+            match link_parts[idx] {
+                .Some(p) => p.clone()
+                .None => fail sel_invalid(workbook, "External book is missing its link part")
+            }
+        } else {
+            fail sel_invalid(workbook, "External book is missing its link part")
+        }
+        if old.target == new_book.target && old.absolute_target == new_book.absolute_target {
+            let xml: calc_xml.XmlPart = save_strings_read_part(package, part)?
+            parts_map.insert(part.clone(), sel_with_values(xml, part, new_book)?)
+            ci += 1u64
+            continue
+        }
+        let .Some(relationships) = package.relationships_of(.Some(part.clone())) else {
+            fail sel_invalid(part, "External book is missing its relationships")
+        }
+        let .Some(new_target) = new_book.target else {
+            fail sel_invalid(part, "External book is missing its replacement target")
+        }
+        // Every externalLinkPath relationship in this part is a URL for the same source.
+        let ids: Vec<str> = []
+        let rel_items: [Relationship] = relationships.items()
+        let ri: u64 = 0u64
+        while ri < rel_items.len() {
+            if rel_items[ri].kind == SEL_LINK_PATH && rel_items[ri].mode == .External {
+                ids.push(rel_items[ri].id.clone())
+            }
+            ri += 1u64
+        }
+        if ids.len() == 0u64 {
+            fail sel_invalid(part, "External book is missing its link-target relationship")
+        }
+        let rels_part: str = relationships.part().to_owned()
+        let rel_xml: calc_xml.XmlPart = save_strings_read_part(package, rels_part)?
+        let rel_bytes: [u8] = rel_xml.bytes()
+        let reader: Reader = Reader.new(rel_xml)
+        let splice: Splice = Splice.new(rel_bytes)
+        loop {
+            let sp_opt: Option<Spanned> = match try reader.next() {
+                .Ok(v) => v
+                .Err(e) => fail reader_error_to_refusal(e)
+            }
+            let .Some(sp) = sp_opt else { break }
+            if sp.event is .Start(element) {
+                if element.name.is(SEL_RELATIONSHIPS, "Relationship") {
+                    if element.attribute("Id") is .Some(id) {
+                        if sel_contains_str(ids.view_of(), id.to_owned()) {
+                            let tag: RawTag = RawTag.parse(rel_bytes[sp.span.0..sp.span.1])
+                            let ch: [(str, Option<str>); 1] = [("Target", .Some(new_target.clone()))]
+                            let rebuilt: Vec<u8> = tag.rebuilt(ch[0u64..1u64], tag.is_empty())
+                            splice.replace(sp.span, rebuilt.view_of())
+                        }
+                    }
+                }
+            }
+        }
+        parts_map.insert(rels_part, splice.finish())
+        let xml: calc_xml.XmlPart = save_strings_read_part(package, part)?
+        if sel_any_cached(new_book.sheets.view_of()) {
+            parts_map.insert(part.clone(), sel_with_values(xml, part, new_book)?)
+        } else if sel_any_cached(old.sheets.view_of()) {
+            let r2: Reader = Reader.new(xml)
+            let s2: Splice = Splice.new(xml.bytes())
+            loop {
+                let sp_opt: Option<Spanned> = match try r2.next() {
+                    .Ok(v) => v
+                    .Err(e) => fail reader_error_to_refusal(e)
+                }
+                let .Some(sp) = sp_opt else { break }
+                if sp.event is .Start(element) {
+                    if element.name.is(MAIN_NAMESPACE, "sheetDataSet") {
+                        let end: u64 = match try r2.element_end() {
+                            .Ok(v) => v
+                            .Err(e2) => fail reader_error_to_refusal(e2)
+                        }
+                        s2.replace((sp.span.0, end), [])
+                    }
+                }
+            }
+            parts_map.insert(part, s2.finish())
+        }
+        ci += 1u64
+    }
+}
+
+/// Writes the links that the package does not have yet: a part for each, named by the workbook in
+/// the order of their numbers.
+pub fn save_external_links_add(
+    package: Package,
+    workbook: str,
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let model_books: Vec<(u32, calc_doc_model.ExternalBook)> = model.definitions().external_books()
+    let new_books: Vec<(u32, calc_doc_model.ExternalBook)> = []
+    let mi: u64 = 0u64
+    while mi < model_books.len() {
+        let num: u32 = model_books[mi].0
+        if base.definitions().external_book(num) is .None {
+            new_books.push(model_books[mi].clone())
+        }
+        mi += 1u64
+    }
+    if new_books.len() == 0u64 || base.definitions().has_unread_external_books() {
+        return
+    }
+    let folder: str = match try std.text.rfind(workbook, "/") {
+        .Ok(pos) => {
+            let wbs: [u8] = workbook
+            "${std.text.from_utf8_lossy(wbs[0u64..pos])}/"
+        }
+        .Err(_) => ""
+    }
+    let references: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ni: u64 = 0u64
+    while ni < new_books.len() {
+        let book: calc_doc_model.ExternalBook = new_books[ni].1
+        let n: u32 = 1u32
+        let file: str = ""
+        let part: str = ""
+        loop {
+            let f: str = "externalLinks/externalLink${n}.xml"
+            let p: str = "${folder}${f}"
+            let taken: bool = !(package.part(p) is .None)
+            if !taken {
+                let ai: u64 = 0u64
+                while ai < out.added.len() {
+                    if out.added[ai].0 == p {
+                        taken = true
+                        break
+                    }
+                    ai += 1u64
+                }
+            }
+            if !taken {
+                file = f
+                part = p
+                break
+            }
+            n += 1u32
+        }
+        let names: Vec<u8> = std.bytes.of_str("<sheetNames>")
+        let si: u64 = 0u64
+        while si < book.sheets.len() {
+            names.push_str("<sheetName val=")
+            attribute_value(book.sheets[si].name, mut names)
+            names.push_str("/>")
+            si += 1u64
+        }
+        names.push_str("</sheetNames>")
+        let names_str: str = names.into_str_lossy()
+        let target: str = book.target ?? ""
+        out.added.push((part.clone(), []))
+        let link_id: str = save_parts_ensure_external_relationship(
+            package,
+            mut out,
+            part,
+            SEL_LINK_PATH,
+            target,
+        )?
+        let xml_text: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<externalLink xmlns=\"${MAIN_NAMESPACE}\"><externalBook xmlns:r=\"${SEL_OFFICE}\" r:id=\"${link_id}\">${names_str}</externalBook></externalLink>"
+        let xml: calc_xml.XmlPart = calc_xml.XmlPart.new(
+            part,
+            std.bytes.of_str(xml_text),
+            calc_xml.XmlLimits.default(),
+        )
+        let content: Vec<u8> = sel_with_values(xml, part, book)?
+        let ai: u64 = 0u64
+        while ai < out.added.len() {
+            if out.added[ai].0 == part {
+                out.added[ai].1 = move content
+                break
+            }
+            ai += 1u64
+        }
+        save_parts_ensure_content_type(package, mut out, part, SEL_CONTENT)?
+        let ref_id: str = save_parts_ensure_relationship_target(
+            package,
+            mut out,
+            workbook,
+            EXTERNAL_LINK,
+            file,
+            .Internal,
+        )?
+        references.push_str("<externalReference xmlns:r=\"${SEL_OFFICE}\" r:id=\"${ref_id}\"/>")
+        ni += 1u64
+    }
+    let refs_str: str = references.into_str_lossy()
+    let wb_xml: calc_xml.XmlPart = save_parts_current_part(package, out, workbook, [])?
+    let wb_bytes: [u8] = wb_xml.bytes()
+    let reader: Reader = Reader.new(wb_xml)
+    let splice: Splice = Splice.new(wb_bytes)
+    let after: Option<u64> = .None
+    let listed: Option<u64> = .None
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        let .Start(element) = sp.event else { continue }
+        if element.name.is(MAIN_NAMESPACE, "externalReferences") {
+            let end: u64 = match try reader.element_end() {
+                .Ok(v) => v
+                .Err(e2) => fail reader_error_to_refusal(e2)
+            }
+            listed = std.bytes.rfind_byte(wb_bytes[0u64..end], '<')
+        } else if element.name.is(MAIN_NAMESPACE, "sheets")
+            || element.name.is(MAIN_NAMESPACE, "functionGroups")
+        {
+            let end: u64 = match try reader.element_end() {
+                .Ok(v) => v
+                .Err(e2) => fail reader_error_to_refusal(e2)
+            }
+            after = .Some(end)
+        }
+    }
+    match (listed, after) {
+        (.Some(at), _) => {
+            splice.replace((at, at), std.bytes.of_str(refs_str).view_of())
+        }
+        (.None, .Some(at)) => {
+            let block: Vec<u8> = std.bytes.of_str("<externalReferences>${refs_str}</externalReferences>")
+            splice.replace((at, at), block.view_of())
+        }
+        _ => fail sel_invalid(workbook, "The workbook has no sheets")
+    }
+    let finished: Vec<u8> = splice.finish()
+    let added_idx: Option<u64> = .None
+    let ai: u64 = 0u64
+    while ai < out.added.len() {
+        if out.added[ai].0 == workbook {
+            added_idx = .Some(ai)
+            break
+        }
+        ai += 1u64
+    }
+    match added_idx {
+        .Some(idx) => out.added[idx].1 = move finished
+        .None => out.rewritten.insert(workbook.clone(), move finished)
+    }
+}

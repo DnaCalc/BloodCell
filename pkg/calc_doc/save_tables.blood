@@ -1,0 +1,1218 @@
+/// Authored table (`xl/tables/table*.xml` ListObject) rewrites, table `autoFilter`, sort state,
+/// calculated column & totals formulas, query table field synchronization, and worksheet
+/// `tableParts` updates.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/tables.rs`.
+namespace calc_doc
+
+priv const SAVE_TABLES_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"
+priv const SAVE_TABLES_REL_ATTR: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+priv fn st_area(a: calc_value.GridArea) -> str {
+    "${a1(a.first().row(), a.first().column())}:${a1(a.last().row(), a.last().column())}"
+}
+
+priv fn st_sources(xml: calc_xml.XmlPart, name: str) -> Vec<Vec<u8>> fails { SaveRefusal } {
+    match try element_sources(xml, { e => e.name.is(MAIN_NAMESPACE, name) }) {
+        .Ok(v) => v
+        .Err(err) => fail reader_error_to_refusal(err)
+    }
+}
+
+priv fn st_record(
+    move bytes: Vec<u8>,
+    part_name: str,
+    root_local: str,
+) -> (calc_xml.XmlPart, calc_xml.XmlElement, (u64, u64)) fails { SaveRefusal } {
+    let part: calc_xml.XmlPart = calc_xml.XmlPart.new(part_name, move bytes, calc_xml.XmlLimits.default())
+    let reader: Reader = Reader.new(part)
+    let (el, span) = match try reader.root(root_local) {
+        .Ok(r) => r
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    (move part, move el, span)
+}
+
+priv fn st_root(
+    xml: calc_xml.XmlPart,
+    table: calc_doc_model.Table,
+    empty: bool,
+) -> Vec<u8> fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let (_, span) = match try reader.root("table") {
+        .Ok(r) => r
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let tag: RawTag = RawTag.parse(xml.bytes()[span.0..span.1])
+    let changes: [(str, Option<str>); 6] = [
+        ("id", .Some("${table.id}")),
+        ("ref", .Some(st_area(table.area))),
+        ("headerRowCount", .Some("${table.header_rows}")),
+        ("totalsRowCount", .Some("${table.totals_rows}")),
+        ("insertRow", if empty { .Some("1") } else { .None }),
+        ("totalsRowShown", .Some(if table.totals_rows > 0u32 { "1" } else { "0" })),
+    ]
+    let t1: Vec<u8> = tag.rebuilt(changes[0u64..6u64], tag.is_empty())
+    let name_units: Vec<u16> = std.utf16.utf8_to_utf16(table.name)
+    let t2: Vec<u8> = RawTag.parse(t1.view_of()).rebuilt_xstring("name", name_units.view_of(), false)
+    let disp_units: Vec<u16> = std.utf16.utf8_to_utf16(table.display_name)
+    let t3: Vec<u8> =
+        RawTag.parse(t2.view_of()).rebuilt_xstring("displayName", disp_units.view_of(), false)
+    let t4: Vec<u8> = if table.words.comment.is_empty() {
+        let rt: RawTag = RawTag.parse(t3.view_of())
+        let rm: [(str, Option<str>); 1] = [("comment", .None)]
+        rt.rebuilt(rm[0u64..1u64], rt.is_empty())
+    } else {
+        let cunits: Vec<u16> = std.utf16.utf8_to_utf16(table.words.comment)
+        RawTag.parse(t3.view_of()).rebuilt_xstring("comment", cunits.view_of(), false)
+    }
+    let splice: Splice = Splice.new(xml.bytes())
+    splice.replace(span, t4.view_of())
+    splice.finish()
+}
+
+/// The record of the table's last sort; empty where there is none.
+priv fn st_sort_state(table: calc_doc_model.Table) -> Vec<u8> {
+    let first: calc_value.CellKey = table.area.first()
+    let last: calc_value.CellKey = table.area.last()
+    let top: u32 = first.row() + table.header_rows
+    if last.row() < table.totals_rows {
+        return []
+    }
+    let bottom: u32 = last.row() - table.totals_rows
+    if table.sorted.is_empty() || top > bottom {
+        return []
+    }
+    let out: str = "<sortState xmlns=\"${MAIN_NAMESPACE}\" ref=\"${a1(top, first.column())}:${a1(bottom, last.column())}\">"
+    let i: u64 = 0u64
+    while i < table.sorted.len() {
+        let (col_off, desc) = table.sorted[i]
+        let col: u32 = first.column() + col_off
+        let d_attr: str = if desc { " descending=\"1\"" } else { "" }
+        out.push("<sortCondition${d_attr} ref=\"${a1(top, col)}:${a1(bottom, col)}\"/>")
+        i += 1u64
+    }
+    out.push("</sortState>")
+    std.bytes.of_str(out)
+}
+
+/// The record of a sort that the model doesn't hold (by color, list, case, or columns), updated
+/// for the place and columns `table` has now.
+priv fn st_kept_sort_state(
+    xml: calc_xml.XmlPart,
+    was: str,
+    table: calc_doc_model.Table,
+) -> Vec<u8> fails { SaveRefusal } {
+    let states: Vec<Vec<u8>> = st_sources(xml, "sortState")?
+    if states.is_empty() {
+        return []
+    }
+    let first: calc_value.CellKey = table.area.first()
+    let last: calc_value.CellKey = table.area.last()
+    let top: u32 = first.row() + table.header_rows
+    if last.row() < table.totals_rows {
+        return []
+    }
+    let bottom: u32 = last.row() - table.totals_rows
+    if top > bottom {
+        return []
+    }
+    let .Some((_, left, _, _)) = area_address(was) else { return [] }
+    let col_srcs: Vec<Vec<u8>> = st_sources(xml, "tableColumn")?
+    let columns_were: Vec<Option<u32>> = []
+    let ci: u64 = 0u64
+    while ci < col_srcs.len() {
+        let (_, el, _) = st_record(col_srcs[ci].clone(), "table-sort.xml", "tableColumn")?
+        let id_opt: Option<u32> = match el.attribute("id") {
+            .Some(s) => {
+                let p: Option<u32> = try std.num.parse_u32(s.to_owned())
+                p
+            }
+            .None => .None
+        }
+        columns_were.push(id_opt)
+        ci += 1u64
+    }
+    let (state_part, about, _) = st_record(states[0u64].clone(), "table-sort.xml", "sortState")?
+    if about.attribute("columnSort") is .Some(cs) && (cs == "1" || cs == "true") {
+        return []
+    }
+    let keys: Vec<u8> = []
+    let conds: Vec<Vec<u8>> = st_sources(state_part, "sortCondition")?
+    let ki: u64 = 0u64
+    while ki < conds.len() {
+        let (kpart, kabout, kspan) = st_record(conds[ki].clone(), "table-sort.xml", "sortCondition")?
+        let col_idx_opt: Option<u64> = match kabout.attribute("ref") {
+            .Some(rv) => match area_address(rv.to_owned()) {
+                .Some((_, from_c, _, to_c)) if from_c == to_c && from_c >= left => {
+                    let rel: u64 = (from_c - left).to_u64()
+                    if rel < columns_were.len() {
+                        match columns_were[rel] {
+                            .Some(cid) => {
+                                let pos: Option<u64> = .None
+                                let ti: u64 = 0u64
+                                while ti < table.column_ids.len() {
+                                    if table.column_ids[ti] == cid {
+                                        pos = .Some(ti)
+                                        break
+                                    }
+                                    ti += 1u64
+                                }
+                                pos
+                            }
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            .None => .None
+        }
+        if col_idx_opt is .Some(col_pos) {
+            let col: u32 = first.column() + col_pos.to_u32()
+            let tag: RawTag = RawTag.parse(kpart.bytes()[kspan.0..kspan.1])
+            let ch: [(str, Option<str>); 1] = [("ref", .Some("${a1(top, col)}:${a1(bottom, col)}"))]
+            let rebuilt: Vec<u8> = tag.rebuilt(ch[0u64..1u64], tag.is_empty())
+            let splice: Splice = Splice.new(kpart.bytes())
+            splice.replace(kspan, rebuilt.view_of())
+            let fin: Vec<u8> = splice.finish()
+            keys.push_bytes(fin.view_of())
+        }
+        ki += 1u64
+    }
+    if keys.is_empty() {
+        return []
+    }
+    let after_cond: [str; 1] = ["extLst"]
+    let next_bytes: Vec<u8> = save_parts_root_child(
+        state_part,
+        "sortState",
+        "sortCondition",
+        keys.view_of(),
+        after_cond[0u64..1u64],
+    )?
+    let state2: calc_xml.XmlPart = state_part.with_bytes(move next_bytes)
+    let r2: Reader = Reader.new(state2)
+    let (_, span2) = match try r2.root("sortState") {
+        .Ok(r) => r
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let tag2: RawTag = RawTag.parse(state2.bytes()[span2.0..span2.1])
+    let ch2: [(str, Option<str>); 1] = [
+        ("ref", .Some("${a1(top, first.column())}:${a1(bottom, last.column())}")),
+    ]
+    let rebuilt2: Vec<u8> = tag2.rebuilt(ch2[0u64..1u64], false)
+    let splice2: Splice = Splice.new(state2.bytes())
+    splice2.replace(span2, rebuilt2.view_of())
+    splice2.finish()
+}
+
+/// The formula of each column with a `custom` total.
+priv fn st_totals_formulas(
+    table: calc_doc_model.Table,
+    model: calc_doc_model.ModelRoot,
+) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(table.columns.len())
+    let i: u64 = 0u64
+    while i < table.columns.len() {
+        out.push(model.totals_formula(table, i))
+        i += 1u64
+    }
+    out
+}
+
+/// The `tableColumn` `part` with `source` in its child `name`, or without that child.
+priv fn st_formula_child(
+    part: calc_xml.XmlPart,
+    name: str,
+    source: Option<str>,
+    after: [str],
+    model: calc_doc_model.ModelRoot,
+) -> Vec<u8> fails { SaveRefusal } {
+    let old: Vec<Vec<u8>> = st_sources(part, name)?
+    let formula: Vec<u8> = []
+    let .Some(src) = source else {
+        if old.is_empty() {
+            return std.slice.to_vec(part.bytes())
+        }
+        return save_parts_root_child(part, "tableColumn", name, formula.view_of(), after)?
+    }
+    if !old.is_empty() {
+        let xml: calc_xml.XmlPart =
+            calc_xml.XmlPart.new("column-formula.xml", old[0u64].clone(), calc_xml.XmlLimits.default())
+        let r: Reader = Reader.new(xml)
+        let (_, span) = match try r.root(name) {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let empty_ch: Vec<(str, Option<str>)> = []
+        let open_bytes: Vec<u8> = RawTag.parse(xml.bytes()[span.0..span.1]).rebuilt(empty_ch.view_of(), false)
+        formula.push_bytes(open_bytes.view_of())
+    } else {
+        formula.push_str("<${name} xmlns=\"${MAIN_NAMESPACE}\">")
+    }
+    let tag_qname: Vec<u8> = std.slice.to_vec(RawTag.parse(formula.view_of()).qualified_name())
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(src)
+    let text: calc_value.ExcelText = calc_value.ExcelText.from_utf16_code_units(move units)
+    let input: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.new(move text) {
+        .Ok(f) => f
+        .Err(_) => fail SaveRefusal.InvalidPart {
+            part: part.name().to_owned(),
+            detail: "The formula of a table column is empty",
+        }
+    }
+    let defs: view calc_doc_model.Definitions = model.definitions()
+    let names_vec: Vec<calc_doc_model.DefinedName> = defs.names()
+    let links_vec: Vec<(u32, str)> = defs.external_file_names()
+    let form: FileForm = match try file_form_with_links(input, names_vec.view_of(), links_vec.view_of()) {
+        .Ok(f) => f
+        .Err(err) => fail SaveRefusal.InvalidPart {
+            part: part.name().to_owned(),
+            detail: "The formula of a table column has no file form: ${err}",
+        }
+    }
+    xstring(form.text.view_of(), mut formula)
+    formula.push_str("</")
+    formula.push_bytes(tag_qname.view_of())
+    formula.push_byte('>')
+    save_parts_root_child(part, "tableColumn", name, formula.view_of(), after)?
+}
+
+/// The columns of `table` in its part `xml`.
+priv fn st_columns(
+    xml: calc_xml.XmlPart,
+    table: calc_doc_model.Table,
+    model: calc_doc_model.ModelRoot,
+) -> Vec<u8> fails { SaveRefusal } {
+    let records: Vec<Vec<u8>> = st_sources(xml, "tableColumn")?
+    let used: std.BTreeSet<u32> = std.BTreeSet.new()
+    let record_ids: Vec<u32> = []
+    let record_names: Vec<Option<str>> = []
+    let ri: u64 = 0u64
+    while ri < records.len() {
+        let part: calc_xml.XmlPart =
+            calc_xml.XmlPart.new("table-column.xml", records[ri].clone(), calc_xml.XmlLimits.default())
+        let r: Reader = Reader.new(part)
+        let sp: Spanned = match try r.expect() {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let name: Option<str> = .None
+        if sp.event is .Start(e) {
+            let id: u32 = match e.attribute("id") {
+                .Some(s) => {
+                    let parsed: Option<u32> = try std.num.parse_u32(s.to_owned())
+                    parsed ?? 0u32
+                }
+                .None => 0u32
+            }
+            let _ = used.insert(id)
+            record_ids.push(id)
+            if e.attribute("name") is .Some(nv) {
+                name = .Some(nv.to_owned())
+            }
+        } else {
+            record_ids.push(0u32)
+        }
+        record_names.push(move name)
+        ri += 1u64
+    }
+    let taken: Vec<bool> = []
+    ri = 0u64
+    while ri < records.len() {
+        taken.push(false)
+        ri += 1u64
+    }
+    let record_for: Vec<Option<u64>> = []
+    let ci: u64 = 0u64
+    while ci < table.columns.len() {
+        let matched: Option<u64> = .None
+        if ci < table.column_ids.len() {
+            let id: u32 = table.column_ids[ci]
+            if id != 0u32 {
+                let rj: u64 = 0u64
+                while rj < records.len() {
+                    if record_ids[rj] == id && !taken[rj] {
+                        taken[rj] = true
+                        matched = .Some(rj)
+                        break
+                    }
+                    rj += 1u64
+                }
+            }
+        }
+        record_for.push(matched)
+        ci += 1u64
+    }
+    ci = 0u64
+    while ci < table.columns.len() {
+        let unnumbered: bool = ci >= table.column_ids.len() || table.column_ids[ci] == 0u32
+        if unnumbered && record_for[ci] is .None {
+            let target_name: str = table.columns[ci].clone()
+            let rj: u64 = 0u64
+            while rj < records.len() {
+                if !taken[rj] && record_names[rj] == .Some(target_name.clone()) {
+                    taken[rj] = true
+                    record_for[ci] = .Some(rj)
+                    break
+                }
+                rj += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    let totals: Vec<Option<str>> = st_totals_formulas(table, model)
+    let out: Vec<u8> = []
+    let after_calc: [str; 3] = ["totalsRowFormula", "xmlColumnPr", "extLst"]
+    let after_tot: [str; 2] = ["xmlColumnPr", "extLst"]
+    ci = 0u64
+    while ci < table.columns.len() {
+        let name: str = table.columns[ci]
+        let fresh_opt: Option<u32> = .None
+        if ci < table.column_ids.len() {
+            let own: u32 = table.column_ids[ci]
+            if own != 0u32 && !used.contains(own) {
+                fresh_opt = .Some(own)
+            }
+        }
+        if fresh_opt is .None {
+            let used_vec: Vec<u32> = used.to_vec_cloned()
+            if used_vec.is_empty() {
+                fresh_opt = .Some(1u32)
+            } else {
+                let last_id: u32 = used_vec[used_vec.len() - 1u64]
+                if last_id < std.u32.MAX {
+                    fresh_opt = .Some(last_id + 1u32)
+                }
+            }
+        }
+        if fresh_opt is .None {
+            let cand: u32 = 1u32
+            loop {
+                if !used.contains(cand) {
+                    fresh_opt = .Some(cand)
+                    break
+                }
+                if cand == std.u32.MAX {
+                    break
+                }
+                cand += 1u32
+            }
+        }
+        let .Some(fresh) = fresh_opt else {
+            fail SaveRefusal.InvalidPart {
+                part: xml.name().to_owned(),
+                detail: "Table column IDs are exhausted",
+            }
+        }
+        if record_for[ci] is .None {
+            let _ = used.insert(fresh)
+        }
+        let col_bytes: Vec<u8> = match record_for[ci] {
+            .Some(ridx) => records[ridx].clone()
+            .None => std.bytes.of_str("<tableColumn xmlns=\"${MAIN_NAMESPACE}\" id=\"${fresh}\"/>")
+        }
+        let part: calc_xml.XmlPart =
+            calc_xml.XmlPart.new("table-column.xml", move col_bytes, calc_xml.XmlLimits.default())
+        let reader: Reader = Reader.new(part)
+        let (_, span) = match try reader.root("tableColumn") {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let tag: RawTag = RawTag.parse(part.bytes()[span.0..span.1])
+        let func_opt: Option<str> = if ci < table.totals_functions.len() {
+            table.totals_functions[ci].clone()
+        } else {
+            .None
+        }
+        let label_opt: Option<str> = if ci < table.totals_labels.len() {
+            table.totals_labels[ci].clone()
+        } else {
+            .None
+        }
+        let fmt_opt: Option<str> = if ci < table.column_formats.len() {
+            match table.column_formats[ci] {
+                .Some(id) => .Some("${id}")
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let ch: [(str, Option<str>); 3] = [
+            ("totalsRowFunction", move func_opt),
+            ("totalsRowLabel", label_opt.clone()),
+            ("dataDxfId", move fmt_opt),
+        ]
+        let t1: Vec<u8> = tag.rebuilt(ch[0u64..3u64], tag.is_empty())
+        let t2: Vec<u8> = match label_opt {
+            .Some(lbl) => {
+                let rt: RawTag = RawTag.parse(t1.view_of())
+                let lunits: Vec<u16> = std.utf16.utf8_to_utf16(lbl)
+                rt.rebuilt_xstring("totalsRowLabel", lunits.view_of(), rt.is_empty())
+            }
+            .None => move t1
+        }
+        let rt3: RawTag = RawTag.parse(t2.view_of())
+        let nunits: Vec<u16> = std.utf16.utf8_to_utf16(name)
+        let t3: Vec<u8> = rt3.rebuilt_xstring("name", nunits.view_of(), rt3.is_empty())
+        let splice: Splice = Splice.new(part.bytes())
+        splice.replace(span, t3.view_of())
+        let p2: calc_xml.XmlPart = part.with_bytes(splice.finish())
+        let calc_opt: Option<str> = if ci < table.column_formulas.len() {
+            table.column_formulas[ci].clone()
+        } else {
+            .None
+        }
+        let b2: Vec<u8> = st_formula_child(
+            p2,
+            "calculatedColumnFormula",
+            calc_opt,
+            after_calc[0u64..3u64],
+            model,
+        )?
+        let p3: calc_xml.XmlPart = p2.with_bytes(move b2)
+        let tot_opt: Option<str> = if ci < totals.len() { totals[ci].clone() } else { .None }
+        let b3: Vec<u8> = st_formula_child(
+            p3,
+            "totalsRowFormula",
+            tot_opt,
+            after_tot[0u64..2u64],
+            model,
+        )?
+        out.push_bytes(b3.view_of())
+        ci += 1u64
+    }
+    let old_containers: Vec<Vec<u8>> = st_sources(xml, "tableColumns")?
+    let container_bytes: Vec<u8> = if !old_containers.is_empty() {
+        old_containers[0u64].clone()
+    } else {
+        std.bytes.of_str("<tableColumns xmlns=\"${MAIN_NAMESPACE}\"/>")
+    }
+    let container: calc_xml.XmlPart =
+        calc_xml.XmlPart.new("table-columns.xml", move container_bytes, calc_xml.XmlLimits.default())
+    let after_cols: [str; 1] = ["extLst"]
+    let updated: Vec<u8> = save_parts_root_child(
+        container,
+        "tableColumns",
+        "tableColumn",
+        out.view_of(),
+        after_cols[0u64..1u64],
+    )?
+    let c2: calc_xml.XmlPart = container.with_bytes(move updated)
+    let r2: Reader = Reader.new(c2)
+    let (_, span2) = match try r2.root("tableColumns") {
+        .Ok(v) => v
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let tag2: RawTag = RawTag.parse(c2.bytes()[span2.0..span2.1])
+    let cnt_ch: [(str, Option<str>); 1] = [("count", .Some("${table.columns.len()}"))]
+    let rebuilt2: Vec<u8> = tag2.rebuilt(cnt_ch[0u64..1u64], tag2.is_empty())
+    let splice2: Splice = Splice.new(c2.bytes())
+    splice2.replace(span2, rebuilt2.view_of())
+    splice2.finish()
+}
+
+priv fn st_field_unbound(field: calc_xml.XmlElement) -> bool {
+    match field.attribute("dataBound") {
+        .Some(v) => v == "0" || v == "false"
+        .None => false
+    }
+}
+
+priv fn st_wrap_count(opening: str, count: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("<${opening} xmlns=\"${MAIN_NAMESPACE}\" count=\"${count}\">")
+    out.push_bytes(body)
+    out.push_str("</${opening}>")
+    out
+}
+
+/// Synchronizes query table fields with `table`'s columns.
+priv fn st_query_fields(
+    package: Package,
+    mut out: Changes,
+    xml: calc_xml.XmlPart,
+    table: calc_doc_model.Table,
+) -> Vec<u8> needs { ExternalPackageSource } fails { SaveRefusal } {
+    let query_opt: Option<str> = .None
+    if package.relationships_of(.Some(table.part.clone())) is .Some(related) {
+        let items: [Relationship] = related.items()
+        let ri: u64 = 0u64
+        while ri < items.len() {
+            if items[ri].kind.ends_with("/queryTable") {
+                query_opt = items[ri].resolved.clone()
+                break
+            }
+            ri += 1u64
+        }
+    }
+    let .Some(query) = query_opt else { return std.slice.to_vec(xml.bytes()) }
+    if package.part(query) is .None {
+        return std.slice.to_vec(xml.bytes())
+    }
+    let empty_fb: Vec<u8> = []
+    let part: calc_xml.XmlPart = save_parts_current_part(package, out, query, empty_fb.view_of())?
+    let refreshes: Vec<Vec<u8>> = st_sources(part, "queryTableRefresh")?
+    if refreshes.is_empty() {
+        return std.slice.to_vec(xml.bytes())
+    }
+    let (refresh, about, _) = st_record(refreshes[0u64].clone(), "query-record.xml", "queryTableRefresh")?
+    let field_srcs: Vec<Vec<u8>> = st_sources(refresh, "queryTableField")?
+    let fields: Vec<(u32, calc_xml.XmlElement, Vec<u8>)> = []
+    let used: std.BTreeSet<u32> = std.BTreeSet.new()
+    let fi: u64 = 0u64
+    while fi < field_srcs.len() {
+        let (_, fel, _) = st_record(field_srcs[fi].clone(), "query-record.xml", "queryTableField")?
+        let fid: u32 = match fel.attribute("id") {
+            .Some(s) => {
+                let parsed: Option<u32> = try std.num.parse_u32(s.to_owned())
+                parsed ?? 0u32
+            }
+            .None => 0u32
+        }
+        let _ = used.insert(fid)
+        fields.push((fid, move fel, field_srcs[fi].clone()))
+        fi += 1u64
+    }
+    let used_vec: Vec<u32> = used.to_vec_cloned()
+    let last_used: u32 = if used_vec.is_empty() { 0u32 } else { used_vec[used_vec.len() - 1u64] }
+    let next_from_attr: u32 = match about.attribute("nextId") {
+        .Some(s) => {
+            let parsed: Option<u32> = try std.num.parse_u32(s.to_owned())
+            parsed ?? 1u32
+        }
+        .None => 1u32
+    }
+    let sat_last: u32 = std.u32.saturating_add(last_used, 1u32)
+    let next_id: u32 = if next_from_attr > sat_last { next_from_attr } else { sat_last }
+    let columns: Vec<u8> = []
+    let listed: Vec<u8> = []
+    let own: Vec<bool> = []
+    let col_srcs: Vec<Vec<u8>> = st_sources(xml, "tableColumn")?
+    let ci: u64 = 0u64
+    while ci < col_srcs.len() {
+        let (column, el, span) = st_record(col_srcs[ci].clone(), "query-record.xml", "tableColumn")?
+        let held_opt: Option<u32> = match el.attribute("queryTableFieldId") {
+            .Some(s) => {
+                let p: Option<u32> = try std.num.parse_u32(s.to_owned())
+                p
+            }
+            .None => .None
+        }
+        let found_place: Option<u64> = match held_opt {
+            .Some(held) => {
+                let pos: Option<u64> = .None
+                let fj: u64 = 0u64
+                while fj < fields.len() {
+                    if fields[fj].0 == held {
+                        pos = .Some(fj)
+                        break
+                    }
+                    fj += 1u64
+                }
+                pos
+            }
+            .None => .None
+        }
+        if found_place is .Some(place) {
+            match try fields.remove(place) {
+                .Ok(removed_f) => {
+                    own.push(st_field_unbound(removed_f.1))
+                    listed.push_bytes(removed_f.2.view_of())
+                    columns.push_bytes(column.bytes())
+                }
+                .Err(_) => {}
+            }
+        } else {
+            let field_opt: Option<u32> = if !used.contains(next_id) {
+                .Some(next_id)
+            } else {
+                let res: Option<u32> = .None
+                let cand: u32 = 1u32
+                loop {
+                    if !used.contains(cand) {
+                        res = .Some(cand)
+                        break
+                    }
+                    if cand == std.u32.MAX {
+                        break
+                    }
+                    cand += 1u32
+                }
+                res
+            }
+            let .Some(field) = field_opt else {
+                fail SaveRefusal.InvalidPart {
+                    part: query.clone(),
+                    detail: "Query field IDs are exhausted",
+                }
+            }
+            own.push(true)
+            let _ = used.insert(field)
+            let sat_f: u32 = std.u32.saturating_add(field, 1u32)
+            if sat_f > next_id {
+                next_id = sat_f
+            }
+            let col_id: str = match el.attribute("id") {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            let field_str: str = "${field}"
+            listed.push_str(
+                "<queryTableField xmlns=\"${MAIN_NAMESPACE}\" id=\"${field_str}\" dataBound=\"0\" tableColumnId=\"${col_id}\"/>",
+            )
+            let tag: RawTag = RawTag.parse(column.bytes()[span.0..span.1])
+            let ch: [(str, Option<str>); 2] = [
+                ("uniqueName", .Some(col_id)),
+                ("queryTableFieldId", .Some(field_str)),
+            ]
+            let rebuilt: Vec<u8> = tag.rebuilt(ch[0u64..2u64], tag.is_empty())
+            let splice: Splice = Splice.new(column.bytes())
+            splice.replace(span, rebuilt.view_of())
+            let fin: Vec<u8> = splice.finish()
+            columns.push_bytes(fin.view_of())
+        }
+        ci += 1u64
+    }
+    let deleted: Vec<Vec<u8>> = st_sources(refresh, "deletedField")?
+    fi = 0u64
+    while fi < fields.len() {
+        let fel: view calc_xml.XmlElement = fields[fi].1
+        if !st_field_unbound(fel) {
+            if fel.attribute("name") is .Some(nv) {
+                let dbytes: Vec<u8> = std.bytes.of_str("<deletedField xmlns=\"${MAIN_NAMESPACE}\" name=")
+                let nunits: Vec<u16> = std.utf16.utf8_to_utf16(nv.to_owned())
+                xstring_attribute(nunits.view_of(), mut dbytes)
+                dbytes.push_str("/>")
+                deleted.push(move dbytes)
+            }
+        }
+        fi += 1u64
+    }
+    let fields_xml: Vec<u8> = st_wrap_count("queryTableFields", table.columns.len(), listed.view_of())
+    let after_qtf: [str; 3] = ["queryTableDeletedFields", "sortState", "extLst"]
+    let r_b1: Vec<u8> = save_parts_root_child(
+        refresh,
+        "queryTableRefresh",
+        "queryTableFields",
+        fields_xml.view_of(),
+        after_qtf[0u64..3u64],
+    )?
+    let refresh2: calc_xml.XmlPart = refresh.with_bytes(move r_b1)
+    let del_concat: Vec<u8> = []
+    let di: u64 = 0u64
+    while di < deleted.len() {
+        del_concat.push_bytes(deleted[di].view_of())
+        di += 1u64
+    }
+    let del_xml: Vec<u8> = if deleted.is_empty() {
+        []
+    } else {
+        st_wrap_count("queryTableDeletedFields", deleted.len(), del_concat.view_of())
+    }
+    let after_del: [str; 2] = ["sortState", "extLst"]
+    let r_b2: Vec<u8> = save_parts_root_child(
+        refresh2,
+        "queryTableRefresh",
+        "queryTableDeletedFields",
+        del_xml.view_of(),
+        after_del[0u64..2u64],
+    )?
+    let refresh3: calc_xml.XmlPart = refresh2.with_bytes(move r_b2)
+    let rr: Reader = Reader.new(refresh3)
+    let (_, rspan) = match try rr.root("queryTableRefresh") {
+        .Ok(v) => v
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let left_cnt: u64 = 0u64
+    while left_cnt < own.len() && own[left_cnt] {
+        left_cnt += 1u64
+    }
+    let right_cnt: u64 = 0u64
+    while right_cnt < own.len() && own[own.len() - 1u64 - right_cnt] {
+        right_cnt += 1u64
+    }
+    let left_opt: Option<str> = if left_cnt > 0u64 && left_cnt < own.len() {
+        .Some("${left_cnt}")
+    } else {
+        .None
+    }
+    let right_opt: Option<str> = if right_cnt > 0u64 && right_cnt < own.len() {
+        .Some("${right_cnt}")
+    } else {
+        .None
+    }
+    let rtag: RawTag = RawTag.parse(refresh3.bytes()[rspan.0..rspan.1])
+    let rch: [(str, Option<str>); 3] = [
+        ("nextId", .Some("${next_id}")),
+        ("unboundColumnsLeft", move left_opt),
+        ("unboundColumnsRight", move right_opt),
+    ]
+    let rrebuilt: Vec<u8> = rtag.rebuilt(rch[0u64..3u64], false)
+    let rsplice: Splice = Splice.new(refresh3.bytes())
+    rsplice.replace(rspan, rrebuilt.view_of())
+    let rfinal: Vec<u8> = rsplice.finish()
+    let after_qt: [str; 1] = ["extLst"]
+    let written: Vec<u8> = save_parts_root_child(
+        part,
+        "queryTable",
+        "queryTableRefresh",
+        rfinal.view_of(),
+        after_qt[0u64..1u64],
+    )?
+    save_parts_put_part(package, mut out, query, move written)
+    let containers: Vec<Vec<u8>> = st_sources(xml, "tableColumns")?
+    let cbytes: Vec<u8> = if containers.is_empty() { [] } else { containers[0u64].clone() }
+    let (container, _, _) = st_record(move cbytes, "query-record.xml", "tableColumns")?
+    let c_updated: Vec<u8> = save_parts_root_child(
+        container,
+        "tableColumns",
+        "tableColumn",
+        columns.view_of(),
+        after_qt[0u64..1u64],
+    )?
+    let after_tc: [str; 2] = ["tableStyleInfo", "extLst"]
+    save_parts_root_child(xml, "table", "tableColumns", c_updated.view_of(), after_tc[0u64..2u64])?
+}
+
+/// The table as one that no query fills. The query's part goes.
+priv fn st_without_query(
+    package: Package,
+    mut out: Changes,
+    xml: calc_xml.XmlPart,
+    part: str,
+) -> Vec<u8> needs { ExternalPackageSource } fails { SaveRefusal } {
+    let rm_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let gone_parts: Vec<str> = []
+    if package.relationships_of(.Some(part.clone())) is .Some(links) {
+        let items: [Relationship] = links.items()
+        let i: u64 = 0u64
+        while i < items.len() {
+            if queries_is_query(items[i]) {
+                let _ = rm_ids.insert(items[i].id.clone())
+                if items[i].resolved is .Some(res) {
+                    gone_parts.push(res.clone())
+                }
+            }
+            i += 1u64
+        }
+    }
+    save_parts_remove_relationship_ids(package, mut out, part, rm_ids)?
+    let gi: u64 = 0u64
+    while gi < gone_parts.len() {
+        save_controls_remove_part(package, mut out, gone_parts[gi])?
+        gi += 1u64
+    }
+    let splice: Splice = Splice.new(xml.bytes())
+    let reader: Reader = Reader.new(xml)
+    let table_rm: [(str, Option<str>); 2] = [("tableType", .None), ("connectionId", .None)]
+    let col_rm: [(str, Option<str>); 1] = [("queryTableFieldId", .None)]
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        if sp.event is .Start(el) {
+            if el.name.local.eq_str("table") {
+                let tag: RawTag = RawTag.parse(xml.bytes()[sp.span.0..sp.span.1])
+                let rebuilt: Vec<u8> = tag.rebuilt(table_rm[0u64..2u64], tag.is_empty())
+                splice.replace(sp.span, rebuilt.view_of())
+            } else if el.name.local.eq_str("tableColumn") {
+                let tag: RawTag = RawTag.parse(xml.bytes()[sp.span.0..sp.span.1])
+                let rebuilt: Vec<u8> = tag.rebuilt(col_rm[0u64..1u64], tag.is_empty())
+                splice.replace(sp.span, rebuilt.view_of())
+            }
+        }
+    }
+    splice.finish()
+}
+
+/// The table's extensions with its alternative text; the others stay as they are.
+priv fn st_extensions(
+    xml: calc_xml.XmlPart,
+    table: calc_doc_model.Table,
+) -> Vec<u8> fails { SaveRefusal } {
+    let kept: Vec<Vec<u8>> = match try element_sources(xml, { e =>
+        if !e.name.is(MAIN_NAMESPACE, "ext") {
+            return false
+        }
+        match e.attribute("uri") {
+            .Some(uri) => !std.text.eq_ignore_ascii_case(uri.to_owned(), LOAD_TABLES_WORDS_EXT)
+            .None => true
+        }
+    }) {
+        .Ok(v) => v
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let body: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < kept.len() {
+        body.push_bytes(kept[i].view_of())
+        i += 1u64
+    }
+    if !table.words.title.is_empty() || !table.words.description.is_empty() {
+        body.push_str("<ext uri=\"${LOAD_TABLES_WORDS_EXT}\" xmlns:x14=\"${LOAD_TABLES_X14}\"><x14:table")
+        if !table.words.title.is_empty() {
+            body.push_str(" altText=")
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(table.words.title)
+            xstring_attribute(units.view_of(), mut body)
+        }
+        if !table.words.description.is_empty() {
+            body.push_str(" altTextSummary=")
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(table.words.description)
+            xstring_attribute(units.view_of(), mut body)
+        }
+        body.push_str("/></ext>")
+    }
+    if body.is_empty() {
+        return body
+    }
+    let out: Vec<u8> = std.bytes.of_str("<extLst xmlns=\"${MAIN_NAMESPACE}\">")
+    out.push_bytes(body.view_of())
+    out.push_str("</extLst>")
+    out
+}
+
+priv fn st_style(
+    xml: calc_xml.XmlPart,
+    table: calc_doc_model.Table,
+) -> Vec<u8> fails { SaveRefusal } {
+    let old: Vec<Vec<u8>> = st_sources(xml, "tableStyleInfo")?
+    let bytes: Vec<u8> = if !old.is_empty() {
+        old[0u64].clone()
+    } else {
+        std.bytes.of_str("<tableStyleInfo xmlns=\"${MAIN_NAMESPACE}\"/>")
+    }
+    let part: calc_xml.XmlPart =
+        calc_xml.XmlPart.new("table-style.xml", move bytes, calc_xml.XmlLimits.default())
+    let r: Reader = Reader.new(part)
+    let (_, span) = match try r.root("tableStyleInfo") {
+        .Ok(v) => v
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let tag: RawTag = RawTag.parse(part.bytes()[span.0..span.1])
+    let s: view calc_doc_model.TableStyle = table.style
+    let changes: [(str, Option<str>); 5] = [
+        ("name", s.name.clone()),
+        ("showFirstColumn", .Some(if s.first_column { "1" } else { "0" })),
+        ("showLastColumn", .Some(if s.last_column { "1" } else { "0" })),
+        ("showRowStripes", .Some(if s.row_stripes { "1" } else { "0" })),
+        ("showColumnStripes", .Some(if s.column_stripes { "1" } else { "0" })),
+    ]
+    let rebuilt: Vec<u8> = tag.rebuilt(changes[0u64..5u64], tag.is_empty())
+    let splice: Splice = Splice.new(part.bytes())
+    splice.replace(span, rebuilt.view_of())
+    splice.finish()
+}
+
+priv fn st_find_table(tables: [calc_doc_model.Table], part: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].part == part {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Writes all changed or newly authored `xl/tables/table*.xml` parts and updates worksheet
+/// `tableParts` and table relationships.
+pub fn save_tables_finish(
+    package: Package,
+    _workbook: str,
+    sheets: [LoadedSheet],
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let base_tables: [calc_doc_model.Table] = base.definitions().tables()
+    let model_tables: [calc_doc_model.Table] = model.definitions().tables()
+    let visibility_changed: bool = base.definitions().axis_layouts() != model.definitions().axis_layouts()
+    let ti: u64 = 0u64
+    while ti < model_tables.len() {
+        let table: calc_doc_model.Table = model_tables[ti].clone()
+        let old_opt: Option<calc_doc_model.Table> = match st_find_table(base_tables, table.part) {
+            .Some(idx) => .Some(base_tables[idx].clone())
+            .None => .None
+        }
+        let totals_changed: bool = match old_opt {
+            .Some(t) => st_totals_formulas(t, base) != st_totals_formulas(table, model)
+            .None => false
+        }
+        let filled: bool = match old_opt {
+            .Some(t) => base.table_is_empty(t) != model.table_is_empty(table)
+            .None => false
+        }
+        let filter_unsupported: bool = match table.filter {
+            .Some(f) => f.unsupported
+            .None => true
+        }
+        let unchanged: bool = match old_opt {
+            .Some(t) => t == table && !totals_changed && !filled && (!visibility_changed || filter_unsupported)
+            .None => false
+        }
+        if unchanged {
+            ti += 1u64
+            continue
+        }
+        let empty_tbl: Vec<u8> = std.bytes.of_str(
+            "<table xmlns=\"${MAIN_NAMESPACE}\"><tableColumns count=\"0\"/></table>",
+        )
+        let xml: calc_xml.XmlPart =
+            save_parts_current_part(package, out, table.part, empty_tbl.view_of())?
+        let placed: str = st_area(table.area)
+        let r0: Reader = Reader.new(xml)
+        let (root_el, _) = match try r0.root("table") {
+            .Ok(v) => v
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let was: str = match root_el.attribute("ref") {
+            .Some(v) => v.to_owned()
+            .None => ""
+        }
+        let stale: bool = !was.is_empty() && was != placed
+        let b_root: Vec<u8> = st_root(xml, table, model.table_is_empty(table))?
+        xml = xml.with_bytes(move b_root)
+        let sort_changed: bool = stale || match old_opt {
+            .Some(t) => t.sorted != table.sorted || t.column_ids != table.column_ids
+            .None => true
+        }
+        if sort_changed {
+            let kept: bool = table.sorted.is_empty() && match old_opt {
+                .Some(t) => t.sorted.is_empty()
+                .None => false
+            }
+            let sort_bytes: Vec<u8> = if kept {
+                st_kept_sort_state(xml, was, table)?
+            } else {
+                st_sort_state(table)
+            }
+            let after_sort: [str; 3] = ["tableColumns", "tableStyleInfo", "extLst"]
+            let b_sort: Vec<u8> = save_parts_root_child(
+                xml,
+                "table",
+                "sortState",
+                sort_bytes.view_of(),
+                after_sort[0u64..3u64],
+            )?
+            xml = xml.with_bytes(move b_sort)
+        }
+        let cols_changed: bool = totals_changed || match old_opt {
+            .Some(t) => t.columns != table.columns
+                || t.totals_functions != table.totals_functions
+                || t.totals_labels != table.totals_labels
+                || t.column_formulas != table.column_formulas
+                || t.column_formats != table.column_formats
+                || t.column_ids != table.column_ids
+            .None => true
+        }
+        if cols_changed {
+            let cols_bytes: Vec<u8> = st_columns(xml, table, model)?
+            let after_tc: [str; 2] = ["tableStyleInfo", "extLst"]
+            let b_cols: Vec<u8> = save_parts_root_child(
+                xml,
+                "table",
+                "tableColumns",
+                cols_bytes.view_of(),
+                after_tc[0u64..2u64],
+            )?
+            xml = xml.with_bytes(move b_cols)
+        }
+        let has_unsupported_filter: bool = match table.filter {
+            .Some(f) => f.unsupported
+            .None => false
+        }
+        let filter_changed: bool = !has_unsupported_filter && (
+            match old_opt {
+                .Some(t) => t.filter != table.filter
+                .None => true
+            } || (visibility_changed && table.filter is .Some(_))
+        )
+        if filter_changed {
+            let src_list: Vec<Vec<u8>> = st_sources(xml, "autoFilter")?
+            let body: Vec<u8> = match table.filter {
+                .Some(f) => {
+                    if !src_list.is_empty() {
+                        save_filter_render_with_source("", f, model.definitions(), .Some(src_list[0u64].view_of()))?
+                    } else {
+                        save_filter_render_with_source("", f, model.definitions(), .None)?
+                    }
+                }
+                .None => []
+            }
+            let after_af: [str; 4] = ["sortState", "tableColumns", "tableStyleInfo", "extLst"]
+            let b_af: Vec<u8> = save_parts_root_child(
+                xml,
+                "table",
+                "autoFilter",
+                body.view_of(),
+                after_af[0u64..4u64],
+            )?
+            xml = xml.with_bytes(move b_af)
+        }
+        let style_changed: bool = match old_opt {
+            .Some(t) => t.style != table.style
+            .None => true
+        }
+        if style_changed {
+            let st_bytes: Vec<u8> = st_style(xml, table)?
+            let after_st: [str; 1] = ["extLst"]
+            let b_st: Vec<u8> = save_parts_root_child(
+                xml,
+                "table",
+                "tableStyleInfo",
+                st_bytes.view_of(),
+                after_st[0u64..1u64],
+            )?
+            xml = xml.with_bytes(move b_st)
+        }
+        let words_changed: bool = match old_opt {
+            .Some(t) => t.words.title != table.words.title || t.words.description != table.words.description
+            .None => !table.words.title.is_empty() || !table.words.description.is_empty()
+        }
+        if words_changed {
+            let ext_bytes: Vec<u8> = st_extensions(xml, table)?
+            let empty_after: Vec<str> = []
+            let b_ext: Vec<u8> = save_parts_root_child(
+                xml,
+                "table",
+                "extLst",
+                ext_bytes.view_of(),
+                empty_after.view_of(),
+            )?
+            xml = xml.with_bytes(move b_ext)
+        }
+        if table.source is .Some(.Query { .. }) {
+            let q_changed: bool = match old_opt {
+                .Some(t) => t.columns.len() != table.columns.len() || t.column_ids != table.column_ids
+                .None => true
+            }
+            if q_changed {
+                let b_q: Vec<u8> = st_query_fields(package, mut out, xml, table)?
+                xml = xml.with_bytes(move b_q)
+            }
+        }
+        if table.source is .None {
+            if old_opt is .Some(t) && t.source is .Some(.Query { .. }) {
+                let b_wq: Vec<u8> = st_without_query(package, mut out, xml, table.part)?
+                xml = xml.with_bytes(move b_wq)
+            }
+        }
+        save_parts_put_part(package, mut out, table.part, std.slice.to_vec(xml.bytes()))
+        save_parts_ensure_content_type(
+            package,
+            mut out,
+            table.part,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
+        )?
+        ti += 1u64
+    }
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let sheet: view LoadedSheet = sheets[si]
+        if model.sheet_by_id(sheet.id()) is .None {
+            si += 1u64
+            continue
+        }
+        let old_parts: Vec<str> = []
+        let bi: u64 = 0u64
+        while bi < base_tables.len() {
+            if base_tables[bi].sheet == sheet.id() {
+                old_parts.push(base_tables[bi].part.clone())
+            }
+            bi += 1u64
+        }
+        let cur_tables: Vec<calc_doc_model.Table> = []
+        let cur_parts: Vec<str> = []
+        let mi: u64 = 0u64
+        while mi < model_tables.len() {
+            if model_tables[mi].sheet == sheet.id() {
+                cur_parts.push(model_tables[mi].part.clone())
+                cur_tables.push(model_tables[mi].clone())
+            }
+            mi += 1u64
+        }
+        if old_parts == cur_parts {
+            si += 1u64
+            continue
+        }
+        let sheet_name: str = sheet.part().name().to_owned()
+        let ids: std.BTreeSet<str> = std.BTreeSet.new()
+        let body: Vec<u8> = std.bytes.of_str(
+            "<tableParts xmlns=\"${MAIN_NAMESPACE}\" xmlns:r=\"${SAVE_TABLES_REL_ATTR}\" count=\"${cur_tables.len()}\">",
+        )
+        let ci: u64 = 0u64
+        while ci < cur_tables.len() {
+            let rid: str = save_parts_ensure_relationship(
+                package,
+                mut out,
+                sheet_name,
+                SAVE_TABLES_REL,
+                cur_tables[ci].part,
+            )?
+            body.push_str("<tablePart r:id=")
+            let runits: Vec<u16> = std.utf16.utf8_to_utf16(rid)
+            xstring_attribute(runits.view_of(), mut body)
+            body.push_str("/>")
+            let _ = ids.insert(move rid)
+            ci += 1u64
+        }
+        body.push_str("</tableParts>")
+        if ids.is_empty() {
+            body = []
+        }
+        let orig_sheet: calc_xml.XmlPart = save_sheets_read_sheet(package, sheet_name)?
+        let sheet_xml: calc_xml.XmlPart =
+            save_parts_current_part(package, out, sheet_name, orig_sheet.bytes())?
+        let after_tp: [str; 1] = ["extLst"]
+        let updated_sheet: Vec<u8> = save_parts_worksheet_child(
+            sheet_xml,
+            "tableParts",
+            body.view_of(),
+            after_tp[0u64..1u64],
+        )?
+        save_parts_put_part(package, mut out, sheet_name, move updated_sheet)
+        let relname: str = match try std.text.rsplit_once(sheet_name, "/") {
+            .Ok(p) => "${p.before}/_rels/${p.after}.rels"
+            .Err(_) => "_rels/${sheet_name}.rels"
+        }
+        let empty_rels: Vec<u8> = std.bytes.of_str("<Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\"/>")
+        let rel_xml: calc_xml.XmlPart =
+            save_parts_current_part(package, out, relname, empty_rels.view_of())?
+        let rreader: Reader = Reader.new(rel_xml)
+        let rsplice: Splice = Splice.new(rel_xml.bytes())
+        let empty_rep: Vec<u8> = []
+        loop {
+            let sp_opt: Option<Spanned> = match try rreader.next() {
+                .Ok(v) => v
+                .Err(e) => fail reader_error_to_refusal(e)
+            }
+            let .Some(sp) = sp_opt else { break }
+            if sp.event is .Start(e) {
+                if e.name.is(RELATIONSHIPS_NAMESPACE, "Relationship")
+                    && e.attribute("Type") is .Some(tv)
+                    && tv == SAVE_TABLES_REL
+                {
+                    let keep_id: bool = match e.attribute("Id") {
+                        .Some(iv) => ids.contains(iv.to_owned())
+                        .None => false
+                    }
+                    if !keep_id {
+                        let end: u64 = match try rreader.element_end() {
+                            .Ok(v) => v
+                            .Err(e2) => fail reader_error_to_refusal(e2)
+                        }
+                        rsplice.replace((sp.span.0, end), empty_rep.view_of())
+                    }
+                }
+            }
+        }
+        save_parts_put_part(package, mut out, relname, rsplice.finish())
+        si += 1u64
+    }
+}

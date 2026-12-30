@@ -1,0 +1,1406 @@
+/// The workbook-level parts an authored save changes, each rewritten from its own bytes: the
+/// workbook part's `calcPr` and `definedNames`, relationships parts, `[Content_Types].xml`, and
+/// general root-child XML splicing helpers.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/parts.rs`.
+namespace calc_doc
+
+priv fn parts_after_calc_pr(local: str) -> bool {
+    local == "oleSize"
+        || local == "customWorkbookViews"
+        || local == "pivotCaches"
+        || local == "smartTagPr"
+        || local == "smartTagTypes"
+        || local == "webPublishing"
+        || local == "fileRecoveryPr"
+        || local == "webPublishObjects"
+        || local == "extLst"
+}
+
+priv fn parts_str_in(list: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parts_opt_ns_eq(a: Option<calc_xml.XmlStr>, b: Option<calc_xml.XmlStr>) -> bool {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => sa.as_str() == sb.as_str()
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn parts_ns_is_main(ns: Option<calc_xml.XmlStr>) -> bool {
+    match ns {
+        .Some(s) => s.eq_str(MAIN_NAMESPACE)
+        .None => false
+    }
+}
+
+priv fn parts_parse_u32(text: str) -> Option<u32> {
+    let parsed: Option<u32> = try std.num.parse_u32(collapsed(text))
+    parsed
+}
+
+/// Identifies a single defined-name occurrence by name, optional local sheet index, and 0-based
+/// occurrence index among identical `(folded_name, localSheetId)` records.
+@derive(Eq, Show)
+pub struct NameTarget {
+    pub name: str
+    pub sheet: Option<u32>
+    pub occurrence: u64
+}
+
+pub fn NameTarget.key(t: NameTarget) -> (str, Option<u32>, u64) {
+    (calc_value.fold_defined_name(t.name), t.sheet, t.occurrence)
+}
+
+/// Ordering entry when rewriting `<definedNames>` with an explicit order.
+@derive(Eq, Show)
+pub enum NamePlacement {
+    Source(NameTarget)
+    Defined(u64)
+}
+
+/// A defined-name write record for replacing or appending a `<definedName>`.
+@derive(Eq, Show)
+pub struct NameWrite {
+    pub target: NameTarget
+    pub sheet: Option<u32>
+    pub definition: calc_doc_model.DefinedName
+    pub attributes_changed: bool
+}
+
+/// The locator and authored defined-name changes a save applies to `workbook.xml`'s
+/// `<definedNames>`.
+@derive(Eq, Show)
+pub struct NameChanges {
+    /// Names whose hidden, workbook-scoped `definedName` is removed (ASCII case-insensitive).
+    pub removed: Vec<str> = []
+    /// Each locator name added (hidden, workbook-scoped) with UTF-16 formula text.
+    pub added: Vec<(str, Vec<u16>)> = []
+    /// Modelled source records removed, addressed by scoped occurrence.
+    pub record_removed: Vec<NameTarget> = []
+    pub replaced: Vec<NameWrite> = []
+    pub defined: Vec<NameWrite> = []
+    pub order: Option<Vec<NamePlacement>> = .None
+}
+
+/// Empty `NameChanges`.
+pub fn NameChanges.default() -> NameChanges {
+    NameChanges {}
+}
+
+impl std.Default for NameChanges {
+    fn default() -> NameChanges {
+        NameChanges.default()
+    }
+}
+
+/// Whether `c` specifies no defined-name changes at all.
+pub fn NameChanges.is_empty(c: NameChanges) -> bool {
+    c.removed.is_empty()
+        && c.added.is_empty()
+        && c.record_removed.is_empty()
+        && c.replaced.is_empty()
+        && c.defined.is_empty()
+        && c.order is .None
+}
+
+priv fn parts_name_attributes(
+    definition: calc_doc_model.DefinedName,
+    sheet: Option<u32>,
+) -> Vec<(str, Option<str>)> {
+    let sheet_str: Option<str> = match sheet {
+        .Some(s) => .Some("${s}")
+        .None => .None
+    }
+    [
+        ("name", .Some(definition.name.clone())),
+        ("localSheetId", sheet_str),
+        ("hidden", if definition.hidden { .Some("1") } else { .None }),
+        ("comment", definition.comment.clone()),
+        ("function", if definition.function { .Some("1") } else { .None }),
+        ("vbProcedure", if definition.vb_procedure { .Some("1") } else { .None }),
+        ("xlm", if definition.xlm { .Some("1") } else { .None }),
+    ]
+}
+
+priv fn parts_new_name(write: NameWrite, prefix: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte('<')
+    out.push_bytes(prefix)
+    out.push_str("definedName")
+    let attrs: Vec<(str, Option<str>)> = parts_name_attributes(write.definition, write.sheet)
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].1 is .Some(val) {
+            out.push_byte(' ')
+            out.push_str(attrs[i].0)
+            out.push_byte('=')
+            attribute_value(val, mut out)
+        }
+        i += 1u64
+    }
+    out.push_byte('>')
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(write.definition.formula)
+    xstring(units.view_of(), mut out)
+    out.push_str("</")
+    out.push_bytes(prefix)
+    out.push_str("definedName>")
+    out
+}
+
+priv struct PartsNameScope {
+    name: str
+    workbook_scoped: bool
+    hidden: bool
+    local_sheet: Option<u32>
+    tag: (u64, u64)
+}
+
+priv struct PartsDefinedNames {
+    start_tag: (u64, u64)
+    end_tag: (u64, u64)
+    children: Vec<((u64, u64), Option<PartsNameScope>)>
+}
+
+priv fn parts_rewritten_name(
+    source: [u8],
+    range: (u64, u64),
+    scope: PartsNameScope,
+    write_opt: Option<NameWrite>,
+) -> Vec<u8> {
+    let .Some(write) = write_opt else {
+        return std.slice.to_vec(source[range.0..range.1])
+    }
+    let tag: RawTag = RawTag.parse(source[scope.tag.0..scope.tag.1])
+    let attrs: Vec<(str, Option<str>)> = if write.attributes_changed {
+        parts_name_attributes(write.definition, write.sheet)
+    } else {
+        []
+    }
+    let out: Vec<u8> = if tag.is_empty() || write.attributes_changed {
+        tag.rebuilt(attrs.view_of(), false)
+    } else {
+        std.slice.to_vec(source[scope.tag.0..scope.tag.1])
+    }
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(write.definition.formula)
+    xstring(units.view_of(), mut out)
+    if tag.is_empty() {
+        out.push_str("</")
+        out.push_bytes(tag.prefix())
+        out.push_str("definedName>")
+    } else {
+        let end_pos: u64 = match std.bytes.rfind(source[0u64..range.1], "</") {
+            .Some(p) => p
+            .None => range.1
+        }
+        out.push_bytes(source[end_pos..range.1])
+    }
+    out
+}
+
+priv fn parts_read_defined_names(
+    mut reader: Reader,
+    start_tag: (u64, u64),
+) -> PartsDefinedNames fails { SaveRefusal } {
+    let children: Vec<((u64, u64), Option<PartsNameScope>)> = []
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(child) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(e) => e
+                    .Err(e) => fail reader_error_to_refusal(e)
+                }
+                let scope_opt: Option<PartsNameScope> = if child.name.is(MAIN_NAMESPACE, "definedName") {
+                    let cname: str = match child.attribute("name") {
+                        .Some(v) => v.to_owned()
+                        .None => ""
+                    }
+                    let local_attr: Option<str> = match child.attribute("localSheetId") {
+                        .Some(v) => .Some(v.to_owned())
+                        .None => .None
+                    }
+                    let wb_scoped: bool = local_attr is .None
+                    let local_sheet: Option<u32> = match local_attr {
+                        .Some(id) => parts_parse_u32(id)
+                        .None => .None
+                    }
+                    let hidden: bool = load_manifest_is_true(child.attribute("hidden"))
+                    .Some(PartsNameScope {
+                        name: move cname,
+                        workbook_scoped: wb_scoped,
+                        hidden,
+                        local_sheet,
+                        tag: sp.span,
+                    })
+                } else {
+                    .None
+                }
+                children.push(((sp.span.0, end), move scope_opt))
+            }
+            .Text(_) => {}
+            .End(_) => {
+                return PartsDefinedNames {
+                    start_tag,
+                    end_tag: sp.span,
+                    children,
+                }
+            }
+        }
+    }
+}
+
+priv fn parts_sort_changes(mut changes: Vec<((u64, u64), u8, Vec<u8>)>) {
+    let i: u64 = 1u64
+    while i < changes.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let a_r: (u64, u64) = changes[j - 1u64].0
+            let a_o: u8 = changes[j - 1u64].1
+            let b_r: (u64, u64) = changes[j].0
+            let b_o: u8 = changes[j].1
+            let greater: bool = a_r.0 > b_r.0
+                || (a_r.0 == b_r.0 && (a_o > b_o || (a_o == b_o && a_r.1 > b_r.1)))
+            if greater {
+                changes.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn parts_append_close_defined_names(mut out: Vec<u8>, prefix: [u8]) {
+    out.push_str("</")
+    out.push_bytes(prefix)
+    out.push_str("definedNames>")
+}
+
+priv fn parts_is_dropped_name(
+    index: u64,
+    child: Option<PartsNameScope>,
+    targets: [Option<(str, Option<u32>, u64)>],
+    removed_set: std.BTreeSet<(str, Option<u32>, u64)>,
+    names: NameChanges,
+) -> bool {
+    if targets[index] is .Some(key) {
+        if removed_set.contains(key) {
+            return true
+        }
+    }
+    if child is .Some(scope) {
+        if scope.workbook_scoped && scope.hidden {
+            let i: u64 = 0u64
+            while i < names.removed.len() {
+                if std.text.eq_ignore_ascii_case(names.removed[i], scope.name) {
+                    return true
+                }
+                i += 1u64
+            }
+        }
+    }
+    false
+}
+
+/// Rewrites `workbook.xml` with `calcPr` and `definedNames` updates, keeping every other byte
+/// verbatim.
+pub fn save_parts_workbook(
+    xml: calc_xml.XmlPart,
+    full_calc: bool,
+    iteration: Option<calc_doc_model.IterationSettings>,
+    names: NameChanges,
+    cache_state: Option<CalculationCacheState>,
+    calc_overrides: (Option<bool>, Option<bool>),
+) -> Vec<u8> fails { SaveRefusal } {
+    let source: [u8] = xml.bytes()
+    let reader: Reader = Reader.new(xml)
+    let (_root_el, root_span): (calc_xml.XmlElement, (u64, u64)) = match try reader.root("workbook") {
+        .Ok(r) => r
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let prefix: Vec<u8> = std.slice.to_vec(RawTag.parse(source[root_span.0..root_span.1]).prefix())
+    let calc_pr: Option<(u64, u64)> = .None
+    let defined: Option<PartsDefinedNames> = .None
+    let insert_calc_at: Option<u64> = .None
+    let insert_names_at: Option<u64> = .None
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(element) => {
+                let is_main: bool = parts_ns_is_main(element.name.r#namespace)
+                let local: str = element.name.local.as_str().to_owned()
+                if is_main && local == "definedNames" {
+                    if defined is .Some(_) {
+                        fail reader_error_to_refusal(
+                            reader.invalid("a workbook with two definedNames elements"),
+                        )
+                    }
+                    defined = .Some(parts_read_defined_names(mut reader, sp.span)?)
+                    continue
+                }
+                if is_main && (local == "calcPr" || parts_after_calc_pr(local)) {
+                    if insert_names_at is .None {
+                        insert_names_at = .Some(sp.span.0)
+                    }
+                }
+                if is_main && local == "calcPr" {
+                    if calc_pr is .Some(_) {
+                        fail reader_error_to_refusal(
+                            reader.invalid("a workbook with two calcPr elements"),
+                        )
+                    }
+                    calc_pr = .Some(sp.span)
+                } else if is_main && parts_after_calc_pr(local) {
+                    if insert_calc_at is .None {
+                        insert_calc_at = .Some(sp.span.0)
+                    }
+                }
+                match try reader.element_end() {
+                    .Ok(_) => {}
+                    .Err(e) => fail reader_error_to_refusal(e)
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                if insert_calc_at is .None {
+                    insert_calc_at = .Some(sp.span.0)
+                }
+                if insert_names_at is .None {
+                    insert_names_at = .Some(sp.span.0)
+                }
+                break
+            }
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+
+    let changes: Vec<((u64, u64), u8, Vec<u8>)> = []
+    if !names.is_empty() {
+        let held: Vec<((u64, u64), Option<PartsNameScope>)> = match defined {
+            .Some(d) => d.children.clone()
+            .None => []
+        }
+        let occurrences: std.BTreeMap<(str, Option<u32>), u64> = std.BTreeMap.new()
+        let targets: Vec<Option<(str, Option<u32>, u64)>> = Vec.with_capacity(held.len())
+        let hi: u64 = 0u64
+        while hi < held.len() {
+            match held[hi].1 {
+                .Some(scope) => {
+                    let base_key: (str, Option<u32>) = (
+                        calc_value.fold_defined_name(scope.name),
+                        scope.local_sheet,
+                    )
+                    let occ: u64 = match occurrences.get_cloned(base_key) {
+                        .Some(c) => c
+                        .None => 0u64
+                    }
+                    occurrences.insert((base_key.0.clone(), base_key.1), occ + 1u64)
+                    targets.push(.Some((base_key.0, base_key.1, occ)))
+                }
+                .None => targets.push(.None)
+            }
+            hi += 1u64
+        }
+        let removed_set: std.BTreeSet<(str, Option<u32>, u64)> = std.BTreeSet.new()
+        let ri: u64 = 0u64
+        while ri < names.record_removed.len() {
+            let _ = removed_set.insert(names.record_removed[ri].key())
+            ri += 1u64
+        }
+        let replacements: std.BTreeMap<(str, Option<u32>, u64), u64> = std.BTreeMap.new()
+        let rpi: u64 = 0u64
+        while rpi < names.replaced.len() {
+            replacements.insert(names.replaced[rpi].target.key(), rpi)
+            rpi += 1u64
+        }
+        let ai: u64 = 0u64
+        while ai < names.added.len() {
+            let added_name: str = names.added[ai].0
+            let taken: bool = false
+            let ti: u64 = 0u64
+            while ti < held.len() {
+                if !parts_is_dropped_name(ti, held[ti].1.clone(), targets.view_of(), removed_set, names) {
+                    if held[ti].1 is .Some(scope) {
+                        if scope.workbook_scoped && std.text.eq_ignore_ascii_case(scope.name, added_name) {
+                            taken = true
+                            break
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+            if taken {
+                fail .LocatorNameTaken {
+                    part: xml.name().to_owned(),
+                    name: added_name.clone(),
+                }
+            }
+            ai += 1u64
+        }
+        let element_prefix: Vec<u8> = match defined {
+            .Some(d) => std.slice.to_vec(RawTag.parse(source[d.start_tag.0..d.start_tag.1]).prefix())
+            .None => prefix.clone()
+        }
+        let added_bytes: Vec<u8> = []
+        ai = 0u64
+        while ai < names.added.len() {
+            added_bytes.push_byte('<')
+            added_bytes.push_bytes(element_prefix.view_of())
+            added_bytes.push_str("definedName name=")
+            attribute_value(names.added[ai].0, mut added_bytes)
+            added_bytes.push_str(" hidden=\"1\">")
+            xstring(names.added[ai].1.view_of(), mut added_bytes)
+            added_bytes.push_str("</")
+            added_bytes.push_bytes(element_prefix.view_of())
+            added_bytes.push_str("definedName>")
+            ai += 1u64
+        }
+        if names.order is .None {
+            let di: u64 = 0u64
+            while di < names.defined.len() {
+                let nb: Vec<u8> = parts_new_name(names.defined[di].clone(), element_prefix.view_of())
+                added_bytes.push_bytes(nb.view_of())
+                di += 1u64
+            }
+        }
+        match names.order {
+            .Some(order) => {
+                let sources_map: std.BTreeMap<(str, Option<u32>, u64), u64> = std.BTreeMap.new()
+                let si: u64 = 0u64
+                while si < targets.len() {
+                    if targets[si] is .Some(key) {
+                        sources_map.insert(key.clone(), si)
+                    }
+                    si += 1u64
+                }
+                let used: std.BTreeSet<u64> = std.BTreeSet.new()
+                let body: Vec<u8> = []
+                let oi: u64 = 0u64
+                while oi < order.len() {
+                    match order[oi] {
+                        .Source(target) => {
+                            let key: (str, Option<u32>, u64) = target.key()
+                            let .Some(idx) = sources_map.get_cloned(key) else {
+                                fail reader_error_to_refusal(
+                                    reader.invalid("a retained name record is missing from the workbook part"),
+                                )
+                            }
+                            let _ = used.insert(idx)
+                            if !parts_is_dropped_name(idx, held[idx].1.clone(), targets.view_of(), removed_set, names) {
+                                let range: (u64, u64) = held[idx].0
+                                if held[idx].1 is .Some(scope) {
+                                    let w_opt: Option<NameWrite> = match replacements.get_cloned(key) {
+                                        .Some(wi) => .Some(names.replaced[wi].clone())
+                                        .None => .None
+                                    }
+                                    let rw: Vec<u8> = parts_rewritten_name(source, range, scope, w_opt)
+                                    body.push_bytes(rw.view_of())
+                                }
+                            }
+                        }
+                        .Defined(idx) => {
+                            let nb: Vec<u8> = parts_new_name(names.defined[idx].clone(), element_prefix.view_of())
+                            body.push_bytes(nb.view_of())
+                        }
+                    }
+                    oi += 1u64
+                }
+                let ki: u64 = 0u64
+                while ki < held.len() {
+                    if !used.contains(ki)
+                        && !parts_is_dropped_name(ki, held[ki].1.clone(), targets.view_of(), removed_set, names)
+                    {
+                        let r: (u64, u64) = held[ki].0
+                        body.push_bytes(source[r.0..r.1])
+                    }
+                    ki += 1u64
+                }
+                body.push_bytes(added_bytes.view_of())
+                match defined {
+                    .Some(d) => {
+                        let bytes: Vec<u8> = []
+                        if !body.is_empty() {
+                            bytes = RawTag.parse(source[d.start_tag.0..d.start_tag.1]).rebuilt([], false)
+                            bytes.push_bytes(body.view_of())
+                            parts_append_close_defined_names(mut bytes, element_prefix.view_of())
+                        }
+                        changes.push(((d.start_tag.0, d.end_tag.1), 0u8, move bytes))
+                    }
+                    .None => {
+                        if !body.is_empty() {
+                            let bytes: Vec<u8> = []
+                            bytes.push_byte('<')
+                            bytes.push_bytes(element_prefix.view_of())
+                            bytes.push_str("definedNames>")
+                            bytes.push_bytes(body.view_of())
+                            parts_append_close_defined_names(mut bytes, element_prefix.view_of())
+                            let at: u64 = match insert_names_at {
+                                .Some(pos) => pos
+                                .None => source.len()
+                            }
+                            changes.push(((at, at), 0u8, move bytes))
+                        }
+                    }
+                }
+            }
+            .None => {
+                match defined {
+                    .Some(d) => {
+                        let remaining: u64 = 0u64
+                        let ci: u64 = 0u64
+                        while ci < d.children.len() {
+                            if !parts_is_dropped_name(ci, d.children[ci].1.clone(), targets.view_of(), removed_set, names) {
+                                remaining += 1u64
+                            }
+                            ci += 1u64
+                        }
+                        let whole: (u64, u64) = (d.start_tag.0, d.end_tag.1)
+                        let tag: RawTag = RawTag.parse(source[d.start_tag.0..d.start_tag.1])
+                        if remaining == 0u64 && added_bytes.is_empty() {
+                            changes.push((whole, 0u8, []))
+                        } else if tag.is_empty() {
+                            let bytes: Vec<u8> = tag.rebuilt([], false)
+                            bytes.push_bytes(added_bytes.view_of())
+                            parts_append_close_defined_names(mut bytes, element_prefix.view_of())
+                            changes.push((whole, 0u8, move bytes))
+                        } else {
+                            ci = 0u64
+                            while ci < d.children.len() {
+                                let range: (u64, u64) = d.children[ci].0
+                                if parts_is_dropped_name(ci, d.children[ci].1.clone(), targets.view_of(), removed_set, names) {
+                                    changes.push((range, 0u8, []))
+                                    ci += 1u64
+                                    continue
+                                }
+                                if d.children[ci].1 is .Some(scope) {
+                                    if targets[ci] is .Some(key) {
+                                        if replacements.get_cloned(key) is .Some(wi) {
+                                            let rw: Vec<u8> = parts_rewritten_name(
+                                                source,
+                                                range,
+                                                scope,
+                                                .Some(names.replaced[wi].clone()),
+                                            )
+                                            changes.push((range, 0u8, move rw))
+                                        }
+                                    }
+                                }
+                                ci += 1u64
+                            }
+                            let at: u64 = d.end_tag.0
+                            changes.push(((at, at), 0u8, move added_bytes))
+                        }
+                    }
+                    .None => {
+                        if !added_bytes.is_empty() {
+                            let at: u64 = match insert_names_at {
+                                .Some(pos) => pos
+                                .None => source.len()
+                            }
+                            let bytes: Vec<u8> = []
+                            bytes.push_byte('<')
+                            bytes.push_bytes(element_prefix.view_of())
+                            bytes.push_str("definedNames>")
+                            bytes.push_bytes(added_bytes.view_of())
+                            parts_append_close_defined_names(mut bytes, element_prefix.view_of())
+                            changes.push(((at, at), 0u8, move bytes))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let calc_attributes: Vec<(str, Option<str>)> = []
+    if cache_state is .Some(state) {
+        let mode_str: str = match state.mode {
+            .Manual => "manual"
+            .Automatic => "auto"
+            .AutomaticExceptTables => "autoNoTable"
+        }
+        calc_attributes.push(("calcMode", .Some(mode_str)))
+        calc_attributes.push(("calcCompleted", .Some(if state.completed { "1" } else { "0" })))
+        calc_attributes.push(("calcOnSave", .Some(if state.calculate_before_save { "1" } else { "0" })))
+    }
+    if cache_state is .None {
+        if calc_overrides.0 is .Some(on) {
+            calc_attributes.push(("calcOnSave", .Some(if on { "1" } else { "0" })))
+        }
+    }
+    if calc_overrides.1 is .Some(full) {
+        calc_attributes.push(("fullPrecision", .Some(if full { "1" } else { "0" })))
+    }
+    if full_calc {
+        calc_attributes.push(("fullCalcOnLoad", .Some("1")))
+    }
+    if iteration is .Some(settings) {
+        let def_iter: calc_doc_model.IterationSettings = calc_doc_model.IterationSettings.excel_default()
+        calc_attributes.push(("iterate", if settings.enabled() { .Some("1") } else { .None }))
+        let max_it: Option<str> = if settings.max_iterations() != def_iter.max_iterations() {
+            .Some("${settings.max_iterations()}")
+        } else {
+            .None
+        }
+        calc_attributes.push(("iterateCount", max_it))
+        let max_ch: Option<str> = if std.f64.to_bits(settings.max_change()) != std.f64.to_bits(def_iter.max_change()) {
+            .Some(xml_number(settings.max_change()))
+        } else {
+            .None
+        }
+        calc_attributes.push(("iterateDelta", max_ch))
+    }
+    if !calc_attributes.is_empty() {
+        match calc_pr {
+            .Some(span) => {
+                let tag: RawTag = RawTag.parse(source[span.0..span.1])
+                let empty: bool = tag.is_empty()
+                let rebuilt: Vec<u8> = tag.rebuilt(calc_attributes.view_of(), empty)
+                changes.push((span, 1u8, move rebuilt))
+            }
+            .None => {
+                let at: u64 = match insert_calc_at {
+                    .Some(pos) => pos
+                    .None => source.len()
+                }
+                let element: Vec<u8> = []
+                element.push_byte('<')
+                element.push_bytes(prefix.view_of())
+                element.push_str("calcPr")
+                let ci: u64 = 0u64
+                while ci < calc_attributes.len() {
+                    if calc_attributes[ci].1 is .Some(val) {
+                        element.push_byte(' ')
+                        element.push_str(calc_attributes[ci].0)
+                        element.push_str("=\"")
+                        element.push_str(val)
+                        element.push_byte('"')
+                    }
+                    ci += 1u64
+                }
+                element.push_str("/>")
+                changes.push(((at, at), 1u8, move element))
+            }
+        }
+    }
+    parts_sort_changes(mut changes)
+    let splice: Splice = Splice.new(source)
+    let si: u64 = 0u64
+    while si < changes.len() {
+        splice.replace(changes[si].0, changes[si].2.view_of())
+        si += 1u64
+    }
+    splice.finish()
+}
+
+/// A relationship to add to a `.rels` part.
+@derive(Eq, Show)
+pub struct NewRelationship {
+    pub id: str
+    pub kind: str
+    pub target: str
+    pub mode: TargetMode
+}
+
+/// A relationships part without its relationships of type `remove`, and with `add` appended.
+pub fn save_parts_relationships(
+    xml: calc_xml.XmlPart,
+    remove: Option<str>,
+    add: [NewRelationship],
+) -> Vec<u8> fails { SaveRefusal } {
+    let source: [u8] = xml.bytes()
+    let reader: Reader = Reader.new(xml)
+    let first_opt: Option<Spanned> = match try reader.next() {
+        .Ok(o) => o
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let root_span: (u64, u64) = match first_opt {
+        .Some(sp) => match sp.event {
+            .Start(root) => {
+                if root.name.is(RELATIONSHIPS_NAMESPACE, "Relationships") {
+                    sp.span
+                } else {
+                    fail reader_error_to_refusal(
+                        reader.invalid("the document element is not Relationships"),
+                    )
+                }
+            }
+            _ => fail reader_error_to_refusal(
+                reader.invalid("the document element is not Relationships"),
+            )
+        }
+        .None => fail reader_error_to_refusal(
+            reader.invalid("the document element is not Relationships"),
+        )
+    }
+    let root_tag: RawTag = RawTag.parse(source[root_span.0..root_span.1])
+    let prefix: Vec<u8> = std.slice.to_vec(root_tag.prefix())
+    let splice: Splice = Splice.new(source)
+    let added: Vec<u8> = []
+    let ai: u64 = 0u64
+    while ai < add.len() {
+        added.push_byte('<')
+        added.push_bytes(prefix.view_of())
+        added.push_str("Relationship Id=")
+        attribute_value(add[ai].id, mut added)
+        added.push_str(" Type=")
+        attribute_value(add[ai].kind, mut added)
+        added.push_str(" Target=")
+        attribute_value(add[ai].target, mut added)
+        if add[ai].mode == .External {
+            added.push_str(" TargetMode=\"External\"")
+        }
+        added.push_str("/>")
+        ai += 1u64
+    }
+    if root_tag.is_empty() {
+        match try reader.expect() {
+            .Ok(_) => {}
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        if add.len() > 0u64 {
+            let bytes: Vec<u8> = root_tag.rebuilt([], false)
+            bytes.push_bytes(added.view_of())
+            bytes.push_str("</")
+            bytes.push_bytes(prefix.view_of())
+            bytes.push_str("Relationships>")
+            splice.replace(root_span, bytes.view_of())
+        }
+    } else {
+        loop {
+            let sp: Spanned = match try reader.expect() {
+                .Ok(s) => s
+                .Err(e) => fail reader_error_to_refusal(e)
+            }
+            match sp.event {
+                .Start(element) => {
+                    let end: u64 = match try reader.element_end() {
+                        .Ok(e) => e
+                        .Err(e) => fail reader_error_to_refusal(e)
+                    }
+                    let should_remove: bool = match remove {
+                        .Some(rem) => match element.attribute("Type") {
+                            .Some(t) => t == rem
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    if should_remove {
+                        splice.keep_to(sp.span.0)
+                        splice.skip_to(end)
+                    }
+                }
+                .Text(_) => {}
+                .End(_) => {
+                    splice.keep_to(sp.span.0)
+                    splice.put(added.view_of())
+                    break
+                }
+            }
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    splice.finish()
+}
+
+/// `[Content_Types].xml` without the `Override` of `remove` (ZIP item name, ASCII case-insensitive)
+/// and with an `Override` for each `(part, content_type)` in `add`.
+pub fn save_parts_content_types(
+    xml: calc_xml.XmlPart,
+    remove: Option<str>,
+    add: [(str, str)],
+) -> Vec<u8> fails { SaveRefusal } {
+    let source: [u8] = xml.bytes()
+    let reader: Reader = Reader.new(xml)
+    let first_opt: Option<Spanned> = match try reader.next() {
+        .Ok(o) => o
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let root_span: (u64, u64) = match first_opt {
+        .Some(sp) => match sp.event {
+            .Start(root) => {
+                if root.name.is(CONTENT_TYPES_NAMESPACE, "Types") {
+                    sp.span
+                } else {
+                    fail reader_error_to_refusal(reader.invalid("the document element is not Types"))
+                }
+            }
+            _ => fail reader_error_to_refusal(reader.invalid("the document element is not Types"))
+        }
+        .None => fail reader_error_to_refusal(reader.invalid("the document element is not Types"))
+    }
+    let root_tag: RawTag = RawTag.parse(source[root_span.0..root_span.1])
+    let prefix: Vec<u8> = std.slice.to_vec(root_tag.prefix())
+    let added: Vec<u8> = []
+    let ai: u64 = 0u64
+    while ai < add.len() {
+        added.push_byte('<')
+        added.push_bytes(prefix.view_of())
+        added.push_str("Override PartName=")
+        attribute_value("/${add[ai].0}", mut added)
+        added.push_str(" ContentType=")
+        attribute_value(add[ai].1, mut added)
+        added.push_str("/>")
+        ai += 1u64
+    }
+    let splice: Splice = Splice.new(source)
+    if root_tag.is_empty() {
+        fail reader_error_to_refusal(reader.invalid("a Types element without content types"))
+    }
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(element) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(e) => e
+                    .Err(e) => fail reader_error_to_refusal(e)
+                }
+                let should_remove: bool = if element.name.is(CONTENT_TYPES_NAMESPACE, "Override") {
+                    match (element.attribute("PartName"), remove) {
+                        (.Some(pn), .Some(rem)) => match try std.text.strip_prefix(pn.to_owned(), "/") {
+                            .Ok(stripped) => std.text.eq_ignore_ascii_case(stripped, rem)
+                            .Err(_) => false
+                        }
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if should_remove {
+                    splice.keep_to(sp.span.0)
+                    splice.skip_to(end)
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                splice.keep_to(sp.span.0)
+                splice.put(added.view_of())
+                break
+            }
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    splice.finish()
+}
+
+/// Reads the latest bytes of `name` in this save plan, falling back to `package`, then `empty`.
+pub fn save_parts_current_part(
+    package: Package,
+    out: Changes,
+    name: str,
+    empty: [u8],
+) -> calc_xml.XmlPart needs { ExternalPackageSource } fails { SaveRefusal } {
+    if out.rewritten.get_cloned(name) is .Some(bytes) {
+        return calc_xml.XmlPart.new(name, move bytes, calc_xml.XmlLimits.default())
+    }
+    let i: u64 = 0u64
+    while i < out.added.len() {
+        if out.added[i].0 == name {
+            return calc_xml.XmlPart.new(
+                name,
+                out.added[i].1.clone(),
+                calc_xml.XmlLimits.default(),
+            )
+        }
+        i += 1u64
+    }
+    if package.part(name) is .Some(_) {
+        save_strings_read_part(package, name)?
+    } else {
+        calc_xml.XmlPart.new(name, std.slice.to_vec(empty), calc_xml.XmlLimits.default())
+    }
+}
+
+/// Stores `bytes` for part `name` in `out` (in `rewritten` if already in `package` or `rewritten`,
+/// else updating or pushing into `added`).
+pub fn save_parts_put_part(
+    package: Package,
+    mut out: Changes,
+    name: str,
+    move bytes: Vec<u8>,
+) {
+    if package.part(name) is .Some(_) || out.rewritten.contains(name) {
+        out.rewritten.insert(name.clone(), move bytes)
+    } else {
+        let i: u64 = 0u64
+        while i < out.added.len() {
+            if out.added[i].0 == name {
+                out.added[i].1 = move bytes
+                return
+            }
+            i += 1u64
+        }
+        out.added.push((name.clone(), move bytes))
+    }
+}
+
+priv fn parts_rels_name(from: str) -> str {
+    match try std.text.rsplit_once(from, "/") {
+        .Ok(p) => "${p.before}/_rels/${p.after}.rels"
+        .Err(_) => "_rels/${from}.rels"
+    }
+}
+
+/// The internal relationships of `from` in this save plan so far: each `(id, resolved_part)`.
+/// Filters by `kind` when non-empty.
+pub fn save_parts_relationship_targets(
+    package: Package,
+    out: Changes,
+    from: str,
+    kind: str,
+) -> Vec<(str, str)> needs { ExternalPackageSource } fails { SaveRefusal } {
+    let name: str = parts_rels_name(from)
+    let empty: str = "<Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\"/>"
+    let xml: calc_xml.XmlPart = save_parts_current_part(
+        package,
+        out,
+        name,
+        std.bytes.of_str(empty).view_of(),
+    )?
+    let reader: Reader = Reader.new(xml)
+    let found: Vec<(str, str)> = []
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(o) => o
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        match sp.event {
+            .Start(e) => {
+                let kind_ok: bool = kind.is_empty() || match e.attribute("Type") {
+                    .Some(t) => t == kind
+                    .None => false
+                }
+                let not_ext: bool = match e.attribute("TargetMode") {
+                    .Some(m) => m != "External"
+                    .None => true
+                }
+                if e.name.is(RELATIONSHIPS_NAMESPACE, "Relationship") && kind_ok && not_ext {
+                    match (e.attribute("Id"), e.attribute("Target")) {
+                        (.Some(id), .Some(target)) => {
+                            if resolve_target(.Some(from.clone()), target.to_owned()) is .Some(res) {
+                                found.push((id.to_owned(), move res))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Removes the relationships with IDs in `ids` from `from`'s `.rels` part.
+pub fn save_parts_remove_relationship_ids(
+    package: Package,
+    mut out: Changes,
+    from: str,
+    ids: std.BTreeSet<str>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let name: str = parts_rels_name(from)
+    if ids.is_empty() || (package.part(name) is .None && !out.rewritten.contains(name)) {
+        return
+    }
+    let xml: calc_xml.XmlPart = save_parts_current_part(package, out, name, [])?
+    let source: [u8] = xml.bytes()
+    let reader: Reader = Reader.new(xml)
+    let first_opt: Option<Spanned> = match try reader.next() {
+        .Ok(o) => o
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    match first_opt {
+        .Some(sp) => match sp.event {
+            .Start(root) => {
+                if !root.name.is(RELATIONSHIPS_NAMESPACE, "Relationships") {
+                    fail reader_error_to_refusal(
+                        reader.invalid("the document element is not Relationships"),
+                    )
+                }
+            }
+            _ => fail reader_error_to_refusal(
+                reader.invalid("the document element is not Relationships"),
+            )
+        }
+        .None => fail reader_error_to_refusal(
+            reader.invalid("the document element is not Relationships"),
+        )
+    }
+    let splice: Splice = Splice.new(source)
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(element) => {
+                let end: u64 = match try reader.element_end() {
+                    .Ok(e) => e
+                    .Err(e) => fail reader_error_to_refusal(e)
+                }
+                let drop: bool = match element.attribute("Id") {
+                    .Some(id) => ids.contains(id.to_owned())
+                    .None => false
+                }
+                if drop {
+                    splice.keep_to(sp.span.0)
+                    splice.skip_to(end)
+                }
+            }
+            .Text(_) => {}
+            .End(_) => break
+        }
+    }
+    match try reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    save_parts_put_part(package, mut out, name, splice.finish())
+}
+
+/// Ensures an internal relationship of `kind` from `from` to `to`, returning its `Id`.
+pub fn save_parts_ensure_relationship(
+    package: Package,
+    mut out: Changes,
+    from: str,
+    kind: str,
+    to: str,
+) -> str needs { ExternalPackageSource } fails { SaveRefusal } {
+    if package.relationships_of(.Some(from.clone())) is .Some(rels) {
+        let items: [Relationship] = rels.items()
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i].kind == kind && items[i].mode == .Internal {
+                if items[i].resolved is .Some(res) {
+                    if res == to {
+                        return items[i].id.clone()
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    let target: str = relative_target(from, to)
+    save_parts_ensure_relationship_target(package, mut out, from, kind, target, .Internal)?
+}
+
+/// Ensures an internal package-level relationship (`_rels/.rels`) of `kind` to `to`.
+pub fn save_parts_ensure_relationship_from_package(
+    package: Package,
+    mut out: Changes,
+    kind: str,
+    to: str,
+) -> str needs { ExternalPackageSource } fails { SaveRefusal } {
+    save_parts_ensure_relationship_target(package, mut out, "", kind, to, .Internal)?
+}
+
+/// Ensures an external relationship of `kind` from `from` to `target`.
+pub fn save_parts_ensure_external_relationship(
+    package: Package,
+    mut out: Changes,
+    from: str,
+    kind: str,
+    target: str,
+) -> str needs { ExternalPackageSource } fails { SaveRefusal } {
+    save_parts_ensure_relationship_target(package, mut out, from, kind, target, .External)?
+}
+
+/// Ensures a relationship `(kind, target, mode)` in `from`'s `.rels` part, returning its `Id`.
+pub fn save_parts_ensure_relationship_target(
+    package: Package,
+    mut out: Changes,
+    from: str,
+    kind: str,
+    target: str,
+    mode: TargetMode,
+) -> str needs { ExternalPackageSource } fails { SaveRefusal } {
+    let name: str = parts_rels_name(from)
+    let empty: str = "<Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\"/>"
+    let xml: calc_xml.XmlPart = save_parts_current_part(
+        package,
+        out,
+        name,
+        std.bytes.of_str(empty).view_of(),
+    )?
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let reader: Reader = Reader.new(xml)
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(o) => o
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        match sp.event {
+            .Start(e) => {
+                if e.name.is(RELATIONSHIPS_NAMESPACE, "Relationship") {
+                    let type_eq: bool = match e.attribute("Type") {
+                        .Some(t) => t == kind
+                        .None => false
+                    }
+                    let target_eq: bool = match e.attribute("Target") {
+                        .Some(t) => t == target
+                        .None => false
+                    }
+                    let is_ext: bool = match e.attribute("TargetMode") {
+                        .Some(m) => m == "External"
+                        .None => false
+                    }
+                    if type_eq && target_eq && is_ext == (mode == .External) {
+                        return match e.attribute("Id") {
+                            .Some(id) => id.to_owned()
+                            .None => ""
+                        }
+                    }
+                    if e.attribute("Id") is .Some(id) {
+                        let _ = ids.insert(id.to_owned())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let n: u32 = 1u32
+    let id: str = ""
+    loop {
+        let candidate: str = "rId${n}"
+        if !ids.contains(candidate) {
+            id = move candidate
+            break
+        }
+        n += 1u32
+    }
+    let added: Vec<NewRelationship> = [NewRelationship {
+        id: id.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        mode,
+    }]
+    let bytes: Vec<u8> = save_parts_relationships(xml, .None, added.view_of())?
+    save_parts_put_part(package, mut out, name, move bytes)
+    id
+}
+
+/// Ensures `[Content_Types].xml` has an `Override` for `name` with content type `kind`.
+pub fn save_parts_ensure_content_type(
+    package: Package,
+    mut out: Changes,
+    name: str,
+    kind: str,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let xml: calc_xml.XmlPart = match out.content_types {
+        .Some(bytes) => calc_xml.XmlPart.new(
+            CONTENT_TYPES_ENTRY,
+            bytes.clone(),
+            calc_xml.XmlLimits.default(),
+        )
+        .None => match try package.content_types_xml() {
+            .Ok(x) => x
+            .Err(error) => fail .Part { part: CONTENT_TYPES_ENTRY, error }
+        }
+    }
+    let part: str = "/${name}"
+    let reader: Reader = Reader.new(xml)
+    loop {
+        let sp_opt: Option<Spanned> = match try reader.next() {
+            .Ok(o) => o
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let .Some(sp) = sp_opt else { break }
+        match sp.event {
+            .Start(e) => {
+                if e.name.is(CONTENT_TYPES_NAMESPACE, "Override") {
+                    let pn_eq: bool = match e.attribute("PartName") {
+                        .Some(pn) => pn == part
+                        .None => false
+                    }
+                    if pn_eq {
+                        let ct_eq: bool = match e.attribute("ContentType") {
+                            .Some(ct) => ct == kind
+                            .None => false
+                        }
+                        if ct_eq {
+                            return
+                        } else {
+                            fail reader_error_to_refusal(
+                                reader.invalid("A new part collides with a different content type"),
+                            )
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let add_list: Vec<(str, str)> = [(name.clone(), kind.clone())]
+    out.content_types = .Some(save_parts_content_types(xml, .None, add_list.view_of())?)
+}
+
+/// Appends `child` to the document root without rewriting its other content or namespaces.
+pub fn save_parts_append_root(xml: calc_xml.XmlPart, child: [u8]) -> Vec<u8> fails { SaveRefusal } {
+    save_parts_append_root_before(xml, child, [])?
+}
+
+/// Inserts `child` into the document root before the first top-level child whose local name (in
+/// the root's namespace) appears in `before`, or at the end of the root if none matches.
+pub fn save_parts_append_root_before(
+    xml: calc_xml.XmlPart,
+    child: [u8],
+    before: [str],
+) -> Vec<u8> fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let xml_bytes: [u8] = xml.bytes()
+    let splice: Splice = Splice.new(xml_bytes)
+    let first: Spanned = match try reader.expect() {
+        .Ok(s) => s
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let (root, span): (calc_xml.XmlElement, (u64, u64)) = match first.event {
+        .Start(e) => (e, first.span)
+        _ => fail reader_error_to_refusal(reader.invalid("Expected an XML document element"))
+    }
+    let tag: RawTag = RawTag.parse(xml_bytes[span.0..span.1])
+    if tag.is_empty() {
+        let bytes: Vec<u8> = tag.rebuilt([], false)
+        bytes.push_bytes(child)
+        bytes.push_str("</")
+        bytes.push_bytes(tag.prefix())
+        bytes.push_str(root.name.local.as_str())
+        bytes.push_byte('>')
+        splice.replace(span, bytes.view_of())
+    } else {
+        let inserted: bool = false
+        loop {
+            let sp: Spanned = match try reader.expect() {
+                .Ok(s) => s
+                .Err(e) => fail reader_error_to_refusal(e)
+            }
+            match sp.event {
+                .Start(e) => {
+                    if !inserted
+                        && parts_opt_ns_eq(e.name.r#namespace, root.name.r#namespace)
+                        && parts_str_in(before, e.name.local.as_str().to_owned())
+                    {
+                        splice.replace((sp.span.0, sp.span.0), child)
+                        inserted = true
+                    }
+                    match try reader.element_end() {
+                        .Ok(_) => {}
+                        .Err(e) => fail reader_error_to_refusal(e)
+                    }
+                }
+                .End(_) => {
+                    if !inserted {
+                        splice.replace((sp.span.0, sp.span.0), child)
+                    }
+                    break
+                }
+                .Text(_) => {}
+            }
+        }
+    }
+    splice.finish()
+}
+
+/// Replaces top-level worksheet element `local` with `body`, or inserts it before `before`.
+pub fn save_parts_worksheet_child(
+    xml: calc_xml.XmlPart,
+    local: str,
+    body: [u8],
+    before: [str],
+) -> Vec<u8> fails { SaveRefusal } {
+    save_parts_root_child(xml, "worksheet", local, body, before)?
+}
+
+/// Replaces top-level element `local` in SpreadsheetML root `root_name` with `body`, or inserts
+/// it before the first element in `before`.
+pub fn save_parts_root_child(
+    xml: calc_xml.XmlPart,
+    root_name: str,
+    local: str,
+    body: [u8],
+    before: [str],
+) -> Vec<u8> fails { SaveRefusal } {
+    let reader: Reader = Reader.new(xml)
+    let (_root_el, root): (calc_xml.XmlElement, (u64, u64)) = match try reader.root(root_name) {
+        .Ok(r) => r
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let xml_bytes: [u8] = xml.bytes()
+    let tag: RawTag = RawTag.parse(xml_bytes[root.0..root.1])
+    if tag.is_empty() {
+        return save_parts_append_root(xml, body)?
+    }
+    let splice: Splice = Splice.new(xml_bytes)
+    let inserted: bool = false
+    loop {
+        let sp: Spanned = match try reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(e) => {
+                if e.name.is(MAIN_NAMESPACE, local) {
+                    let end: u64 = match try reader.element_end() {
+                        .Ok(end_pos) => end_pos
+                        .Err(err) => fail reader_error_to_refusal(err)
+                    }
+                    if inserted {
+                        splice.replace((sp.span.0, end), [])
+                    } else {
+                        splice.replace((sp.span.0, end), body)
+                    }
+                    inserted = true
+                } else {
+                    if !inserted
+                        && parts_ns_is_main(e.name.r#namespace)
+                        && parts_str_in(before, e.name.local.as_str().to_owned())
+                    {
+                        splice.replace((sp.span.0, sp.span.0), body)
+                        inserted = true
+                    }
+                    match try reader.element_end() {
+                        .Ok(_) => {}
+                        .Err(err) => fail reader_error_to_refusal(err)
+                    }
+                }
+            }
+            .End(_) => {
+                if !inserted {
+                    splice.replace((sp.span.0, sp.span.0), body)
+                }
+                break
+            }
+            .Text(_) => {}
+        }
+    }
+    splice.finish()
+}

@@ -40,16 +40,22 @@ Each campaign follows a clean four-phase sync rhythm so upstream churn never des
 
 ## 3. Bounded Verification & Anti-Loop Guardrails
 
-Campaign 1 Chunk 4 proved that unbounded adversarial escalation can burn 9+ iterations without adding proportional signal. The following guardrails are permanent:
+Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-2 proved that unbounded adversarial escalation and redundant serial verification waves burn substantial time without adding signal. The following guardrails are permanent:
 
-1. **Max 2 Adversarial Discovery Iterations per Chunk:**
-   - **Iteration 1:** Independent Code Reviewer, Challenger (adversarial fixtures/fuzz/edge cases), and Gate Runner execute in parallel where read-only, with a single serialized build/test owner.
+1. **Programmatic First-Pass Critic Audits (0 Forward Cross-Wave Edges):**
+   - Before parallel implementation workers start coding any multi-wave package, run a programmatic cross-wave symbol dependency check confirming **`0` forward cross-wave symbol edges** (every wave compiles cleanly on its own at its barrier) and pin inter-worker contracts up front in `docs/design/<pkg>-audit.md` and `docs/design/<pkg>-map.md`.
+2. **Max 2 Adversarial Discovery Iterations per Chunk:**
+   - **Iteration 1:** Execute Phase C verification in **one parallel Wave C1** — Gate Reviewer (sole serialized `blood test` owner running the single authoritative uncached `--milestone` gate), read-only Code Reviewer (`--read-only-store`), and read-only Challengers (probing pre-built `target/blood/parity_driver` and `target/rust-oracle/release/parity-driver-rust` without touching `.blood-cache`) — followed by the **Non-Skippable Forensic Auditor**.
    - **Iteration 2+ (Frozen Corpus):** Freeze the challenger test corpus after Iteration 1. Do NOT invent brand-new chaos suites mid-landing; only re-run the frozen corpus plus targeted regression tests for confirmed failures.
    - Any non-blocking observation or speculative stress idea discovered on Iteration 2+ is logged as a follow-up item rather than blocking the chunk gate.
-2. **No Redundant Full-Suite Sweeps Across Verifiers:**
-   - Run the heavy full-suite `--milestone` gate **once per verification wave** on an idle VM (with `BLOOD_NO_VERDICT_CACHE=1`).
-   - Code Reviewers, Challengers, and Forensic Auditors inspect the verbatim gate output and run **targeted/novel probes** (`blood check`, `blood lint`, targeted `blood test -k ...`, novel C11/differential cases) instead of repeating identical 12-minute full-workspace builds 3× back-to-back.
-3. **One-Shot Independent Victory Audit (No Auto-Remediation):**
+3. **Single Authoritative Uncached Gate per Wave & Scoped Regression Skipping:**
+   - Run the heavy uncached `--milestone` gate **ONCE per verification wave** via the Gate Reviewer (`BLOOD_NO_VERDICT_CACHE=1`).
+   - **Skip redundant out-of-scope regressions:** Skip Campaign 1 (`--milestone chunk5` / `--suite ffi`) and `--self-test` re-runs whenever `git diff --name-only` proves zero touched files in those scopes (Campaign 1 crates or `parity-gate --self-test` paths).
+   - **Lean Phase D commit:** After bumping `.parity-milestone` on a green gate, Phase D runs ONLY `tools/parity-stop-hook.sh` (fast `--quick-status` `< 10s`, `< 1,500` chars) before committing and pushing — never repeating the full uncached `--milestone` run that the Gate Reviewer just proved.
+   - Code Reviewers, Challengers, and Forensic Auditors inspect the verbatim gate output and run **targeted/novel probes** (`blood check --read-only-store`, `blood lint`, targeted `blood test -k ...`, novel differential/hostile cases) instead of repeating identical full-workspace builds back-to-back.
+4. **Warm Wave Barrier Holder (Zero Cold Barrier Spawns):**
+   - Within each implementation wave, designate **one warm worker** to hold open before writing its final `handoff.md` and execute the wave's `--dev` barrier once all peer workers finish their source-only writes — avoiding cold-spawning a fresh barrier subagent while still **never reusing any subagent after it delivers its final handoff**.
+5. **One-Shot Independent Victory Audit (No Auto-Remediation):**
    - At campaign completion, run the zero-shared-context Independent Victory Audit **once** and report the verbatim verdict and any findings directly to the owner without launching an automatic remediation loop.
 
 ---
@@ -58,8 +64,9 @@ Campaign 1 Chunk 4 proved that unbounded adversarial escalation can burn 9+ iter
 
 | Phase | Blood Command Pattern | Verdict Cache | Scope | Typical Wall Time |
 |---|---|---|---|---|
-| **Worker Inner Loop** (active coding & fix iterations) | `blood check --all-errors` → `blood test pkg/<active> --dev --failed -x` → package-scoped `./tools/parity-gate --suite <active>` | **Allowed** (skips unchanged tests automatically) | Active package only | `0.1s – 15s` |
-| **Chunk Exit Gate** (`CN-0`..`CN-k`) | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone c<N>-<k>` (package-scoped `--release` + paired `--engine vm` + differential suites + `blood lint`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Campaign N packages + affected downstream | `30s – 3 min` |
+| **Worker Inner Loop & Intermediate Wave Barriers** (active coding, wave barriers & fix iterations) | `blood check --all-errors` → `blood lint pkg/<active>` → `blood test pkg/<active> --dev` (plus `--failed -x` on retries) → package-scoped `./tools/parity-gate --suite <active>` / `--quick-status` | **Allowed (ON)** — skips unchanged tests automatically; `--release` + `BLOOD_NO_VERDICT_CACHE=1` are reserved for the final Chunk Exit Gate | Active package(s) only | `0.1s – 20s` |
+| **Chunk Exit Gate** (`CN-0`..`CN-k`, run ONCE via Phase C Gate Reviewer) | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone c<N>-<k>` (package-scoped `--release` + paired `--engine vm` + differential suites + `blood lint`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Campaign N packages + affected downstream (skip Campaign 1 / `--self-test` if `git diff --name-only` proves 0 touched files in scope) | `30s – 3 min` |
+| **Phase D Commit Hook** (after bumping `.parity-milestone`) | `./tools/parity-stop-hook.sh` (`--quick-status --milestone current`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Fast differential Stop-hook sanity check | `< 10s` (`< 1,500` chars) |
 | **Campaign Sign-Off / Resync Gate** | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone <full>` (`--all-reaching --release` + `--engine vm` + `--self-test` + Stop Hook) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Entire workspace | `~10–15 min` |
 
 ---
@@ -72,9 +79,9 @@ Campaign 1 Chunk 4 proved that unbounded adversarial escalation can burn 9+ iter
 - **Compiler & Linker Tuning:**
   - Install **`lld`** (`ld.lld`) on Linux hosts so `--lto thin` is available for release binaries (`parity_driver`, `libdnacalc.so`, `dnacalc`) and benchmarks.
   - Prefer `BLOOD_TEST_CC=libllvm` when faster on the host (verified empirically via `BLOOD_TEST_PROFILE=1` and `--slowest 10`).
-  - Read-only inspectors/reviewers pass `--read-only-store` when running `blood check`/`blood lint`/`blood map` so they never contend on `.blood-cache`.
+  - Read-only inspectors/reviewers pass `--read-only-store` when running `blood check`/`blood lint`/`blood map` so they run safely in parallel with the single Wave C1 Gate Reviewer without contending on `.blood-cache`.
 - **Cache Lock Serialization & Orphan Prevention:**
-  - Never run two `blood build` / `blood test` processes concurrently on the same workspace (`.blood-cache` contention).
+  - Never run two `blood build` / `blood test` processes concurrently on the same workspace (`.blood-cache` contention). Parallel workers perform source-only edits while the designated warm barrier holder runs the wave's single `--dev` barrier; in Phase C Wave C1, only the Gate Reviewer runs `blood test`.
   - [`tools/parity-gate`](../tools/parity-gate) serializes Blood build/test phases with `flock` (`BLOODCELL_BUILD_LOCK`, default `/tmp/bloodcell-build.lock`) and executes long test suites inside a clean process group with `EXIT`/`INT`/`TERM` trap cleanup so timed-out runs never leave orphan `cohort.bin` zombies behind.
 
 ### Rust Oracle & Bridge Crates (`tools/parity-driver-rust`, `tools/bridges/*`)

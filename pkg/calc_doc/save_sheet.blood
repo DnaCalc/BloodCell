@@ -1,0 +1,2249 @@
+/// Rewriting one worksheet part for an authored save, streaming its rows in order (**C3-B1-2**,
+/// `A-07`, `dc-vs2xl.5`).
+///
+/// Every byte outside `<sheetData>` is kept verbatim, except the `ref` of `<dimension>` when
+/// present. Read-side `load_sheet_text_sources` is already hoisted in C2-2 `load_sheet.blood`.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/sheet.rs` (+ 1 unit test).
+namespace calc_doc
+
+/// What one sheet's rewrite reads beside its XML part.
+pub struct SheetRewriteJob {
+    pub changes: SheetChanges
+    /// Areas `(top, left, bottom, right)` whose non-anchor cells are emptied unless changed.
+    pub cleared: Vec<(u32, u32, u32, u32)>
+    /// File form of each formula among `changes`.
+    pub forms: std.BTreeMap<(u32, u32), FileForm>
+    /// Cell metadata index (`cm`) for newly authored dynamic-array formulas.
+    pub dynamic_cm: Option<u32>
+    /// Caller-supplied cached values for formula cells, or `.None` to omit all cached values.
+    pub values: Option<std.BTreeMap<(u32, u32), calc_doc_model.CachedValue>>
+    /// Formula cells marked for next calculation (`ca="1"`).
+    pub calculated_again: std.BTreeSet<(u32, u32)>
+    /// Whether `calculated_again` overrides the file's calculation marks.
+    pub marks_calculation: bool
+    /// Spill area `(top, left, bottom, right)` per array formula anchor.
+    pub spills: std.BTreeMap<(u32, u32), (u32, u32, u32, u32)>
+    /// `vm` index per rich error `errorType`.
+    pub error_vm: std.BTreeMap<u32, u32>
+    /// `vm` index per web image value.
+    pub image_vm: Vec<(calc_value.ImageValue, u32)>
+    pub loaded: LoadedSheet
+    pub model: calc_doc_model.ModelRoot
+    /// Structural axis moves on this sheet, if any.
+    pub moves: Option<SheetMoves>
+    /// Shared formula group indices cut or grown by structural edits.
+    pub cut_groups: std.BTreeSet<u32>
+    /// Explicit cell format indices edited on this sheet.
+    pub formats: std.BTreeMap<(u32, u32), u32>
+    /// Compacted style plan from `save_styles.blood` (Wave 3.1B).
+    pub style_plan: Option<SheetStyles>
+}
+
+/// Output of rewriting one worksheet part.
+@derive(Eq, Show)
+pub struct SheetRewritten {
+    pub bytes: Vec<u8>
+    pub caches_dropped: u64
+    pub values_written: u64
+    pub values_left_to_excel: u64
+}
+
+priv fn sheet_cell_key(sheet: calc_value.SheetId, row: u32, col: u32) -> Option<calc_value.CellKey> {
+    match try calc_value.CellKey.new(sheet, row, col) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+}
+
+priv fn sheet_job_loaded_at(job: SheetRewriteJob, row: u32, column: u32) -> Option<(u32, u32)> {
+    match job.moves {
+        .Some(moves) => moves.back((row, column))
+        .None => .Some((row, column))
+    }
+}
+
+priv fn sheet_job_style(
+    job: SheetRewriteJob,
+    row: u32,
+    column: u32,
+    source_explicit: bool,
+) -> Option<Option<str>> {
+    if job.formats.get_cloned((row, column)) is .Some(fmt) {
+        return .Some(.Some("${fmt}"))
+    }
+    if sheet_cell_key(job.loaded.id(), row, column) is .Some(key) {
+        if job.model.definitions().styles().runs.get(key) is .Some(fmt) {
+            return .Some(.Some("${fmt}"))
+        }
+        if !source_explicit {
+            if job.style_plan is .Some(plan) {
+                let i: u64 = 0u64
+                while i < plan.cells.len() {
+                    if plan.cells[i].area.contains(key) {
+                        return .Some(.Some("${plan.cells[i].format}"))
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sheet_with_style(
+    base: [(str, Option<str>)],
+    style: Option<Option<str>>,
+) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = Vec.with_capacity(base.len() + 1u64)
+    let i: u64 = 0u64
+    while i < base.len() {
+        out.push((base[i].0.clone(), base[i].1.clone()))
+        i += 1u64
+    }
+    if style is .Some(s) {
+        out.push(("s", s.clone()))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct SheetBounds {
+    area: Option<(u32, u32, u32, u32)>
+}
+
+priv fn SheetBounds.default() -> SheetBounds {
+    SheetBounds { area: .None }
+}
+
+priv fn SheetBounds.add(mut b: SheetBounds, row: u32, column: u32) {
+    b.area = match b.area {
+        .None => .Some((row, column, row, column))
+        .Some((top, left, bottom, right)) => .Some((
+            min_u32(top, row),
+            min_u32(left, column),
+            max_u32(bottom, row),
+            max_u32(right, column),
+        ))
+    }
+}
+
+priv fn SheetBounds.text(b: SheetBounds) -> str {
+    match b.area {
+        .None => "A1"
+        .Some((top, left, bottom, right)) => {
+            if top == bottom && left == right {
+                a1(top, left)
+            } else {
+                "${a1(top, left)}:${a1(bottom, right)}"
+            }
+        }
+    }
+}
+
+priv struct SheetFormulaChild {
+    read: calc_xml.XmlElement
+    tag: (u64, u64)
+    element: (u64, u64)
+}
+
+@derive(Eq)
+priv enum SheetCellChange {
+    Set(calc_doc_model.CellInput)
+    Emptied
+    Spilled
+    Restyle
+    TableCache
+    TableMaster(calc_doc_model.DataTable)
+}
+
+priv fn sheet_area_text(area: (u32, u32, u32, u32)) -> str {
+    if area.0 == area.2 && area.1 == area.3 {
+        a1(area.0, area.1)
+    } else {
+        "${a1(area.0, area.1)}:${a1(area.2, area.3)}"
+    }
+}
+
+priv fn sheet_start_tag(prefix: [u8], local: str, mut out: Vec<u8>) {
+    out.push_byte('<')
+    out.push_bytes(prefix)
+    out.push_str(local)
+    out.push_byte('>')
+}
+
+priv fn sheet_end_tag(prefix: [u8], local: str, mut out: Vec<u8>) {
+    out.push_str("</")
+    out.push_bytes(prefix)
+    out.push_str(local)
+    out.push_byte('>')
+}
+
+priv fn sheet_table_attributes(table: calc_doc_model.DataTable) -> [(str, Option<str>); 8] {
+    let first: calc_value.CellKey = table.area().first()
+    let last: calc_value.CellKey = table.area().last()
+    let (two, is_row, r1, r2): (bool, bool, Option<str>, Option<str>) = match table.inputs() {
+        .Row { input } => (false, true, .Some(a1(input.row(), input.column())), .None)
+        .Column { input } => (false, false, .Some(a1(input.row(), input.column())), .None)
+        .Both { row, column } => (
+            true,
+            true,
+            .Some(a1(row.row(), row.column())),
+            .Some(a1(column.row(), column.column())),
+        )
+    }
+    let deleted: [bool; 2] = table.deleted()
+    [
+        ("t", .Some("dataTable")),
+        ("ref", .Some(sheet_area_text((first.row(), first.column(), last.row(), last.column())))),
+        ("dt2D", .Some(if two { "1" } else { "0" })),
+        ("dtr", .Some(if is_row { "1" } else { "0" })),
+        ("del1", if deleted[0u64] { .Some("1") } else { .None }),
+        ("del2", if deleted[1u64] { .Some("1") } else { .None }),
+        ("r1", r1),
+        ("r2", r2),
+    ]
+}
+
+priv fn sheet_element_text(element: [u8]) -> [u8] from { element } {
+    let start: u64 = match std.bytes.find_byte_opt(element, '>') {
+        .Some(at) => at + 1u64
+        .None => 0u64
+    }
+    let end: u64 = match std.bytes.rfind_byte(element, '<') {
+        .Some(at) => at
+        .None => 0u64
+    }
+    if start <= end && end <= element.len() {
+        element[start..end]
+    } else {
+        element[0u64..0u64]
+    }
+}
+
+priv fn sheet_parsed_f64(bytes: [u8]) -> Option<f64> {
+    let s: str = match try std.bytes.to_str(bytes) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(std.text.trim(s))
+    parsed
+}
+
+priv fn sheet_flag_attr(val: Option<view str>) -> bool {
+    match val {
+        .Some(v) => {
+            let c: str = collapsed(v.to_owned())
+            c == "1" || c == "true"
+        }
+        .None => false
+    }
+}
+
+priv fn sheet_same_collapsed_attr(held: calc_xml.XmlElement, name: str, wanted: Option<str>) -> bool {
+    match (held.attribute(name), wanted) {
+        (.Some(h), .Some(w)) => collapsed(h.to_owned()) == w
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn sheet_holds_table(held: calc_xml.XmlElement, table: calc_doc_model.DataTable) -> bool {
+    let attrs: [(str, Option<str>); 8] = sheet_table_attributes(table)
+    let is_dt: bool = match held.attribute("t") {
+        .Some(t) => t == "dataTable"
+        .None => false
+    }
+    let two_inputs: bool = match attrs[2u64].1 {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    let row_flag: bool = match attrs[3u64].1 {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    is_dt
+        && sheet_same_collapsed_attr(held, "ref", attrs[1u64].1.clone())
+        && sheet_flag_attr(held.attribute("dt2D")) == two_inputs
+        && (two_inputs || sheet_flag_attr(held.attribute("dtr")) == row_flag)
+        && sheet_flag_attr(held.attribute("del1")) == (attrs[4u64].1 is .Some(_))
+        && sheet_flag_attr(held.attribute("del2")) == (attrs[5u64].1 is .Some(_))
+        && sheet_same_collapsed_attr(held, "r1", attrs[6u64].1.clone())
+        && (!two_inputs || sheet_same_collapsed_attr(held, "r2", attrs[7u64].1.clone()))
+}
+
+@derive(Copy, Eq)
+priv struct SheetSharedMember {
+    index: u32
+    master: bool
+    extent: (u32, u32, u32, u32)
+}
+
+priv struct SheetSharedCandidate {
+    block: calc_doc_model.FormulaBlock
+    cells: Vec<calc_value.CellKey>
+    extent: calc_value.GridArea
+    original: Option<u32>
+    unchanged: bool
+    cross_sheet: bool
+}
+
+priv fn sheet_sort_cell_keys(mut cells: Vec<calc_value.CellKey>) {
+    // Simple heapsort / Shell sort for O(n log n) worst-case even on large shared groups.
+    let n: u64 = cells.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let j: u64 = i
+            while j >= gap && cells[j - gap] > cells[j] {
+                cells.swap(j - gap, j)
+                j -= gap
+            }
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn sheet_sort_candidates(mut cands: Vec<SheetSharedCandidate>) {
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let j: u64 = i
+        while j > 0u64 && cands[j - 1u64].cells[0u64] > cands[j].cells[0u64] {
+            cands.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sheet_loaded_group(
+    job: SheetRewriteJob,
+    at: calc_value.CellKey,
+) -> Option<SharedFormula> {
+    let .Some((r, c)) = sheet_job_loaded_at(job, at.row(), at.column()) else { return .None }
+    match job.loaded.formula(r, c) {
+        .Some(rec) => rec.shared()
+        .None => .None
+    }
+}
+
+priv fn sheet_shared_members(
+    job: SheetRewriteJob,
+    unshared: std.BTreeSet<u32>,
+) -> std.BTreeMap<(u32, u32), SheetSharedMember> {
+    let groups: std.BTreeMap<calc_doc_model.FormulaBlockId, (calc_doc_model.FormulaBlock, Vec<calc_value.CellKey>)> =
+        std.BTreeMap.new()
+    let sheet_id: calc_value.SheetId = job.loaded.id()
+    let model_tables: [calc_doc_model.Table] = job.model.definitions().tables()
+    if job.model.sheet_cells(sheet_id) is .Some(sheet_cells) {
+        let ci: u64 = 0u64
+        while ci < sheet_cells.len() {
+            let at: calc_value.CellKey = sheet_cells[ci].0
+            match sheet_cells[ci].1 {
+                .Formula { value: text } => {
+                    if text.block() is .Some(blk_view) {
+                        let in_table: bool = false
+                        let ti: u64 = 0u64
+                        while ti < model_tables.len() {
+                            if model_tables[ti].area.contains(at) {
+                                in_table = true
+                                break
+                            }
+                            ti += 1u64
+                        }
+                        let eligible: bool = text.save_mode() == .SharedGroup
+                            && text.member_at() == .Some(at)
+                            && job.model.array_containing(at) is .None
+                            && job.model.definitions().data_table_containing(at) is .None
+                            && !in_table
+                        if eligible {
+                            let bid: calc_doc_model.FormulaBlockId = blk_view.id()
+                            let entry_opt: Option<(calc_doc_model.FormulaBlock, Vec<calc_value.CellKey>)> =
+                                groups.remove(bid)
+                            match entry_opt {
+                                .Some((blk, list)) => {
+                                    list.push(at)
+                                    groups.insert(bid, (move blk, move list))
+                                }
+                                .None => {
+                                    groups.insert(bid, (blk_view.to_owned(), [at]))
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ci += 1u64
+        }
+    }
+    let candidates: Vec<SheetSharedCandidate> = []
+    let group_entries: Vec<(calc_doc_model.FormulaBlockId, (calc_doc_model.FormulaBlock, Vec<calc_value.CellKey>))> =
+        groups.entries_cloned()
+    let gi: u64 = 0u64
+    while gi < group_entries.len() {
+        let block: calc_doc_model.FormulaBlock = group_entries[gi].1.0.clone()
+        let cells: Vec<calc_value.CellKey> = group_entries[gi].1.1.clone()
+        sheet_sort_cell_keys(mut cells)
+        let top: u32 = cells[0u64].row()
+        let bottom: u32 = top
+        let left: u32 = cells[0u64].column()
+        let right: u32 = left
+        let k: u64 = 1u64
+        while k < cells.len() {
+            let r: u32 = cells[k].row()
+            let c: u32 = cells[k].column()
+            if r < top { top = r }
+            if r > bottom { bottom = r }
+            if c < left { left = c }
+            if c > right { right = c }
+            k += 1u64
+        }
+        let first_key: Option<calc_value.CellKey> = sheet_cell_key(sheet_id, top, left)
+        let last_key: Option<calc_value.CellKey> = sheet_cell_key(sheet_id, bottom, right)
+        match (first_key, last_key) {
+            (.Some(fk), .Some(lk)) => {
+                match try calc_value.GridArea.new(fk, lk) {
+                    .Ok(extent) => {
+                        let first_grp: Option<SharedFormula> = sheet_loaded_group(job, cells[0u64])
+                        let original: Option<u32> = match first_grp {
+                            .Some(grp) => {
+                                let idx: u32 = grp.index()
+                                let all_same: bool = true
+                                let ci: u64 = 0u64
+                                while ci < cells.len() {
+                                    match sheet_loaded_group(job, cells[ci]) {
+                                        .Some(g) => {
+                                            if g.index() != idx {
+                                                all_same = false
+                                                break
+                                            }
+                                        }
+                                        .None => {
+                                            all_same = false
+                                            break
+                                        }
+                                    }
+                                    ci += 1u64
+                                }
+                                if all_same { .Some(idx) } else { .None }
+                            }
+                            .None => .None
+                        }
+                        let unchanged: bool = match original {
+                            .Some(idx) => {
+                                idx == block.id().local
+                                    && !unshared.contains(idx)
+                                    && job.moves is .None
+                                    && match first_grp {
+                                        .Some(g) => {
+                                            g.area() == block.extent()
+                                                && g.master() == block.source().anchor()
+                                        }
+                                        .None => false
+                                    }
+                            }
+                            .None => false
+                        }
+                        let cross_sheet: bool = std.text.contains(
+                            block.source().source().to_string_lossy(),
+                            "!",
+                        )
+                        candidates.push(SheetSharedCandidate {
+                            block,
+                            cells,
+                            extent,
+                            original,
+                            unchanged,
+                            cross_sheet,
+                        })
+                    }
+                    .Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        gi += 1u64
+    }
+    sheet_sort_candidates(mut candidates)
+
+    let extents: Vec<calc_value.GridArea> = []
+    let claimed: std.BTreeSet<u32> = std.BTreeSet.new()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if candidates[ci].unchanged {
+            extents.push(candidates[ci].block.extent())
+            if candidates[ci].original is .Some(orig) {
+                let _ = claimed.insert(orig)
+            }
+        }
+        ci += 1u64
+    }
+    let arrs: Vec<calc_doc_model.ArrayFormula> = job.model.definitions().arrays()
+    let ai: u64 = 0u64
+    while ai < arrs.len() {
+        if arrs[ai].area().sheet() == sheet_id {
+            extents.push(arrs[ai].area())
+        }
+        ai += 1u64
+    }
+    let dts: [calc_doc_model.DataTable] = job.model.definitions().data_tables()
+    let di: u64 = 0u64
+    while di < dts.len() {
+        if dts[di].area().sheet() == sheet_id {
+            extents.push(dts[di].area())
+        }
+        di += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < model_tables.len() {
+        if model_tables[ti].sheet == sheet_id {
+            extents.push(model_tables[ti].area)
+        }
+        ti += 1u64
+    }
+    job.spills.for_each { _, area_t =>
+        match (
+            sheet_cell_key(sheet_id, area_t.0, area_t.1),
+            sheet_cell_key(sheet_id, area_t.2, area_t.3),
+        ) {
+            (.Some(fk), .Some(lk)) => {
+                match try calc_value.GridArea.new(fk, lk) {
+                    .Ok(ga) => extents.push(ga)
+                    .Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let used: std.BTreeSet<u32> = std.BTreeSet.new()
+    let loaded_formulas: Vec<(u32, u32, FormulaRecord)> = job.loaded.formulas()
+    let fi: u64 = 0u64
+    while fi < loaded_formulas.len() {
+        if loaded_formulas[fi].2.shared() is .Some(grp) {
+            let _ = used.insert(grp.index())
+        }
+        fi += 1u64
+    }
+
+    let overlap_checks: u64 = 0u64
+    let next: Option<u32> = .Some(0u32)
+    let members: std.BTreeMap<(u32, u32), SheetSharedMember> = std.BTreeMap.new()
+    ci = 0u64
+    while ci < candidates.len() {
+        let cand: SheetSharedCandidate = candidates[ci]
+        if cand.unchanged || cand.cells.len() < 2u64 {
+            ci += 1u64
+            continue
+        }
+        if cand.original is .None && cand.cross_sheet {
+            ci += 1u64
+            continue
+        }
+        let overlap: bool = false
+        let ei: u64 = 0u64
+        while ei < extents.len() {
+            if overlap_checks == 1_000_000u64 {
+                overlap = true
+                break
+            }
+            overlap_checks += 1u64
+            if extents[ei].intersection(cand.extent) is .Some(_) {
+                overlap = true
+                break
+            }
+            ei += 1u64
+        }
+        if overlap {
+            ci += 1u64
+            continue
+        }
+        let chosen_idx_opt: Option<u32> = match cand.original {
+            .Some(orig) => {
+                if !claimed.contains(orig) {
+                    .Some(orig)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        let idx: u32 = match chosen_idx_opt {
+            .Some(i) => i
+            .None => {
+                loop {
+                    match next {
+                        .Some(cur) => {
+                            if used.contains(cur) {
+                                next = if cur == std.u32.MAX { .None } else { .Some(cur + 1u32) }
+                            } else {
+                                break
+                            }
+                        }
+                        .None => break
+                    }
+                }
+                let .Some(i) = next else {
+                    ci += 1u64
+                    continue
+                }
+                next = if i == std.u32.MAX { .None } else { .Some(i + 1u32) }
+                i
+            }
+        }
+        let _ = used.insert(idx)
+        let _ = claimed.insert(idx)
+        extents.push(cand.extent)
+        let f_key: calc_value.CellKey = cand.extent.first()
+        let l_key: calc_value.CellKey = cand.extent.last()
+        let ext_tuple: (u32, u32, u32, u32) = (f_key.row(), f_key.column(), l_key.row(), l_key.column())
+        let master: calc_value.CellKey = cand.cells[0u64]
+        let mi: u64 = 0u64
+        while mi < cand.cells.len() {
+            let at: calc_value.CellKey = cand.cells[mi]
+            members.insert(
+                (at.row(), at.column()),
+                SheetSharedMember {
+                    index: idx,
+                    master: at == master,
+                    extent: ext_tuple,
+                },
+            )
+            mi += 1u64
+        }
+        ci += 1u64
+    }
+    members
+}
+
+priv fn sheet_shared_formula_xml(
+    prefix: [u8],
+    source: Option<RawTag>,
+    member: SheetSharedMember,
+    text: [u16],
+    dirty: Option<bool>,
+    mut out: Vec<u8>,
+) {
+    let idx_str: str = "${member.index}"
+    let ref_opt: Option<str> = if member.master { .Some(sheet_area_text(member.extent)) } else { .None }
+    let attrs: Vec<(str, Option<str>)> = [
+        ("t", .Some("shared")),
+        ("si", .Some(idx_str)),
+        ("ref", ref_opt),
+    ]
+    if dirty is .Some(d) {
+        attrs.push(("ca", if d { .Some("1") } else { .None }))
+    }
+    match source {
+        .Some(src) => {
+            let rebuilt: Vec<u8> = src.rebuilt(attrs.view_of(), !member.master)
+            out.push_bytes(rebuilt.view_of())
+        }
+        .None => {
+            out.push_byte('<')
+            out.push_bytes(prefix)
+            out.push_byte('f')
+            let ai: u64 = 0u64
+            while ai < attrs.len() {
+                if attrs[ai].1 is .Some(val) {
+                    out.push_str(" ${attrs[ai].0}=\"${val}\"")
+                }
+                ai += 1u64
+            }
+            if member.master {
+                out.push_byte('>')
+            } else {
+                out.push_str("/>")
+            }
+        }
+    }
+    if member.master {
+        xstring(text, mut out)
+        sheet_end_tag(prefix, "f", mut out)
+    }
+}
+
+priv fn sheet_is_styled_element(element: calc_xml.XmlElement) -> bool {
+    match element.attribute("s") {
+        .Some(style) => {
+            let parsed: Option<u32> = try std.num.parse_u32(collapsed(style.to_owned()))
+            parsed != .Some(0u32)
+        }
+        .None => false
+    }
+}
+
+priv fn sheet_is_subnormal(value: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(value)
+    (bits & 0x7FF0_0000_0000_0000u64) == 0u64 && (bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+}
+
+/// Converts a `CachedValue` into `(t_attr, v_bytes, vm_index)` for cell XML serialization.
+/// Subnormal numbers serialize as `"0"` (`dc-vs2xl.5`). Rich errors use `#VALUE!` + `vm`.
+pub fn save_sheet_cache_xml(
+    value: calc_doc_model.CachedValue,
+    error_vm: std.BTreeMap<u32, u32>,
+    image_vm: [(calc_value.ImageValue, u32)],
+) -> Option<(Option<str>, Vec<u8>, Option<u32>)> {
+    match value {
+        .Image { value: img } => {
+            let found: Option<u32> = .None
+            let i: u64 = 0u64
+            while i < image_vm.len() {
+                if image_vm[i].0 == img {
+                    found = .Some(image_vm[i].1)
+                    break
+                }
+                i += 1u64
+            }
+            let .Some(vm) = found else { return .None }
+            .Some((.Some("e"), std.bytes.of_str("#VALUE!"), .Some(vm)))
+        }
+        .Number { value: num } => {
+            let raw: f64 = num.get()
+            if sheet_is_subnormal(raw) {
+                .Some((.None, std.bytes.of_str("0"), .None))
+            } else {
+                .Some((.None, std.bytes.of_str(xml_number(raw)), .None))
+            }
+        }
+        .Text { value: text } => {
+            let out: Vec<u8> = []
+            xstring(text.text().utf16_code_units(), mut out)
+            .Some((.Some("str"), move out, .None))
+        }
+        .Logical { value: b } => {
+            .Some((.Some("b"), std.bytes.of_str(if b { "1" } else { "0" }), .None))
+        }
+        .Error { code } => {
+            if error_constant_writable(code) {
+                .Some((.Some("e"), std.bytes.of_str(code.excel_spelling()), .None))
+            } else {
+                let .Some(et) = rich_error_type(code) else { return .None }
+                let .Some(vm) = error_vm.get_cloned(et) else { return .None }
+                .Some((.Some("e"), std.bytes.of_str("#VALUE!"), .Some(vm)))
+            }
+        }
+    }
+}
+
+priv struct SheetRewriterState {
+    job: SheetRewriteJob
+    reader: Reader
+    splice: Splice
+    unshared: std.BTreeSet<u32>
+    shared: std.BTreeMap<(u32, u32), SheetSharedMember>
+    bounds: SheetBounds
+    caches_dropped: u64
+    values_written: u64
+    values_left_to_excel: u64
+}
+
+priv fn sheet_array_formula_tag(st: SheetRewriterState, row: u32, column: u32, reference: str) -> str {
+    if st.job.calculated_again.contains((row, column)) {
+        "f t=\"array\" aca=\"1\" ref=\"${reference}\" ca=\"1\">"
+    } else {
+        "f t=\"array\" ref=\"${reference}\">"
+    }
+}
+
+priv fn sheet_formula_cache(
+    mut st: SheetRewriterState,
+    row: u32,
+    column: u32,
+) -> Option<(Option<str>, Vec<u8>, Option<u32>)> {
+    let .Some(values) = st.job.values else { return .None }
+    let res: Option<(Option<str>, Vec<u8>, Option<u32>)> = match values.get_cloned((row, column)) {
+        .Some(val) => save_sheet_cache_xml(val, st.job.error_vm, st.job.image_vm.view_of())
+        .None => .None
+    }
+    match res {
+        .Some(cache) => {
+            st.values_written += 1u64
+            .Some(cache)
+        }
+        .None => {
+            st.values_left_to_excel += 1u64
+            .None
+        }
+    }
+}
+
+priv fn sheet_formatted_row(
+    st: SheetRewriterState,
+    row: u32,
+    cells: std.BTreeMap<u32, SheetCellChange>,
+) -> std.BTreeMap<u32, SheetCellChange> {
+    let out: std.BTreeMap<u32, SheetCellChange> = cells.clone()
+    if st.job.style_plan is .Some(plan) {
+        let i: u64 = 0u64
+        while i < plan.cells.len() {
+            let area: calc_value.GridArea = plan.cells[i].area
+            if row >= area.first().row() && row <= area.last().row() {
+                let col: u32 = area.first().column()
+                let last_col: u32 = area.last().column()
+                while col <= last_col {
+                    if !out.contains(col) {
+                        out.insert(col, .Restyle)
+                    }
+                    if col == std.u32.MAX {
+                        break
+                    }
+                    col += 1u32
+                }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn sheet_styled_empty(
+    mut st: SheetRewriterState,
+    prefix: [u8],
+    row: u32,
+    column: u32,
+    mut out: Vec<u8>,
+) {
+    if sheet_job_style(st.job, row, column, false) is .Some(.Some(style)) {
+        let at: str = a1(row, column)
+        out.push_byte('<')
+        out.push_bytes(prefix)
+        out.push_str("c r=\"${at}\" s=\"${style}\"/>")
+        st.bounds.add(row, column)
+    }
+}
+
+priv fn sheet_spilled_cell(
+    mut st: SheetRewriterState,
+    source: Option<RawTag>,
+    prefix_in: [u8],
+    row: u32,
+    column: u32,
+    mut out: Vec<u8>,
+) {
+    let cache_opt: Option<(Option<str>, Vec<u8>, Option<u32>)> = match st.job.values {
+        .Some(values) => match values.get_cloned((row, column)) {
+            .Some(val) => save_sheet_cache_xml(val, st.job.error_vm, st.job.image_vm.view_of())
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some((kind, text, vm_u32)) = cache_opt else {
+        match source {
+            .Some(tag) => {
+                let at: str = a1(row, column)
+                let style: Option<Option<str>> = sheet_job_style(st.job, row, column, tag.has("s"))
+                let base: Vec<(str, Option<str>)> = [
+                    ("r", .Some(at)),
+                    ("t", .None),
+                    ("cm", .None),
+                    ("vm", .None),
+                ]
+                let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), true)
+                out.push_bytes(rebuilt.view_of())
+                st.bounds.add(row, column)
+            }
+            .None => sheet_styled_empty(mut st, prefix_in, row, column, mut out)
+        }
+        return
+    }
+    let at: str = a1(row, column)
+    let has_s: bool = match source {
+        .Some(tag) => tag.has("s")
+        .None => false
+    }
+    let style: Option<Option<str>> = sheet_job_style(st.job, row, column, has_s)
+    let vm_str: Option<str> = match vm_u32 {
+        .Some(v) => .Some("${v}")
+        .None => .None
+    }
+    let prefix: Vec<u8> = match source {
+        .Some(tag) => std.slice.to_vec(tag.prefix())
+        .None => std.slice.to_vec(prefix_in)
+    }
+    match source {
+        .Some(tag) => {
+            let base: Vec<(str, Option<str>)> = [
+                ("r", .Some(at)),
+                ("t", kind),
+                ("cm", .None),
+                ("vm", vm_str),
+            ]
+            let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+            let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), false)
+            out.push_bytes(rebuilt.view_of())
+        }
+        .None => {
+            out.push_byte('<')
+            out.push_bytes(prefix.view_of())
+            out.push_str("c r=\"${at}\"")
+            if style is .Some(.Some(s)) {
+                out.push_str(" s=\"${s}\"")
+            }
+            if kind is .Some(k) {
+                out.push_str(" t=\"${k}\"")
+            }
+            if vm_str is .Some(v) {
+                out.push_str(" vm=\"${v}\"")
+            }
+            out.push_byte('>')
+        }
+    }
+    sheet_start_tag(prefix.view_of(), "v", mut out)
+    out.push_bytes(text.view_of())
+    sheet_end_tag(prefix.view_of(), "v", mut out)
+    sheet_end_tag(prefix.view_of(), "c", mut out)
+    st.bounds.add(row, column)
+}
+
+priv fn sheet_table_master(
+    mut st: SheetRewriterState,
+    source: Option<RawTag>,
+    prefix_in: [u8],
+    table: calc_doc_model.DataTable,
+    mut out: Vec<u8>,
+) {
+    let first: calc_value.CellKey = table.area().first()
+    let row: u32 = first.row()
+    let column: u32 = first.column()
+    let cache: Option<(Option<str>, Vec<u8>, Option<u32>)> = match st.job.values {
+        .Some(values) => match values.get_cloned((row, column)) {
+            .Some(val) => save_sheet_cache_xml(val, st.job.error_vm, st.job.image_vm.view_of())
+            .None => .None
+        }
+        .None => .None
+    }
+    let (kind, vm_str): (Option<str>, Option<str>) = match cache {
+        .Some((k, _, vm)) => (k.clone(), match vm {
+            .Some(v) => .Some("${v}")
+            .None => .None
+        })
+        .None => (.None, .None)
+    }
+    let at: str = a1(row, column)
+    let has_s: bool = match source {
+        .Some(tag) => tag.has("s")
+        .None => false
+    }
+    let style: Option<Option<str>> = sheet_job_style(st.job, row, column, has_s)
+    let empty_tag: RawTag = RawTag.parse(std.bytes.of_str("<c>").view_of())
+    let tag: RawTag = match source {
+        .Some(t) => t
+        .None => empty_tag
+    }
+    let prefix: Vec<u8> = match source {
+        .Some(t) => std.slice.to_vec(t.prefix())
+        .None => std.slice.to_vec(prefix_in)
+    }
+    let base: Vec<(str, Option<str>)> = [
+        ("r", .Some(at)),
+        ("t", kind),
+        ("cm", .None),
+        ("vm", vm_str),
+    ]
+    let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+    let start_bytes: Vec<u8> = tag.rebuilt(attrs.view_of(), false)
+    if source is .None && prefix.len() > 0u64 {
+        out.push_byte('<')
+        out.push_bytes(prefix.view_of())
+        out.push_bytes(start_bytes.view_range(1u64, start_bytes.len()))
+    } else {
+        out.push_bytes(start_bytes.view_of())
+    }
+    out.push_byte('<')
+    out.push_bytes(prefix.view_of())
+    out.push_byte('f')
+    let t_attrs: [(str, Option<str>); 8] = sheet_table_attributes(table)
+    let ai: u64 = 0u64
+    while ai < 8u64 {
+        if t_attrs[ai].1 is .Some(val) {
+            out.push_str(" ${t_attrs[ai].0}=\"${val}\"")
+        }
+        ai += 1u64
+    }
+    out.push_str("/>")
+    if cache is .Some((_, text, _)) {
+        sheet_start_tag(prefix.view_of(), "v", mut out)
+        out.push_bytes(text.view_of())
+        sheet_end_tag(prefix.view_of(), "v", mut out)
+    }
+    sheet_end_tag(prefix.view_of(), "c", mut out)
+    st.bounds.add(row, column)
+}
+
+priv fn sheet_new_cell(
+    mut st: SheetRewriterState,
+    mut strings: SharedStrings,
+    source: Option<RawTag>,
+    prefix_in: [u8],
+    row: u32,
+    column: u32,
+    change: SheetCellChange,
+    mut out: Vec<u8>,
+) {
+    let input: calc_doc_model.CellInput = match change {
+        .Set(inp) => inp
+        .Emptied | .Restyle => {
+            sheet_styled_empty(mut st, prefix_in, row, column, mut out)
+            return
+        }
+        .Spilled | .TableCache => {
+            sheet_spilled_cell(mut st, source, prefix_in, row, column, mut out)
+            return
+        }
+        .TableMaster(table) => {
+            sheet_table_master(mut st, source, prefix_in, table, mut out)
+            return
+        }
+    }
+    // A-07: Validate caller-supplied `text_sources` bytes via `Reader.new(xml).root("c")`;
+    // fall back cleanly to writing plain text if malformed instead of panicking.
+    if input is .Text { .. } {
+        if sheet_cell_key(st.job.loaded.id(), row, column) is .Some(key) {
+            if st.job.model.definitions().text_sources().get_cloned(key) is .Some(bytes) {
+                let xml: calc_xml.XmlPart = calc_xml.XmlPart.new(
+                    "text-cell.xml",
+                    bytes.clone(),
+                    calc_xml.XmlLimits.default(),
+                )
+                let cell_reader: Reader = Reader.new(xml)
+                match try cell_reader.root("c") {
+                    .Ok((root, (_, end))) => {
+                        let tag: RawTag = RawTag.parse(bytes.view_range(0u64, end))
+                        let address: str = a1(row, column)
+                        let style: Option<Option<str>> = sheet_job_style(st.job, row, column, tag.has("s"))
+                        let base: Vec<(str, Option<str>)> = [("r", .Some(address))]
+                        let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                        let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), tag.is_empty())
+                        out.push_bytes(rebuilt.view_of())
+                        out.push_bytes(bytes.view_range(end, bytes.len()))
+                        if root.attribute("t") is .Some(t) {
+                            if t == "s" {
+                                strings.added += 1u64
+                            }
+                        }
+                        st.bounds.add(row, column)
+                        return
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    let at: str = a1(row, column)
+    let has_s: bool = match source {
+        .Some(t) => t.has("s")
+        .None => false
+    }
+    let style: Option<Option<str>> = sheet_job_style(st.job, row, column, has_s)
+    let base_kind: Option<str> = match input {
+        .Number { .. } | .Formula { .. } => .None
+        .Text { .. } => .Some("s")
+        .Logical { .. } => .Some("b")
+        .Error { .. } => .Some("e")
+    }
+    let cache: Option<(Option<str>, Vec<u8>, Option<u32>)> = match input {
+        .Formula { .. } => sheet_formula_cache(mut st, row, column)
+        _ => .None
+    }
+    let kind: Option<str> = match cache {
+        .Some((ck, _, _)) => ck.clone()
+        .None => base_kind
+    }
+    let rich_error: Option<u32> = match input {
+        .Error { code } => {
+            if !error_constant_writable(code) {
+                match rich_error_type(code) {
+                    .Some(et) => st.job.error_vm.get_cloned(et)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let vm_str: Option<str> = match cache {
+        .Some((_, _, .Some(v))) => .Some("${v}")
+        _ => match rich_error {
+            .Some(v) => .Some("${v}")
+            .None => .None
+        }
+    }
+    let form_opt: Option<FileForm> = match input {
+        .Formula { .. } => st.job.forms.get_cloned((row, column))
+        _ => .None
+    }
+    let array_opt: Option<calc_doc_model.ArrayFormula> = if form_opt is .Some(_) {
+        match sheet_cell_key(st.job.loaded.id(), row, column) {
+            .Some(key) => st.job.model.definitions().array(key)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let legacy_opt: Option<calc_doc_model.ArrayFormula> = match array_opt {
+        .Some(a) => if a.kind() == .Legacy { .Some(a) } else { .None }
+        .None => .None
+    }
+    let is_array_dynamic: bool = match array_opt {
+        .Some(a) => a.kind() is .Dynamic { .. }
+        .None => false
+    }
+    let is_formula_dynamic: bool = match input {
+        .Formula { value: ft } => ft.form() == .Dynamic
+        _ => false
+    }
+    let dynamic: bool = is_array_dynamic || (legacy_opt is .None && is_formula_dynamic)
+    let cm_str: Option<str> = if dynamic {
+        match st.job.dynamic_cm {
+            .Some(cm) => .Some("${cm}")
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let prefix: Vec<u8> = match source {
+        .Some(t) => std.slice.to_vec(t.prefix())
+        .None => std.slice.to_vec(prefix_in)
+    }
+    match source {
+        .Some(tag) => {
+            let base: Vec<(str, Option<str>)> = [
+                ("r", .Some(at.clone())),
+                ("t", kind),
+                ("cm", cm_str),
+                ("vm", vm_str),
+            ]
+            let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+            let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), false)
+            out.push_bytes(rebuilt.view_of())
+        }
+        .None => {
+            out.push_byte('<')
+            out.push_bytes(prefix.view_of())
+            out.push_str("c r=\"${at}\"")
+            if style is .Some(.Some(s)) {
+                out.push_str(" s=\"${s}\"")
+            }
+            if kind is .Some(k) {
+                out.push_str(" t=\"${k}\"")
+            }
+            if cm_str is .Some(c) {
+                out.push_str(" cm=\"${c}\"")
+            }
+            if vm_str is .Some(v) {
+                out.push_str(" vm=\"${v}\"")
+            }
+            out.push_byte('>')
+        }
+    }
+    match form_opt {
+        .Some(form) => {
+            match st.shared.get_cloned((row, column)) {
+                .Some(member) => {
+                    sheet_shared_formula_xml(
+                        prefix.view_of(),
+                        .None,
+                        member,
+                        form.text.view_of(),
+                        .Some(st.job.calculated_again.contains((row, column))),
+                        mut out,
+                    )
+                }
+                .None => {
+                    match legacy_opt {
+                        .Some(arr) => {
+                            let f_key: calc_value.CellKey = arr.area().first()
+                            let l_key: calc_value.CellKey = arr.area().last()
+                            let ref_str: str = sheet_area_text((
+                                f_key.row(),
+                                f_key.column(),
+                                l_key.row(),
+                                l_key.column(),
+                            ))
+                            out.push_byte('<')
+                            out.push_bytes(prefix.view_of())
+                            out.push_str(sheet_array_formula_tag(st, row, column, ref_str))
+                        }
+                        .None => {
+                            if dynamic {
+                                let ref_str: str = match st.job.spills.get_cloned((row, column)) {
+                                    .Some(area) => sheet_area_text(area)
+                                    .None => at.clone()
+                                }
+                                out.push_byte('<')
+                                out.push_bytes(prefix.view_of())
+                                out.push_str(sheet_array_formula_tag(st, row, column, ref_str))
+                            } else if st.job.calculated_again.contains((row, column)) {
+                                out.push_byte('<')
+                                out.push_bytes(prefix.view_of())
+                                out.push_str("f ca=\"1\">")
+                            } else {
+                                sheet_start_tag(prefix.view_of(), "f", mut out)
+                            }
+                        }
+                    }
+                    xstring(form.text.view_of(), mut out)
+                    sheet_end_tag(prefix.view_of(), "f", mut out)
+                }
+            }
+            if cache is .Some((_, text, _)) {
+                sheet_start_tag(prefix.view_of(), "v", mut out)
+                out.push_bytes(text.view_of())
+                sheet_end_tag(prefix.view_of(), "v", mut out)
+            }
+        }
+        .None => {
+            let value_str: str = match input {
+                .Number { value: num } => xml_number(num.get())
+                .Text { value: text } => {
+                    strings.added += 1u64
+                    let idx: u32 = strings.index(text.text().utf16_code_units())
+                    "${idx}"
+                }
+                .Logical { value: b } => if b { "1" } else { "0" }
+                .Error { code } => {
+                    if rich_error is .Some(_) {
+                        "#VALUE!"
+                    } else {
+                        code.excel_spelling()
+                    }
+                }
+                .Formula { .. } => ""
+            }
+            sheet_start_tag(prefix.view_of(), "v", mut out)
+            out.push_str(value_str)
+            sheet_end_tag(prefix.view_of(), "v", mut out)
+        }
+    }
+    sheet_end_tag(prefix.view_of(), "c", mut out)
+    st.bounds.add(row, column)
+}
+
+priv fn sheet_new_row(
+    mut st: SheetRewriterState,
+    mut strings: SharedStrings,
+    row: u32,
+    cells_in: std.BTreeMap<u32, SheetCellChange>,
+    prefix: [u8],
+    mut out: Vec<u8>,
+) {
+    let cells: std.BTreeMap<u32, SheetCellChange> = sheet_formatted_row(st, row, cells_in)
+    let entries: Vec<(u32, SheetCellChange)> = cells.entries_cloned()
+    let written: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        sheet_new_cell(
+            mut st,
+            mut strings,
+            .None,
+            prefix,
+            row,
+            entries[i].0,
+            entries[i].1.clone(),
+            mut written,
+        )
+        i += 1u64
+    }
+    if written.is_empty() {
+        return
+    }
+    out.push_byte('<')
+    out.push_bytes(prefix)
+    out.push_str("row r=\"${row}\">")
+    out.push_bytes(written.view_of())
+    sheet_end_tag(prefix, "row", mut out)
+}
+
+priv fn sheet_sort_edits(mut edits: Vec<((u64, u64), Vec<u8>)>) {
+    let i: u64 = 1u64
+    while i < edits.len() {
+        let j: u64 = i
+        while j > 0u64 && edits[j - 1u64].0.0 > edits[j].0.0 {
+            edits.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sheet_rewrite_cell(
+    mut st: SheetRewriterState,
+    mut strings: SharedStrings,
+    span: (u64, u64),
+    element: calc_xml.XmlElement,
+    tag: RawTag,
+    row: u32,
+    column: u32,
+    change_in: Option<SheetCellChange>,
+) fails { SaveRefusal } {
+    let formula: Option<SheetFormulaChild> = .None
+    let value: Option<(u64, u64)> = .None
+    let extensions: Option<(u64, u64)> = .None
+    let end: u64 = if tag.is_empty() {
+        match try st.reader.expect() {
+            .Ok(_) => {}
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        span.1
+    } else {
+        let end_found: u64 = span.1
+        loop {
+            let sp: Spanned = match try st.reader.expect() {
+                .Ok(s) => s
+                .Err(e) => fail reader_error_to_refusal(e)
+            }
+            match sp.event {
+                .Start(child) => {
+                    let child_end: u64 = match try st.reader.element_end() {
+                        .Ok(ce) => ce
+                        .Err(e) => fail reader_error_to_refusal(e)
+                    }
+                    if child.name.is(MAIN_NAMESPACE, "f") {
+                        formula = .Some(SheetFormulaChild {
+                            read: child,
+                            tag: sp.span,
+                            element: (sp.span.0, child_end),
+                        })
+                    } else if child.name.is(MAIN_NAMESPACE, "v") {
+                        value = .Some((sp.span.0, child_end))
+                    } else if child.name.is(MAIN_NAMESPACE, "extLst") {
+                        extensions = .Some((sp.span.0, child_end))
+                    }
+                }
+                .Text(_) => {}
+                .End(_) => {
+                    end_found = sp.span.1
+                    break
+                }
+            }
+        }
+        end_found
+    }
+    let shared_string: bool = match element.attribute("t") {
+        .Some(t) => t == "s"
+        .None => false
+    }
+    let at: str = a1(row, column)
+    let change: Option<SheetCellChange> = match change_in.clone() {
+        .Some(.Restyle) | .Some(.TableCache) => .None
+        .Some(.TableMaster(table)) => {
+            let matches_held: bool = match formula {
+                .Some(fc) => sheet_holds_table(fc.read, table)
+                .None => false
+            }
+            if matches_held { .None } else { .Some(.TableMaster(table)) }
+        }
+        other => other
+    }
+    let style: Option<Option<str>> = sheet_job_style(st.job, row, column, element.attribute("s") is .Some(_))
+    let cleared: bool = false
+    if change is .None {
+        let ci: u64 = 0u64
+        while ci < st.job.cleared.len() {
+            let (top, left, bottom, right) = st.job.cleared[ci]
+            if row >= top && row <= bottom && column >= left && column <= right && (row != top || column != left) {
+                cleared = true
+                break
+            }
+            ci += 1u64
+        }
+    }
+    let loaded_pos: Option<(u32, u32)> = sheet_job_loaded_at(st.job, row, column)
+    if cleared {
+        if loaded_pos is .Some((lr, lc)) {
+            if st.job.loaded.value_cache(lr, lc) is .Some(_) {
+                st.caches_dropped += 1u64
+            }
+        }
+        change = .Some(.Emptied)
+    }
+    match change {
+        .Some(.Emptied) => {
+            let keeps_style: bool = match style {
+                .Some(s) => s is .Some(_)
+                .None => {
+                    if sheet_is_styled_element(element) {
+                        true
+                    } else if element.attribute("s") is .Some(_) {
+                        if st.job.moves is .Some(_) || st.job.style_plan is .Some(_) {
+                            true
+                        } else {
+                            let defs: Vec<calc_doc_model.StyleRun> = st.job.loaded.default_styles()
+                            let has_nz: bool = false
+                            let di: u64 = 0u64
+                            while di < defs.len() {
+                                if defs[di].format != 0u32 {
+                                    has_nz = true
+                                    break
+                                }
+                                di += 1u64
+                            }
+                            has_nz
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+            let bytes: Vec<u8> = if keeps_style {
+                st.bounds.add(row, column)
+                let base: Vec<(str, Option<str>)> = [
+                    ("r", .Some(at)),
+                    ("t", .None),
+                    ("cm", .None),
+                    ("vm", .None),
+                ]
+                let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                tag.rebuilt(attrs.view_of(), true)
+            } else {
+                []
+            }
+            st.splice.replace((span.0, end), bytes.view_of())
+            if shared_string {
+                strings.removed += 1u64
+            }
+        }
+        .Some(active_change) => {
+            let bytes: Vec<u8> = []
+            sheet_new_cell(
+                mut st,
+                mut strings,
+                .Some(tag.clone()),
+                [],
+                row,
+                column,
+                active_change,
+                mut bytes,
+            )
+            if extensions is .Some((from, to)) {
+                if !bytes.is_empty() && save_bytes_find(bytes.view_of(), 0u64, "extLst>") is .None {
+                    let closing: Vec<u8> = []
+                    sheet_end_tag(tag.prefix(), "c", mut closing)
+                    if std.bytes.ends_with(bytes.view_of(), "/>") {
+                        bytes.truncate(bytes.len() - 2u64)
+                        bytes.push_byte('>')
+                    } else if bytes.len() >= closing.len() {
+                        bytes.truncate(bytes.len() - closing.len())
+                    }
+                    let src_ext: Vec<u8> = std.slice.to_vec(st.splice.source()[from..to])
+                    bytes.push_bytes(src_ext.view_of())
+                    bytes.push_bytes(closing.view_of())
+                }
+            }
+            st.splice.replace((span.0, end), bytes.view_of())
+            if shared_string {
+                strings.removed += 1u64
+            }
+        }
+        .None => {
+            st.bounds.add(row, column)
+            if sheet_cell_key(st.job.loaded.id(), row, column) is .Some(at_key) {
+                let in_dt: bool = st.job.model.definitions().data_table_containing(at_key) is .Some(_)
+                let has_val: bool = match st.job.values {
+                    .Some(vals) => vals.contains((row, column))
+                    .None => false
+                }
+                if in_dt && has_val {
+                    if sheet_formula_cache(mut st, row, column) is .Some((kind, text, vm_u32)) {
+                        let vm_str: Option<str> = match vm_u32 {
+                            .Some(v) => .Some("${v}")
+                            .None => .None
+                        }
+                        let cache_bytes: Vec<u8> = []
+                        sheet_start_tag(tag.prefix(), "v", mut cache_bytes)
+                        cache_bytes.push_bytes(text.view_of())
+                        sheet_end_tag(tag.prefix(), "v", mut cache_bytes)
+                        let base: Vec<(str, Option<str>)> = [
+                            ("r", .Some(at)),
+                            ("t", kind),
+                            ("vm", vm_str),
+                        ]
+                        let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                        let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), false)
+                        if tag.is_empty() {
+                            let bytes: Vec<u8> = rebuilt
+                            bytes.push_bytes(cache_bytes.view_of())
+                            sheet_end_tag(tag.prefix(), "c", mut bytes)
+                            st.splice.replace(span, bytes.view_of())
+                        } else {
+                            st.splice.replace(span, rebuilt.view_of())
+                            match value {
+                                .Some(vspan) => st.splice.replace(vspan, cache_bytes.view_of())
+                                .None => {
+                                    let tail: [u8] = st.splice.source()[span.1..end]
+                                    let closing: u64 = match std.bytes.rfind_byte(tail, '<') {
+                                        .Some(off) => span.1 + off
+                                        .None => end
+                                    }
+                                    st.splice.replace((closing, closing), cache_bytes.view_of())
+                                }
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+            let .Some(fc) = formula else {
+                if element.attribute("r") is .None || style is .Some(_) {
+                    let base: Vec<(str, Option<str>)> = [("r", .Some(at))]
+                    let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                    let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), tag.is_empty())
+                    st.splice.replace(span, rebuilt.view_of())
+                }
+                return
+            }
+            if fc.read.attribute("t") is .Some(ft) {
+                if ft == "dataTable" {
+                    if element.attribute("r") is .None || style is .Some(_) {
+                        let base: Vec<(str, Option<str>)> = [("r", .Some(at))]
+                        let attrs: Vec<(str, Option<str>)> = sheet_with_style(base.view_of(), style)
+                        let rebuilt: Vec<u8> = tag.rebuilt(attrs.view_of(), tag.is_empty())
+                        st.splice.replace(span, rebuilt.view_of())
+                    }
+                    return
+                }
+            }
+            let cache: Option<(Option<str>, Vec<u8>, Option<u32>)> = sheet_formula_cache(mut st, row, column)
+            let kind: Option<str> = match cache {
+                .Some((ck, _, _)) => ck.clone()
+                .None => .None
+            }
+            let vm_str: Option<str> = match cache {
+                .Some((_, _, .Some(v))) => .Some("${v}")
+                .Some((ck, ctext, .None)) => {
+                    let preserved_vm: Option<str> = .None
+                    if value is .Some((vs, ve)) {
+                        let held: [u8] = sheet_element_text(st.splice.source()[vs..ve])
+                        let same: bool = std.bytes.eq(held, ctext.view_of()) || (
+                            ck is .None && match (sheet_parsed_f64(held), sheet_parsed_f64(ctext.view_of())) {
+                                (.Some(a), .Some(b)) => a == b
+                                _ => false
+                            }
+                        )
+                        let not_err: bool = match ck {
+                            .Some(k) => k != "e"
+                            .None => true
+                        }
+                        let elem_t_norm: Option<str> = match element.attribute("t") {
+                            .Some(t) => if t == "n" { .None } else { .Some(t.to_owned()) }
+                            .None => .None
+                        }
+                        if not_err && ck == elem_t_norm && same {
+                            if element.attribute("vm") is .Some(v) {
+                                preserved_vm = .Some(v.to_owned())
+                            }
+                        }
+                    }
+                    preserved_vm
+                }
+                .None => .None
+            }
+            let cell_base: Vec<(str, Option<str>)> = [
+                ("r", .Some(at)),
+                ("t", kind),
+                ("vm", vm_str),
+            ]
+            let cell_attrs: Vec<(str, Option<str>)> = sheet_with_style(cell_base.view_of(), style)
+            let cell_rebuilt: Vec<u8> = tag.rebuilt(cell_attrs.view_of(), false)
+            st.splice.replace(span, cell_rebuilt.view_of())
+            if shared_string {
+                strings.removed += 1u64
+            }
+            let formula_raw: RawTag = RawTag.parse(st.splice.source()[fc.tag.0..fc.tag.1])
+            let is_shared_attr: bool = match fc.read.attribute("t") {
+                .Some(t) => t == "shared"
+                .None => false
+            }
+            let is_array_attr: bool = match fc.read.attribute("t") {
+                .Some(t) => t == "array"
+                .None => false
+            }
+            let group: Option<u32> = if is_shared_attr {
+                match fc.read.attribute("si") {
+                    .Some(si) => try std.num.parse_u32(collapsed(si.to_owned()))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let edits: Vec<((u64, u64), Vec<u8>)> = []
+            let dirty: bool = st.job.calculated_again.contains((row, column))
+            if is_array_attr {
+                let attrs: Vec<(str, Option<str>)> = []
+                if st.job.spills.get_cloned((row, column)) is .Some(area) {
+                    attrs.push(("ref", .Some(sheet_area_text(area))))
+                }
+                if st.job.marks_calculation && cache is .Some(_) {
+                    let flag: Option<str> = if dirty { .Some("1") } else { .None }
+                    attrs.push(("aca", flag.clone()))
+                    attrs.push(("ca", flag))
+                }
+                if !attrs.is_empty() {
+                    edits.push((fc.tag, formula_raw.rebuilt(attrs.view_of(), formula_raw.is_empty())))
+                }
+            }
+            let is_unshared: bool = match group {
+                .Some(g) => st.unshared.contains(g)
+                .None => false
+            }
+            let shared_member: Option<SheetSharedMember> = st.shared.get_cloned((row, column))
+            let tracked: bool = st.job.marks_calculation && cache is .Some(_) && !is_array_attr
+            if tracked && !is_unshared && shared_member is .None {
+                let ch: Vec<(str, Option<str>)> = [("ca", if dirty { .Some("1") } else { .None })]
+                edits.push((fc.tag, formula_raw.rebuilt(ch.view_of(), formula_raw.is_empty())))
+            }
+            match shared_member {
+                .Some(member) => {
+                    let .Some(key) = sheet_cell_key(st.job.loaded.id(), row, column) else {
+                        fail reader_error_to_refusal(st.reader.invalid("a shared member outside the grid"))
+                    }
+                    let text: calc_doc_model.FormulaText = match st.job.model.cell(key) {
+                        .Some(.Formula { value: f }) => f.clone()
+                        _ => fail reader_error_to_refusal(
+                            st.reader.invalid("a shared member lost its formula"),
+                        )
+                    }
+                    let bytes: Vec<u8> = []
+                    let rendered_units: Vec<u16> = if member.master {
+                        std.slice.to_vec(text.rendered().utf16_code_units())
+                    } else {
+                        []
+                    }
+                    let f_prefix: Vec<u8> = std.slice.to_vec(formula_raw.prefix())
+                    sheet_shared_formula_xml(
+                        f_prefix.view_of(),
+                        .Some(formula_raw),
+                        member,
+                        rendered_units.view_of(),
+                        if tracked { .Some(dirty) } else { .None },
+                        mut bytes,
+                    )
+                    edits.push((fc.element, move bytes))
+                }
+                .None => {
+                    if is_unshared {
+                        let .Some(key) = sheet_cell_key(st.job.loaded.id(), row, column) else {
+                            fail reader_error_to_refusal(
+                                st.reader.invalid("a shared formula cell outside the grid"),
+                            )
+                        }
+                        let text: calc_doc_model.FormulaText = match st.job.model.cell(key) {
+                            .Some(.Formula { value: f }) => f.clone()
+                            _ => fail reader_error_to_refusal(
+                                st.reader.invalid(
+                                    "a shared formula cell the loaded model does not hold as a formula",
+                                ),
+                            )
+                        }
+                        let attrs: Vec<(str, Option<str>)> = [
+                            ("t", .None),
+                            ("ref", .None),
+                            ("si", .None),
+                        ]
+                        if tracked {
+                            attrs.push(("ca", if dirty { .Some("1") } else { .None }))
+                        }
+                        let bytes: Vec<u8> = formula_raw.rebuilt(attrs.view_of(), false)
+                        xstring(text.rendered().utf16_code_units(), mut bytes)
+                        sheet_end_tag(formula_raw.prefix(), "f", mut bytes)
+                        edits.push((fc.element, move bytes))
+                    }
+                }
+            }
+            let cached: bool = match loaded_pos {
+                .Some((lr, lc)) => match st.job.loaded.formula(lr, lc) {
+                    .Some(rec) => rec.cache() is .Some(_)
+                    .None => false
+                }
+                .None => false
+            }
+            let new_value: Option<Vec<u8>> = match cache {
+                .Some((_, text, _)) => {
+                    let bytes: Vec<u8> = []
+                    sheet_start_tag(tag.prefix(), "v", mut bytes)
+                    bytes.push_bytes(text.view_of())
+                    sheet_end_tag(tag.prefix(), "v", mut bytes)
+                    .Some(move bytes)
+                }
+                .None => .None
+            }
+            match (value, new_value) {
+                (.Some(vspan), .Some(bytes)) => edits.push((vspan, move bytes))
+                (.Some(vspan), .None) => {
+                    edits.push((vspan, []))
+                    if cached {
+                        st.caches_dropped += 1u64
+                    }
+                }
+                (.None, .Some(bytes)) => edits.push(((fc.element.1, fc.element.1), move bytes))
+                (.None, .None) => {}
+            }
+            sheet_sort_edits(mut edits)
+            let ei: u64 = 0u64
+            while ei < edits.len() {
+                st.splice.replace(edits[ei].0, edits[ei].1.view_of())
+                ei += 1u64
+            }
+        }
+    }
+}
+
+priv fn sheet_rewrite_row(
+    mut st: SheetRewriterState,
+    mut strings: SharedStrings,
+    span: (u64, u64),
+    element: calc_xml.XmlElement,
+    tag: RawTag,
+    number: u32,
+    cells_in: std.BTreeMap<u32, SheetCellChange>,
+) fails { SaveRefusal } {
+    let cells: std.BTreeMap<u32, SheetCellChange> = sheet_formatted_row(st, number, cells_in)
+    let prefix: Vec<u8> = std.slice.to_vec(tag.prefix())
+    let row_text: str = "${number}"
+    let row_changes: Vec<(str, Option<str>)> = [("spans", .None), ("r", .Some(row_text))]
+    let retag: bool = element.attribute("spans") is .Some(_) || element.attribute("r") is .None
+    let pending: Vec<(u32, SheetCellChange)> = cells.entries_cloned()
+    let pi: u64 = 0u64
+    if tag.is_empty() {
+        match try st.reader.expect() {
+            .Ok(_) => {}
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let added: Vec<u8> = []
+        while pi < pending.len() {
+            sheet_new_cell(
+                mut st,
+                mut strings,
+                .None,
+                prefix.view_of(),
+                number,
+                pending[pi].0,
+                pending[pi].1.clone(),
+                mut added,
+            )
+            pi += 1u64
+        }
+        if !added.is_empty() {
+            let bytes: Vec<u8> = tag.rebuilt(row_changes.view_of(), false)
+            bytes.push_bytes(added.view_of())
+            sheet_end_tag(prefix.view_of(), "row", mut bytes)
+            st.splice.replace(span, bytes.view_of())
+        } else if retag {
+            let bytes: Vec<u8> = tag.rebuilt(row_changes.view_of(), true)
+            st.splice.replace(span, bytes.view_of())
+        }
+        return
+    }
+    if retag {
+        let bytes: Vec<u8> = tag.rebuilt(row_changes.view_of(), false)
+        st.splice.replace(span, bytes.view_of())
+    }
+    let previous: u32 = 0u32
+    loop {
+        let sp: Spanned = match try st.reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(cel) => {
+                if cel.name.is(MAIN_NAMESPACE, "c") {
+                    let ctag: RawTag = RawTag.parse(st.splice.source()[sp.span.0..sp.span.1])
+                    let column: u32 = match cel.attribute("r") {
+                        .Some(text) => match cell_address(text.to_owned()) {
+                            .Some((r, c)) => {
+                                if r == number {
+                                    c
+                                } else {
+                                    fail reader_error_to_refusal(
+                                        st.reader.invalid("a cell outside its row"),
+                                    )
+                                }
+                            }
+                            .None => fail reader_error_to_refusal(
+                                st.reader.invalid("a cell outside its row"),
+                            )
+                        }
+                        .None => previous + 1u32
+                    }
+                    if column <= previous {
+                        fail reader_error_to_refusal(
+                            st.reader.invalid("a cell that is not after the cell before it"),
+                        )
+                    }
+                    previous = column
+                    while pi < pending.len() && pending[pi].0 < column {
+                        let bytes: Vec<u8> = []
+                        sheet_new_cell(
+                            mut st,
+                            mut strings,
+                            .None,
+                            prefix.view_of(),
+                            number,
+                            pending[pi].0,
+                            pending[pi].1.clone(),
+                            mut bytes,
+                        )
+                        if !bytes.is_empty() {
+                            st.splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                        }
+                        pi += 1u64
+                    }
+                    let cell_change: Option<SheetCellChange> = if pi < pending.len() && pending[pi].0 == column {
+                        let ch: SheetCellChange = pending[pi].1.clone()
+                        pi += 1u64
+                        .Some(move ch)
+                    } else {
+                        .None
+                    }
+                    sheet_rewrite_cell(mut st, mut strings, sp.span, cel, ctag, number, column, cell_change)?
+                } else {
+                    while pi < pending.len() {
+                        let col: u32 = pending[pi].0
+                        let bytes: Vec<u8> = []
+                        sheet_new_cell(
+                            mut st,
+                            mut strings,
+                            .None,
+                            prefix.view_of(),
+                            number,
+                            col,
+                            pending[pi].1.clone(),
+                            mut bytes,
+                        )
+                        if !bytes.is_empty() {
+                            st.splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                        }
+                        if col > previous {
+                            previous = col
+                        }
+                        pi += 1u64
+                    }
+                    match try st.reader.element_end() {
+                        .Ok(_) => {}
+                        .Err(e) => fail reader_error_to_refusal(e)
+                    }
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                let bytes: Vec<u8> = []
+                while pi < pending.len() {
+                    sheet_new_cell(
+                        mut st,
+                        mut strings,
+                        .None,
+                        prefix.view_of(),
+                        number,
+                        pending[pi].0,
+                        pending[pi].1.clone(),
+                        mut bytes,
+                    )
+                    pi += 1u64
+                }
+                st.splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                return
+            }
+        }
+    }
+}
+
+priv fn sheet_row_insert(
+    mut rows: std.BTreeMap<u32, std.BTreeMap<u32, SheetCellChange>>,
+    row: u32,
+    col: u32,
+    move change: SheetCellChange,
+) {
+    let cur: std.BTreeMap<u32, SheetCellChange> = match rows.remove(row) {
+        .Some(m) => m
+        .None => std.BTreeMap.new()
+    }
+    cur.insert(col, move change)
+    rows.insert(row, move cur)
+}
+
+priv fn sheet_row_ensure_empty(
+    mut rows: std.BTreeMap<u32, std.BTreeMap<u32, SheetCellChange>>,
+    row: u32,
+) {
+    if !rows.contains(row) {
+        rows.insert(row, std.BTreeMap.new())
+    }
+}
+
+priv fn sheet_rewrite_sheet_data(
+    mut st: SheetRewriterState,
+    mut strings: SharedStrings,
+    span: (u64, u64),
+) fails { SaveRefusal } {
+    let rows: std.BTreeMap<u32, std.BTreeMap<u32, SheetCellChange>> = std.BTreeMap.new()
+    let change_entries: Vec<((u32, u32), Option<calc_doc_model.CellInput>)> =
+        st.job.changes.entries_cloned()
+    let ci: u64 = 0u64
+    while ci < change_entries.len() {
+        let (r, c) = change_entries[ci].0
+        let ch: SheetCellChange = match change_entries[ci].1 {
+            .Some(inp) => .Set(inp.clone())
+            .None => .Emptied
+        }
+        sheet_row_insert(mut rows, r, c, move ch)
+        ci += 1u64
+    }
+    let sheet_id: calc_value.SheetId = st.job.loaded.id()
+    let dts: [calc_doc_model.DataTable] = st.job.model.definitions().data_tables()
+    let di: u64 = 0u64
+    while di < dts.len() {
+        if dts[di].area().sheet() == sheet_id {
+            let table: calc_doc_model.DataTable = dts[di]
+            let tcells: Vec<calc_value.CellKey> = table.cells()
+            let tci: u64 = 0u64
+            while tci < tcells.len() {
+                let at: calc_value.CellKey = tcells[tci]
+                let row: u32 = at.row()
+                let col: u32 = at.column()
+                let valued: bool = match st.job.values {
+                    .Some(vals) => vals.contains((row, col))
+                    .None => false
+                }
+                let master: bool = at == table.area().first()
+                if master || valued {
+                    let cur: std.BTreeMap<u32, SheetCellChange> = match rows.remove(row) {
+                        .Some(m) => m
+                        .None => std.BTreeMap.new()
+                    }
+                    let emptied: bool = match cur.get_view(col) {
+                        .Some(.Emptied) => true
+                        _ => false
+                    }
+                    if master {
+                        cur.insert(col, .TableMaster(table))
+                    } else if emptied {
+                        cur.insert(col, .Spilled)
+                    } else if !cur.contains(col) {
+                        cur.insert(col, .TableCache)
+                    }
+                    rows.insert(row, move cur)
+                }
+                tci += 1u64
+            }
+        }
+        di += 1u64
+    }
+    if st.job.values is .Some(values) {
+        let spill_entries: Vec<((u32, u32), (u32, u32, u32, u32))> = st.job.spills.entries_cloned()
+        let si: u64 = 0u64
+        while si < spill_entries.len() {
+            let anchor: (u32, u32) = spill_entries[si].0
+            let (top, left, bottom, right) = spill_entries[si].1
+            let ranged: Vec<((u32, u32), calc_doc_model.CachedValue)> = values.range_cloned(
+                .Included { value: (top, left) },
+                .Included { value: (bottom, right) },
+            )
+            let ri: u64 = 0u64
+            while ri < ranged.len() {
+                let (row, col) = ranged[ri].0
+                if col >= left && col <= right && (row != anchor.0 || col != anchor.1) {
+                    let cur: std.BTreeMap<u32, SheetCellChange> = match rows.remove(row) {
+                        .Some(m) => m
+                        .None => std.BTreeMap.new()
+                    }
+                    let is_set: bool = match cur.get_view(col) {
+                        .Some(.Set(_)) => true
+                        _ => false
+                    }
+                    if !is_set {
+                        cur.insert(col, .Spilled)
+                    }
+                    rows.insert(row, move cur)
+                }
+                ri += 1u64
+            }
+            si += 1u64
+        }
+    }
+    let fmt_keys: Vec<(u32, u32)> = st.job.formats.keys_cloned()
+    let fi: u64 = 0u64
+    while fi < fmt_keys.len() {
+        let (row, col) = fmt_keys[fi]
+        let cur: std.BTreeMap<u32, SheetCellChange> = match rows.remove(row) {
+            .Some(m) => m
+            .None => std.BTreeMap.new()
+        }
+        if !cur.contains(col) {
+            cur.insert(col, .Restyle)
+        }
+        rows.insert(row, move cur)
+        fi += 1u64
+    }
+    if st.job.style_plan is .Some(plan) {
+        let pi: u64 = 0u64
+        while pi < plan.cells.len() {
+            let r: u32 = plan.cells[pi].area.first().row()
+            let last_r: u32 = plan.cells[pi].area.last().row()
+            while r <= last_r {
+                sheet_row_ensure_empty(mut rows, r)
+                if r == std.u32.MAX {
+                    break
+                }
+                r += 1u32
+            }
+            pi += 1u64
+        }
+    }
+    let pending: Vec<(u32, std.BTreeMap<u32, SheetCellChange>)> = rows.entries_cloned()
+    let pi: u64 = 0u64
+    let tag: RawTag = RawTag.parse(st.splice.source()[span.0..span.1])
+    let prefix: Vec<u8> = std.slice.to_vec(tag.prefix())
+    if tag.is_empty() {
+        match try st.reader.expect() {
+            .Ok(_) => {}
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        let rows_out: Vec<u8> = []
+        while pi < pending.len() {
+            sheet_new_row(
+                mut st,
+                mut strings,
+                pending[pi].0,
+                pending[pi].1.clone(),
+                prefix.view_of(),
+                mut rows_out,
+            )
+            pi += 1u64
+        }
+        if !rows_out.is_empty() {
+            let bytes: Vec<u8> = tag.rebuilt([], false)
+            bytes.push_bytes(rows_out.view_of())
+            sheet_end_tag(prefix.view_of(), "sheetData", mut bytes)
+            st.splice.replace(span, bytes.view_of())
+        }
+        return
+    }
+    let previous: u32 = 0u32
+    loop {
+        let sp: Spanned = match try st.reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(element) => {
+                if element.name.is(MAIN_NAMESPACE, "row") {
+                    let rtag: RawTag = RawTag.parse(st.splice.source()[sp.span.0..sp.span.1])
+                    let number: u32 = match element.attribute("r") {
+                        .Some(text) => match row_number(collapsed(text.to_owned())) {
+                            .Some(n) => n
+                            .None => fail reader_error_to_refusal(
+                                st.reader.invalid("a row number outside the grid"),
+                            )
+                        }
+                        .None => previous + 1u32
+                    }
+                    if number <= previous {
+                        fail reader_error_to_refusal(
+                            st.reader.invalid("a row that is not after the row before it"),
+                        )
+                    }
+                    previous = number
+                    while pi < pending.len() && pending[pi].0 < number {
+                        let bytes: Vec<u8> = []
+                        sheet_new_row(
+                            mut st,
+                            mut strings,
+                            pending[pi].0,
+                            pending[pi].1.clone(),
+                            prefix.view_of(),
+                            mut bytes,
+                        )
+                        st.splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                        pi += 1u64
+                    }
+                    let row_cells: std.BTreeMap<u32, SheetCellChange> = if pi < pending.len() && pending[pi].0 == number {
+                        let m: std.BTreeMap<u32, SheetCellChange> = pending[pi].1.clone()
+                        pi += 1u64
+                        move m
+                    } else {
+                        std.BTreeMap.new()
+                    }
+                    sheet_rewrite_row(mut st, mut strings, sp.span, element, rtag, number, row_cells)?
+                } else {
+                    fail reader_error_to_refusal(
+                        st.reader.invalid("an element other than row in sheetData"),
+                    )
+                }
+            }
+            .Text(_) => {}
+            .End(_) => {
+                let bytes: Vec<u8> = []
+                while pi < pending.len() {
+                    sheet_new_row(
+                        mut st,
+                        mut strings,
+                        pending[pi].0,
+                        pending[pi].1.clone(),
+                        prefix.view_of(),
+                        mut bytes,
+                    )
+                    pi += 1u64
+                }
+                st.splice.replace((sp.span.0, sp.span.0), bytes.view_of())
+                return
+            }
+        }
+    }
+}
+
+/// Rewrites worksheet part `xml` for `job`'s changes, updating `strings` in place.
+pub fn save_sheet_rewrite(
+    xml: calc_xml.XmlPart,
+    move job: SheetRewriteJob,
+    mut strings: SharedStrings,
+) -> SheetRewritten fails { SaveRefusal } {
+    let unshared: std.BTreeSet<u32> = std.BTreeSet.new()
+    let loaded_formulas: Vec<(u32, u32, FormulaRecord)> = job.loaded.formulas()
+    let fi: u64 = 0u64
+    while fi < loaded_formulas.len() {
+        let row: u32 = loaded_formulas[fi].0
+        let col: u32 = loaded_formulas[fi].1
+        let at_opt: Option<(u32, u32)> = match job.moves {
+            .Some(moves) => moves.forward((row, col))
+            .None => .Some((row, col))
+        }
+        if at_opt is .Some(at) {
+            let is_ind: bool = match sheet_cell_key(job.loaded.id(), at.0, at.1) {
+                .Some(key) => match job.model.cell(key) {
+                    .Some(.Formula { value: ft }) => ft.save_mode() == .Individual
+                    _ => false
+                }
+                .None => false
+            }
+            if job.changes.contains(at) || is_ind {
+                if loaded_formulas[fi].2.shared() is .Some(grp) {
+                    let _ = unshared.insert(grp.index())
+                }
+            }
+        }
+        fi += 1u64
+    }
+    job.cut_groups.for_each { g =>
+        let _ = unshared.insert(g)
+    }
+    let shared: std.BTreeMap<(u32, u32), SheetSharedMember> = sheet_shared_members(job, unshared)
+    let st: SheetRewriterState = SheetRewriterState {
+        job,
+        reader: Reader.new(xml),
+        splice: Splice.new(xml.bytes()),
+        unshared,
+        shared,
+        bounds: SheetBounds.default(),
+        caches_dropped: 0u64,
+        values_written: 0u64,
+        values_left_to_excel: 0u64,
+    }
+    match try st.reader.root("worksheet") {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    let dimension: Option<(u64, (u64, u64))> = .None
+    let sheet_data_seen: bool = false
+    loop {
+        let sp: Spanned = match try st.reader.expect() {
+            .Ok(s) => s
+            .Err(e) => fail reader_error_to_refusal(e)
+        }
+        match sp.event {
+            .Start(element) => {
+                if element.name.is(MAIN_NAMESPACE, "dimension") {
+                    let end: u64 = match try st.reader.element_end() {
+                        .Ok(e) => e
+                        .Err(err) => fail reader_error_to_refusal(err)
+                    }
+                    st.splice.keep_to(sp.span.0)
+                    dimension = .Some((st.splice.out.len(), sp.span))
+                    st.splice.skip_to(end)
+                } else if element.name.is(MAIN_NAMESPACE, "sheetData") {
+                    if sheet_data_seen {
+                        fail reader_error_to_refusal(
+                            st.reader.invalid("a worksheet with two sheetData elements"),
+                        )
+                    }
+                    sheet_data_seen = true
+                    sheet_rewrite_sheet_data(mut st, mut strings, sp.span)?
+                } else {
+                    match try st.reader.element_end() {
+                        .Ok(_) => {}
+                        .Err(err) => fail reader_error_to_refusal(err)
+                    }
+                }
+            }
+            .Text(_) => {}
+            .End(_) => break
+        }
+    }
+    match try st.reader.end() {
+        .Ok(_) => {}
+        .Err(e) => fail reader_error_to_refusal(e)
+    }
+    if !sheet_data_seen {
+        fail reader_error_to_refusal(st.reader.invalid("a worksheet without sheetData"))
+    }
+    let dim_text: str = st.bounds.text()
+    let dim_rebuilt: Option<(u64, Vec<u8>)> = match dimension {
+        .Some((at, dspan)) => {
+            let tag: RawTag = RawTag.parse(st.splice.source()[dspan.0..dspan.1])
+            let ch: Vec<(str, Option<str>)> = [("ref", .Some(dim_text))]
+            .Some((at, tag.rebuilt(ch.view_of(), true)))
+        }
+        .None => .None
+    }
+    let caches_dropped: u64 = st.caches_dropped
+    let values_written: u64 = st.values_written
+    let values_left_to_excel: u64 = st.values_left_to_excel
+    let bytes: Vec<u8> = st.splice.finish()
+    if dim_rebuilt is .Some((at, rebuilt)) {
+        let merged: Vec<u8> = Vec.with_capacity_u8(bytes.len() + rebuilt.len())
+        merged.push_bytes(bytes.view_range(0u64, at))
+        merged.push_bytes(rebuilt.view_of())
+        merged.push_bytes(bytes.view_range(at, bytes.len()))
+        bytes = move merged
+    }
+    SheetRewritten {
+        bytes: move bytes,
+        caches_dropped,
+        values_written,
+        values_left_to_excel,
+    }
+}
+
+test "save_sheet: a_subnormal_formula_result_is_cached_as_zero" {
+    let cases: [(u64, str); 5] = [
+        (0x0000_0000_0000_0001u64, "0"),
+        (0x8000_0000_0000_0001u64, "0"),
+        (0x000f_ffff_ffff_ffffu64, "0"),
+        (0x0010_0000_0000_0000u64, "2.2250738585072014E-308"),
+        (0x0310_0000_0000_0000u64, "6.26302612502804E-294"),
+    ]
+    let empty_vm: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let .Some(num) = calc_doc_model.FiniteNumber.from_bits(cases[i].0) else {
+            assert false
+            break
+        }
+        let val: calc_doc_model.CachedValue = .Number { value: num }
+        match save_sheet_cache_xml(val, empty_vm, []) {
+            .Some((kind, text, vm)) => {
+                assert kind is .None
+                assert vm is .None
+                assert text.into_str_lossy() == cases[i].1
+            }
+            .None => assert false
+        }
+        i += 1u64
+    }
+}

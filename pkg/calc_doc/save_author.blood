@@ -1,0 +1,2838 @@
+/// What an authored save changes in the package: the parts it rewrites, removes, and adds, all
+/// serialized here before any byte is written: for changed cells, the worksheets, the shared
+/// strings, the calculation chain and `calcPr`; for a changed skin layout, the view manifest and
+/// the workbook part's locator names; plus styles, formatting, filters, panes, protection, rules,
+/// tables, pivots, charts, drawings, slicers, sparklines, controls, review, and sheets.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/author.rs`.
+namespace calc_doc
+
+priv const SA_TABLE: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"
+
+priv fn sa_load_refusal(part: str, error: LoadError) -> SaveRefusal {
+    .InvalidPart {
+        part: part.clone(),
+        detail: error.display(),
+    }
+}
+
+priv fn sa_header_and_totals(
+    reader: Reader,
+    table: calc_xml.XmlElement,
+    top: u32,
+    bottom: u32,
+) -> [Option<(u32, u32)>; 2] fails { SaveRefusal } {
+    let header_count: u32 = match table.attribute("headerRowCount") {
+        .None => 1u32
+        .Some(raw) => {
+            let trimmed: str = collapsed(raw.to_owned())
+            let parsed: Option<u32> = try std.num.parse_u32(trimmed)
+            match parsed {
+                .Some(n) => n
+                .None => fail reader_error_to_refusal(
+                    reader.invalid("a table whose headerRowCount is not a count"),
+                )
+            }
+        }
+    }
+    let totals_count: u32 = match table.attribute("totalsRowCount") {
+        .None => 0u32
+        .Some(raw) => {
+            let trimmed: str = collapsed(raw.to_owned())
+            let parsed: Option<u32> = try std.num.parse_u32(trimmed)
+            match parsed {
+                .Some(n) => n
+                .None => fail reader_error_to_refusal(
+                    reader.invalid("a table whose totalsRowCount is not a count"),
+                )
+            }
+        }
+    }
+    let header: Option<(u32, u32)> = if header_count > 0u32 {
+        let last: u32 = std.u32.saturating_add(top, header_count - 1u32)
+        let clamped: u32 = if last < bottom { last } else { bottom }
+        .Some((top, clamped))
+    } else {
+        .None
+    }
+    let totals: Option<(u32, u32)> = if totals_count > 0u32 {
+        let first: u32 = std.u32.saturating_sub(bottom, totals_count - 1u32)
+        let clamped: u32 = if first > top { first } else { top }
+        .Some((clamped, bottom))
+    } else {
+        .None
+    }
+    [header, totals]
+}
+
+/// Refuses a change to a cell in the header row or the totals row of a table (ListObject) of the
+/// sheet's part.
+priv fn sa_check_tables(
+    package: Package,
+    sheet_part: str,
+    changes: SheetChanges,
+    moves: Option<SheetMoves>,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let .Some(relationships) = package.relationships_of(.Some(sheet_part.clone())) else {
+        return ()
+    }
+    let items: [Relationship] = relationships.items()
+    let keys: Vec<(u32, u32)> = changes.keys_cloned()
+    let ri: u64 = 0u64
+    while ri < items.len() {
+        if items[ri].kind != SA_TABLE || items[ri].mode != .Internal {
+            ri += 1u64
+            continue
+        }
+        let table: str = match items[ri].resolved {
+            .Some(r) => r.clone()
+            .None => items[ri].target.clone()
+        }
+        let xml: calc_xml.XmlPart = save_strings_read_part(package, table)?
+        let reader: Reader = Reader.new(xml)
+        let (root, _) = match try reader.root("table") {
+            .Ok(v) => v
+            .Err(err) => fail reader_error_to_refusal(err)
+        }
+        let raw_area: (u32, u32, u32, u32) = match root.attribute("ref") {
+            .Some(s) => match area_address(s.to_owned()) {
+                .Some(a) => a
+                .None => fail reader_error_to_refusal(
+                    reader.invalid("a table without a ref that is an area"),
+                )
+            }
+            .None => fail reader_error_to_refusal(
+                reader.invalid("a table without a ref that is an area"),
+            )
+        }
+        let area: (u32, u32, u32, u32) = match moves {
+            .Some(m) => match m.area(raw_area) {
+                .Some(a) => a
+                .None => {
+                    ri += 1u64
+                    continue
+                }
+            }
+            .None => raw_area
+        }
+        let top: u32 = area.0
+        let left: u32 = area.1
+        let bottom: u32 = area.2
+        let right: u32 = area.3
+        let rows: [Option<(u32, u32)>; 2] = sa_header_and_totals(reader, root, top, bottom)?
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let row: u32 = keys[ki].0
+            let col: u32 = keys[ki].1
+            if col >= left && col <= right {
+                let in_band: bool = false
+                if rows[0u64] is .Some((f0, l0)) {
+                    if row >= f0 && row <= l0 {
+                        in_band = true
+                    }
+                }
+                if rows[1u64] is .Some((f1, l1)) {
+                    if row >= f1 && row <= l1 {
+                        in_band = true
+                    }
+                }
+                if in_band {
+                    fail .EditInTable {
+                        part: sheet_part.clone(),
+                        table: move table,
+                        row,
+                        column: col,
+                    }
+                }
+            }
+            ki += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+/// Refuses a formula or error constant the revision sets that a save could not write.
+priv fn sa_check_formulas(
+    sheet_part: str,
+    changes: SheetChanges,
+) fails { SaveRefusal } {
+    let entries: Vec<((u32, u32), Option<calc_doc_model.CellInput>)> = changes.entries_cloned()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let row: u32 = entries[i].0.0
+        let column: u32 = entries[i].0.1
+        match entries[i].1 {
+            .Some(.Error(code)) => {
+                if !error_constant_writable(code) && rich_error_type(code) is .None {
+                    fail .ErrorConstant {
+                        part: sheet_part.clone(),
+                        row,
+                        column,
+                        code,
+                    }
+                }
+            }
+            .Some(.Formula(formula)) => {
+                match try check_formula(formula) {
+                    .Ok(_) => {}
+                    .Err(.TooLong(units)) => fail .FormulaTooLong {
+                        part: sheet_part.clone(),
+                        row,
+                        column,
+                        units,
+                    }
+                    .Err(.Syntax(message)) => fail .FormulaSyntax {
+                        part: sheet_part.clone(),
+                        row,
+                        column,
+                        message,
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+}
+
+/// The file form of each formula `changes` set, by `(row, column)`.
+priv fn sa_file_forms(
+    sheet_part: str,
+    changes: SheetChanges,
+    names: [calc_doc_model.DefinedName],
+    links: [(u32, str)],
+) -> std.BTreeMap<(u32, u32), FileForm> fails { SaveRefusal } {
+    let forms: std.BTreeMap<(u32, u32), FileForm> = std.BTreeMap.new()
+    let entries: Vec<((u32, u32), Option<calc_doc_model.CellInput>)> = changes.entries_cloned()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let row: u32 = entries[i].0.0
+        let column: u32 = entries[i].0.1
+        let .Some(.Formula(formula)) = entries[i].1 else {
+            i += 1u64
+            continue
+        }
+        let source: calc_value.ExcelText = formula.rendered()
+        // A typed `_xludf.X(...)` is held as `_xludf._xludf.X(...)`; Excel's XML save writes
+        // `_xludf.X(...)` (dc-snz.10).
+        match try std.utf16.utf16_to_utf8_strict(source.utf16_code_units()) {
+            .Ok(text) => {
+                if calc_fml.saved_forced_calls("=${text}") is .Some(saved) {
+                    if saved.len() >= 1u64 {
+                        let sbytes: [u8] = saved
+                        match try std.text.from_utf8_slice(sbytes[1u64..sbytes.len()]) {
+                            .Ok(body) => {
+                                let units: Vec<u16> = std.utf16.utf8_to_utf16(body)
+                                source = calc_value.ExcelText.from_utf16_code_units(move units)
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        let rendered: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.with_form(
+            move source,
+            formula.form(),
+        ) {
+            .Ok(f) => f
+            .Err(_) => fail .FormulaFileForm {
+                part: sheet_part.clone(),
+                row,
+                column,
+                error: .Unreadable,
+            }
+        }
+        let form: FileForm = match try held_file_form(rendered, names, links) {
+            .Ok(f) => f
+            .Err(error) => fail .FormulaFileForm {
+                part: sheet_part.clone(),
+                row,
+                column,
+                error,
+            }
+        }
+        forms.insert((row, column), move form)
+        i += 1u64
+    }
+    forms
+}
+
+/// The view manifest's part a save writes for a changed layout.
+priv enum SaManifestChange {
+    Rewrite { part: str, content: Vec<u8> }
+    Create(NewManifest)
+}
+
+/// What a changed skin layout writes: the workbook part's locator names and the manifest.
+priv struct SaLayoutChanges {
+    names: NameChanges
+    manifest: SaManifestChange
+}
+
+/// A locator's formula text for `anchor` on `sheet`: `'<sheet>'!$A$1` or `'<sheet>'!$A$1:$C$4`.
+priv fn sa_locator_text(
+    sheet: calc_doc_model.SheetName,
+    anchor: calc_value.GridArea,
+) -> Vec<u16> {
+    let apostrophe: u16 = 39u16
+    let units: Vec<u16> = [apostrophe]
+    let raw: [u16] = sheet.text().utf16_code_units()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        units.push(raw[i])
+        if raw[i] == apostrophe {
+            units.push(apostrophe)
+        }
+        i += 1u64
+    }
+    let first: calc_value.CellKey = anchor.first()
+    let last: calc_value.CellKey = anchor.last()
+    let f_col: str = column_letters(first.column())
+    let f_row: u32 = first.row()
+    let reference: str = "'!$$${f_col}$$${f_row}"
+    if first != last {
+        let l_col: str = column_letters(last.column())
+        let l_row: u32 = last.row()
+        reference = "${reference}:$$${l_col}$$${l_row}"
+    }
+    let ref_units: Vec<u16> = std.utf16.utf8_to_utf16(reference)
+    let ri: u64 = 0u64
+    while ri < ref_units.len() {
+        units.push(ref_units[ri])
+        ri += 1u64
+    }
+    units
+}
+
+priv fn sa_layout_changes(
+    package: Package,
+    edit: Edited,
+) -> Option<SaLayoutChanges> needs { ExternalPackageSource } fails { SaveRefusal } {
+    let base_layout: calc_doc_model.SkinLayout = edit.base.layout()
+    let model_layout: calc_doc_model.SkinLayout = edit.model.layout()
+    if base_layout == model_layout {
+        return .None
+    }
+    let manifest: SaManifestChange = match edit.manifest {
+        .Unread { part } => fail .LayoutNotWritable { part: part.clone() }
+        .Read { part } => .Rewrite {
+            part: part.clone(),
+            content: save_manifest_rewritten(package, part, model_layout)?,
+        }
+        .Absent => .Create(save_manifest_new_parts(
+            save_manifest_free_number(package),
+            save_manifest_fresh(model_layout),
+        ))
+    }
+    let names: NameChanges = NameChanges.default()
+    let base_blocks: [calc_doc_model.Block] = base_layout.blocks()
+    let i: u64 = 0u64
+    while i < base_blocks.len() {
+        let unchanged: bool = match model_layout.block(base_blocks[i].id()) {
+            .Some(b) => b == base_blocks[i]
+            .None => false
+        }
+        let loc_str: str = base_blocks[i].locator().as_str().to_owned()
+        if !unchanged && load_manifest_is_locator_form(loc_str) {
+            names.removed.push(move loc_str)
+        }
+        i += 1u64
+    }
+    let model_blocks: [calc_doc_model.Block] = model_layout.blocks()
+    i = 0u64
+    while i < model_blocks.len() {
+        let unchanged: bool = match base_layout.block(model_blocks[i].id()) {
+            .Some(b) => b == model_blocks[i]
+            .None => false
+        }
+        if !unchanged {
+            let loc_str: str = model_blocks[i].locator().as_str().to_owned()
+            match model_blocks[i].anchor() {
+                .None => {
+                    names.added.push((move loc_str, std.utf16.utf8_to_utf16("#REF!")))
+                }
+                .Some(anchor) => {
+                    let .Some(sheet) = edit.model.sheet_by_id(anchor.sheet()) else {
+                        fail .ForeignModel
+                    }
+                    let text: Vec<u16> = sa_locator_text(sheet.name().to_owned(), anchor)
+                    names.added.push((move loc_str, move text))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Some(SaLayoutChanges { names, manifest })
+}
+
+/// The data tables of a worksheet.
+priv fn sa_data_tables_of(
+    model: calc_doc_model.ModelRoot,
+    sheet: calc_value.SheetId,
+) -> Vec<calc_doc_model.DataTable> {
+    let all: [calc_doc_model.DataTable] = model.definitions().data_tables()
+    let out: Vec<calc_doc_model.DataTable> = []
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].area().sheet() == sheet {
+            out.push(all[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sa_sheet_index(sheets: [LoadedSheet], id: calc_value.SheetId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if sheets[i].id() == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sa_has_shared_sheet_part(sheets: [LoadedSheet], id: calc_value.SheetId, part: str) -> bool {
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if sheets[i].id() != id && std.text.eq_ignore_ascii_case(sheets[i].part().name().to_owned(), part) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_has_default_ct(package: Package, extension: str, content_type: str) -> bool {
+    let defaults: [(str, str)] = package.content_types().defaults()
+    let i: u64 = 0u64
+    while i < defaults.len() {
+        if std.text.eq_ignore_ascii_case(defaults[i].0, extension) && defaults[i].1 == content_type {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_push_manifest_parts(
+    package: Package,
+    workbook_part: str,
+    move parts: NewManifest,
+    mut relationships_added: Vec<(str, str)>,
+    mut overrides: Vec<(str, str)>,
+    mut out: Changes,
+) {
+    relationships_added.push((MANIFEST_CUSTOM_XML, relative_target(workbook_part, parts.item.0)))
+    if !sa_has_default_ct(package, "xml", SAVE_MANIFEST_ITEM_CONTENT_TYPE) {
+        overrides.push((parts.item.0.clone(), SAVE_MANIFEST_ITEM_CONTENT_TYPE))
+    }
+    overrides.push((parts.props.0.clone(), SAVE_MANIFEST_PROPS_CONTENT_TYPE))
+    if !sa_has_default_ct(package, "rels", SAVE_MANIFEST_RELS_CONTENT_TYPE) {
+        overrides.push((parts.relationships.0.clone(), SAVE_MANIFEST_RELS_CONTENT_TYPE))
+    }
+    out.added.push(move parts.item)
+    out.added.push(move parts.props)
+    out.added.push(move parts.relationships)
+}
+
+priv fn sa_current_sheet_xml(
+    package: Package,
+    mut out: Changes,
+    part_name: str,
+) -> calc_xml.XmlPart needs { ExternalPackageSource } fails { SaveRefusal } {
+    let original: calc_xml.XmlPart = save_sheets_read_sheet(package, part_name)?
+    match out.rewritten.remove(part_name) {
+        .Some(bytes) => original.with_bytes(move bytes)
+        .None => original
+    }
+}
+
+priv fn sa_current_workbook_xml(
+    package: Package,
+    mut out: Changes,
+    workbook_part: str,
+) -> calc_xml.XmlPart needs { ExternalPackageSource } fails { SaveRefusal } {
+    let original: calc_xml.XmlPart = save_strings_read_part(package, workbook_part)?
+    match out.rewritten.remove(workbook_part) {
+        .Some(bytes) => original.with_bytes(move bytes)
+        .None => original
+    }
+}
+
+priv fn sa_vec_contains_error(list: [calc_value.WorksheetErrorCode], code: calc_value.WorksheetErrorCode) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == code {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_vec_contains_image(list: [calc_value.ImageValue], img: calc_value.ImageValue) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == img {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_vec_contains_str(list: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_slices_eq_sheets(a: [calc_doc_model.SheetEntry], b: [calc_doc_model.SheetEntry]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sa_slices_eq_data_tables(a: [calc_doc_model.DataTable], b: [calc_doc_model.DataTable]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sa_slices_eq_tables(a: [calc_doc_model.Table], b: [calc_doc_model.Table]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sa_build_name_changes(
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    mut names: NameChanges,
+) {
+    let base_names: Vec<calc_doc_model.NameNode> = base.definitions().name_table().nodes()
+    let model_sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let by_key: std.BTreeMap<calc_value.NameKey, Vec<u64>> = std.BTreeMap.new()
+    let by_id: Map<calc_doc_model.NameOrigin, u64> = Map.new()
+    let targets: Vec<Option<NameTarget>> = Vec.with_capacity(base_names.len())
+
+    let i: u64 = 0u64
+    while i < base_names.len() {
+        let key: calc_value.NameKey = base_names[i].key().to_owned()
+        let group: Vec<u64> = by_key.remove(key.clone()) ?? []
+        let occurrence: u64 = group.len()
+        group.push(i)
+        by_key.insert(move key, move group)
+        by_id.insert(base_names[i].origin(), i)
+
+        let def_name: str = base_names[i].definition().name.clone()
+        let sheet_opt: Option<Option<u32>> = match base_names[i].definition().scope {
+            .Workbook => .Some(.None)
+            .Sheet(id) => {
+                let found: Option<u32> = .None
+                let si: u64 = 0u64
+                while si < model_sheets.len() {
+                    if model_sheets[si].id() == id {
+                        found = .Some(si.to_u32())
+                        break
+                    }
+                    si += 1u64
+                }
+                match found {
+                    .Some(idx) => .Some(.Some(idx))
+                    .None => .None
+                }
+            }
+        }
+        match sheet_opt {
+            .Some(sheet) => targets.push(.Some(NameTarget {
+                name: move def_name,
+                sheet,
+                occurrence,
+            }))
+            .None => targets.push(.None)
+        }
+        i += 1u64
+    }
+
+    let used: Vec<bool> = Vec.with_capacity(base_names.len())
+    i = 0u64
+    while i < base_names.len() {
+        used.push(false)
+        i += 1u64
+    }
+    let order: Vec<NamePlacement> = []
+    let model_nodes: Vec<calc_doc_model.NameNode> = model.definitions().name_table().nodes()
+    i = 0u64
+    while i < model_nodes.len() {
+        let now: calc_doc_model.DefinedName = model_nodes[i].definition().to_owned()
+        let loaded_idx: Option<u64> = match try by_id.get(model_nodes[i].origin()) {
+            .Ok(idx) => if !used[idx] { .Some(idx) } else { .None }
+            .Err(_) => .None
+        }
+        let sheet_opt: Option<Option<u32>> = match now.scope {
+            .Workbook => .Some(.None)
+            .Sheet(id) => {
+                let found: Option<u32> = .None
+                let si: u64 = 0u64
+                while si < model_sheets.len() {
+                    if model_sheets[si].id() == id {
+                        found = .Some(si.to_u32())
+                        break
+                    }
+                    si += 1u64
+                }
+                match found {
+                    .Some(pos) => .Some(.Some(pos))
+                    .None => .None
+                }
+            }
+        }
+        let .Some(sheet) = sheet_opt else {
+            i += 1u64
+            continue
+        }
+        match loaded_idx {
+            .Some(idx) => {
+                used[idx] = true
+                let .Some(target) = targets[idx] else {
+                    i += 1u64
+                    continue
+                }
+                let before: calc_doc_model.DefinedName = base_names[idx].definition().to_owned()
+                order.push(.Source(target.clone()))
+                if before != now {
+                    let attributes_changed: bool = before.name != now.name
+                        || before.scope != now.scope
+                        || before.hidden != now.hidden
+                        || before.comment != now.comment
+                        || before.function != now.function
+                        || before.vb_procedure != now.vb_procedure
+                        || before.xlm != now.xlm
+                    names.replaced.push(NameWrite {
+                        target: target.clone(),
+                        sheet,
+                        definition: move now,
+                        attributes_changed,
+                    })
+                }
+            }
+            .None => {
+                let def_idx: u64 = names.defined.len()
+                order.push(.Defined(def_idx))
+                let def_name: str = now.name.clone()
+                names.defined.push(NameWrite {
+                    sheet,
+                    target: NameTarget {
+                        name: move def_name,
+                        sheet,
+                        occurrence: 0u64,
+                    },
+                    definition: move now,
+                    attributes_changed: true,
+                })
+            }
+        }
+        i += 1u64
+    }
+    names.order = .Some(move order)
+    i = 0u64
+    while i < targets.len() {
+        if !used[i] {
+            if targets[i] is .Some(t) {
+                names.record_removed.push(t.clone())
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sa_plan_styles(
+    package: Package,
+    workbook_part: str,
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    bags_part: Option<str>,
+    mut relationships_added: Vec<(str, str)>,
+    mut overrides: Vec<(str, str)>,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let held_styles: calc_doc_model.StyleTable = base.definitions().styles()
+    let now_styles: calc_doc_model.StyleTable = model.definitions().styles()
+    if held_styles == now_styles {
+        return ()
+    }
+    let cells_cb: bool = false
+    let ci: u64 = held_styles.cell_formats.len()
+    while ci < now_styles.cell_formats.len() {
+        if now_styles.cell_formats[ci].checkbox {
+            cells_cb = true
+            break
+        }
+        ci += 1u64
+    }
+    let diff_cb: bool = false
+    let di: u64 = held_styles.differential_formats.len()
+    while di < now_styles.differential_formats.len() {
+        if now_styles.differential_formats[di].checkbox {
+            diff_cb = true
+            break
+        }
+        di += 1u64
+    }
+    let complements: NewCheckboxes = NewCheckboxes { cells: .None, differential: .None }
+    if cells_cb || diff_cb {
+        let part_name: str = ""
+        let bag_xml: calc_xml.XmlPart = calc_xml.XmlPart.new("", [], calc_xml.XmlLimits.default())
+        let is_new: bool = false
+        match bags_part {
+            .Some(part) => {
+                let xml_orig: calc_xml.XmlPart = save_strings_read_part(package, part)?
+                bag_xml = match out.rewritten.get_view(part) {
+                    .Some(bytes) => xml_orig.with_bytes(bytes.to_owned())
+                    .None => xml_orig
+                }
+                part_name = part.clone()
+            }
+            .None => {
+                let (name, target) = new_part_name(
+                    package,
+                    workbook_part,
+                    "featurePropertyBag/featurePropertyBag",
+                )
+                relationships_added.push((CHECKBOX_RELATIONSHIP, move target))
+                overrides.push((name.clone(), SAVE_CHECKBOXES_CONTENT_TYPE))
+                bag_xml = calc_xml.XmlPart.new(
+                    name,
+                    save_checkboxes_new_part(),
+                    calc_xml.XmlLimits.default(),
+                )
+                part_name = move name
+                is_new = true
+            }
+        }
+        let changed: bool = is_new
+        if cells_cb {
+            let bags: CheckboxComplements = match try load_checkboxes_read_bags(bag_xml) {
+                .Ok(b) => b
+                .Err(err) => fail sa_load_refusal(part_name, err)
+            }
+            let found: Option<u32> = .None
+            let bi: u64 = 0u64
+            while bi < bags.cells.len() {
+                if bags.cells[bi] {
+                    found = .Some(bi.to_u32())
+                    break
+                }
+                bi += 1u64
+            }
+            match found {
+                .Some(idx) => complements.cells = .Some(idx)
+                .None => {
+                    let (bytes, added) = save_checkboxes_with_checkbox(
+                        bag_xml,
+                        bags,
+                        CHECKBOX_COMPLEMENTS,
+                    )?
+                    bag_xml = bag_xml.with_bytes(move bytes)
+                    complements.cells = .Some(added)
+                    changed = true
+                }
+            }
+        }
+        if diff_cb {
+            let bags: CheckboxComplements = match try load_checkboxes_read_bags(bag_xml) {
+                .Ok(b) => b
+                .Err(err) => fail sa_load_refusal(part_name, err)
+            }
+            let found: Option<u32> = .None
+            let bi: u64 = 0u64
+            while bi < bags.differential.len() {
+                if bags.differential[bi] {
+                    found = .Some(bi.to_u32())
+                    break
+                }
+                bi += 1u64
+            }
+            match found {
+                .Some(idx) => complements.differential = .Some(idx)
+                .None => {
+                    let (bytes, added) = save_checkboxes_with_checkbox(
+                        bag_xml,
+                        bags,
+                        CHECKBOX_DIFFERENTIAL,
+                    )?
+                    bag_xml = bag_xml.with_bytes(move bytes)
+                    complements.differential = .Some(added)
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            let bytes: Vec<u8> = std.slice.to_vec(bag_xml.bytes())
+            if is_new {
+                out.added.push((move part_name, move bytes))
+            } else {
+                out.rewritten.insert(move part_name, move bytes)
+            }
+        }
+    }
+    let source_opt: Option<str> = match try workbook_part_of(
+        package,
+        workbook_part,
+        SAVE_STYLES_RELATIONSHIP,
+    ) {
+        .Ok(o) => o
+        .Err(err) => fail sa_load_refusal(workbook_part, err)
+    }
+    match move source_opt {
+        .Some(name) => {
+            let xml: calc_xml.XmlPart = save_strings_read_part(package, name)?
+            let bytes: Vec<u8> = save_styles_rewrite(xml, held_styles, now_styles, complements)?
+            out.rewritten.insert(move name, move bytes)
+        }
+        .None => {
+            let (name, target) = new_part_name(package, workbook_part, "styles")
+            let empty_xml: str = "<styleSheet xmlns=\"${MAIN_NAMESPACE}\"></styleSheet>"
+            let xml: calc_xml.XmlPart = calc_xml.XmlPart.new(
+                name,
+                std.bytes.of_str(empty_xml),
+                calc_xml.XmlLimits.default(),
+            )
+            let bytes: Vec<u8> = save_styles_rewrite(xml, held_styles, now_styles, complements)?
+            relationships_added.push((SAVE_STYLES_RELATIONSHIP, move target))
+            overrides.push((name.clone(), SAVE_STYLES_CONTENT_TYPE))
+            out.added.push((move name, move bytes))
+        }
+    }
+}
+
+priv fn sa_plan_geometry_and_filters(
+    package: Package,
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    sheets: [LoadedSheet],
+    dimensions_changed: bool,
+    visibility_changed: bool,
+    filters_changed: bool,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let has_runs: bool = !model.definitions().styles().runs.is_empty()
+    if dimensions_changed || visibility_changed || has_runs {
+        let base_axes: calc_doc_model.AxisLayouts = base.definitions().axis_layouts().to_owned()
+        let model_axes: calc_doc_model.AxisLayouts = model.definitions().axis_layouts().to_owned()
+        let visible_axes: calc_doc_model.AxisLayouts = model.definitions().visible_axis_layouts()
+        let style_runs: calc_doc_model.StyleRuns = model.definitions().styles().runs
+        let si: u64 = 0u64
+        while si < sheets.len() {
+            let sid: calc_value.SheetId = sheets[si].id()
+            if model.sheet_by_id(sid) is .None {
+                si += 1u64
+                continue
+            }
+            let has_sheet_run: bool = false
+            let run_list: [calc_doc_model.StyleRun] = style_runs.runs()
+            let ri: u64 = 0u64
+            while ri < run_list.len() {
+                if run_list[ri].area.sheet() == sid {
+                    has_sheet_run = true
+                    break
+                }
+                ri += 1u64
+            }
+            let changed: bool = base.definitions().hidden_rows(sid, 1u32, 1_048_576u32)
+                    != model.definitions().hidden_rows(sid, 1u32, 1_048_576u32)
+                || base_axes.default_row_height(sid) != model_axes.default_row_height(sid)
+                || base_axes.rows_hidden_by_default(sid) != model_axes.rows_hidden_by_default(sid)
+                || base_axes.default_column_width(sid) != model_axes.default_column_width(sid)
+                || has_sheet_run
+                || base_axes.bands(sid, .Rows) != model_axes.bands(sid, .Rows)
+                || base_axes.bands(sid, .Columns) != model_axes.bands(sid, .Columns)
+            let outline_settings_changed: bool = base_axes.summary_after(sid, .Rows)
+                    != model_axes.summary_after(sid, .Rows)
+                || base_axes.summary_after(sid, .Columns) != model_axes.summary_after(sid, .Columns)
+            if !changed && !outline_settings_changed {
+                si += 1u64
+                continue
+            }
+            let part_name: str = sheets[si].part().name().to_owned()
+            if sheets[si].geometry().outline_unsupported {
+                fail .OutlineNotModelled { part: move part_name, owner: "dc-971p" }
+            }
+            if sa_has_shared_sheet_part(sheets, sid, part_name) {
+                fail .SharedSheetPart { part: move part_name }
+            }
+            if sheets[si].is_macro_sheet() {
+                fail .MacroSheetChanged { part: move part_name }
+            }
+            if sheets[si].preserved_kind() is .Some(kind) {
+                fail .PreservedSheetChanged { part: move part_name, kind: kind.to_owned() }
+            }
+            let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, part_name)?
+            let style_plan: Option<SheetStyles> = save_styles_sheet_plan(xml, sid, style_runs)?
+            let geom_bytes: Vec<u8> = save_geometry_rewrite(xml, sid, visible_axes, style_plan)?
+            let out_bytes: Vec<u8> = save_outline_rewrite(
+                xml.with_bytes(move geom_bytes),
+                sid,
+                model_axes,
+            )?
+            out.rewritten.insert(move part_name, move out_bytes)
+            si += 1u64
+        }
+    }
+    if filters_changed || dimensions_changed {
+        let axes_diff: bool = base.definitions().axis_layouts() != model.definitions().axis_layouts()
+        let si: u64 = 0u64
+        while si < sheets.len() {
+            let sid: calc_value.SheetId = sheets[si].id()
+            let cur_filter: Option<calc_doc_model.AutoFilter> = match model.definitions().auto_filter(sid) {
+                .Some(f) => .Some(f.to_owned())
+                .None => .None
+            }
+            let unsupported: bool = match cur_filter {
+                .Some(f) => f.unsupported
+                .None => false
+            }
+            if !unsupported {
+                let prev_filter: Option<calc_doc_model.AutoFilter> = match base.definitions().auto_filter(sid) {
+                    .Some(f) => .Some(f.to_owned())
+                    .None => .None
+                }
+                let needs_rewrite: bool = prev_filter != cur_filter
+                    || (cur_filter is .Some(_) && axes_diff)
+                if needs_rewrite {
+                    let part_name: str = sheets[si].part().name().to_owned()
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, part_name)?
+                    let bytes: Vec<u8> = save_filter_rewrite(
+                        xml,
+                        cur_filter,
+                        model.definitions().to_owned(),
+                    )?
+                    out.rewritten.insert(move part_name, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+}
+
+priv fn sa_plan_panes_and_protection(
+    package: Package,
+    workbook_part: str,
+    base: calc_doc_model.ModelRoot,
+    model: calc_doc_model.ModelRoot,
+    sheets: [LoadedSheet],
+    views: Option<SaveViews>,
+    panes_changed: bool,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    if panes_changed || views is .Some(_) {
+        let si: u64 = 0u64
+        while si < sheets.len() {
+            let sid: calc_value.SheetId = sheets[si].id()
+            if model.sheet_by_id(sid) is .None {
+                si += 1u64
+                continue
+            }
+            let changed: bool = base.definitions().pane_layout(sid) != model.definitions().pane_layout(sid)
+            let override_view: Option<SheetView> = match views {
+                .Some(v) => v.sheets.get_cloned(sid)
+                .None => .None
+            }
+            let selected: Option<bool> = match views {
+                .Some(v) => match v.active_sheet {
+                    .Some(active) => .Some(active == sid)
+                    .None => .None
+                }
+                .None => .None
+            }
+            if !changed && override_view is .None && selected is .None {
+                si += 1u64
+                continue
+            }
+            let part_name: str = sheets[si].part().name().to_owned()
+            if save_sheets_is_chart_sheet_part(part_name) {
+                si += 1u64
+                continue
+            }
+            if (sheets[si].is_macro_sheet() || sheets[si].preserved_kind() is .Some(_))
+                && !changed
+                && override_view is .None
+            {
+                si += 1u64
+                continue
+            }
+            if sa_has_shared_sheet_part(sheets, sid, part_name) {
+                fail .SharedSheetPart { part: move part_name }
+            }
+            if sheets[si].is_macro_sheet() {
+                fail .MacroSheetChanged { part: move part_name }
+            }
+            if sheets[si].preserved_kind() is .Some(kind) {
+                fail .PreservedSheetChanged { part: move part_name, kind: kind.to_owned() }
+            }
+            let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, part_name)?
+            let view_opt: Option<SheetView> = match override_view {
+                .Some(v) => .Some(v)
+                .None => if changed {
+                    let parsed: SheetView = match try load_sheet_view_from_xml(xml) {
+                        .Ok(v) => v
+                        .Err(e) => fail .WindowView {
+                            detail: e.display(),
+                            owner: "dc-971p.16",
+                        }
+                    }
+                    .Some(parsed.with_pane_layout(model.definitions().pane_layout(sid)))
+                } else {
+                    .None
+                }
+            }
+            let bytes: Vec<u8> = save_panes_rewrite(xml, view_opt, selected)?
+            out.rewritten.insert(move part_name, move bytes)
+            si += 1u64
+        }
+        if views is .Some(v) {
+            if v.active_sheet is .Some(active) {
+                let xml: calc_xml.XmlPart = sa_current_workbook_xml(package, mut out, workbook_part)?
+                let model_sheets: [calc_doc_model.SheetEntry] = model.sheets()
+                let idx_opt: Option<u64> = .None
+                let mi: u64 = 0u64
+                while mi < model_sheets.len() {
+                    if model_sheets[mi].id() == active {
+                        idx_opt = .Some(mi)
+                        break
+                    }
+                    mi += 1u64
+                }
+                let .Some(idx) = idx_opt else {
+                    fail .WindowView {
+                        detail: "active sheet is not in the model",
+                        owner: "dc-971p.16",
+                    }
+                }
+                let bytes: Vec<u8> = save_panes_workbook(xml, idx)?
+                out.rewritten.insert(workbook_part.clone(), move bytes)
+            }
+        }
+    }
+    if views is .Some(v) {
+        if v.display_objects is .Some(display) {
+            let xml: calc_xml.XmlPart = sa_current_workbook_xml(package, mut out, workbook_part)?
+            let bytes: Vec<u8> = save_panes_workbook_display_objects(xml, display)?
+            out.rewritten.insert(workbook_part.clone(), move bytes)
+        }
+        if v.book_protection is .Some(protection) {
+            let xml: calc_xml.XmlPart = sa_current_workbook_xml(package, mut out, workbook_part)?
+            let bytes: Vec<u8> = save_protection_rewrite_workbook(xml, protection)?
+            out.rewritten.insert(workbook_part.clone(), move bytes)
+        }
+        if !v.protections.is_empty() || !v.edit_ranges.is_empty() {
+            let si: u64 = 0u64
+            while si < sheets.len() {
+                let sid: calc_value.SheetId = sheets[si].id()
+                if model.sheet_by_id(sid) is .None {
+                    si += 1u64
+                    continue
+                }
+                let prot: Option<Option<SheetProtectionSave>> = v.protections.get_cloned(sid)
+                let ranges: Option<Vec<EditRange>> = v.edit_ranges.get_cloned(sid)
+                if prot is .None && ranges is .None {
+                    si += 1u64
+                    continue
+                }
+                let part_name: str = sheets[si].part().name().to_owned()
+                if sheets[si].is_macro_sheet() {
+                    fail .MacroSheetChanged { part: move part_name }
+                }
+                let chart_sheet: bool = save_sheets_is_chart_sheet_part(part_name)
+                if !chart_sheet {
+                    if sheets[si].preserved_kind() is .Some(kind) {
+                        fail .PreservedSheetChanged { part: move part_name, kind: kind.to_owned() }
+                    }
+                }
+                let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, part_name)?
+                if prot is .Some(p_val) {
+                    let p_bytes: Vec<u8> = save_protection_rewrite(xml, p_val)?
+                    xml = xml.with_bytes(move p_bytes)
+                }
+                if !chart_sheet {
+                    if ranges is .Some(r_val) {
+                        let r_bytes: Vec<u8> = save_protection_rewrite_ranges(xml, r_val.view_of())?
+                        xml = xml.with_bytes(move r_bytes)
+                    }
+                }
+                out.rewritten.insert(move part_name, std.slice.to_vec(xml.bytes()))
+                si += 1u64
+            }
+        }
+    }
+}
+
+/// The changes an authored save makes to the package for `edit`; none when the edited model's
+/// cells, formula caches, and skin layout are the loaded ones and no cache-state write was
+/// requested.
+pub fn save_author_plan(
+    package: Package,
+    edit: Edited,
+    views: Option<SaveViews>,
+    literal_calls: bool,
+) -> Changes needs { ExternalPackageSource, calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let workbook_part: str = edit.workbook_part.clone()
+    let base: calc_doc_model.ModelRoot = edit.base.clone()
+    let model: calc_doc_model.ModelRoot = edit.model.clone()
+
+    if !model.same_lineage(base) {
+        fail .ForeignModel
+    }
+    let view_item: Option<CustomXmlItem> = save_view_part_item(base, model)?
+    if views is .Some(v) {
+        save_panes_validate(v, model)?
+    }
+    let sheets_changed: bool = !sa_slices_eq_sheets(model.sheets(), base.sheets())
+    let expanded: Vec<LoadedSheet> = save_sheets_expanded(
+        package,
+        workbook_part,
+        edit.sheets.view_of(),
+        model,
+    )
+
+    // A macro sheet's formulas are not read, so a structural edit with one is refused (dc-xuw).
+    if edit.structural is .Some(_) {
+        let si: u64 = 0u64
+        while si < expanded.len() {
+            if expanded[si].is_macro_sheet() {
+                fail .MacroSheetChanged { part: expanded[si].part().name().to_owned() }
+            }
+            si += 1u64
+        }
+    }
+
+    let old_names: Vec<str> = []
+    let base_sheets: [calc_doc_model.SheetEntry] = base.sheets()
+    let bi: u64 = 0u64
+    while bi < base_sheets.len() {
+        let changed_or_gone: bool = match model.sheet_by_id(base_sheets[bi].id()) {
+            .Some(after) => after.name() != base_sheets[bi].name()
+            .None => true
+        }
+        if changed_or_gone {
+            old_names.push(base_sheets[bi].name().text().to_string_lossy())
+        }
+        bi += 1u64
+    }
+    let sheet_names_changed: bool = !old_names.is_empty()
+
+    if edit.structural is .Some(_) || sheet_names_changed {
+        let empty_followed: std.BTreeSet<str> = std.BTreeSet.new()
+        let oi: u64 = 0u64
+        while oi < edit.sheets.len() {
+            if edit.sheets[oi].preserved_kind() is .Some(kind) {
+                let kind_str: str = kind.to_owned()
+                let removed_ok: bool = (kind_str == "chart sheet" || kind_str == DIALOG_SHEET_KIND)
+                    && model.sheet_by_id(edit.sheets[oi].id()) is .None
+                let is_dialog: bool = kind_str == DIALOG_SHEET_KIND
+                let follows_names: bool = edit.structural is .None
+                    && (is_dialog || (edit.has_sheet_rewriter && kind_str == "chart sheet"))
+                    && edit.sheets[oi].charts().unread == 0u64
+                    && load_sheet_names_on_sheet(
+                        package,
+                        edit.sheets[oi],
+                        has_unread_formulas(base, edit.sheets[oi].id()),
+                        empty_followed,
+                        old_names.view_of(),
+                    ) is .None
+                let follows_other: bool = edit.structural is .Some(_)
+                    && !sheet_names_changed
+                    && structural_follows_other_sheets(edit.sheets[oi])
+                if !removed_ok && !follows_names && !follows_other {
+                    fail .PreservedSheetChanged {
+                        part: edit.sheets[oi].part().name().to_owned(),
+                        kind: move kind_str,
+                    }
+                }
+            }
+            oi += 1u64
+        }
+    }
+
+    let moved_opt: Option<Moved> = match edit.structural {
+        .Some(st) => .Some(structural_moved(package, edit.sheets.view_of(), base, st)?)
+        .None => .None
+    }
+    let moves: Vec<Option<SheetMoves>> = Vec.with_capacity(expanded.len())
+    let mi: u64 = 0u64
+    while mi < expanded.len() {
+        let item: Option<SheetMoves> = match moved_opt {
+            .Some(m) => if mi < m.moves.len() { m.moves[mi].clone() } else { .None }
+            .None => .None
+        }
+        moves.push(move item)
+        mi += 1u64
+    }
+
+    let changes: Vec<SheetChanges> = Vec.with_capacity(expanded.len())
+    let ci: u64 = 0u64
+    while ci < expanded.len() {
+        let sc: SheetChanges = match moves[ci] {
+            .Some(m) => structural_sheet_changes(base, model, expanded[ci].id(), m)
+            .None => sheet_changes(base, model, expanded[ci].id(), literal_calls)
+        }
+        changes.push(move sc)
+        ci += 1u64
+    }
+
+    // A data table the edits removed (dc-1u7pt): its cells are written with what they hold now.
+    let base_dt: [calc_doc_model.DataTable] = base.definitions().data_tables()
+    let dti: u64 = 0u64
+    while dti < base_dt.len() {
+        let .Some(sidx) = sa_sheet_index(expanded.view_of(), base_dt[dti].area().sheet()) else {
+            dti += 1u64
+            continue
+        }
+        let dt_cells: Vec<calc_value.CellKey> = base_dt[dti].cells()
+        let dci: u64 = 0u64
+        while dci < dt_cells.len() {
+            let pos: (u32, u32) = (dt_cells[dci].row(), dt_cells[dci].column())
+            let moved_pos: Option<(u32, u32)> = match moves[sidx] {
+                .Some(m) => m.forward(pos)
+                .None => .Some(pos)
+            }
+            if moved_pos is .Some((row, column)) {
+                match try calc_value.CellKey.new(dt_cells[dci].sheet(), row, column) {
+                    .Ok(now) => {
+                        if model.definitions().data_table_containing(now) is .None {
+                            if !changes[sidx].contains((row, column)) {
+                                let val: Option<calc_doc_model.CellInput> = match model.cell(now) {
+                                    .Some(v) => .Some(v.to_owned())
+                                    .None => .None
+                                }
+                                changes[sidx].insert((row, column), move val)
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            dci += 1u64
+        }
+        dti += 1u64
+    }
+
+    if model.revision() != base.revision() {
+        let rpi: u64 = 0u64
+        while rpi < edit.repairs.len() {
+            if edit.repairs[rpi] is .RejectedFormulaValue { at, .. } {
+                if sa_sheet_index(expanded.view_of(), at.sheet()) is .Some(sidx) {
+                    let pos: (u32, u32) = (at.row(), at.column())
+                    let moved_pos: Option<(u32, u32)> = match moves[sidx] {
+                        .Some(m) => m.forward(pos)
+                        .None => .Some(pos)
+                    }
+                    if moved_pos is .Some((row, column)) {
+                        match try calc_value.CellKey.new(at.sheet(), row, column) {
+                            .Ok(placed) => {
+                                let val: Option<calc_doc_model.CellInput> = match model.cell(placed) {
+                                    .Some(v) => .Some(v.to_owned())
+                                    .None => .None
+                                }
+                                changes[sidx].insert((row, column), move val)
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+            rpi += 1u64
+        }
+    }
+
+    // Moved text sources diff.
+    let base_ts: std.BTreeMap<calc_value.CellKey, Vec<u8>> = base.definitions().text_sources()
+    let model_ts: std.BTreeMap<calc_value.CellKey, Vec<u8>> = model.definitions().text_sources()
+    let base_ts_entries: Vec<(calc_value.CellKey, Vec<u8>)> = base_ts.entries_cloned()
+    let model_ts_entries: Vec<(calc_value.CellKey, Vec<u8>)> = model_ts.entries_cloned()
+    let tsi: u64 = 0u64
+    while tsi < expanded.len() {
+        if moves[tsi] is .Some(m) {
+            let sid: calc_value.SheetId = expanded[tsi].id()
+            let old_map: std.BTreeMap<(u32, u32), Vec<u8>> = std.BTreeMap.new()
+            let ti: u64 = 0u64
+            while ti < base_ts_entries.len() {
+                if base_ts_entries[ti].0.sheet() == sid {
+                    if m.forward((base_ts_entries[ti].0.row(), base_ts_entries[ti].0.column())) is .Some(pos) {
+                        old_map.insert(pos, base_ts_entries[ti].1.clone())
+                    }
+                }
+                ti += 1u64
+            }
+            let new_map: std.BTreeMap<(u32, u32), Vec<u8>> = std.BTreeMap.new()
+            ti = 0u64
+            while ti < model_ts_entries.len() {
+                if model_ts_entries[ti].0.sheet() == sid {
+                    new_map.insert(
+                        (model_ts_entries[ti].0.row(), model_ts_entries[ti].0.column()),
+                        model_ts_entries[ti].1.clone(),
+                    )
+                }
+                ti += 1u64
+            }
+            let all_pos: Vec<(u32, u32)> = old_map.keys_cloned()
+            let new_keys: Vec<(u32, u32)> = new_map.keys_cloned()
+            let nki: u64 = 0u64
+            while nki < new_keys.len() {
+                all_pos.push(new_keys[nki])
+                nki += 1u64
+            }
+            let pi: u64 = 0u64
+            while pi < all_pos.len() {
+                let pos: (u32, u32) = all_pos[pi]
+                if old_map.get_cloned(pos) != new_map.get_cloned(pos) {
+                    match try calc_value.CellKey.new(sid, pos.0, pos.1) {
+                        .Ok(at) => {
+                            let val: Option<calc_doc_model.CellInput> = match model.cell(at) {
+                                .Some(v) => .Some(v.to_owned())
+                                .None => .None
+                            }
+                            changes[tsi].insert(pos, move val)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                pi += 1u64
+            }
+        }
+        tsi += 1u64
+    }
+
+    // Fresh pivot outputs come from the engine's pinned result view, never model cell inputs.
+    let pivot_out_entries: Vec<(calc_value.CellKey, calc_value.CalcValue)> =
+        edit.pivot_outputs.entries_cloned()
+    let poi: u64 = 0u64
+    while poi < pivot_out_entries.len() {
+        let at: calc_value.CellKey = pivot_out_entries[poi].0
+        let .Some(sidx) = sa_sheet_index(expanded.view_of(), at.sheet()) else {
+            fail save_pivot_missing_output("The output worksheet is unavailable")
+        }
+        let val: calc_value.CalcValue = pivot_out_entries[poi].1
+        let input: Option<calc_doc_model.CellInput> = if val.as_number() is .Some(n) {
+            let .Some(f) = calc_doc_model.FiniteNumber.new(n) else {
+                fail save_pivot_missing_output("A pivot number is not finite")
+            }
+            .Some(.Number(f))
+        } else if val.as_text() is .Some(t) {
+            let .Some(ct) = calc_doc_model.CellText.new(t.to_owned()) else {
+                fail save_pivot_missing_output("A pivot label exceeds the cell text limit")
+            }
+            .Some(.Text(move ct))
+        } else if val.as_logical() is .Some(b) {
+            .Some(.Logical(b))
+        } else if val.as_error() is .Some(e) {
+            .Some(.Error(e))
+        } else if val.is_empty() {
+            .None
+        } else {
+            fail save_pivot_missing_output("A pivot output is not a scalar cell value")
+        }
+        changes[sidx].insert((at.row(), at.column()), move input)
+        poi += 1u64
+    }
+
+    // Check refreshed pivot snapshot outputs are all present.
+    let model_pivots: calc_doc_model.PivotState = model.definitions().pivots()
+    let ptables: Vec<calc_doc_model.PivotTable> = model_pivots.tables()
+    let pti: u64 = 0u64
+    while pti < ptables.len() {
+        if !ptables[pti].is_frame() {
+            let has_snap: bool = match model_pivots.caches.caches.get_view(ptables[pti].cache_id) {
+                .Some(c) => c.snapshot is .Some(_)
+                .None => false
+            }
+            if has_snap {
+                let area: calc_value.GridArea = ptables[pti].area
+                let r: u32 = area.first().row()
+                while r <= area.last().row() {
+                    let c: u32 = area.first().column()
+                    while c <= area.last().column() {
+                        match try calc_value.CellKey.new(area.sheet(), r, c) {
+                            .Ok(ck) => {
+                                if !edit.pivot_outputs.contains(ck) {
+                                    fail save_pivot_missing_output(
+                                        "Refreshed pivot output is missing from the pinned engine view",
+                                    )
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                        c += 1u32
+                    }
+                    r += 1u32
+                }
+            }
+        }
+        pti += 1u64
+    }
+
+    // Cell formats edits gave each sheet's cells (dc-09v), by `(row, column)`.
+    let all_cell_fmts: Vec<(calc_value.CellKey, u32)> = model.definitions().cell_formats()
+    let formats: Vec<std.BTreeMap<(u32, u32), u32>> = Vec.with_capacity(expanded.len())
+    let any_formats: bool = false
+    let fi: u64 = 0u64
+    while fi < expanded.len() {
+        let map: std.BTreeMap<(u32, u32), u32> = std.BTreeMap.new()
+        let sid: calc_value.SheetId = expanded[fi].id()
+        let cfi: u64 = 0u64
+        while cfi < all_cell_fmts.len() {
+            if all_cell_fmts[cfi].0.sheet() == sid {
+                map.insert((all_cell_fmts[cfi].0.row(), all_cell_fmts[cfi].0.column()), all_cell_fmts[cfi].1)
+                any_formats = true
+            }
+            cfi += 1u64
+        }
+        formats.push(move map)
+        fi += 1u64
+    }
+
+    let any_sheet_changes: bool = false
+    let sci: u64 = 0u64
+    while sci < changes.len() {
+        if !changes[sci].is_empty() {
+            any_sheet_changes = true
+            break
+        }
+        sci += 1u64
+    }
+    let values_differ: bool = match edit.values {
+        .Some(vals) => {
+            let entries: Vec<(calc_value.CellKey, calc_doc_model.CachedValue)> = vals.entries_cloned()
+            let diff: bool = false
+            let vi: u64 = 0u64
+            while vi < entries.len() {
+                let at: calc_value.CellKey = entries[vi].0
+                let existing: Option<calc_doc_model.CachedValue> = match sa_sheet_index(
+                    expanded.view_of(),
+                    at.sheet(),
+                ) {
+                    .Some(sidx) => {
+                        let fcache: Option<calc_doc_model.CachedValue> = match expanded[sidx].formula(
+                            at.row(),
+                            at.column(),
+                        ) {
+                            .Some(rec) => match rec.cache() {
+                                .Some(fc) => .Some(fc.value().to_owned())
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        match move fcache {
+                            .Some(v) => .Some(move v)
+                            .None => match expanded[sidx].value_cache(at.row(), at.column()) {
+                                .Some(fc) => .Some(fc.value().to_owned())
+                                .None => .None
+                            }
+                        }
+                    }
+                    .None => .None
+                }
+                let matches_val: bool = match existing {
+                    .Some(ev) => ev == entries[vi].1
+                    .None => false
+                }
+                if !matches_val {
+                    diff = true
+                    break
+                }
+                vi += 1u64
+            }
+            diff
+        }
+        .None => false
+    }
+    let spill_shrunk: bool = false
+    let base_arrays: Vec<calc_doc_model.ArrayFormula> = base.definitions().arrays()
+    let bai: u64 = 0u64
+    while bai < base_arrays.len() {
+        if edit.spills.get_cloned(base_arrays[bai].anchor()) is .Some(area) {
+            if area != base_arrays[bai].area() {
+                spill_shrunk = true
+                break
+            }
+        }
+        bai += 1u64
+    }
+
+    let cells_changed: bool = edit.cache_state is .Some(_)
+        || any_sheet_changes
+        || !sa_slices_eq_data_tables(base.definitions().data_tables(), model.definitions().data_tables())
+        || moved_opt is .Some(_)
+        || any_formats
+        || !model.definitions().styles().runs.is_empty()
+        || values_differ
+        || spill_shrunk
+
+    let layout: Option<SaLayoutChanges> = sa_layout_changes(package, edit)?
+    let out: Changes = Changes.default()
+    save_external_links_rewrite(package, workbook_part, base, model, mut out.rewritten)?
+
+    let names_changed: bool = base.definitions().names() != model.definitions().names()
+    let argument_help: std.BTreeMap<str, Vec<calc_value.ExcelText>> =
+        model.definitions().vba_argument_help_edits()
+    let argument_help_changed: bool = argument_help != base.definitions().vba_argument_help_edits()
+    let validation_changed: bool =
+        base.definitions().all_validations() != model.definitions().all_validations()
+    let scenarios_changed: bool =
+        base.definitions().all_scenarios() != model.definitions().all_scenarios()
+    let watches_changed: bool = false
+    let wi: u64 = 0u64
+    while wi < expanded.len() {
+        let sid: calc_value.SheetId = expanded[wi].id()
+        if base.definitions().watches(sid) != model.definitions().watches(sid) {
+            watches_changed = true
+            break
+        }
+        wi += 1u64
+    }
+    let merges_changed: bool = base.definitions().all_merges() != model.definitions().all_merges()
+    let page_setup_changed: bool = base.definitions().page_setups() != model.definitions().page_setups()
+    let tab_colors_changed: bool = base.definitions().tab_colors() != model.definitions().tab_colors()
+    let shapes_changed: bool = base.definitions().all_shapes() != model.definitions().all_shapes()
+    let any_without_chart: bool = false
+    let wci: u64 = 0u64
+    while wci < expanded.len() {
+        if chart_create_without_chart(package, expanded[wci], model) {
+            any_without_chart = true
+            break
+        }
+        wci += 1u64
+    }
+    let charts_changed: bool = base.definitions().all_charts() != model.definitions().all_charts()
+        || shapes_changed
+        || any_without_chart
+    let sparklines_changed: bool =
+        base.definitions().all_sparklines() != model.definitions().all_sparklines()
+    let controls_changed: bool =
+        base.definitions().all_controls() != model.definitions().all_controls()
+    let stacked: bool = !model.definitions().all_stackings().is_empty()
+    let pivots_changed: bool = base.definitions().pivots() != model.definitions().pivots()
+    let links_changed: bool =
+        base.definitions().all_review_links() != model.definitions().all_review_links()
+    let review_changed: bool =
+        base.definitions().all_review_notes() != model.definitions().all_review_notes()
+    let conditional_changed: bool =
+        base.definitions().all_conditional_rules() != model.definitions().all_conditional_rules()
+    let tables_changed: bool =
+        !sa_slices_eq_tables(base.definitions().tables(), model.definitions().tables())
+    let filters_changed: bool = base.definitions().auto_filters() != model.definitions().auto_filters()
+    let visibility_changed: bool =
+        base.definitions().hidden_rows_all() != model.definitions().hidden_rows_all()
+    let panes_changed: bool = base.definitions().pane_layouts() != model.definitions().pane_layouts()
+    let dimensions_changed: bool =
+        base.definitions().axis_layouts() != model.definitions().axis_layouts()
+    let iteration: Option<calc_doc_model.IterationSettings> =
+        if model.definitions().iteration() != base.definitions().iteration() {
+            .Some(model.definitions().iteration())
+        } else {
+            .None
+        }
+
+    if base.definitions().styles() == model.definitions().styles()
+        && !cells_changed
+        && layout is .None
+        && !names_changed
+        && !argument_help_changed
+        && !conditional_changed
+        && !review_changed
+        && !charts_changed
+        && !pivots_changed
+        && !page_setup_changed
+        && !tab_colors_changed
+        && !sparklines_changed
+        && !controls_changed
+        && !stacked
+        && !links_changed
+        && !validation_changed
+        && !scenarios_changed
+        && !merges_changed
+        && !watches_changed
+        && views is .None
+        && edit.custom_xml.is_empty()
+        && view_item is .None
+        && !panes_changed
+        && !dimensions_changed
+        && !tables_changed
+        && !filters_changed
+        && !visibility_changed
+        && iteration is .None
+        && edit.calc_overrides == (.None, .None)
+        && !sheets_changed
+    {
+        return out
+    }
+
+    let chain: Option<str> = .None
+    let new_strings: Option<(str, str)> = .None
+    let metadata: MetadataPlan = MetadataPlan.default()
+    let array_without_value: bool = false
+
+    if cells_changed {
+        let model_names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+        let ext_file_names: Vec<(u32, str)> = model.definitions().external_file_names()
+        let forms: Vec<std.BTreeMap<(u32, u32), FileForm>> = Vec.with_capacity(expanded.len())
+        let si: u64 = 0u64
+        while si < expanded.len() {
+            let pname: str = expanded[si].part().name().to_owned()
+            if !changes[si].is_empty() {
+                sa_check_formulas(pname, changes[si])?
+                if !tables_changed {
+                    sa_check_tables(package, pname, changes[si], moves[si])?
+                }
+            }
+            forms.push(sa_file_forms(pname, changes[si], model_names.view_of(), ext_file_names.view_of())?)
+            si += 1u64
+        }
+
+        let sheet_spills: Vec<std.BTreeMap<(u32, u32), (u32, u32, u32, u32)>> =
+            Vec.with_capacity(expanded.len())
+        si = 0u64
+        while si < expanded.len() {
+            sheet_spills.push(std.BTreeMap.new())
+            si += 1u64
+        }
+        let unwritten: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+        let spill_entries: Vec<(calc_value.CellKey, calc_value.GridArea)> = edit.spills.entries_cloned()
+        let spi: u64 = 0u64
+        while spi < spill_entries.len() {
+            let anchor: calc_value.CellKey = spill_entries[spi].0
+            let area: calc_value.GridArea = spill_entries[spi].1
+            let .Some(position) = sa_sheet_index(expanded.view_of(), anchor.sheet()) else {
+                fail .ForeignModel
+            }
+            let is_dyn_formula: bool = match model.cell(anchor) {
+                .Some(.Formula(t)) => t.form() == .Dynamic
+                _ => false
+            }
+            let is_dyn_form: bool = match forms[position].get_view((anchor.row(), anchor.column())) {
+                .Some(f) => f.dynamic
+                .None => false
+            }
+            let is_array: bool = model.definitions().array(anchor) is .Some(_)
+                || is_dyn_formula
+                || is_dyn_form
+            let first: calc_value.CellKey = area.first()
+            let last: calc_value.CellKey = area.last()
+            if area.sheet() != anchor.sheet() || first != anchor {
+                fail .ForeignModel
+            }
+            if is_array {
+                sheet_spills[position].insert(
+                    (anchor.row(), anchor.column()),
+                    (first.row(), first.column(), last.row(), last.column()),
+                )
+            } else if area.cell_count() > 1u64 {
+                unwritten.insert(anchor)
+            }
+            spi += 1u64
+        }
+
+        let sheet_values: Vec<Option<std.BTreeMap<(u32, u32), calc_doc_model.CachedValue>>> =
+            Vec.with_capacity(expanded.len())
+        si = 0u64
+        while si < expanded.len() {
+            if edit.values is .Some(_) {
+                sheet_values.push(.Some(std.BTreeMap.new()))
+            } else {
+                sheet_values.push(.None)
+            }
+            si += 1u64
+        }
+        let errors: Vec<calc_value.WorksheetErrorCode> = []
+        let images: Vec<calc_value.ImageValue> = []
+        si = 0u64
+        while si < changes.len() {
+            let entries: Vec<((u32, u32), Option<calc_doc_model.CellInput>)> =
+                changes[si].entries_cloned()
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                if entries[ei].1 is .Some(.Error(code)) {
+                    if rich_error_type(code) is .Some(_) && !sa_vec_contains_error(errors.view_of(), code) {
+                        errors.push(code)
+                    }
+                }
+                ei += 1u64
+            }
+            si += 1u64
+        }
+
+        if edit.values is .Some(vals) {
+            let val_entries: Vec<(calc_value.CellKey, calc_doc_model.CachedValue)> =
+                vals.entries_cloned()
+            let vi: u64 = 0u64
+            while vi < val_entries.len() {
+                let at: calc_value.CellKey = val_entries[vi].0
+                let .Some(position) = sa_sheet_index(expanded.view_of(), at.sheet()) else {
+                    fail .ForeignModel
+                }
+                let is_formula: bool = model.cell(at) is .Some(.Formula(_))
+                let in_spill: bool = false
+                if !is_formula && model.cell(at) is .None {
+                    let sp_list: Vec<((u32, u32), (u32, u32, u32, u32))> =
+                        sheet_spills[position].entries_cloned()
+                    let sli: u64 = 0u64
+                    while sli < sp_list.len() {
+                        let anc: (u32, u32) = sp_list[sli].0
+                        let box_a: (u32, u32, u32, u32) = sp_list[sli].1
+                        if anc != (at.row(), at.column())
+                            && at.row() >= box_a.0
+                            && at.row() <= box_a.2
+                            && at.column() >= box_a.1
+                            && at.column() <= box_a.3
+                        {
+                            in_spill = true
+                            break
+                        }
+                        sli += 1u64
+                    }
+                }
+                let in_dt: bool = model.cell(at) is .None
+                    && model.definitions().data_table_containing(at) is .Some(_)
+                if !is_formula && !in_spill && !in_dt {
+                    fail .ValueWithoutFormula {
+                        part: expanded[position].part().name().to_owned(),
+                        row: at.row(),
+                        column: at.column(),
+                    }
+                }
+                if unwritten.contains(at) {
+                    vi += 1u64
+                    continue
+                }
+                match val_entries[vi].1 {
+                    .Error(code) => {
+                        if !sa_vec_contains_error(errors.view_of(), code) {
+                            errors.push(code)
+                        }
+                    }
+                    .Image(img) => {
+                        if !sa_vec_contains_image(images.view_of(), img) {
+                            images.push(img.clone())
+                        }
+                    }
+                    _ => {}
+                }
+                if std.mem.replace(mut sheet_values[position], .None) is .Some(map) {
+                    map.insert((at.row(), at.column()), val_entries[vi].1.clone())
+                    sheet_values[position] = .Some(move map)
+                }
+                vi += 1u64
+            }
+        }
+
+        let dynamic: bool = false
+        si = 0u64
+        while si < expanded.len() && !dynamic {
+            let fkeys: Vec<(u32, u32)> = forms[si].keys_cloned()
+            let fki: u64 = 0u64
+            while fki < fkeys.len() {
+                let r: u32 = fkeys[fki].0
+                let c: u32 = fkeys[fki].1
+                match try calc_value.CellKey.new(expanded[si].id(), r, c) {
+                    .Ok(at) => {
+                        let is_dyn: bool = match model.definitions().array(at) {
+                            .Some(arr) => match arr.kind() {
+                                .Legacy => false
+                                .Dynamic { .. } => true
+                            }
+                            .None => match model.cell(at) {
+                                .Some(.Formula(t)) => t.form() == .Dynamic
+                                _ => false
+                            }
+                        }
+                        if is_dyn {
+                            dynamic = true
+                            break
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                fki += 1u64
+            }
+            si += 1u64
+        }
+
+        let model_arrays: Vec<calc_doc_model.ArrayFormula> = model.definitions().arrays()
+        let mai: u64 = 0u64
+        while mai < model_arrays.len() {
+            let anchor: calc_value.CellKey = model_arrays[mai].anchor()
+            if sa_sheet_index(expanded.view_of(), anchor.sheet()) is .Some(position) {
+                let has_written: bool = match sheet_values[position] {
+                    .Some(map) => match map.get_view((anchor.row(), anchor.column())) {
+                        .Some(v) => match v {
+                            .Error(code) => error_constant_writable(code) || rich_error_type(code) is .Some(_)
+                            _ => true
+                        }
+                        .None => false
+                    }
+                    .None => false
+                }
+                if !has_written {
+                    array_without_value = true
+                    break
+                }
+            }
+            mai += 1u64
+        }
+
+        metadata = save_array_metadata_plan(
+            package,
+            workbook_part,
+            dynamic,
+            errors.view_of(),
+            images.view_of(),
+        )?
+        let meta_rew: Vec<(str, Vec<u8>)> = std.mem.take(mut metadata.rewritten)
+        let mri: u64 = 0u64
+        while mri < meta_rew.len() {
+            let k: str = meta_rew[mri].0.clone()
+            let v: Vec<u8> = meta_rew[mri].1.clone()
+            out.rewritten.insert(move k, move v)
+            mri += 1u64
+        }
+        let dynamic_cm: Option<u32> = metadata.cm
+
+        let cleared: Vec<Vec<(u32, u32, u32, u32)>> = Vec.with_capacity(expanded.len())
+        si = 0u64
+        while si < expanded.len() {
+            let sid: calc_value.SheetId = expanded[si].id()
+            let list: Vec<(u32, u32, u32, u32)> = []
+            let ai: u64 = 0u64
+            while ai < base_arrays.len() {
+                if base_arrays[ai].anchor().sheet() == sid {
+                    let first: calc_value.CellKey = base_arrays[ai].area().first()
+                    let last: calc_value.CellKey = base_arrays[ai].area().last()
+                    let raw: (u32, u32, u32, u32) = (first.row(), first.column(), last.row(), last.column())
+                    let moved_area_opt: Option<(u32, u32, u32, u32)> = match moves[si] {
+                        .Some(m) => match m.forward((raw.0, raw.1)) {
+                            .Some(_) => m.area(raw)
+                            .None => .None
+                        }
+                        .None => .Some(raw)
+                    }
+                    if moved_area_opt is .Some(a) {
+                        if a.0 != a.2 || a.1 != a.3 {
+                            list.push(a)
+                        }
+                    }
+                }
+                ai += 1u64
+            }
+            cleared.push(move list)
+            si += 1u64
+        }
+
+        let style_runs_all: calc_doc_model.StyleRuns = model.definitions().styles().runs
+        let rewritten_flags: Vec<bool> = Vec.with_capacity(expanded.len())
+        si = 0u64
+        while si < expanded.len() {
+            let sid: calc_value.SheetId = expanded[si].id()
+            let moved_part: bool = match moved_opt {
+                .Some(m) => si < m.sheets.len() && m.sheets[si] is .Some(_)
+                .None => false
+            }
+            let has_formula: bool = false
+            let scells: Vec<(calc_value.CellKey, calc_doc_model.CellInput)> =
+                model.sheet_cells(sid) ?? []
+            let sci2: u64 = 0u64
+            while sci2 < scells.len() {
+                if scells[sci2].1 is .Formula(_) {
+                    has_formula = true
+                    break
+                }
+                sci2 += 1u64
+            }
+            let has_run: bool = false
+            let rlist: [calc_doc_model.StyleRun] = style_runs_all.runs()
+            let rli: u64 = 0u64
+            while rli < rlist.len() {
+                if rlist[rli].area.sheet() == sid {
+                    has_run = true
+                    break
+                }
+                rli += 1u64
+            }
+            let has_cached_formula: bool = false
+            let sforms: Vec<(u32, u32, FormulaRecord)> = expanded[si].formulas()
+            let sfi: u64 = 0u64
+            while sfi < sforms.len() {
+                if sforms[sfi].2.cache() is .Some(_) {
+                    has_cached_formula = true
+                    break
+                }
+                sfi += 1u64
+            }
+            let model_dt_s: Vec<calc_doc_model.DataTable> = sa_data_tables_of(model, sid)
+            let base_dt_s: Vec<calc_doc_model.DataTable> = sa_data_tables_of(base, sid)
+            let rw: bool = !changes[si].is_empty()
+                || !formats[si].is_empty()
+                || has_run
+                || moved_part
+                || moves[si] is .Some(_)
+                || !cleared[si].is_empty()
+                || has_cached_formula
+                || (edit.values is .Some(_) && has_formula)
+                || model_dt_s != base_dt_s
+                || (edit.values is .Some(_) && !model_dt_s.is_empty())
+            rewritten_flags.push(rw)
+            si += 1u64
+        }
+
+        si = 0u64
+        while si < expanded.len() {
+            if rewritten_flags[si] {
+                let pname: str = expanded[si].part().name().to_owned()
+                if sa_has_shared_sheet_part(expanded.view_of(), expanded[si].id(), pname) {
+                    fail .SharedSheetPart { part: move pname }
+                }
+                if expanded[si].is_macro_sheet() {
+                    fail .MacroSheetChanged { part: move pname }
+                }
+                if expanded[si].preserved_kind() is .Some(kind) {
+                    fail .PreservedSheetChanged { part: move pname, kind: kind.to_owned() }
+                }
+            }
+            si += 1u64
+        }
+
+        let strings_part: Option<str> = match try workbook_part_of(package, workbook_part, SHARED_STRINGS) {
+            .Ok(o) => o
+            .Err(err) => fail sa_load_refusal(workbook_part, err)
+        }
+        let strings: SharedStrings = SharedStrings.read(package, strings_part)?
+        if moved_opt is .Some(m) {
+            strings.removed += m.strings_removed
+        }
+
+        let calculated_again: Vec<std.BTreeSet<(u32, u32)>> = Vec.with_capacity(expanded.len())
+        si = 0u64
+        while si < expanded.len() {
+            let sid: calc_value.SheetId = expanded[si].id()
+            let set: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+            if edit.again is .Some(again_set) {
+                let again_list: Vec<calc_value.CellKey> = again_set.to_vec_cloned()
+                let ai: u64 = 0u64
+                while ai < again_list.len() {
+                    if again_list[ai].sheet() == sid {
+                        set.insert((again_list[ai].row(), again_list[ai].column()))
+                    }
+                    ai += 1u64
+                }
+            }
+            calculated_again.push(move set)
+            si += 1u64
+        }
+
+        si = 0u64
+        while si < expanded.len() {
+            if !rewritten_flags[si] {
+                si += 1u64
+                continue
+            }
+            let pname: str = expanded[si].part().name().to_owned()
+            let moved_xml: Option<calc_xml.XmlPart> = match moved_opt {
+                .Some(m) => {
+                    if si < m.sheets.len() {
+                        m.sheets[si].clone()
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let xml: calc_xml.XmlPart = match move moved_xml {
+                .Some(x) => x
+                .None => save_sheets_read_sheet(package, pname)?
+            }
+            let style_plan: Option<SheetStyles> = save_styles_sheet_plan(
+                xml,
+                expanded[si].id(),
+                style_runs_all,
+            )?
+            let cut_groups: std.BTreeSet<u32> = match moved_opt {
+                .Some(m) => if si < m.unshared.len() { m.unshared[si].clone() } else { std.BTreeSet.new() }
+                .None => std.BTreeSet.new()
+            }
+            let sheet_changes_empty: bool = changes[si].is_empty()
+            let sheet_formats_empty: bool = formats[si].is_empty()
+            let job: SheetRewriteJob = SheetRewriteJob {
+                changes: changes[si].clone(),
+                cleared: cleared[si].clone(),
+                forms: forms[si].clone(),
+                dynamic_cm,
+                values: sheet_values[si].clone(),
+                calculated_again: calculated_again[si].clone(),
+                marks_calculation: edit.again is .Some(_),
+                spills: sheet_spills[si].clone(),
+                error_vm: metadata.vm.clone(),
+                image_vm: metadata.image_vm.clone(),
+                loaded: expanded[si].clone(),
+                model: model.clone(),
+                moves: moves[si].clone(),
+                cut_groups: move cut_groups,
+                formats: formats[si].clone(),
+                style_plan: move style_plan,
+            }
+            let rw_out: SheetRewritten = save_sheet_rewrite(xml, move job, mut strings)?
+            out.rewritten.insert(move pname, move rw_out.bytes)
+            out.caches_dropped += rw_out.caches_dropped
+            out.values_written += rw_out.values_written
+            out.values_left_to_excel += rw_out.values_left_to_excel
+            if sheet_changes_empty && sheet_formats_empty {
+                out.sheets_rewritten_for_caches += 1u64
+            }
+            si += 1u64
+        }
+
+        let formulas_changed: bool = false
+        si = 0u64
+        while si < expanded.len() && !formulas_changed {
+            let sid: calc_value.SheetId = expanded[si].id()
+            let entries: Vec<((u32, u32), Option<calc_doc_model.CellInput>)> =
+                changes[si].entries_cloned()
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                match try calc_value.CellKey.new(sid, entries[ei].0.0, entries[ei].0.1) {
+                    .Ok(key) => {
+                        let was: bool = base.cell(key) is .Some(.Formula(_))
+                        let is_now: bool = entries[ei].1 is .Some(.Formula(_))
+                        if was != is_now {
+                            formulas_changed = true
+                            break
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                ei += 1u64
+            }
+            si += 1u64
+        }
+        let arrays_changed: bool = base.definitions().arrays() != model.definitions().arrays()
+            || !sa_slices_eq_data_tables(base.definitions().data_tables(), model.definitions().data_tables())
+        if formulas_changed || arrays_changed || moved_opt is .Some(_) {
+            chain = match try workbook_part_of(package, workbook_part, CALC_CHAIN) {
+                .Ok(o) => o
+                .Err(err) => fail sa_load_refusal(workbook_part, err)
+            }
+        }
+        if strings.part() is .Some(spart) {
+            if strings.changed() {
+                let sp_owned: str = spart.to_owned()
+                let xml: calc_xml.XmlPart = save_strings_read_part(package, sp_owned)?
+                let bytes: Vec<u8> = strings.rewrite(xml)?
+                out.rewritten.insert(move sp_owned, move bytes)
+            }
+        }
+        if strings.part() is .None && strings.appended() > 0u64 {
+            let (sname, starget) = new_part_name(package, workbook_part, "sharedStrings")
+            out.added.push((sname.clone(), strings.new_part()))
+            new_strings = .Some((move sname, move starget))
+        }
+    }
+
+    let data_tables_uncached: bool = false
+    let unloaded_list: Vec<(calc_value.CellKey, calc_doc_model.UnloadedCell)> =
+        model.definitions().unloaded_cells()
+    let ui: u64 = 0u64
+    while ui < unloaded_list.len() {
+        if unloaded_list[ui].1 is .DataTable {
+            let has_val: bool = match edit.values {
+                .Some(v) => v.contains(unloaded_list[ui].0)
+                .None => false
+            }
+            if !has_val {
+                data_tables_uncached = true
+                break
+            }
+        }
+        ui += 1u64
+    }
+    let full_calc: bool = cells_changed && (data_tables_uncached || array_without_value)
+
+    let names: NameChanges = match layout {
+        .Some(l) => l.names.clone()
+        .None => NameChanges.default()
+    }
+    if names_changed {
+        sa_build_name_changes(base, model, mut names)
+    }
+
+    if moved_opt is .Some(m) {
+        let moved_parts: Vec<(str, Vec<u8>)> = m.parts.entries_cloned()
+        let mpi: u64 = 0u64
+        while mpi < moved_parts.len() {
+            out.rewritten.insert(moved_parts[mpi].0.clone(), moved_parts[mpi].1.clone())
+            mpi += 1u64
+        }
+    }
+    if sheet_names_changed && edit.has_sheet_rewriter {
+        let s_names: StructuralSheetNames = StructuralSheetNames.new(base, model)?
+        let chart_rew: std.BTreeMap<str, Vec<u8>> =
+            structural_sheet_charts(package, s_names, out.rewritten)?
+        let cr_entries: Vec<(str, Vec<u8>)> = chart_rew.entries_cloned()
+        let cri: u64 = 0u64
+        while cri < cr_entries.len() {
+            out.rewritten.insert(cr_entries[cri].0.clone(), cr_entries[cri].1.clone())
+            cri += 1u64
+        }
+    }
+
+    let dangling: Vec<calc_value.SheetId> = []
+    let has_dup_sheet_id: bool = false
+    let rpi2: u64 = 0u64
+    while rpi2 < edit.repairs.len() {
+        match edit.repairs[rpi2] {
+            .SheetRelationshipMissing { sheet, .. } => dangling.push(sheet)
+            .DuplicateSheetId { .. } => has_dup_sheet_id = true
+            _ => {}
+        }
+        rpi2 += 1u64
+    }
+    let ids_repaired: bool = !dangling.is_empty() || has_dup_sheet_id
+    let sheets_written: bool = sheets_changed || ids_repaired
+    let repaired_sheets: Vec<LoadedSheet> = save_sheets_with_parts(
+        package,
+        workbook_part,
+        expanded.view_of(),
+        dangling.view_of(),
+    )
+
+    if full_calc
+        || argument_help_changed
+        || edit.cache_state is .Some(_)
+        || iteration is .Some(_)
+        || edit.calc_overrides != (.None, .None)
+        || !names.is_empty()
+        || sheets_written
+    {
+        let original: calc_xml.XmlPart = save_strings_read_part(package, workbook_part)?
+        let workbook_xml: calc_xml.XmlPart = if sheets_written {
+            let sb: Vec<u8> = save_sheets_workbook(original, base, model, repaired_sheets.view_of())?
+            original.with_bytes(move sb)
+        } else {
+            original
+        }
+        let content: Vec<u8> = save_parts_workbook(
+            workbook_xml,
+            full_calc,
+            iteration,
+            names,
+            edit.cache_state,
+            edit.calc_overrides,
+        )?
+        if argument_help_changed {
+            content = save_vba_argument_help_rewrite(
+                workbook_xml.with_bytes(move content),
+                argument_help,
+            )?
+        }
+        out.rewritten.insert(workbook_part.clone(), move content)
+    }
+
+    let relationships_added: Vec<(str, str)> = []
+    let overrides: Vec<(str, str)> = []
+    let bags_part: Option<str> = match try workbook_part_of(
+        package,
+        workbook_part,
+        CHECKBOX_RELATIONSHIP,
+    ) {
+        .Ok(o) => o
+        .Err(err) => fail sa_load_refusal(workbook_part, err)
+    }
+    if literal_calls {
+        if bags_part is .Some(bp) {
+            let bxml: calc_xml.XmlPart = save_strings_read_part(package, bp)?
+            if save_checkboxes_repaired(bxml)? is .Some(rep_bytes) {
+                out.rewritten.insert(bp.clone(), move rep_bytes)
+            }
+        }
+    }
+    sa_plan_styles(
+        package,
+        workbook_part,
+        base,
+        model,
+        bags_part,
+        mut relationships_added,
+        mut overrides,
+        mut out,
+    )?
+
+    if new_strings is .Some((sname, starget)) {
+        relationships_added.push((SHARED_STRINGS, move starget))
+        overrides.push((move sname, SHARED_STRINGS_CONTENT_TYPE))
+    }
+    let mai2: u64 = 0u64
+    while mai2 < metadata.added.len() {
+        relationships_added.push((
+            metadata.added[mai2].relationship.clone(),
+            metadata.added[mai2].target.clone(),
+        ))
+        overrides.push((
+            metadata.added[mai2].name.clone(),
+            metadata.added[mai2].content_type.clone(),
+        ))
+        out.added.push((
+            metadata.added[mai2].name.clone(),
+            metadata.added[mai2].content.clone(),
+        ))
+        mai2 += 1u64
+    }
+    let mui: u64 = 0u64
+    while mui < metadata.unrelated.len() {
+        overrides.push((
+            metadata.unrelated[mui].0.clone(),
+            metadata.unrelated[mui].2.clone(),
+        ))
+        out.added.push((
+            metadata.unrelated[mui].0.clone(),
+            metadata.unrelated[mui].1.clone(),
+        ))
+        mui += 1u64
+    }
+
+    match move layout {
+        .Some(l) => match move l.manifest {
+            .Rewrite { part, content } => {
+                out.rewritten.insert(move part, move content)
+            }
+            .Create(parts) => sa_push_manifest_parts(
+                package,
+                workbook_part,
+                move parts,
+                mut relationships_added,
+                mut overrides,
+                mut out,
+            )
+        }
+        .None => {}
+    }
+
+    // Custom XML items an application keeps (plus DNA view part if changed).
+    let used_numbers: Vec<u32> = []
+    let uai: u64 = 0u64
+    while uai < out.added.len() {
+        match try std.text.strip_prefix(out.added[uai].0, "customXml/item") {
+            .Ok(rest) => match try std.text.strip_suffix(rest, ".xml") {
+                .Ok(num_str) => {
+                    let parsed: Option<u32> = try std.num.parse_u32(num_str)
+                    if parsed is .Some(n) {
+                        used_numbers.push(n)
+                    }
+                }
+                .Err(_) => {}
+            }
+            .Err(_) => {}
+        }
+        uai += 1u64
+    }
+    let custom_items: Vec<CustomXmlItem> = edit.custom_xml.clone()
+    if view_item is .Some(vi) {
+        custom_items.push(move vi)
+    }
+    let cxi: u64 = 0u64
+    while cxi < custom_items.len() {
+        let existing_parts: Vec<str> = custom_xml_parts_in(package, custom_items[cxi].r#namespace)
+        if !existing_parts.is_empty() {
+            out.rewritten.insert(existing_parts[0u64].clone(), custom_items[cxi].content.clone())
+        } else {
+            let n: u32 = save_manifest_free_number_beyond(package, used_numbers.view_of())
+            used_numbers.push(n)
+            let ns_arr: [str; 1] = [custom_items[cxi].r#namespace.clone()]
+            let parts: NewManifest = save_manifest_new_parts_for(
+                n,
+                custom_items[cxi].content.clone(),
+                ns_arr,
+                item_id(custom_items[cxi].r#namespace),
+            )
+            sa_push_manifest_parts(
+                package,
+                workbook_part,
+                move parts,
+                mut relationships_added,
+                mut overrides,
+                mut out,
+            )
+        }
+        cxi += 1u64
+    }
+
+    if chain is .Some(_) || !relationships_added.is_empty() {
+        let .Some(rels) = package.relationships_of(.Some(workbook_part.clone())) else {
+            fail .InvalidPart {
+                part: move workbook_part,
+                detail: "the workbook part has no relationships part",
+            }
+        }
+        let rel_items: [Relationship] = rels.items()
+        let ids: Vec<str> = Vec.with_capacity(relationships_added.len())
+        let ri: u64 = 0u64
+        while ri < relationships_added.len() {
+            let num: u32 = 1u32
+            let chosen: str = ""
+            loop {
+                let cand: str = "rId${num}"
+                let taken: bool = sa_vec_contains_str(ids.view_of(), cand)
+                let ji: u64 = 0u64
+                while !taken && ji < rel_items.len() {
+                    if rel_items[ji].id == cand {
+                        taken = true
+                    }
+                    ji += 1u64
+                }
+                if !taken {
+                    chosen = move cand
+                    break
+                }
+                num += 1u32
+            }
+            ids.push(move chosen)
+            ri += 1u64
+        }
+        let add: Vec<NewRelationship> = Vec.with_capacity(relationships_added.len())
+        ri = 0u64
+        while ri < relationships_added.len() {
+            add.push(NewRelationship {
+                id: ids[ri].clone(),
+                kind: relationships_added[ri].0.clone(),
+                target: relationships_added[ri].1.clone(),
+                mode: .Internal,
+            })
+            ri += 1u64
+        }
+        let rpart: str = rels.part().to_owned()
+        let rxml: calc_xml.XmlPart = save_strings_read_part(package, rpart)?
+        let remove_kind: Option<str> = if chain is .Some(_) { .Some(CALC_CHAIN) } else { .None }
+        let rbytes: Vec<u8> = save_parts_relationships(rxml, remove_kind, add.view_of())?
+        out.rewritten.insert(move rpart, move rbytes)
+    }
+
+    if chain is .Some(_) || !overrides.is_empty() {
+        let ct_xml: calc_xml.XmlPart = match try package.content_types_xml() {
+            .Ok(x) => x
+            .Err(error) => fail .Part { part: CONTENT_TYPES_ENTRY, error }
+        }
+        let ct_bytes: Vec<u8> = save_parts_content_types(ct_xml, chain.clone(), overrides.view_of())?
+        out.content_types = .Some(move ct_bytes)
+    }
+    if chain is .Some(ch) {
+        if package.part(ch) is .Some(_) {
+            out.removed.push(move ch)
+        }
+    }
+
+    sa_plan_geometry_and_filters(
+        package,
+        base,
+        model,
+        repaired_sheets.view_of(),
+        dimensions_changed,
+        visibility_changed,
+        filters_changed,
+        mut out,
+    )?
+
+    sa_plan_panes_and_protection(
+        package,
+        workbook_part,
+        base,
+        model,
+        repaired_sheets.view_of(),
+        views,
+        panes_changed,
+        mut out,
+    )?
+
+    if conditional_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let after_cf: Vec<calc_doc_model.ConditionalRuleSource> =
+                    model.definitions().conditional_rules(sid)
+                if base.definitions().conditional_rules(sid) != after_cf {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_conditional_rewrite(xml, after_cf.view_of())?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if merges_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let after_m: Option<Vec<calc_value.GridArea>> = model.definitions().merges(sid)
+                if base.definitions().merges(sid) != after_m {
+                    if after_m is .Some(areas) {
+                        let pname: str = repaired_sheets[si].part().name().to_owned()
+                        let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                        let bytes: Vec<u8> = save_merges_rewrite(xml, areas.view_of())?
+                        out.rewritten.insert(move pname, move bytes)
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if watches_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let after_w: Vec<calc_value.CellKey> = model.definitions().watches(sid)
+                if base.definitions().watches(sid) != after_w {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_merges_rewrite_watches(xml, after_w.view_of())?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if validation_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let after_v: Vec<calc_doc_model.Validation> = model.definitions().validations(sid)
+                if base.definitions().validations(sid) != after_v {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_validation_rewrite(xml, after_v.view_of())?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if scenarios_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let was: Option<calc_doc_model.WorksheetScenarios> = base.definitions().scenarios(sid)
+                let now: Option<calc_doc_model.WorksheetScenarios> = model.definitions().scenarios(sid)
+                if was != now {
+                    let was_unread: bool = match was {
+                        .Some(r) => r.unread != 0u64
+                        .None => false
+                    }
+                    let now_unread: bool = match now {
+                        .Some(r) => r.unread != 0u64
+                        .None => false
+                    }
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    if was_unread || now_unread {
+                        fail .InvalidPart {
+                            part: move pname,
+                            detail: "Editing unread Excel scenarios is unavailable (dc-s2xup)",
+                        }
+                    }
+                    let prev_entries: Vec<calc_doc_model.WorksheetScenario> = match was {
+                        .Some(r) => r.entries
+                        .None => []
+                    }
+                    let next_entries: Vec<calc_doc_model.WorksheetScenario> = match now {
+                        .Some(r) => r.entries
+                        .None => []
+                    }
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_scenario_rewrite(
+                        xml,
+                        prev_entries.view_of(),
+                        next_entries.view_of(),
+                    )?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if tables_changed || dimensions_changed {
+        save_tables_finish(package, workbook_part, repaired_sheets.view_of(), base, model, mut out)?
+    }
+    save_external_links_add(package, workbook_part, base, model, mut out)?
+
+    if links_changed || edit.structural is .Some(_) {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let before_links: Vec<calc_doc_model.ReviewLink> = base.definitions().review_links(sid)
+                let natural: Vec<calc_doc_model.ReviewLink> = before_links.clone()
+                if edit.structural is .Some(st) {
+                    let sedits: [calc_doc_model.AxisEdit] = st.edits()
+                    let ei: u64 = 0u64
+                    while ei < sedits.len() {
+                        let next_nat: Vec<calc_doc_model.ReviewLink> = []
+                        let li: u64 = 0u64
+                        while li < natural.len() {
+                            if calc_doc_model.moved_area(sedits[ei], natural[li].area) is .Some(ma) {
+                                let item: calc_doc_model.ReviewLink = natural[li].clone()
+                                item.area = ma
+                                next_nat.push(move item)
+                            }
+                            li += 1u64
+                        }
+                        natural = move next_nat
+                        ei += 1u64
+                    }
+                }
+                let after_links: Vec<calc_doc_model.ReviewLink> = model.definitions().review_links(sid)
+                if natural != after_links {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    let original: calc_xml.XmlPart = save_sheets_read_sheet(package, pname)?
+                    let current: calc_xml.XmlPart = match out.rewritten.remove(pname) {
+                        .Some(b) => original.with_bytes(move b)
+                        .None => original.clone()
+                    }
+                    let bytes: Vec<u8> = save_review_rewrite_links(
+                        package,
+                        mut out,
+                        original,
+                        current,
+                        before_links.view_of(),
+                        after_links.view_of(),
+                    )?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if tab_colors_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let after_tc: Option<calc_doc_model.StyleColor> = model.definitions().tab_color(sid)
+                if base.definitions().tab_color(sid) != after_tc {
+                    save_tab_color_check(repaired_sheets[si])?
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    if sa_has_shared_sheet_part(repaired_sheets.view_of(), sid, pname) {
+                        fail .SharedSheetPart { part: move pname }
+                    }
+                    let xml: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_tab_color_rewrite(repaired_sheets[si], xml, after_tc)?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if page_setup_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let before_ps: calc_doc_model.PageSetup = base.definitions().page_setup(sid)
+                let after_ps: calc_doc_model.PageSetup = model.definitions().page_setup(sid)
+                if before_ps != after_ps {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    if repaired_sheets[si].is_macro_sheet() {
+                        fail .MacroSheetChanged { part: move pname }
+                    }
+                    if !save_sheets_is_chart_sheet_part(pname) {
+                        if repaired_sheets[si].preserved_kind() is .Some(kind) {
+                            fail .PreservedSheetChanged { part: move pname, kind: kind.to_owned() }
+                        }
+                    }
+                    if sa_has_shared_sheet_part(repaired_sheets.view_of(), sid, pname) {
+                        fail .SharedSheetPart { part: move pname }
+                    }
+                    let current: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let natural: calc_doc_model.PageSetup = match try load_page_setup_read(current) {
+                        .Ok(ps) => ps
+                        .Err(e) => fail .InvalidPart { part: move pname, detail: e.display() }
+                    }
+                    let bytes: Vec<u8> = save_page_setup_rewrite(current, natural, after_ps)?
+                    out.rewritten.insert(pname.clone(), move bytes)
+                    if before_ps.pictures != after_ps.pictures {
+                        save_header_pictures_write(
+                            package,
+                            workbook_part,
+                            pname,
+                            after_ps.pictures,
+                            mut out,
+                        )?
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if sparklines_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let before_sp: Vec<calc_doc_model.SparklineGroup> = base.definitions().sparklines(sid)
+                let after_sp: Vec<calc_doc_model.SparklineGroup> = model.definitions().sparklines(sid)
+                if before_sp != after_sp {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    if repaired_sheets[si].is_macro_sheet() {
+                        fail .MacroSheetChanged { part: move pname }
+                    }
+                    if repaired_sheets[si].preserved_kind() is .Some(kind) {
+                        fail .PreservedSheetChanged { part: move pname, kind: kind.to_owned() }
+                    }
+                    let groups_opt: Option<Vec<u8>> = if !after_sp.is_empty() {
+                        let raw_g: Vec<u8> = save_sparkline_groups_xml(after_sp.view_of())
+                        match edit.structural {
+                            .Some(st) => .Some(structural_moved_sparklines(
+                                raw_g.view_of(),
+                                sid,
+                                base,
+                                st,
+                                pname,
+                            )?)
+                            .None => .Some(move raw_g)
+                        }
+                    } else {
+                        .None
+                    }
+                    let current: calc_xml.XmlPart = sa_current_sheet_xml(package, mut out, pname)?
+                    let bytes: Vec<u8> = save_sparkline_rewrite_with(current, move groups_opt)?
+                    out.rewritten.insert(move pname, move bytes)
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if controls_changed {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let before_c: Vec<calc_doc_model.FormControl> = base.definitions().controls(sid)
+                let after_c: Vec<calc_doc_model.FormControl> = model.definitions().controls(sid)
+                if before_c != after_c {
+                    let pname: str = repaired_sheets[si].part().name().to_owned()
+                    if repaired_sheets[si].is_macro_sheet() {
+                        fail .MacroSheetChanged { part: move pname }
+                    }
+                    if repaired_sheets[si].preserved_kind() is .Some(kind) {
+                        fail .PreservedSheetChanged { part: move pname, kind: kind.to_owned() }
+                    }
+                    let eff_before: Vec<calc_doc_model.FormControl> = match edit.structural {
+                        .Some(st) => structural_moved_controls(before_c.view_of(), sid, base, st)
+                        .None => move before_c
+                    }
+                    let eff_after: Vec<calc_doc_model.FormControl> = match edit.structural {
+                        .Some(st) => structural_moved_controls(after_c.view_of(), sid, base, st)
+                        .None => move after_c
+                    }
+                    if eff_before.is_empty() {
+                        save_controls_write(
+                            package,
+                            workbook_part,
+                            pname,
+                            eff_after.view_of(),
+                            mut out,
+                        )?
+                    } else {
+                        save_controls_edit(
+                            package,
+                            workbook_part,
+                            pname,
+                            eff_before.view_of(),
+                            eff_after.view_of(),
+                            mut out,
+                        )?
+                    }
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    if pivots_changed {
+        let sliced: std.BTreeSet<u32> = std.BTreeSet.new()
+        let all_shapes: Vec<(calc_value.SheetId, Vec<calc_doc_model.Shape>)> =
+            model.definitions().all_shapes()
+        let asi: u64 = 0u64
+        while asi < all_shapes.len() {
+            let shi: u64 = 0u64
+            while shi < all_shapes[asi].1.len() {
+                if all_shapes[asi].1[shi].slicer is .Some(sl) {
+                    if sl.view().pivot is .Some(piv) {
+                        sliced.insert(piv.cache)
+                    }
+                }
+                shi += 1u64
+            }
+            asi += 1u64
+        }
+        save_pivot_finish(
+            package,
+            base.definitions().pivots(),
+            model.definitions().pivots(),
+            mut out,
+            workbook_part,
+            repaired_sheets.view_of(),
+            sliced,
+        )?
+    }
+
+    if charts_changed {
+        let caches: CacheSource = CacheSource {
+            model: model.clone(),
+            values: edit.values.clone(),
+            shown_names: edit.shown_names.clone(),
+        }
+        let s_names: Option<StructuralSheetNames> = if edit.has_sheet_rewriter && sheet_names_changed {
+            .Some(StructuralSheetNames.new(base, model)?)
+        } else {
+            .None
+        }
+        chart_finish(
+            package,
+            base,
+            model,
+            mut out,
+            repaired_sheets.view_of(),
+            edit.structural,
+            s_names,
+            .Some(move caches),
+        )?
+    }
+
+    if shapes_changed || tables_changed || pivots_changed || sheets_written {
+        save_slicers_finish(package, workbook_part, repaired_sheets.view_of(), base, model, mut out)?
+    }
+
+    if stacked {
+        let si: u64 = 0u64
+        while si < repaired_sheets.len() {
+            let sid: calc_value.SheetId = repaired_sheets[si].id()
+            if model.sheet_by_id(sid) is .Some(_) {
+                let controls: Vec<calc_doc_model.FormControl> = model.definitions().controls(sid)
+                let eff: Vec<calc_doc_model.FormControl> = match edit.structural {
+                    .Some(st) => structural_moved_controls(controls.view_of(), sid, base, st)
+                    .None => move controls
+                }
+                chart_create_restack(
+                    package,
+                    repaired_sheets[si].part().name().to_owned(),
+                    model,
+                    sid,
+                    eff.view_of(),
+                    mut out,
+                )?
+            }
+            si += 1u64
+        }
+    }
+
+    if review_changed {
+        save_review_finish(
+            package,
+            workbook_part,
+            repaired_sheets.view_of(),
+            base,
+            model,
+            moves.view_of(),
+            mut out,
+        )?
+    }
+
+    if sheets_written {
+        save_sheets_finish(
+            package,
+            workbook_part,
+            base,
+            model,
+            repaired_sheets.view_of(),
+            dangling.view_of(),
+            mut out,
+        )?
+    }
+
+    let refresh_caches: CacheSource = CacheSource {
+        model: model.clone(),
+        values: edit.values.clone(),
+        shown_names: edit.shown_names.clone(),
+    }
+    let spill_entries: Vec<(calc_value.CellKey, calc_value.GridArea)> = edit.spills.entries_cloned()
+    let model_arrays_final: Vec<calc_doc_model.ArrayFormula> = model.definitions().arrays()
+    chart_refresh(package, model, mut out, refresh_caches, { at =>
+        let found: bool = false
+        let sai: u64 = 0u64
+        while sai < spill_entries.len() {
+            if spill_entries[sai].1.contains(at) {
+                found = true
+                break
+            }
+            sai += 1u64
+        }
+        if !found {
+            let mai3: u64 = 0u64
+            while mai3 < model_arrays_final.len() {
+                if model_arrays_final[mai3].area().contains(at) {
+                    found = true
+                    break
+                }
+                mai3 += 1u64
+            }
+        }
+        if !found {
+            found = model.definitions().data_table_containing(at) is .Some(_)
+        }
+        found
+    })?
+    out
+}

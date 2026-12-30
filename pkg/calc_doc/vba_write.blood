@@ -1,0 +1,643 @@
+/// Author an Excel project from VBA source. The MS-OVBA stream layout is provided by
+/// `service calc_ovba_api.OvbaBridge` (zero FFI inside `pkg/calc_doc`); this module validates
+/// modules/sheets, populates document modules, and wraps the project in a blank `.xlsm` package.
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/vba_write.rs` + `SessionVba` from `src/session.rs`.
+namespace calc_doc
+
+priv const VBA_WORKBOOK_CODE_NAME: str = "ThisWorkbook"
+priv const VBA_SHEET_CODE_NAME: str = "Sheet1"
+priv const VBA_MAX_MODULES: u64 = 1024u64
+priv const VBA_MAX_MODULE_BYTES: u64 = 4_194_304u64
+
+/// A source project could not be authored.
+@derive(Eq, Show)
+pub enum VbaWriteError {
+    /// A name is invalid, reserved, duplicated, or cannot bind to the requested document.
+    ModuleName { name: str }
+    /// This module's source contains attributes, a NUL or text outside Windows-1252.
+    Source { name: str }
+    /// Invalid or duplicate tab name.
+    SheetName { name: str }
+    /// A workbook must have at least one sheet.
+    NoSheets
+    /// The source project exceeds a size limit.
+    Limit { limit: str }
+    /// The VBA project codec could not encode the project.
+    Codec { error: str }
+    /// A stream's final chunk is shorter than 4096 bytes and does not compress below one chunk, which
+    /// MS-OVBA cannot store without padding it with NULs. Add or remove a comment line in the source.
+    Incompressible
+}
+
+/// Formats `VbaWriteError` verbatim matching upstream `Display`.
+pub fn VbaWriteError.display(e: VbaWriteError) -> str {
+    match e {
+        .ModuleName { name } => "invalid, reserved or duplicate VBA module name ${rust_debug_str(name)}"
+        .Source { name } => "invalid source in VBA module ${rust_debug_str(name)}: expected Windows-1252 code without module attributes or NUL"
+        .SheetName { name } => "invalid or duplicate worksheet name ${rust_debug_str(name)}"
+        .NoSheets => "a macro-enabled workbook needs at least one sheet"
+        .Limit { limit } => "VBA project exceeds ${limit} limit"
+        .Codec { error } => "cannot encode the VBA project: ${error}"
+        .Incompressible => "a VBA stream's final chunk does not compress to fit MS-OVBA; change the source length"
+    }
+}
+
+/// Ribbon XML parts for an authored workbook to expose through its package relationships.
+@derive(Eq, Show)
+pub struct SourceRibbon {
+    /// Office 2007 customUI (namespace 2006/01).
+    pub office_2007: Option<Vec<u8>> = .None
+    /// Office 2010 customUI (namespace 2009/07).
+    pub office_2010: Option<Vec<u8>> = .None
+    /// A locally saved Quick Access Toolbar Customizations part.
+    pub saved_toolbar: Option<Vec<u8>> = .None
+}
+
+/// Empty `SourceRibbon`.
+pub fn SourceRibbon.default() -> SourceRibbon {
+    SourceRibbon {}
+}
+
+impl std.Default for SourceRibbon {
+    fn default() -> SourceRibbon {
+        SourceRibbon.default()
+    }
+}
+
+/// A session's VBA project: the `vbaProject.bin` part as bytes, and the code names that bind the
+/// project's document modules to the workbook and its sheet.
+@derive(Eq, Show)
+pub struct SessionVba {
+    /// Bytes of the session's VBA project.
+    pub project: Vec<u8>
+    /// The workbook's code name (`workbookPr codeName`, `ThisWorkbook` in English Excel).
+    pub workbook_code_name: Option<str>
+    /// The sheet's code name (`sheetPr codeName`, `Sheet1`).
+    pub sheet_code_name: Option<str>
+}
+
+priv fn vw_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn vw_clone_opt_bytes(opt: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match opt {
+        .Some(b) => .Some(b.clone())
+        .None => .None
+    }
+}
+
+priv fn vw_ribbon_to_blank(ribbon: SourceRibbon) -> BlankRibbonParts {
+    BlankRibbonParts {
+        office_2007: vw_clone_opt_bytes(ribbon.office_2007),
+        office_2010: vw_clone_opt_bytes(ribbon.office_2010),
+        saved_toolbar: vw_clone_opt_bytes(ribbon.saved_toolbar),
+    }
+}
+
+priv fn vw_from_ovba_error(move err: calc_ovba_api.OvbaWriteError) -> VbaWriteError {
+    match err {
+        .ModuleName { name } => .ModuleName { name }
+        .Source { name } => .Source { name }
+        .Limit { what } => .Limit { limit: what }
+        .Codec { detail } => .Codec { error: detail }
+    }
+}
+
+priv fn vw_is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Cu8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn vw_is_valid_module_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 31u64 {
+        return false
+    }
+    if !std.text.is_ascii_alpha(name.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vw_is_attribute_word(bytes: [u8], start: u64, end: u64) -> bool {
+    if end - start != 9u64 {
+        return false
+    }
+    std.text.ascii_lower(bytes[start]) == 'a'
+        && std.text.ascii_lower(bytes[start + 1u64]) == 't'
+        && std.text.ascii_lower(bytes[start + 2u64]) == 't'
+        && std.text.ascii_lower(bytes[start + 3u64]) == 'r'
+        && std.text.ascii_lower(bytes[start + 4u64]) == 'i'
+        && std.text.ascii_lower(bytes[start + 5u64]) == 'b'
+        && std.text.ascii_lower(bytes[start + 6u64]) == 'u'
+        && std.text.ascii_lower(bytes[start + 7u64]) == 't'
+        && std.text.ascii_lower(bytes[start + 8u64]) == 'e'
+}
+
+priv fn vw_is_member_vb_attribute(bytes: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if bytes[i] == '.' {
+            let after: u64 = i + 1u64
+            return after + 3u64 <= end
+                && std.text.ascii_upper(bytes[after]) == 'V'
+                && std.text.ascii_upper(bytes[after + 1u64]) == 'B'
+                && bytes[after + 2u64] == '_'
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks for NUL bytes or module-level `Attribute` lines (allowing member `Name.VB_*` lines),
+/// matching `calcvba_ovba::write::encoded_source`.
+priv fn vw_has_nul_or_forbidden_attribute(source: str) -> bool {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n {
+            if bytes[pos] == '\r' && pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+                pos += 2u64
+            } else {
+                pos += 1u64
+            }
+        }
+        let p: u64 = line_start
+        while p < line_end && vw_is_ascii_ws(bytes[p]) {
+            p += 1u64
+        }
+        let w1_start: u64 = p
+        while p < line_end && !vw_is_ascii_ws(bytes[p]) {
+            p += 1u64
+        }
+        let w1_end: u64 = p
+        if vw_is_attribute_word(bytes, w1_start, w1_end) {
+            while p < line_end && vw_is_ascii_ws(bytes[p]) {
+                p += 1u64
+            }
+            let w2_start: u64 = p
+            while p < line_end && !vw_is_ascii_ws(bytes[p]) {
+                p += 1u64
+            }
+            let w2_end: u64 = p
+            if w2_start == w2_end || !vw_is_member_vb_attribute(bytes, w2_start, w2_end) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `cp` is encodable in WHATWG Windows-1252 (`encoding_rs::WINDOWS_1252`).
+priv fn vw_is_win1252_scalar(cp: u32) -> bool {
+    if cp <= 0x7Fu32 || (cp >= 0xA0u32 && cp <= 0xFFu32) {
+        return true
+    }
+    match cp {
+        0x0081u32 | 0x008Du32 | 0x008Fu32 | 0x0090u32 | 0x009Du32 => true
+        0x20ACu32 | 0x201Au32 | 0x0192u32 | 0x201Eu32 | 0x2026u32 => true
+        0x2020u32 | 0x2021u32 | 0x02C6u32 | 0x2030u32 | 0x0160u32 => true
+        0x2039u32 | 0x0152u32 | 0x017Du32 | 0x2018u32 | 0x2019u32 => true
+        0x201Cu32 | 0x201Du32 | 0x2022u32 | 0x2013u32 | 0x2014u32 => true
+        0x02DCu32 | 0x2122u32 | 0x0161u32 | 0x203Au32 | 0x0153u32 => true
+        0x017Eu32 | 0x0178u32 => true
+        _ => false
+    }
+}
+
+priv fn vw_is_win1252_source(source: str) -> bool {
+    let at: u64 = 0u64
+    let n: u64 = source.len()
+    while at < n {
+        let b: u8 = source.byte(at)
+        if b < 0x80u8 {
+            at += 1u64
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(source, at)
+            if !vw_is_win1252_scalar(dec.c) {
+                return false
+            }
+            at += dec.len
+        }
+    }
+    true
+}
+
+priv fn vw_has_control_char(s: str) -> bool {
+    let at: u64 = 0u64
+    let n: u64 = s.len()
+    while at < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, at)
+        if dec.c <= 0x1Fu32 || (dec.c >= 0x7Fu32 && dec.c <= 0x9Fu32) {
+            return true
+        }
+        at += dec.len
+    }
+    false
+}
+
+priv fn vw_validate_modules(modules: [calc_ovba_api.OvbaSourceModule]) fails { VbaWriteError } {
+    if modules.len() > VBA_MAX_MODULES {
+        fail .Limit { limit: "module count" }
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let _r0: bool = names.insert("dir")
+    let _r1: bool = names.insert("_vba_project")
+    let i: u64 = 0u64
+    while i < modules.len() {
+        let name: str = modules[i].name.clone()
+        if !vw_is_valid_module_name(name) || !names.insert(std.text.ascii_lower_str(name)) {
+            fail .ModuleName { name }
+        }
+        let src: str = modules[i].source
+        if src.len() > VBA_MAX_MODULE_BYTES {
+            fail .Limit { limit: "module bytes" }
+        }
+        if vw_has_nul_or_forbidden_attribute(src) || !vw_is_win1252_source(src) {
+            fail .Source { name }
+        }
+        i += 1u64
+    }
+}
+
+/// Write a deterministic `vbaProject.bin` with Windows-1252 source and no compiled cache.
+/// This encodes module source and metadata. It does not compile or execute VBA.
+pub fn write_vba_project(
+    modules: [calc_ovba_api.OvbaSourceModule],
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    vw_validate_modules(modules)?
+    match try calc_ovba_api.OvbaBridge.write_project(modules) {
+        .Ok(bytes) => bytes
+        .Err(err) => fail vw_from_ovba_error(move err)
+    }
+}
+
+/// Compress `input` as an MS-OVBA container; `.None` for an incompressible final chunk shorter than
+/// 4096 bytes, which the format cannot store (`rw14 finding 6`).
+pub fn compress_vba_stream(input: [u8]) -> Option<Vec<u8>> needs { calc_ovba_api.OvbaBridge } {
+    calc_ovba_api.compress_vba_stream(input)
+}
+
+/// Write a blank `.xlsm` whose single worksheet is `Sheet1`, with the supplied VBA modules.
+/// Empty document modules fill in `ThisWorkbook` and `Sheet1` when omitted.
+pub fn source_vba_package(
+    modules: [calc_ovba_api.OvbaSourceModule],
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    let default_sheets: [str; 1] = [VBA_SHEET_CODE_NAME]
+    source_vba_package_for_sheets(default_sheets, modules)?
+}
+
+/// Write a blank VBA workbook containing the caller's RibbonX parts.
+pub fn source_vba_package_with_ribbon(
+    modules: [calc_ovba_api.OvbaSourceModule],
+    ribbon: SourceRibbon,
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    let default_sheets: [str; 1] = [VBA_SHEET_CODE_NAME]
+    source_vba_package_for_sheets_with_ribbon(default_sheets, modules, ribbon)?
+}
+
+/// Write a blank `.xlsm` with the requested worksheet tabs in order. The VBA document code
+/// names are `ThisWorkbook` and `Sheet1`, `Sheet2`, and so on, independent of the tab labels.
+pub fn source_vba_package_for_sheets(
+    sheet_names: [str],
+    modules: [calc_ovba_api.OvbaSourceModule],
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    source_vba_package_for_sheets_with_ribbon(sheet_names, modules, SourceRibbon.default())?
+}
+
+/// Write a blank `.xlsm` with the requested worksheet tabs and optional RibbonX parts.
+pub fn source_vba_package_for_sheets_with_ribbon(
+    sheet_names: [str],
+    modules: [calc_ovba_api.OvbaSourceModule],
+    ribbon: SourceRibbon,
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    if sheet_names.len() == 0u64 {
+        fail .NoSheets
+    }
+    if sheet_names.len() >= VBA_MAX_MODULES || modules.len() > VBA_MAX_MODULES {
+        fail .Limit { limit: "module count" }
+    }
+    let tabs: std.BTreeSet<str> = std.BTreeSet.new()
+    let i: u64 = 0u64
+    while i < sheet_names.len() {
+        let name: str = sheet_names[i].clone()
+        let invalid_sheet_name: bool = match try calc_doc_model.SheetName.from_str(name) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        if invalid_sheet_name || vw_has_control_char(name) || !tabs.insert(std.text.lower(name)) {
+            fail .SheetName { name }
+        }
+        i += 1u64
+    }
+    let code_names: Vec<str> = Vec.with_capacity(sheet_names.len())
+    let sheets: Vec<(str, Option<str>)> = Vec.with_capacity(sheet_names.len())
+    let si: u64 = 0u64
+    while si < sheet_names.len() {
+        let tab: str = sheet_names[si].clone()
+        let code: str = "Sheet${si + 1u64}"
+        sheets.push((move tab, .Some(code.clone())))
+        code_names.push(move code)
+        si += 1u64
+    }
+    let part: Vec<u8> = document_project(code_names.view_of(), modules)?
+    blank_package_with_sheets(
+        sheets.view_of(),
+        false,
+        .Some(BlankProject {
+            part: move part,
+            workbook_code_name: .Some(VBA_WORKBOOK_CODE_NAME),
+            ribbon: vw_ribbon_to_blank(ribbon),
+        }),
+    )
+}
+
+/// Validates document module bindings and appends empty `ThisWorkbook` / worksheet document modules
+/// for any omitted entries in `code_names`.
+pub fn document_project_modules(
+    code_names: [str],
+    modules: [calc_ovba_api.OvbaSourceModule],
+) -> Vec<calc_ovba_api.OvbaSourceModule> fails { VbaWriteError } {
+    let documents: Vec<(calc_ovba_api.OvbaModuleKind, str)> = Vec.with_capacity(1u64 + code_names.len())
+    documents.push((.Workbook, VBA_WORKBOOK_CODE_NAME.clone()))
+    let ci: u64 = 0u64
+    while ci < code_names.len() {
+        let cname: str = code_names[ci].clone()
+        documents.push((.Worksheet, move cname))
+        ci += 1u64
+    }
+
+    let project: Vec<calc_ovba_api.OvbaSourceModule> = Vec.with_capacity(modules.len() + documents.len())
+    let mi: u64 = 0u64
+    while mi < modules.len() {
+        let kind: calc_ovba_api.OvbaModuleKind = modules[mi].kind
+        let name: str = modules[mi].name.clone()
+        if kind == .Workbook || kind == .Worksheet {
+            let bound: bool = false
+            let di: u64 = 0u64
+            while di < documents.len() {
+                if documents[di].0 == kind && documents[di].1 == name {
+                    bound = true
+                    break
+                }
+                di += 1u64
+            }
+            if !bound {
+                fail .ModuleName { name }
+            }
+        }
+        project.push(modules[mi].clone())
+        mi += 1u64
+    }
+
+    let di: u64 = 0u64
+    while di < documents.len() {
+        let doc_kind: calc_ovba_api.OvbaModuleKind = documents[di].0
+        let doc_name: str = documents[di].1.clone()
+        let present: bool = false
+        let check_i: u64 = 0u64
+        while check_i < modules.len() {
+            if modules[check_i].kind == doc_kind && modules[check_i].name == doc_name {
+                present = true
+                break
+            }
+            check_i += 1u64
+        }
+        if !present {
+            project.push(calc_ovba_api.OvbaSourceModule {
+                name: move doc_name,
+                kind: doc_kind,
+                source: "",
+            })
+        }
+        di += 1u64
+    }
+    project
+}
+
+/// The `vbaProject.bin` of a workbook whose document modules are `ThisWorkbook` and `code_names`,
+/// for a package that names those codes itself. Document modules that `modules` leaves out are empty.
+pub fn document_project(
+    code_names: [str],
+    modules: [calc_ovba_api.OvbaSourceModule],
+) -> Vec<u8> needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    let project: Vec<calc_ovba_api.OvbaSourceModule> = document_project_modules(code_names, modules)?
+    write_vba_project(project.view_of())?
+}
+
+/// Author a session project, including document modules for the workbook,
+/// its formula sheet and any additional worksheets named by code name.
+pub fn SessionVba.from_modules(
+    modules: [calc_ovba_api.OvbaSourceModule],
+    additional_sheets: [str],
+) -> SessionVba needs { calc_ovba_api.OvbaBridge } fails { VbaWriteError } {
+    let codes: Vec<str> = Vec.with_capacity(1u64 + additional_sheets.len())
+    codes.push(VBA_SHEET_CODE_NAME.clone())
+    let i: u64 = 0u64
+    while i < additional_sheets.len() {
+        let s: str = additional_sheets[i].clone()
+        codes.push(move s)
+        i += 1u64
+    }
+    let project: Vec<u8> = document_project(codes.view_of(), modules)?
+    SessionVba {
+        project: move project,
+        workbook_code_name: .Some(VBA_WORKBOOK_CODE_NAME),
+        sheet_code_name: .Some(VBA_SHEET_CODE_NAME),
+    }
+}
+
+/// Build a template around the held bytes. The first tab binds to the
+/// session sheet. Additional tabs supply their own document code names.
+pub fn SessionVba.blank_package(
+    vba: SessionVba,
+    sheet: str,
+    additional: [(str, Option<str>)],
+    date_1904: bool,
+) -> Vec<u8> {
+    let sheets: Vec<(str, Option<str>)> = Vec.with_capacity(1u64 + additional.len())
+    sheets.push((sheet.clone(), vw_clone_opt_str(vba.sheet_code_name)))
+    let i: u64 = 0u64
+    while i < additional.len() {
+        let tab: str = additional[i].0.clone()
+        sheets.push((move tab, vw_clone_opt_str(additional[i].1)))
+        i += 1u64
+    }
+    blank_package_with_sheets(
+        sheets.view_of(),
+        date_1904,
+        .Some(BlankProject {
+            part: vba.project.clone(),
+            workbook_code_name: vw_clone_opt_str(vba.workbook_code_name),
+            ribbon: BlankRibbonParts.default(),
+        }),
+    )
+}
+
+test "vba_write: validation, document modules, ribbon packaging, and SessionVba" {
+    let cfg: calc_ovba_api.MockOvbaConfig = calc_ovba_api.mock_config_empty()
+    cfg.project_bytes = .Some([0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8])
+    cfg.compress_identity = true
+
+    // Display formatting parity.
+    assert VbaWriteError.ModuleName { name: "dir" }.display()
+        == "invalid, reserved or duplicate VBA module name \"dir\""
+    assert VbaWriteError.Source { name: "M1" }.display()
+        == "invalid source in VBA module \"M1\": expected Windows-1252 code without module attributes or NUL"
+    assert VbaWriteError.SheetName { name: "A:B" }.display()
+        == "invalid or duplicate worksheet name \"A:B\""
+    assert VbaWriteError.NoSheets.display()
+        == "a macro-enabled workbook needs at least one sheet"
+    assert VbaWriteError.Limit { limit: "module count" }.display()
+        == "VBA project exceeds module count limit"
+    assert VbaWriteError.Codec { error: "bad" }.display()
+        == "cannot encode the VBA project: bad"
+    assert VbaWriteError.Incompressible.display()
+        == "a VBA stream's final chunk does not compress to fit MS-OVBA; change the source length"
+
+    provide { calc_ovba_api.Mock(cfg), ExternalPackageSource.None } {
+        let probe: calc_ovba_api.OvbaSourceModule = calc_ovba_api.OvbaSourceModule {
+            name: "Module1",
+            kind: .Standard,
+            source: "' €\nAttribute Value.VB_UserMemId = 0\nFunction Probe(x)\n    Probe = x * 2\nEnd Function\n",
+        }
+        let one: Vec<calc_ovba_api.OvbaSourceModule> = [probe.clone()]
+        assert (try write_vba_project(one.view_of())) is .Ok(_)
+
+        // Duplicate, reserved, and invalid module names refused.
+        let dup: Vec<calc_ovba_api.OvbaSourceModule> = [
+            move probe,
+            calc_ovba_api.OvbaSourceModule { name: "module1", kind: .Standard, source: "" },
+        ]
+        assert (try write_vba_project(dup.view_of())) == .Err(.ModuleName { name: "module1" })
+
+        let bad_names: [str; 5] = [
+            "dir",
+            "_VBA_PROJECT",
+            "A/B",
+            "1Module",
+            "a very long name that cannot fit in CFB",
+        ]
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            let bn: str = bad_names[bi].clone()
+            let m: Vec<calc_ovba_api.OvbaSourceModule> = [
+                calc_ovba_api.OvbaSourceModule { name: bn.clone(), kind: .Standard, source: "" },
+            ]
+            assert (try write_vba_project(m.view_of())) == .Err(.ModuleName { name: move bn })
+            bi += 1u64
+        }
+
+        // Non-Win1252, NUL, and module Attribute lines refused.
+        let non_w1252: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "Module1", kind: .Standard, source: "' 雪" },
+        ]
+        assert (try write_vba_project(non_w1252.view_of())) == .Err(.Source { name: "Module1" })
+
+        let attr_line: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: "  attribute VB_Name = \"Other\"",
+            },
+        ]
+        assert (try write_vba_project(attr_line.view_of())) == .Err(.Source { name: "Module1" })
+
+        // Document module auto-fill and unbound rejection.
+        let codes: [str; 2] = ["Sheet1", "Sheet2"]
+        let filled: Vec<calc_ovba_api.OvbaSourceModule> = match try document_project_modules(codes, one.view_of()) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert filled.len() == 4u64
+        assert filled[1u64].kind == .Workbook && filled[1u64].name == "ThisWorkbook"
+        assert filled[2u64].kind == .Worksheet && filled[2u64].name == "Sheet1"
+        assert filled[3u64].kind == .Worksheet && filled[3u64].name == "Sheet2"
+
+        let unbound: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "Sheet99", kind: .Worksheet, source: "" },
+        ]
+        assert (try document_project_modules(codes, unbound.view_of())) == .Err(.ModuleName { name: "Sheet99" })
+
+        // Sheet validation on source_vba_package_for_sheets.
+        let no_sheets: Vec<str> = []
+        assert (try source_vba_package_for_sheets(no_sheets.view_of(), one.view_of())) == .Err(.NoSheets)
+        let dup_sheets: [str; 2] = ["Data", "data"]
+        assert (try source_vba_package_for_sheets(dup_sheets, one.view_of())) == .Err(.SheetName { name: "data" })
+
+        // Full .xlsm package with ribbon parts opens cleanly.
+        let ribbon_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        ribbon_buf.push_str("<customUI/>")
+        let ribbon_xml: Vec<u8> = ribbon_buf.into_vec()
+        let xlsm: Vec<u8> = match try source_vba_package_with_ribbon(
+            one.view_of(),
+            SourceRibbon { office_2010: .Some(move ribbon_xml) },
+        ) {
+            .Ok(b) => b
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let pkg: Package = match try Package.open(.Memory(MemorySource.new(move xlsm)), OpenPolicy.default()) {
+            .Ok(p) => p
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert pkg.part("xl/vbaProject.bin") is .Some(_)
+        assert pkg.part("customUI/customUI14.xml") is .Some(_)
+        let wb_ct: Option<str> = match pkg.content_types().of("xl/workbook.xml") {
+            .Some(ct) => .Some(ct.to_owned())
+            .None => .None
+        }
+        assert wb_ct == .Some(SpreadsheetFormat.Xlsm.content_type())
+
+        // SessionVba round-trip package builder.
+        let extra: [str; 1] = ["Sheet2"]
+        let svba: SessionVba = match try SessionVba.from_modules(one.view_of(), extra) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert svba.workbook_code_name == .Some("ThisWorkbook")
+        assert svba.sheet_code_name == .Some("Sheet1")
+        let addl_tabs: [(str, Option<str>); 1] = [("Aux", .Some("Sheet2"))]
+        let session_pkg: Vec<u8> = svba.blank_package("Main", addl_tabs, true)
+        assert session_pkg.len() > 0u64
+
+        // compress_vba_stream check.
+        let sample: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        assert compress_vba_stream(sample) is .Some(_)
+    }
+}

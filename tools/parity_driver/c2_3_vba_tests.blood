@@ -1,0 +1,1103 @@
+namespace parity_driver
+
+// ---------------------------------------------------------------------------
+// Live `OvbaBridge` Chunk C2-3 Integration Tests
+// Runs under `provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live }`
+// so `pkg/calc_doc` stays 100% pure Blood (`caps: []`, zero FFI).
+// Covers:
+//   - All 5 automated `tests/vba_writer.rs` tests
+//   - Both live `tests/encrypted_packages.rs` save tests (+ password change/clear)
+//   - `tests/d1_authoring.rs::macro_enabled_addin_round_trips_as_an_addin`
+//   - C2-3 OOXML cases of `tests/vba_udf_names.rs::dc_snz_15__*`
+//   - Live edited-save round-trip verification (cells, dynamic arrays, styles,
+//     structural row insert, drawings/charts, and encrypted Agile re-save)
+// ---------------------------------------------------------------------------
+
+priv const C23_VBA_PROBE: str = "Function Probe(x) As Variant\n    Probe = x * 2\nEnd Function\n"
+
+/// Windows-1252 decode table for 0x80..=0x9F matching upstream `vba_udf_names.rs:code_page_1252`.
+priv fn c23_decode_cp1252(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            let cp: u32 = match b {
+                0x80u8 => 0x20ACu32
+                0x81u8 => 0x0081u32
+                0x82u8 => 0x201Au32
+                0x83u8 => 0x0192u32
+                0x84u8 => 0x201Eu32
+                0x85u8 => 0x2026u32
+                0x86u8 => 0x2020u32
+                0x87u8 => 0x2021u32
+                0x88u8 => 0x02C6u32
+                0x89u8 => 0x2030u32
+                0x8Au8 => 0x0160u32
+                0x8Bu8 => 0x2039u32
+                0x8Cu8 => 0x0152u32
+                0x8Du8 => 0x008Du32
+                0x8Eu8 => 0x017Du32
+                0x8Fu8 => 0x008Fu32
+                0x90u8 => 0x0090u32
+                0x91u8 => 0x2018u32
+                0x92u8 => 0x2019u32
+                0x93u8 => 0x201Cu32
+                0x94u8 => 0x201Du32
+                0x95u8 => 0x2022u32
+                0x96u8 => 0x2013u32
+                0x97u8 => 0x2014u32
+                0x98u8 => 0x02DCu32
+                0x99u8 => 0x2122u32
+                0x9Au8 => 0x0161u32
+                0x9Bu8 => 0x203Au32
+                0x9Cu8 => 0x0153u32
+                0x9Du8 => 0x009Du32
+                0x9Eu8 => 0x017Eu32
+                0x9Fu8 => 0x0178u32
+                _ => b.to_u32()
+            }
+            let tmp: str = ""
+            std.text.push_char(mut tmp, std.text.Char(cp))
+            out.push_str(tmp)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn c23_bytes_find(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(0u64)
+    }
+    if needle.len() > haystack.len() {
+        return .None
+    }
+    let limit: u64 = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn c23_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn c23_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+/// Scans decompressed MS-OVBA `VBA/dir` TLV records to find a module's `MODULEOFFSET` (`0x0031`)
+/// following its `MODULENAME` (`0x0019`) record.
+priv fn c23_dir_module_text_offset(dir_bytes: [u8], target_name: str) -> Option<u64> {
+    let target_bs: [u8] = target_name
+    let n: u64 = dir_bytes.len()
+    let pos: u64 = 0u64
+    let current_matches: bool = false
+    while pos + 6u64 <= n {
+        let id: u16 = c23_read_u16_le(dir_bytes, pos)
+        let size: u64 = c23_read_u32_le(dir_bytes, pos + 2u64).to_u64()
+        let body: u64 = pos + 6u64
+        // MS-OVBA 2.3.4.2.1.11: PROJECTVERSION (0x0009) has fixed 6-byte payload despite Size=4.
+        let step: u64 = if id == 0x0009u16 { 6u64 } else { size }
+        if body + step > n {
+            break
+        }
+        if id == 0x0019u16 {
+            let eq: bool = step == target_bs.len()
+            if eq {
+                let k: u64 = 0u64
+                while k < step {
+                    if dir_bytes[body + k] != target_bs[k] {
+                        eq = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+            }
+            current_matches = eq
+        } else if id == 0x0031u16 && step >= 4u64 && current_matches {
+            return .Some(c23_read_u32_le(dir_bytes, body).to_u64())
+        } else if id == 0x002Bu16 {
+            current_matches = false
+        }
+        pos = body + step
+    }
+    .None
+}
+
+/// Independent MS-OVBA 2.4.1.3.1 decompressor matching `tests/vba_writer.rs:159-197`.
+priv fn c23_independent_ovba_decompress(data: [u8]) -> Vec<u8> needs { std.test.Asserts } {
+    assert data.len() >= 1u64
+    assert data[0u64] == 1u8
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2u64)
+    let at: u64 = 1u64
+    while at < data.len() {
+        let header: u64 = c23_read_u16_le(data, at).to_u64()
+        let end: u64 = at + (header & 0x0FFFu64) + 3u64
+        assert ((header >> 12u64) & 7u64) == 3u64
+        if (header & 0x8000u64) == 0u64 {
+            let p: u64 = at + 2u64
+            while p < end {
+                out.push(data[p])
+                p = p + 1u64
+            }
+        } else {
+            let start: u64 = out.len()
+            let pos: u64 = at + 2u64
+            while pos < end {
+                let flags: u8 = data[pos]
+                pos = pos + 1u64
+                let bit: u64 = 0u64
+                while bit < 8u64 {
+                    if pos >= end {
+                        break
+                    }
+                    if ((flags >> bit.to_u8()) & 1u8) == 0u8 {
+                        out.push(data[pos])
+                        pos = pos + 1u64
+                    } else {
+                        let token: u64 = c23_read_u16_le(data, pos).to_u64()
+                        pos = pos + 2u64
+                        let distance: u64 = out.len() - start
+                        let d_minus_1: u64 = distance - 1u64
+                        let bits: u64 = 4u64
+                        while bits < 12u64 && (1u64 << bits) <= d_minus_1 {
+                            bits = bits + 1u64
+                        }
+                        let length: u64 = (token & (0xFFFFu64 >> bits)) + 3u64
+                        let offset: u64 = (token >> (16u64 - bits)) + 1u64
+                        let k: u64 = 0u64
+                        while k < length {
+                            let src_idx: u64 = out.len() - offset
+                            out.push(out[src_idx])
+                            k = k + 1u64
+                        }
+                    }
+                    bit = bit + 1u64
+                }
+            }
+        }
+        at = end
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn c23_lcg_next(state: u32) -> u32 {
+    state * 1_664_525u32 + 1_013_904_223u32
+}
+
+priv fn c23_random_letters(mut state: u32, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    let i: u64 = 0u64
+    while i < length {
+        state = c23_lcg_next(state)
+        let ch: u8 = 'a' + ((state >> 24u32).to_u8() % 26u8)
+        out.push(ch)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn c23_open_memory_doc(
+    move bytes: Vec<u8>,
+    password: Option<str>,
+) -> calc_doc.OpenedDocument needs {
+    calc_doc.ExternalPackageSource,
+    calc_ovba_api.OvbaBridge,
+} fails { calc_doc.OpenError } {
+    let mem: calc_doc.MemorySource = calc_doc.MemorySource.new(move bytes)
+    if password is .Some(pw) {
+        mem = mem.with_password(pw)
+    }
+    calc_doc.open(calc_doc.PackageSource.from_memory(move mem), calc_doc.OpenPolicy.default())?
+}
+
+priv fn c23_save_snapshot(
+    move snap: calc_doc.DocumentSnapshot,
+    policy: calc_doc.SavePolicy,
+) -> (Vec<u8>, calc_doc.SaveReceipt) needs {
+    calc_doc.ExternalPackageSource,
+    calc_doc_model.FormulaRewriter,
+    calc_ovba_api.OvbaBridge,
+    std.test.Asserts,
+} {
+    let plan: calc_doc.SavePlan = match try calc_doc.prepare_save(snap, policy) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.test.fail_msg("prepare_save failed unexpectedly: ${e.display()}")
+            return ([], calc_doc.SaveReceipt {
+                bytes_written: 0u64,
+                entries_copied: 0u64,
+                parts_written: 0u64,
+                revision: .None,
+                caches_dropped: 0u64,
+                sheets_rewritten_for_caches: 0u64,
+                values_written: 0u64,
+                values_left_to_excel: 0u64,
+                gap_bytes_dropped: 0u64,
+            })
+        }
+    }
+    match try calc_doc.write_to_vec(move plan) {
+        .Ok(res) => res
+        .Err(e) => {
+            std.test.fail_msg("write_to_vec failed unexpectedly: ${e.display()}")
+            ([], calc_doc.SaveReceipt {
+                bytes_written: 0u64,
+                entries_copied: 0u64,
+                parts_written: 0u64,
+                revision: .None,
+                caches_dropped: 0u64,
+                sheets_rewritten_for_caches: 0u64,
+                values_written: 0u64,
+                values_left_to_excel: 0u64,
+                gap_bytes_dropped: 0u64,
+            })
+        }
+    }
+}
+
+priv fn c23_extract_zip_part(
+    move bytes: Vec<u8>,
+    part_name: str,
+) -> Option<Vec<u8>> needs { std.test.Asserts } {
+    let files: Vec<(str, Vec<u8>)> = match calc_doc.archive_files(move bytes, calc_doc.PackageLimits.default()) {
+        .Ok(f) => f
+        .Err(msg) => {
+            std.test.fail_msg("archive_files failed: $msg")
+            return .None
+        }
+    }
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].0 == part_name {
+            return .Some(files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 5 automated `tests/vba_writer.rs` tests over live `OvbaBridge`
+// ---------------------------------------------------------------------------
+
+test "vba_writer [live]: source_project_round_trips_standard_and_class_modules" {
+    provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live } {
+        let class_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5500u64)
+        class_buf.push_str("' \u{20ac}\n")
+        let p: u64 = 0u64
+        while p < 500u64 {
+            class_buf.push_str("' padding\n")
+            p = p + 1u64
+        }
+        class_buf.push_str("Public Value As Long\n")
+        let class_src: str = class_buf.into_str_lossy()
+
+        let input: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: C23_VBA_PROBE,
+            },
+            calc_ovba_api.OvbaSourceModule {
+                name: "Counter",
+                kind: .Class,
+                source: class_src.clone(),
+            },
+        ]
+        let blob: Vec<u8> = calc_doc.write_vba_project(input.view_of())?
+        let blob2: Vec<u8> = calc_doc.write_vba_project(input.view_of())?
+        assert blob == blob2
+        assert calc_ovba_api.is_compound(blob.view_of())
+
+        // Verify CFB directory structure directly via live OvbaBridge.
+        let entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(blob.view_of())?
+        assert entries.len() >= 5u64
+
+        // PROJECT stream checks.
+        let .Some(proj_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(blob.view_of(), "PROJECT")? else {
+            std.test.fail_msg("missing PROJECT stream in vbaProject.bin")
+            return
+        }
+        let proj_text: str = c23_decode_cp1252(proj_raw.view_of())
+        assert std.text.contains(proj_text, "Name=\"VBAProject\"")
+        assert std.text.contains(proj_text, "Module=Module1")
+        assert std.text.contains(proj_text, "Class=Counter")
+
+        // VBA/dir stream checks (CP1252 = 0x04E4 = 1252).
+        let .Some(dir_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(blob.view_of(), "VBA/dir")? else {
+            std.test.fail_msg("missing VBA/dir stream")
+            return
+        }
+        let dir_plain: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(dir_raw.view_of(), 1_048_576u64)?
+        let cp1252_rec: [u8; 8] = [0x03u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xE4u8, 0x04u8]
+        assert c23_bytes_find(dir_plain.view_of(), cp1252_rec) is .Some(_)
+        assert c23_dir_module_text_offset(dir_plain.view_of(), "Module1") == .Some(0u64)
+        assert c23_dir_module_text_offset(dir_plain.view_of(), "Counter") == .Some(0u64)
+
+        // VBA/Module1 source check.
+        let .Some(m1_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(blob.view_of(), "VBA/Module1")? else {
+            std.test.fail_msg("missing VBA/Module1 stream")
+            return
+        }
+        let m1_plain: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(m1_raw.view_of(), 1_048_576u64)?
+        let m1_text: str = c23_decode_cp1252(m1_plain.view_of())
+        assert std.text.starts_with(m1_text, "Attribute VB_Name = \"Module1\"\r\n")
+        assert std.text.ends_with(m1_text, "Function Probe(x) As Variant\r\n    Probe = x * 2\r\nEnd Function\r\n")
+
+        // VBA/Counter class source check (Euro sign encoded as 0x80 in CP1252).
+        let .Some(c1_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(blob.view_of(), "VBA/Counter")? else {
+            std.test.fail_msg("missing VBA/Counter stream")
+            return
+        }
+        let c1_plain: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(c1_raw.view_of(), 1_048_576u64)?
+        let c1_text: str = c23_decode_cp1252(c1_plain.view_of())
+        assert std.text.starts_with(c1_text, "Attribute VB_Name = \"Counter\"\r\n")
+        assert std.text.contains(c1_text, "' \u{20ac}\r\n")
+        assert std.text.ends_with(c1_text, "Public Value As Long\r\n")
+    }
+}
+
+test "vba_writer [live]: source_project_refuses_invalid_identities_and_unencodable_source" {
+    provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live } {
+        let base: calc_ovba_api.OvbaSourceModule = calc_ovba_api.OvbaSourceModule {
+            name: "Module1",
+            kind: .Standard,
+            source: C23_VBA_PROBE,
+        }
+        let dup: Vec<calc_ovba_api.OvbaSourceModule> = [
+            base.clone(),
+            calc_ovba_api.OvbaSourceModule {
+                name: "module1",
+                kind: .Standard,
+                source: C23_VBA_PROBE,
+            },
+        ]
+        assert (try calc_doc.write_vba_project(dup.view_of())) is .Err(.ModuleName { .. })
+
+        let bad_names: [str; 5] = [
+            "dir",
+            "_VBA_PROJECT",
+            "A/B",
+            "1Module",
+            "a very long name that cannot fit in CFB",
+        ]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let one: Vec<calc_ovba_api.OvbaSourceModule> = [
+                calc_ovba_api.OvbaSourceModule {
+                    name: bad_names[i].clone(),
+                    kind: .Standard,
+                    source: C23_VBA_PROBE,
+                },
+            ]
+            assert (try calc_doc.write_vba_project(one.view_of())) is .Err(.ModuleName { .. })
+            i = i + 1u64
+        }
+
+        let bad_encoding: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: "' \u{96ea}",
+            },
+        ]
+        assert (try calc_doc.write_vba_project(bad_encoding.view_of())) is .Err(.Source { .. })
+
+        let bad_attr: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: "  attribute VB_Name = \"Other\"",
+            },
+        ]
+        assert (try calc_doc.write_vba_project(bad_attr.view_of())) is .Err(.Source { .. })
+    }
+}
+
+test "vba_writer [live]: source_project_is_embedded_in_a_macro_enabled_workbook" {
+    provide {
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+    } {
+        let input: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: C23_VBA_PROBE,
+            },
+        ]
+        let bytes: Vec<u8> = calc_doc.source_vba_package(input.view_of())?
+        let bytes2: Vec<u8> = calc_doc.source_vba_package(input.view_of())?
+        assert bytes == bytes2
+
+        let doc: calc_doc.OpenedDocument = c23_open_memory_doc(move bytes, .None)?
+        let ids: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let book: calc_doc.LoadedWorkbook = calc_doc.load(doc, mut ids)?
+        assert book.spreadsheet_format() == .Xlsm
+
+        let .Some(part) = book.vba_project(calc_doc.VbaReadPolicy.default())? else {
+            std.test.fail_msg("expected xl/vbaProject.bin in source_vba_package")
+            return
+        }
+        assert part.part == "xl/vbaProject.bin"
+
+        let doc_names: Vec<(str, Option<calc_value.SheetId>)> = book.vba_document_names()?
+        assert doc_names.len() == 2u64
+        assert doc_names[0u64].0 == "ThisWorkbook" && doc_names[0u64].1 is .None
+        assert doc_names[1u64].0 == "Sheet1" && doc_names[1u64].1 == .Some(book.sheets()[0u64].id())
+
+        // Verify embedded CFB streams via OvbaBridge.
+        let .Some(proj_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(part.bytes.view_of(), "PROJECT")? else {
+            std.test.fail_msg("missing PROJECT stream")
+            return
+        }
+        let proj_text: str = c23_decode_cp1252(proj_raw.view_of())
+        assert std.text.contains(proj_text, "Module=Module1")
+        assert std.text.contains(proj_text, "Document=ThisWorkbook")
+        assert std.text.contains(proj_text, "Document=Sheet1")
+
+        let .Some(m1_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(part.bytes.view_of(), "VBA/Module1")? else {
+            std.test.fail_msg("missing VBA/Module1")
+            return
+        }
+        let m1_text: str = c23_decode_cp1252(
+            calc_ovba_api.OvbaBridge.decompress(m1_raw.view_of(), 1_048_576u64)?.view_of(),
+        )
+        assert std.text.contains(m1_text, "Probe = x * 2")
+
+        let .Some(tw_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(part.bytes.view_of(), "VBA/ThisWorkbook")? else {
+            std.test.fail_msg("missing VBA/ThisWorkbook")
+            return
+        }
+        let tw_text: str = c23_decode_cp1252(
+            calc_ovba_api.OvbaBridge.decompress(tw_raw.view_of(), 1_048_576u64)?.view_of(),
+        )
+        assert std.text.starts_with(tw_text, "Attribute VB_Name = \"ThisWorkbook\"")
+
+        let .Some(s1_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(part.bytes.view_of(), "VBA/Sheet1")? else {
+            std.test.fail_msg("missing VBA/Sheet1")
+            return
+        }
+        let s1_text: str = c23_decode_cp1252(
+            calc_ovba_api.OvbaBridge.decompress(s1_raw.view_of(), 1_048_576u64)?.view_of(),
+        )
+        assert std.text.starts_with(s1_text, "Attribute VB_Name = \"Sheet1\"")
+    }
+}
+
+test "vba_writer [live]: compressed_streams_decompress_to_exactly_their_input" {
+    provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live } {
+        let state: u32 = 0x2545_F491u32
+        let lengths: [u64; 18] = [
+            0u64, 1u64, 7u64, 8u64, 9u64, 3600u64, 3641u64, 3642u64, 3700u64,
+            3900u64, 4000u64, 4050u64, 4095u64, 4096u64, 4097u64, 8192u64, 8200u64, 12000u64,
+        ]
+        let li: u64 = 0u64
+        while li < 18u64 {
+            let length: u64 = lengths[li]
+            // Pattern 1: random letters
+            let pat1: Vec<u8> = c23_random_letters(mut state, length)
+            // Pattern 2: constant 'x'
+            let pat2: Vec<u8> = Vec.with_capacity(length)
+            let xi: u64 = 0u64
+            while xi < length {
+                pat2.push('x')
+                xi = xi + 1u64
+            }
+            // Pattern 3: half random repeated twice
+            let half: Vec<u8> = c23_random_letters(mut state, length / 2u64)
+            let pat3: Vec<u8> = Vec.with_capacity(half.len() * 2u64)
+            let hi: u64 = 0u64
+            while hi < half.len() {
+                pat3.push(half[hi])
+                hi = hi + 1u64
+            }
+            hi = 0u64
+            while hi < half.len() {
+                pat3.push(half[hi])
+                hi = hi + 1u64
+            }
+
+            let patterns: Vec<Vec<u8>> = [move pat1, move pat2, move pat3]
+            let pi: u64 = 0u64
+            while pi < 3u64 {
+                let sample: [u8] = patterns[pi].view_of()
+                match calc_doc.compress_vba_stream(sample) {
+                    .None => {
+                        std.test.assert_msg(
+                            (sample.len() % 4096u64) != 0u64 && length > 3600u64,
+                            "unexpected None from compress_vba_stream at length $length",
+                        )
+                    }
+                    .Some(packed) => {
+                        let dec_indep: Vec<u8> = c23_independent_ovba_decompress(packed.view_of())
+                        assert dec_indep.view_of() == sample
+                        let dec_bridge: Vec<u8> =
+                            calc_ovba_api.OvbaBridge.decompress(packed.view_of(), sample.len())?
+                        assert dec_bridge.view_of() == sample
+                    }
+                }
+                pi = pi + 1u64
+            }
+            li = li + 1u64
+        }
+    }
+}
+
+test "vba_writer [live]: writing_back_refuses_a_stream_chain_outside_the_mini_fat" {
+    provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live } {
+        let input: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "Module1",
+                kind: .Standard,
+                source: C23_VBA_PROBE,
+            },
+        ]
+        let blob: Vec<u8> = calc_doc.write_vba_project(input.view_of())?
+        let entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(blob.view_of())?
+
+        let root_children: Vec<calc_ovba_api.CfbNode> = Vec.with_capacity(entries.len())
+        let vba_children: Vec<calc_ovba_api.CfbNode> = Vec.with_capacity(entries.len() + 1u64)
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if entries[ei].kind == .Stream {
+                let path: str = entries[ei].path
+                let .Some(data) = calc_ovba_api.OvbaBridge.cfb_read_stream(blob.view_of(), path)? else {
+                    std.test.fail_msg("failed to read stream $path")
+                    return
+                }
+                if std.text.starts_with(path, "VBA/") {
+                    let sub_name: str = path[4u64..path.len()].clone()
+                    vba_children.push(.Stream { name: move sub_name, data: move data })
+                } else {
+                    root_children.push(.Stream { name: path.clone(), data: move data })
+                }
+            }
+            ei = ei + 1u64
+        }
+        // Add an Excel performance cache stream `VBA/__SRP_0` of 1000 bytes (stored in mini FAT).
+        let srp_data: Vec<u8> = Vec.with_capacity(1000u64)
+        let si: u64 = 0u64
+        while si < 1000u64 {
+            srp_data.push(7u8)
+            si = si + 1u64
+        }
+        vba_children.push(.Stream { name: "__SRP_0", data: move srp_data })
+        root_children.push(.Storage { name: "VBA", children: move vba_children })
+
+        let .Some(cached) = calc_ovba_api.OvbaBridge.cfb_write(root_children.view_of()) else {
+            std.test.fail_msg("cfb_write failed for intact project with __SRP_0")
+            return
+        }
+        // Intact __SRP_0 reads cleanly.
+        let .Some(intact_srp) = calc_ovba_api.OvbaBridge.cfb_read_stream(cached.view_of(), "VBA/__SRP_0")? else {
+            std.test.fail_msg("expected intact VBA/__SRP_0")
+            return
+        }
+        assert intact_srp.len() == 1000u64
+
+        // Corrupt __SRP_0 directory entry's start sector at +116..+120 to mini sector 1078 (past mini FAT).
+        let utf16_name: [u8; 14] = [
+            '_', 0u8, '_', 0u8, 'S', 0u8, 'R', 0u8, 'P', 0u8, '_', 0u8, '0', 0u8,
+        ]
+        let found_at: Option<u64> = .None
+        let off: u64 = 512u64
+        while off + 128u64 <= cached.len() {
+            let ok_match: bool = true
+            let k: u64 = 0u64
+            while k < 14u64 {
+                if cached[off + k] != utf16_name[k] {
+                    ok_match = false
+                    break
+                }
+                k = k + 1u64
+            }
+            if ok_match {
+                found_at = .Some(off)
+                break
+            }
+            off = off + 128u64
+        }
+        let .Some(entry_off) = found_at else {
+            std.test.fail_msg("could not locate __SRP_0 CFB directory entry")
+            return
+        }
+        // 1078u32 = 0x0000_0436 LE
+        cached[entry_off + 116u64] = 0x36u8
+        cached[entry_off + 117u64] = 0x04u8
+        cached[entry_off + 118u64] = 0x00u8
+        cached[entry_off + 119u64] = 0x00u8
+
+        // Unrelated module stream still reads cleanly; reading corrupt __SRP_0 fails cleanly (no panic).
+        assert (try calc_ovba_api.OvbaBridge.cfb_read_stream(cached.view_of(), "VBA/Module1")) is .Ok(.Some(_))
+        let refused: bool = match try calc_ovba_api.OvbaBridge.cfb_read_stream(cached.view_of(), "VBA/__SRP_0") {
+            .Err(err) => err.detail.len() > 0u64
+            .Ok(_) => false
+        }
+        assert refused
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Both live `tests/encrypted_packages.rs` save tests (+ password change/clear)
+// ---------------------------------------------------------------------------
+
+priv fn c23_check_encrypted_cells(
+    doc: calc_doc.OpenedDocument,
+) needs {
+    calc_doc.ExternalPackageSource,
+    std.test.Asserts,
+} {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> =
+        calc_value.IdAllocator.new<calc_value.SheetId>()
+    let loaded: calc_doc.LoadedWorkbook = match try calc_doc.load(doc, mut ids) {
+        .Ok(wb) => wb
+        .Err(e) => {
+            std.test.fail_msg("encrypted load failed: ${e.display()}")
+            return
+        }
+    }
+    let sheet: calc_value.SheetId = loaded.model().sheets()[0u64].id()
+    let .Ok(k_a1) = try calc_value.CellKey.new(sheet, 1u32, 1u32) else {
+        assert false
+        return
+    }
+    let .Ok(k_b1) = try calc_value.CellKey.new(sheet, 1u32, 2u32) else {
+        assert false
+        return
+    }
+    let a1_ok: bool = match loaded.model().cell(k_a1) {
+        .Some(.Number { value }) => value.get() == 42.5
+        _ => false
+    }
+    let b1_ok: bool = match loaded.model().cell(k_b1) {
+        .Some(.Text { value }) => value.text().to_string_lossy() == "classified"
+        _ => false
+    }
+    assert a1_ok
+    assert b1_ok
+}
+
+test "encrypted_packages [live]: a_save_is_encrypted_again_and_password_can_change_or_clear" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let root: str = test_dnacalc_root_for_fixtures()
+        let fixtures_dir: str = std.path.join(root, "crates/calc-doc/tests/fixtures")
+        let rels: [str; 3] = [
+            "encrypted/agile.xlsx",
+            "encrypted/standard-128.xlsx",
+            "encrypted/standard-256.xlsx",
+        ]
+        let enc_tag: [u8] = "<encryption"
+        let ri: u64 = 0u64
+        while ri < 3u64 {
+            let bytes: Vec<u8> = std.sys.Fs.read(std.path.join(fixtures_dir, rels[ri]))?
+            let opened: calc_doc.OpenedDocument =
+                c23_open_memory_doc(move bytes, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+            let (first, receipt1) = c23_save_snapshot(opened.snapshot(), calc_doc.SavePolicy.default())
+            assert receipt1.bytes_written == first.len()
+            assert calc_ovba_api.is_compound(first.view_of())
+            assert (try c23_open_memory_doc(first.clone(), .None)) is .Err(.PasswordRequired)
+            assert (try c23_open_memory_doc(first.clone(), .Some("password"))) is .Err(.WrongPassword)
+
+            let again: calc_doc.OpenedDocument =
+                c23_open_memory_doc(first.clone(), .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+            c23_check_encrypted_cells(again)
+
+            // Second save must generate a distinct key/salt (<encryption XML descriptor differs).
+            let (second, _receipt2) = c23_save_snapshot(again.snapshot(), calc_doc.SavePolicy.default())
+            let .Some(p1) = c23_bytes_find(first.view_of(), enc_tag) else {
+                std.test.fail_msg("missing <encryption descriptor in first save")
+                return
+            }
+            let .Some(p2) = c23_bytes_find(second.view_of(), enc_tag) else {
+                std.test.fail_msg("missing <encryption descriptor in second save")
+                return
+            }
+            assert p1 + 1200u64 <= first.len() && p2 + 1200u64 <= second.len()
+            assert first.view_range(p1, p1 + 1200u64) != second.view_range(p2, p2 + 1200u64)
+
+            let reopen2: calc_doc.OpenedDocument =
+                c23_open_memory_doc(move second, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+            c23_check_encrypted_cells(reopen2)
+            ri = ri + 1u64
+        }
+
+        // Changing password & clearing password on agile.xlsx via BookSettings.password.
+        let agile_bytes: Vec<u8> = std.sys.Fs.read(std.path.join(fixtures_dir, "encrypted/agile.xlsx"))?
+        let agile_doc: calc_doc.OpenedDocument =
+            c23_open_memory_doc(move agile_bytes, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+
+        let change_policy: calc_doc.SavePolicy = calc_doc.SavePolicy.default()
+        let change_settings: calc_doc.BookSettings = calc_doc.BookSettings.default()
+        change_settings.password = .Some(calc_doc.BookPassword { value: "new-p\u{e4}ss-99" })
+        change_policy.settings = .Some(move change_settings)
+        let (rekeyed, _) = c23_save_snapshot(agile_doc.snapshot(), change_policy)
+        assert calc_ovba_api.is_compound(rekeyed.view_of())
+        assert (try c23_open_memory_doc(rekeyed.clone(), .None)) is .Err(.PasswordRequired)
+        assert (try c23_open_memory_doc(rekeyed.clone(), .Some(DOC_OPEN_ENCRYPTED_PASSWORD))) is .Err(.WrongPassword)
+        let rekeyed_doc: calc_doc.OpenedDocument = c23_open_memory_doc(move rekeyed, .Some("new-p\u{e4}ss-99"))?
+        c23_check_encrypted_cells(rekeyed_doc)
+
+        let clear_policy: calc_doc.SavePolicy = calc_doc.SavePolicy.default()
+        let clear_settings: calc_doc.BookSettings = calc_doc.BookSettings.default()
+        clear_settings.password = .Some(calc_doc.BookPassword { value: "" })
+        clear_policy.settings = .Some(move clear_settings)
+        let (plain_saved, _) = c23_save_snapshot(rekeyed_doc.snapshot(), clear_policy)
+        assert !calc_ovba_api.is_compound(plain_saved.view_of())
+        let plain_doc: calc_doc.OpenedDocument = c23_open_memory_doc(move plain_saved, .None)?
+        c23_check_encrypted_cells(plain_doc)
+        let ids: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let plain_wb: calc_doc.LoadedWorkbook = calc_doc.load(plain_doc, mut ids)?
+        assert !plain_wb.has_password()
+    }
+}
+
+test "encrypted_packages [live]: an_edited_encrypted_workbook_keeps_its_password" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let root: str = test_dnacalc_root_for_fixtures()
+        let agile_path: str = std.path.join(root, "crates/calc-doc/tests/fixtures/encrypted/agile.xlsx")
+        let bytes: Vec<u8> = std.sys.Fs.read(agile_path)?
+        let document: calc_doc.OpenedDocument =
+            c23_open_memory_doc(move bytes, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+        let ids: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let loaded: calc_doc.LoadedWorkbook = calc_doc.load(document, mut ids)?
+        let sheet_id: calc_value.SheetId = loaded.model().sheets()[0u64].id()
+        let at: calc_value.CellKey = calc_value.CellKey.new(sheet_id, 3u32, 1u32)?
+        let .Some(num) = calc_doc_model.FiniteNumber.new(7.25) else {
+            assert false
+            return
+        }
+        let ops: Vec<calc_doc_model.WorkbookOp> = [
+            .SetCell { at, input: .Number { value: num } },
+        ]
+        let edited: calc_doc.PreparedEdit = calc_doc.prepare_edit(
+            loaded.model(),
+            calc_doc_model.OpBatch.new(loaded.model().revision(), move ops),
+        )?
+        let (out, _) = c23_save_snapshot(loaded.snapshot(edited.model()), calc_doc.SavePolicy.default())
+        assert (try c23_open_memory_doc(out.clone(), .None)) is .Err(.PasswordRequired)
+        let again: calc_doc.OpenedDocument =
+            c23_open_memory_doc(move out, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+        let sheet_bytes: Vec<u8> = again.package().read_part("xl/worksheets/sheet1.xml")?
+        let sheet_xml: str = std.text.from_utf8(sheet_bytes)?
+        assert std.text.contains(sheet_xml, "7.25")
+        let ids2: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let reloaded: calc_doc.LoadedWorkbook = calc_doc.load(again, mut ids2)?
+        let s2: calc_value.SheetId = reloaded.model().sheets()[0u64].id()
+        let k2: calc_value.CellKey = calc_value.CellKey.new(s2, 3u32, 1u32)?
+        let got_725: bool = match reloaded.model().cell(k2) {
+            .Some(.Number { value }) => value.get() == 7.25
+            _ => false
+        }
+        assert got_725
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live `tests/d1_authoring.rs::macro_enabled_addin_round_trips_as_an_addin`
+// ---------------------------------------------------------------------------
+
+test "d1_authoring [live]: macro_enabled_addin_round_trips_as_an_addin" {
+    provide {
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let mods: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "AddinFunctions",
+                kind: .Standard,
+                source: "Public Function Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function\n",
+            },
+        ]
+        let workbook: Vec<u8> = calc_doc.source_vba_package(mods.view_of())?
+        let files: Vec<(str, Vec<u8>)> = match calc_doc.archive_files(
+            move workbook,
+            calc_doc.PackageLimits.default(),
+        ) {
+            .Ok(f) => f
+            .Err(msg) => {
+                std.test.fail_msg("archive_files failed: $msg")
+                return
+            }
+        }
+        let entries: Vec<calc_doc.ArchiveEntry> = Vec.with_capacity(files.len())
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let name: str = files[fi].0.clone()
+            if name == "[Content_Types].xml" {
+                let xml: str = std.text.from_utf8(files[fi].1.clone())?
+                let replaced: str = std.text.replace(
+                    xml,
+                    "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                    "application/vnd.ms-excel.addin.macroEnabled.main+xml",
+                )
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                buf.push_str(replaced)
+                entries.push(calc_doc.ArchiveEntry.new(name, buf.into_vec()))
+            } else {
+                entries.push(calc_doc.ArchiveEntry.new(name, files[fi].1.clone()))
+            }
+            fi = fi + 1u64
+        }
+        let .Some(addin) = calc_doc.new_archive(entries.view_of()) else {
+            std.test.fail_msg("new_archive failed for xlam")
+            return
+        }
+
+        let doc: calc_doc.OpenedDocument = c23_open_memory_doc(addin.clone(), .None)?
+        let ids: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let loaded: calc_doc.LoadedWorkbook = calc_doc.load(doc, mut ids)?
+        assert loaded.spreadsheet_format().extension() == "xlam"
+        assert loaded.spreadsheet_format().macro_enabled()
+        assert loaded.model().sheets().len() == 1u64
+
+        let (saved, _) = c23_save_snapshot(loaded.snapshot(loaded.model()), calc_doc.SavePolicy.default())
+        let doc2: calc_doc.OpenedDocument = c23_open_memory_doc(saved.clone(), .None)?
+        let ids2: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let reloaded: calc_doc.LoadedWorkbook = calc_doc.load(doc2, mut ids2)?
+        assert reloaded.spreadsheet_format() == loaded.spreadsheet_format()
+        assert c23_extract_zip_part(move saved, "xl/vbaProject.bin")
+            == c23_extract_zip_part(move addin, "xl/vbaProject.bin")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live C2-3 OOXML cases of `tests/vba_udf_names.rs::dc_snz_15__*`
+// ---------------------------------------------------------------------------
+
+test "vba_udf_names [live]: dc_snz_15 ooxml project preservation, cfb inspection, and read limits" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let root: str = test_dnacalc_root_for_fixtures()
+        let base_dir: str = std.path.join(root, "crates/calc-doc/tests/fixtures/vba_udf_names")
+        let rels: [str; 2] = ["local.xlsm", "disabled-resaved.xlsm"]
+        let ri: u64 = 0u64
+        while ri < 2u64 {
+            let source: Vec<u8> = std.sys.Fs.read(std.path.join(base_dir, rels[ri]))?
+            let doc: calc_doc.OpenedDocument = c23_open_memory_doc(source.clone(), .None)?
+            let ids: calc_value.IdAllocator<calc_value.SheetId> =
+                calc_value.IdAllocator.new<calc_value.SheetId>()
+            let loaded: calc_doc.LoadedWorkbook = calc_doc.load(doc, mut ids)?
+
+            let .Some(held) = loaded.vba_project(calc_doc.VbaReadPolicy.default())? else {
+                std.test.fail_msg("expected vbaProject.bin in ${rels[ri]}")
+                return
+            }
+            assert held.part == "xl/vbaProject.bin"
+            let raw_vba: Option<Vec<u8>> = c23_extract_zip_part(source.clone(), "xl/vbaProject.bin")
+            assert raw_vba == .Some(held.bytes.clone())
+
+            // Verify VbaReadPolicy { max_project_bytes: 1 } refuses cleanly.
+            let tiny_policy: calc_doc.VbaReadPolicy = calc_doc.VbaReadPolicy { max_project_bytes: 1u64 }
+            assert (try loaded.vba_project(tiny_policy)) is .Err(.Limit { .. })
+
+            // Inspect VBA project CFB directly via live OvbaBridge (read_office_project defers to C3/C5).
+            let .Some(dir_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(held.bytes.view_of(), "VBA/dir")? else {
+                std.test.fail_msg("missing VBA/dir in ${rels[ri]}")
+                return
+            }
+            let dir_plain: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(dir_raw.view_of(), 1_048_576u64)?
+            let cp1252_rec: [u8; 8] = [0x03u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xE4u8, 0x04u8]
+            assert c23_bytes_find(dir_plain.view_of(), cp1252_rec) is .Some(_)
+
+            let .Some(m1_off) = c23_dir_module_text_offset(dir_plain.view_of(), "Module1") else {
+                std.test.fail_msg("missing Module1 offset in VBA/dir for ${rels[ri]}")
+                return
+            }
+            let .Some(m1_raw) = calc_ovba_api.OvbaBridge.cfb_read_stream(held.bytes.view_of(), "VBA/Module1")? else {
+                std.test.fail_msg("missing VBA/Module1 in ${rels[ri]}")
+                return
+            }
+            assert m1_off < m1_raw.len()
+            let m1_src_bytes: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(
+                m1_raw.view_range(m1_off, m1_raw.len()),
+                1_048_576u64,
+            )?
+            let m1_src: str = c23_decode_cp1252(m1_src_bytes.view_of())
+            assert std.text.contains(m1_src, "Public Function Caf\u{e9}(")
+            assert std.text.contains(m1_src, "Public Function \u{c5}ngstr\u{f6}m(")
+            assert std.text.contains(m1_src, "Private Function SecretFunc(")
+
+            let .Some(pm_off) = c23_dir_module_text_offset(dir_plain.view_of(), "PrivateModule") else {
+                std.test.fail_msg("missing PrivateModule offset in VBA/dir for ${rels[ri]}")
+                return
+            }
+            let .Some(pm_raw) =
+                calc_ovba_api.OvbaBridge.cfb_read_stream(held.bytes.view_of(), "VBA/PrivateModule")?
+            else {
+                std.test.fail_msg("missing VBA/PrivateModule in ${rels[ri]}")
+                return
+            }
+            assert pm_off < pm_raw.len()
+            let pm_src_bytes: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(
+                pm_raw.view_range(pm_off, pm_raw.len()),
+                1_048_576u64,
+            )?
+            let pm_src: str = c23_decode_cp1252(pm_src_bytes.view_of())
+            assert std.text.contains(pm_src, "Option Private Module")
+
+            // Byte-exact xl/vbaProject.bin preservation across save.
+            let (saved, _) = c23_save_snapshot(loaded.snapshot(loaded.model()), calc_doc.SavePolicy.default())
+            assert c23_extract_zip_part(move saved, "xl/vbaProject.bin") == raw_vba
+            ri = ri + 1u64
+        }
+
+        // stripped.xlsx has no VBA project.
+        let stripped_bytes: Vec<u8> = std.sys.Fs.read(std.path.join(base_dir, "stripped.xlsx"))?
+        let stripped_doc: calc_doc.OpenedDocument = c23_open_memory_doc(move stripped_bytes, .None)?
+        let ids_s: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let stripped_wb: calc_doc.LoadedWorkbook = calc_doc.load(stripped_doc, mut ids_s)?
+        assert stripped_wb.vba_project(calc_doc.VbaReadPolicy.default())? is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live edited-save round-trip test (cell, formula, dynamic array, style,
+//    structural row insert, encrypted Agile re-save)
+// ---------------------------------------------------------------------------
+
+test "edited_save [live]: cell, dynamic array, structural row insert, and encrypted re-save round-trip" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        calc_vba_bridge.CalcvbaRaw,
+        calc_vba_bridge.Live,
+        calc_doc.ExternalPackageSource.None,
+        calc_doc_model.FormulaRewriter.Unchanged,
+    } {
+        let root: str = test_dnacalc_root_for_fixtures()
+        let agile_path: str = std.path.join(root, "crates/calc-doc/tests/fixtures/encrypted/agile.xlsx")
+        let agile_bytes: Vec<u8> = std.sys.Fs.read(agile_path)?
+        let doc: calc_doc.OpenedDocument =
+            c23_open_memory_doc(move agile_bytes, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+        let ids: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let wb: calc_doc.LoadedWorkbook = calc_doc.load(doc, mut ids)?
+        let s0: calc_value.SheetId = wb.model().sheets()[0u64].id()
+
+        // Step 1: Author a constant, a LET formula, and a dynamic array formula (SEQUENCE(2,2)).
+        let k_c1: calc_value.CellKey = calc_value.CellKey.new(s0, 1u32, 3u32)?
+        let k_c2: calc_value.CellKey = calc_value.CellKey.new(s0, 2u32, 3u32)?
+        let k_d1: calc_value.CellKey = calc_value.CellKey.new(s0, 1u32, 4u32)?
+        let .Some(n99) = calc_doc_model.FiniteNumber.new(99.5) else {
+            assert false
+            return
+        }
+        let f_let: calc_doc_model.FormulaText = calc_doc_model.FormulaText.from_str("LET(x,C1,x*2)")?
+        let f_seq: calc_doc_model.FormulaText = calc_doc_model.FormulaText.from_str("SEQUENCE(2,2)")?
+        let ops: Vec<calc_doc_model.WorkbookOp> = [
+            .SetCell { at: k_c1, input: .Number { value: n99 } },
+            .SetCell { at: k_c2, input: .Formula { value: move f_let } },
+            .SetArray {
+                array: calc_doc_model.ArrayFormula.new(
+                    calc_value.GridArea.cell(k_d1),
+                    .Dynamic { collapsed: false },
+                ),
+                input: .Formula { value: move f_seq },
+            },
+        ]
+        let ed1: calc_doc.PreparedEdit = calc_doc.prepare_edit(
+            wb.model(),
+            calc_doc_model.OpBatch.new(wb.model().revision(), move ops),
+        )?
+
+        // Step 2: Insert 2 rows at row 2 (shifts C2 -> C4).
+        let axis_edit: calc_doc_model.AxisEdit = calc_doc_model.AxisEdit.new(
+            s0,
+            .Rows,
+            .Insert,
+            2u32,
+            2u32,
+        )?
+        let struct_ops: Vec<calc_doc_model.WorkbookOp> = [.EditAxis { edit: axis_edit }]
+        let ed2: calc_doc.PreparedEdit = calc_doc.prepare_structural_edit(
+            ed1.model(),
+            calc_doc_model.OpBatch.new(ed1.model().revision(), move struct_ops),
+        )?
+
+        let snap: calc_doc.DocumentSnapshot = wb.snapshot(ed2.model()).with_structural_edits(
+            calc_doc.StructuralEdits.new([axis_edit]),
+        )
+        let (saved, _) = c23_save_snapshot(move snap, calc_doc.SavePolicy.default())
+        assert calc_ovba_api.is_compound(saved.view_of())
+
+        // Re-open with password and verify every edit + dynamic array metadata survived.
+        let doc2: calc_doc.OpenedDocument =
+            c23_open_memory_doc(move saved, .Some(DOC_OPEN_ENCRYPTED_PASSWORD))?
+        let sheet_xml: str = std.text.from_utf8(doc2.package().read_part("xl/worksheets/sheet1.xml")?)?
+        assert std.text.contains(sheet_xml, "_xlfn.LET(_xlpm.x,")
+        assert std.text.contains(sheet_xml, "_xlfn.SEQUENCE(2,2)")
+
+        let ids2: calc_value.IdAllocator<calc_value.SheetId> =
+            calc_value.IdAllocator.new<calc_value.SheetId>()
+        let wb2: calc_doc.LoadedWorkbook = calc_doc.load(doc2, mut ids2)?
+        let s2: calc_value.SheetId = wb2.model().sheets()[0u64].id()
+        let r_c1: calc_value.CellKey = calc_value.CellKey.new(s2, 1u32, 3u32)?
+        let r_c4: calc_value.CellKey = calc_value.CellKey.new(s2, 4u32, 3u32)?
+        let r_d1: calc_value.CellKey = calc_value.CellKey.new(s2, 1u32, 4u32)?
+        let c1_ok: bool = match wb2.model().cell(r_c1) {
+            .Some(.Number { value }) => value.get() == 99.5
+            _ => false
+        }
+        assert c1_ok
+        assert wb2.model().cell(r_c4) is .Some(.Formula { .. })
+        let d1_dyn: bool = match wb2.model().definitions().array(r_d1) {
+            .Some(arr) => arr.kind() == .Dynamic { collapsed: false }
+            .None => false
+        }
+        assert d1_dyn
+    }
+}

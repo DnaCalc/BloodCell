@@ -1,0 +1,980 @@
+/// Saving: planning how each entry is written (`prepare_save`), then streaming the plan (`write` /
+/// `write_to_vec`) with byte-preserving untouched entry copy, dual `span_crc` verification, atomic
+/// zero-byte refusal before any byte hits `sink`, and Agile MS-OFFCRYPTO re-encryption.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/mod.rs` (**C3-B1-1**, **C3-B1-13**,
+/// **C3-B2-1**, **C3-B2-5**, **C3-B2-6**, **C3-B3-4**).
+namespace calc_doc
+
+/// A revision of a loaded workbook's model and what the save rewrites it against.
+@derive(Show)
+pub struct Edited {
+    pub workbook_part: str
+    pub sheets: Vec<LoadedSheet>
+    /// Whether and where the loaded package's DNA manifest was read.
+    pub manifest: ManifestState
+    /// The model as loaded.
+    pub base: calc_doc_model.ModelRoot
+    /// The revision to save.
+    pub model: calc_doc_model.ModelRoot
+    /// Supplied cached values selected by the caller's policy; `.None` saves without them.
+    pub values: Option<std.BTreeMap<calc_value.CellKey, calc_doc_model.CachedValue>>
+    /// The area each array formula's result fills, by anchor.
+    pub spills: std.BTreeMap<calc_value.CellKey, calc_value.GridArea>
+    /// The rows and columns inserted and deleted since the load.
+    pub structural: Option<StructuralEdits>
+    /// Whether `with_structural_edits` enabled formula rewriting outside cells (chart series)
+    /// via `service calc_doc_model.FormulaRewriter` (**C3-B2-5**).
+    pub has_sheet_rewriter: bool
+    pub cache_state: Option<CalculationCacheState>
+    /// The formula cells the next calculation takes (`ca`); `.None` keeps the file's marks.
+    pub again: Option<std.BTreeSet<calc_value.CellKey>>
+    /// Numbers among chart point names as their cells show them.
+    pub shown_names: std.BTreeMap<calc_value.CellKey, str>
+    /// `calcPr` settings an edit changed: `(calcOnSave, fullPrecision)`.
+    pub calc_overrides: (Option<bool>, Option<bool>)
+    pub pivot_outputs: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>
+    /// Custom XML items the save writes (added, or replacing the item of the same namespace).
+    pub custom_xml: Vec<CustomXmlItem>
+    /// The workbook's VBA project as the host changed it since the load; `.None` keeps the part.
+    pub vba_project: Option<Vec<u8>>
+    /// The ActiveX controls that changed since the load.
+    pub active_x: ActiveXChanges
+    /// What the load repaired as Excel does (`LoadRepair`); an edited save writes it.
+    pub repairs: Vec<LoadRepair>
+}
+
+/// The ActiveX controls of the file that `sheet` holds no more, by the identifiers of their shapes.
+pub fn Edited.active_x_gone(e: Edited, sheet: calc_value.SheetId) -> std.BTreeSet<u32> {
+    if e.model.sheet_by_id(sheet) is .None {
+        return std.BTreeSet.new()
+    }
+    let now: Vec<calc_doc_model.Shape> = e.model.definitions().shapes(sheet)
+    let before: Vec<calc_doc_model.Shape> = e.base.definitions().shapes(sheet)
+    let gone: std.BTreeSet<u32> = std.BTreeSet.new()
+    let i: u64 = 0u64
+    while i < before.len() {
+        let is_ax: bool = match before[i].kept {
+            .Some(k) => k == "ActiveX control"
+            .None => false
+        }
+        if is_ax {
+            let held: bool = false
+            let j: u64 = 0u64
+            while j < now.len() {
+                if now[j].id == before[i].id {
+                    held = true
+                    break
+                }
+                j += 1u64
+            }
+            if !held {
+                gone.insert(before[i].id)
+            }
+        }
+        i += 1u64
+    }
+    gone
+}
+
+/// The ActiveX controls that `sheet` holds and the file does not, as they are now.
+pub fn Edited.active_x_new(e: Edited, sheet: calc_value.SheetId) -> Vec<SheetActiveXControl> {
+    let now: Vec<calc_doc_model.Shape> = e.model.definitions().shapes(sheet)
+    let out: Vec<SheetActiveXControl> = []
+    let i: u64 = 0u64
+    while i < e.active_x.added.len() {
+        if e.active_x.added[i].0 == sheet {
+            let ctrl: SheetActiveXControl = e.active_x.added[i].1.clone()
+            let found_idx: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < now.len() {
+                if now[j].id == ctrl.id {
+                    found_idx = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if found_idx is .Some(si) {
+                ctrl.name = now[si].name.clone()
+                ctrl.edit_as = now[si].edit_as.clone()
+                if ctrl.data_part is .Some(dpart) {
+                    if e.active_x.states.get_cloned(dpart) is .Some(state) {
+                        ctrl.data = .Some(move state)
+                    }
+                }
+                if e.active_x.places.get_view((sheet, ctrl.id)) is .Some(place) {
+                    place.put_on(mut ctrl)
+                }
+                out.push(move ctrl)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// An immutable view of a document, which a save is prepared from: an opened package as it was
+/// opened, or a revision of a loaded workbook's model with the records it was loaded with.
+@derive(Show)
+pub struct DocumentSnapshot {
+    priv package: Package
+    priv edit: Option<Edited>
+}
+
+/// Constructs a snapshot of an opened package saved as opened.
+pub fn DocumentSnapshot.new(move package: Package) -> DocumentSnapshot {
+    DocumentSnapshot { package, edit: .None }
+}
+
+/// Constructs a snapshot of an edited workbook revision.
+pub fn DocumentSnapshot.edited(
+    move package: Package,
+    move workbook_part: str,
+    move sheets: Vec<LoadedSheet>,
+    move manifest: ManifestState,
+    move base: calc_doc_model.ModelRoot,
+    move model: calc_doc_model.ModelRoot,
+    move values: Option<std.BTreeMap<calc_value.CellKey, calc_doc_model.CachedValue>>,
+    move spills: std.BTreeMap<calc_value.CellKey, calc_value.GridArea>,
+    move repairs: Vec<LoadRepair>,
+) -> DocumentSnapshot {
+    DocumentSnapshot {
+        package,
+        edit: .Some(Edited {
+            workbook_part,
+            sheets,
+            manifest,
+            base,
+            model,
+            values,
+            spills,
+            structural: .None,
+            has_sheet_rewriter: false,
+            cache_state: .None,
+            again: .None,
+            shown_names: std.BTreeMap.new(),
+            calc_overrides: (.None, .None),
+            pivot_outputs: std.BTreeMap.new(),
+            custom_xml: [],
+            vba_project: .None,
+            active_x: ActiveXChanges.default(),
+            repairs,
+        }),
+    }
+}
+
+/// Attach pivot output values for worksheet serialization.
+pub fn DocumentSnapshot.with_pivot_outputs(
+    move s: DocumentSnapshot,
+    move values: std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.pivot_outputs = values
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Attach structural axis edits and enable formula rewriting outside cells via
+/// `service calc_doc_model.FormulaRewriter`.
+pub fn DocumentSnapshot.with_structural_edits(
+    move s: DocumentSnapshot,
+    move edits: StructuralEdits,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.has_sheet_rewriter = true
+        if !edits.edits().is_empty() {
+            e.structural = .Some(edits)
+        }
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Custom XML items the save writes (added, or replacing the item of the same namespace).
+pub fn DocumentSnapshot.with_custom_xml(
+    move s: DocumentSnapshot,
+    move items: Vec<CustomXmlItem>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.custom_xml = items
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// The workbook's VBA project as the host changed it since the load (`vbaProject.bin` bytes).
+pub fn DocumentSnapshot.with_vba_project(
+    move s: DocumentSnapshot,
+    move project: Option<Vec<u8>>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.vba_project = project
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// The ActiveX controls that changed since the load.
+pub fn DocumentSnapshot.with_active_x(
+    move s: DocumentSnapshot,
+    move changes: ActiveXChanges,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.active_x = changes
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Workbook `calcPr` overrides (`calc_on_save`, `full_precision`).
+pub fn DocumentSnapshot.with_calculation_overrides(
+    move s: DocumentSnapshot,
+    calc_on_save: Option<bool>,
+    full_precision: Option<bool>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.calc_overrides = (calc_on_save, full_precision)
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Formula cells marked for next calculation (`ca`).
+pub fn DocumentSnapshot.with_calculated_again(
+    move s: DocumentSnapshot,
+    move cells: std.BTreeSet<calc_value.CellKey>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.again = .Some(cells)
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Numbers among chart point names as their cells show them.
+pub fn DocumentSnapshot.with_shown_chart_names(
+    move s: DocumentSnapshot,
+    move names: std.BTreeMap<calc_value.CellKey, str>,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.shown_names = names
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Attach calculation properties derived from the save's result state.
+pub fn DocumentSnapshot.with_calculation_save_state(
+    move s: DocumentSnapshot,
+    state: CalculationCacheState,
+) -> DocumentSnapshot {
+    if std.mem.replace(mut s.edit, .None) is .Some(e) {
+        e.cache_state = .Some(state)
+        s.edit = .Some(move e)
+    }
+    s
+}
+
+/// Borrow the source OPC package for the snapshot.
+pub fn DocumentSnapshot.package(s: DocumentSnapshot) -> view Package from { s } {
+    s.package
+}
+
+/// The model revision the snapshot saves; `.None` for an opened package saved as opened.
+pub fn DocumentSnapshot.model(
+    s: DocumentSnapshot,
+) -> Option<view calc_doc_model.ModelRoot> from { s } {
+    match s.edit {
+        .Some(e) => .Some(e.model)
+        .None => .None
+    }
+}
+
+/// Takes the VBA project out of the package, with the parts that belong to it.
+priv fn save_leave_macros_out(
+    package: Package,
+    workbook: str,
+    mut out: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    let gone: std.BTreeSet<str> = std.BTreeSet.new()
+    let parts: Vec<str> = []
+    if package.relationships_of(.Some(workbook.clone())) is .Some(links) {
+        let items: [Relationship] = links.items()
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i].kind == VBA_PROJECT {
+                gone.insert(items[i].id.clone())
+                if items[i].resolved is .Some(r) {
+                    parts.push(r.clone())
+                }
+            }
+            i += 1u64
+        }
+    }
+    save_parts_remove_relationship_ids(package, mut out, workbook, gone)?
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let part: str = parts[pi]
+        if package.relationships_of(.Some(part.clone())) is .Some(plinks) {
+            let pitems: [Relationship] = plinks.items()
+            let j: u64 = 0u64
+            while j < pitems.len() {
+                if pitems[j].resolved is .Some(name) {
+                    save_controls_remove_part(package, mut out, name)?
+                }
+                j += 1u64
+            }
+        }
+        save_controls_remove_part(package, mut out, part)?
+        let links_part: str = match try std.text.rsplit_once(part, "/") {
+            .Ok(pair) => "${pair.before}/_rels/${pair.after}.rels"
+            .Err(_) => "_rels/${part}.rels"
+        }
+        if package.part(links_part) is .Some(_) {
+            save_controls_remove_part(package, mut out, links_part)?
+        }
+        pi += 1u64
+    }
+}
+
+/// Writes the document properties, theme, and custom XML parts of a save.
+priv fn save_describe(
+    package: Package,
+    workbook: str,
+    policy: SavePolicy,
+    mut changes: Changes,
+) needs { ExternalPackageSource } fails { SaveRefusal } {
+    if policy.properties is .Some(props) {
+        let held: DocumentProperties = match try document_properties(package) {
+            .Ok(p) => p
+            .Err(err) => fail .InvalidPart {
+                part: "docProps",
+                detail: err.display(),
+            }
+        }
+        save_document_properties_write(package, held, props, mut changes)?
+    }
+    if policy.theme is .Some(theme) {
+        save_theme_part_write(package, workbook, theme, mut changes)?
+    }
+    if policy.custom_xml_parts is .Some(items) {
+        save_custom_xml_parts_write(package, workbook, items.view_of(), mut changes)?
+    }
+}
+
+/// The workbook part the package's officeDocument relationship names.
+priv fn save_workbook_part_named(package: Package) -> str fails { SaveRefusal } {
+    if package.relationships_of(.None) is .Some(rels) {
+        let items: [Relationship] = rels.items()
+        let i: u64 = 0u64
+        while i < items.len() {
+            if std.text.ends_with(items[i].kind, "/officeDocument") {
+                if items[i].resolved is .Some(r) {
+                    return r.clone()
+                }
+            }
+            i += 1u64
+        }
+    }
+    fail .InvalidPart {
+        part: "_rels/.rels",
+        detail: "missing workbook relationship",
+    }
+}
+
+priv fn save_ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(haystack)
+    std.text.contains(lower, needle_lower)
+}
+
+priv fn save_sort_order(
+    mut order: Vec<u64>,
+    entries: [Planned],
+    archive_entries: [ZipEntry],
+) {
+    // Insertion sort on order (preserves stable relative order of equal keys and matches Rust's
+    // `(0, local_offset)` vs `(1, index)` key order).
+    let i: u64 = 1u64
+    while i < order.len() {
+        let cur: u64 = order[i]
+        let cur_group: u8 = 1u8
+        let cur_key: u64 = cur
+        match entries[cur] {
+            .Copy(src) => {
+                cur_group = 0u8
+                cur_key = archive_entries[src].local_offset.to_u64()
+            }
+            .Write { source: .Some(src), written: _ } => {
+                cur_group = 0u8
+                cur_key = archive_entries[src].local_offset.to_u64()
+            }
+            .Write { source: .None, written: _ } => {}
+        }
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u64 = order[j - 1u64]
+            let prev_group: u8 = 1u8
+            let prev_key: u64 = prev
+            match entries[prev] {
+                .Copy(src) => {
+                    prev_group = 0u8
+                    prev_key = archive_entries[src].local_offset.to_u64()
+                }
+                .Write { source: .Some(src), written: _ } => {
+                    prev_group = 0u8
+                    prev_key = archive_entries[src].local_offset.to_u64()
+                }
+                .Write { source: .None, written: _ } => {}
+            }
+            let gt: bool = prev_group > cur_group || (prev_group == cur_group && prev_key > cur_key)
+            if !gt {
+                break
+            }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = cur
+        i += 1u64
+    }
+}
+
+/// Plans the save of `snapshot` under `policy`. Every entry the save does not rewrite is copied
+/// byte-for-byte in stored order. A refusal comes before any byte is written.
+pub fn prepare_save(
+    snapshot: DocumentSnapshot,
+    policy: SavePolicy,
+) -> SavePlan needs { ExternalPackageSource, calc_doc_model.FormulaRewriter } fails { SaveRefusal } {
+    let converted: Package = snapshot.package.clone()
+    let is_xlsb: bool = policy.format == .Xlsb
+
+    let changes: Changes = match snapshot.edit {
+        .Some(edit) => save_author_plan(converted, edit, policy.views, !is_xlsb)?
+        .None => {
+            if policy.views is .Some(_) {
+                fail .WindowView {
+                    detail: "Window saving needs a loaded model",
+                    owner: "dc-971p.16",
+                }
+            }
+            Changes.default()
+        }
+    }
+
+    if !is_xlsb {
+        let wb_part: str = save_workbook_part_named(converted)?
+        save_describe(converted, wb_part, policy, mut changes)?
+        save_deleted_sheets_write(mut changes)
+    }
+
+    if policy.settings is .Some(settings) {
+        let wb_part: str = save_workbook_part_named(converted)?
+        let sheets: Vec<LoadedSheet> = match snapshot.edit {
+            .Some(edit) => save_sheets_expanded(converted, wb_part, edit.sheets.view_of(), edit.model)
+            .None => []
+        }
+        let eff_settings: BookSettings = if is_xlsb {
+            let s2: BookSettings = settings.clone()
+            s2.broken_links = std.BTreeSet.new()
+            s2
+        } else {
+            settings.clone()
+        }
+        let model_opt: Option<calc_doc_model.ModelRoot> = match snapshot.edit {
+            .Some(edit) => .Some(edit.model.clone())
+            .None => .None
+        }
+        save_book_settings_write(
+            converted,
+            wb_part,
+            eff_settings,
+            sheets.view_of(),
+            model_opt,
+            mut changes,
+        )?
+    }
+
+    if !is_xlsb {
+        if policy.relocation is .Some(relocation) {
+            save_relocate_links(converted, mut changes, relocation)?
+        }
+        if xlsb_unread_part(converted, { _ => true }) is .Some(what) {
+            fail .OnlyInBinary(move what)
+        }
+    }
+
+    if policy.format is .Spreadsheet(format) {
+        let wb_part: str = save_workbook_part_named(converted)?
+        if !format.macro_enabled() && policy.drop_macros {
+            save_leave_macros_out(converted, wb_part, mut changes)?
+        }
+        if !format.macro_enabled() {
+            let has_vba: bool = !policy.drop_macros && vba_has_project(converted, wb_part)
+            let has_macro_part: bool = false
+            let parts: [Part] = converted.parts()
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                let pname: str = parts[pi].name().to_owned()
+                if !changes.contains_removed(pname) {
+                    if parts[pi].content_type() is .Some(ct) {
+                        let ct_str: str = ct.to_owned()
+                        if save_ascii_contains_ci(ct_str, "macrosheet")
+                            || save_ascii_contains_ci(ct_str, "vbaproject")
+                        {
+                            has_macro_part = true
+                            break
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+            if has_vba || has_macro_part {
+                fail .MacroLoss { owner: "dc-bctq" }
+            }
+        }
+        let ct_xml: calc_xml.XmlPart = match std.mem.replace(mut changes.content_types, .None) {
+            .Some(bytes) => calc_xml.XmlPart.new(
+                CONTENT_TYPES_ENTRY,
+                move bytes,
+                calc_xml.XmlLimits.default(),
+            )
+            .None => match try converted.content_types_xml() {
+                .Ok(x) => x
+                .Err(error) => fail .Part { part: CONTENT_TYPES_ENTRY, error }
+            }
+        }
+        let add_ct: [(str, str); 1] = [(wb_part.clone(), format.content_type())]
+        let new_ct: Vec<u8> = save_parts_content_types(ct_xml, .Some(move wb_part), add_ct)?
+        changes.content_types = .Some(move new_ct)
+    }
+
+    // C3-B3-4: `.xlsb` binary write-back lands in Chunk C2-4; non-`.xlsb` sources cleanly fail
+    // `SaveRefusal.BinarySourceRequired` matching upstream Rust.
+    if is_xlsb {
+        fail .BinarySourceRequired
+    }
+
+    let package: Package = move converted
+
+    if snapshot.edit is .Some(edit) {
+        if edit.vba_project is .Some(project) {
+            let wb_part: str = save_workbook_part_named(package)?
+            let vba_part: Option<str> = match try vba_part_name(package, wb_part) {
+                .Ok(p) => p
+                .Err(err) => fail .InvalidPart {
+                    part: move wb_part,
+                    detail: "the changed VBA project cannot be written: ${err.display()}",
+                }
+            }
+            match move vba_part {
+                .Some(part) => {
+                    if !changes.contains_removed(part) {
+                        changes.rewritten.insert(move part, project.clone())
+                    }
+                }
+                .None => {
+                    let allow_add: bool = match policy.format {
+                        .Xlsb => true
+                        .Spreadsheet(fmt) => fmt.macro_enabled()
+                        .Xml => false
+                    }
+                    if allow_add {
+                        let part: str = "xl/vbaProject.bin"
+                        changes.added.push((part.clone(), project.clone()))
+                        save_parts_ensure_content_type(
+                            package,
+                            mut changes,
+                            part,
+                            VBA_PROJECT_CONTENT_TYPE,
+                        )?
+                        let _ = save_parts_ensure_relationship(
+                            package,
+                            mut changes,
+                            wb_part,
+                            VBA_PROJECT,
+                            part,
+                        )?
+                    }
+                }
+            }
+        }
+    }
+
+    if snapshot.edit is .Some(edit) {
+        let state_entries: Vec<(str, Vec<u8>)> = edit.active_x.states.entries_cloned()
+        let sei: u64 = 0u64
+        while sei < state_entries.len() {
+            let part: str = state_entries[sei].0
+            if package.part(part) is .Some(_) && !changes.contains_removed(part) {
+                changes.rewritten.insert(part.clone(), state_entries[sei].1.clone())
+            }
+            sei += 1u64
+        }
+        let exp_sheets: Vec<LoadedSheet> = save_sheets_expanded(
+            package,
+            edit.workbook_part,
+            edit.sheets.view_of(),
+            edit.model,
+        )
+        let place_entries: Vec<((calc_value.SheetId, u32), ActiveXPlace)> =
+            edit.active_x.places.entries_cloned()
+        let esi: u64 = 0u64
+        while esi < exp_sheets.len() {
+            let sid: calc_value.SheetId = exp_sheets[esi].id()
+            let part: str = exp_sheets[esi].part().name().to_owned()
+            let places: std.BTreeMap<u32, ActiveXPlace> = std.BTreeMap.new()
+            let pi: u64 = 0u64
+            while pi < place_entries.len() {
+                if place_entries[pi].0.0 == sid {
+                    let cid: u32 = place_entries[pi].0.1
+                    let is_added: bool = false
+                    let ai: u64 = 0u64
+                    while ai < edit.active_x.added.len() {
+                        if edit.active_x.added[ai].0 == sid && edit.active_x.added[ai].1.id == cid {
+                            is_added = true
+                            break
+                        }
+                        ai += 1u64
+                    }
+                    if !is_added {
+                        places.insert(cid, place_entries[pi].1.clone())
+                    }
+                }
+                pi += 1u64
+            }
+            if !places.is_empty() && !changes.contains_removed(part) {
+                save_controls_place_active_x(package, part, places, mut changes)?
+            }
+            let gone: std.BTreeSet<u32> = edit.active_x_gone(sid)
+            if !gone.is_empty() && !changes.contains_removed(part) {
+                save_controls_drop_active_x(package, edit.workbook_part, part, gone, mut changes)?
+            }
+            let new_ax: Vec<SheetActiveXControl> = edit.active_x_new(sid)
+            if !new_ax.is_empty() && !changes.contains_removed(part) {
+                save_controls_new_add(
+                    package,
+                    edit.workbook_part,
+                    part,
+                    new_ax.view_of(),
+                    mut changes,
+                )?
+            }
+            esi += 1u64
+        }
+    }
+
+    // Build byte-preserving ZIP32 SavePlan (C3-B1-1).
+    let archive_entries: [ZipEntry] = package.archive().entries.view_of()
+    let new_content: std.BTreeMap<u64, Vec<u8>> = std.BTreeMap.new()
+    let rew_entries: Vec<(str, Vec<u8>)> = changes.rewritten.entries_cloned()
+    let rwi: u64 = 0u64
+    while rwi < rew_entries.len() {
+        let .Some(part) = package.part(rew_entries[rwi].0) else {
+            fail .InvalidPart {
+                part: rew_entries[rwi].0.clone(),
+                detail: "a rewritten part is not a part of the package",
+            }
+        }
+        new_content.insert(part.entry(), rew_entries[rwi].1.clone())
+        rwi += 1u64
+    }
+    if changes.content_types is .Some(ct_bytes) {
+        new_content.insert(package.content_types_entry(), move ct_bytes)
+    }
+    let removed_entries: std.BTreeSet<u64> = std.BTreeSet.new()
+    let rmi: u64 = 0u64
+    while rmi < changes.removed.len() {
+        if package.part(changes.removed[rmi]) is .Some(part) {
+            removed_entries.insert(part.entry())
+        }
+        rmi += 1u64
+    }
+
+    let limit: u64 = min_u64(policy.max_package_bytes, std.u32.MAX.to_u64())
+    let entries: Vec<Planned> = Vec.with_capacity(archive_entries.len() + changes.added.len())
+    let ei: u64 = 0u64
+    while ei < archive_entries.len() {
+        if removed_entries.contains(ei) {
+            ei += 1u64
+            continue
+        }
+        match new_content.remove(ei) {
+            .Some(content) => {
+                let clen: u64 = content.len()
+                let .Some(written) = WrittenEntry.replacing(archive_entries[ei], content.view_of()) else {
+                    fail .PackageTooLarge {
+                        bytes: clen,
+                        entries: archive_entries.len(),
+                        limit,
+                    }
+                }
+                entries.push(.Write { source: .Some(ei), written: move written })
+            }
+            .None => entries.push(.Copy(ei))
+        }
+        ei += 1u64
+    }
+    let adi: u64 = 0u64
+    while adi < changes.added.len() {
+        let aname: str = changes.added[adi].0
+        let clen: u64 = changes.added[adi].1.len()
+        let .Some(written) = WrittenEntry.added(aname, changes.added[adi].1.view_of()) else {
+            fail .PackageTooLarge {
+                bytes: clen,
+                entries: archive_entries.len(),
+                limit,
+            }
+        }
+        entries.push(.Write { source: .None, written: move written })
+        adi += 1u64
+    }
+
+    // Copied or rewritten entries keep their original stored order; added entries follow.
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
+    ei = 0u64
+    while ei < entries.len() {
+        order.push(ei)
+        ei += 1u64
+    }
+    save_sort_order(mut order, entries.view_of(), archive_entries)
+
+    let offset: u64 = 0u64
+    let placements: Vec<(u64, u64)> = Vec.with_capacity(entries.len())
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx: u64 = order[oi]
+        placements.push((idx, offset))
+        offset += entries[idx].stored_len(archive_entries)
+        oi += 1u64
+    }
+    let directory: u64 = 0u64
+    ei = 0u64
+    while ei < entries.len() {
+        directory += entries[ei].central_len(archive_entries)
+        ei += 1u64
+    }
+    let total: u64 = offset + directory + 22u64 + package.archive().comment.len()
+    if total > limit || entries.len() >= std.u16.MAX.to_u64() {
+        fail .PackageTooLarge {
+            bytes: total,
+            entries: entries.len(),
+            limit,
+        }
+    }
+    let stored: Vec<(u64, u32)> = Vec.with_capacity(placements.len())
+    oi = 0u64
+    while oi < placements.len() {
+        stored.push((placements[oi].0, placements[oi].1.to_u32()))
+        oi += 1u64
+    }
+
+    // C3-B1-13: Preserve original encryption, or apply/clear `policy.settings.password`.
+    let pw_override: Option<str> = match policy.settings {
+        .Some(s) => match s.password {
+            .Some(bp) => .Some(bp.value.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let encryption: Option<Encryption> = match move pw_override {
+        .None => match package.encryption() {
+            .Some(enc) => .Some(enc.to_owned())
+            .None => .None
+        }
+        .Some(pw) => if pw.is_empty() {
+            .None
+        } else {
+            .Some(Encryption.with_password(pw))
+        }
+    }
+    let revision: Option<calc_doc_model.AuthoredRevision> = match snapshot.edit {
+        .Some(e) => .Some(e.model.revision())
+        .None => .None
+    }
+
+    SavePlan {
+        package: move package,
+        encryption: move encryption,
+        entries: move entries,
+        stored: move stored,
+        revision,
+        caches_dropped: changes.caches_dropped,
+        sheets_rewritten_for_caches: changes.sheets_rewritten_for_caches,
+        values_written: changes.values_written,
+        values_left_to_excel: changes.values_left_to_excel,
+    }
+}
+
+/// Reads the stored bytes of every entry the plan copies, in stored order, and checks that each
+/// still has the CRC-32 it had when the package was opened (**C3-B1-1**).
+priv fn save_check_copied(plan: SavePlan) needs { ExternalPackageSource } fails { WriteError } {
+    let source: view PackageSource = plan.package.source()
+    let archive_entries: [ZipEntry] = plan.package.archive().entries.view_of()
+    let i: u64 = 0u64
+    while i < plan.stored.len() {
+        let idx: u64 = plan.stored[i].0
+        if plan.entries[idx] is .Copy(entry_idx) {
+            let crc: u32 = match try zip_span_crc(source, archive_entries[entry_idx]) {
+                .Ok(c) => c
+                .Err(err) => fail .Source(err)
+            }
+            if crc != archive_entries[entry_idx].span_crc {
+                fail .SourceChanged { entry: archive_entries[entry_idx].name.clone() }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn save_put(
+    mut out: PackageSink,
+    mut written: u64,
+    bytes: [u8],
+) needs { ExternalPackageSink } fails { WriteError } {
+    match try out.write_all(bytes) {
+        .Ok(_) => {}
+        .Err(err) => fail .Sink(err)
+    }
+    written += bytes.len()
+}
+
+/// Writes the plan's ZIP package bytes to `out` with dual `span_crc` verification (**C3-B1-1**).
+priv fn save_write_package(
+    move plan: SavePlan,
+    mut out: PackageSink,
+) -> SaveReceipt needs { ExternalPackageSource, ExternalPackageSink } fails { WriteError } {
+    // Pass 1: Verify EVERY copied entry BEFORE writing byte 0 to `out`.
+    save_check_copied(plan)?
+    let source: view PackageSource = plan.package.source()
+    let archive_entries: [ZipEntry] = plan.package.archive().entries.view_of()
+    let written_bytes: u64 = 0u64
+    let offsets: Vec<u32> = Vec.with_capacity(plan.entries.len())
+    let i: u64 = 0u64
+    while i < plan.entries.len() {
+        offsets.push(0u32)
+        i += 1u64
+    }
+    // Pass 2: Stream each entry in stored order, computing a live second CRC-32 on copied entries.
+    i = 0u64
+    while i < plan.stored.len() {
+        let index: u64 = plan.stored[i].0
+        let offset: u32 = plan.stored[i].1
+        offsets[index] = offset
+        match plan.entries[index] {
+            .Copy(entry_idx) => {
+                let start: u64 = archive_entries[entry_idx].local_offset.to_u64()
+                let end: u64 = archive_entries[entry_idx].span_end
+                let crc: Crc32 = Crc32.new()
+                if start < end {
+                    let buf_len: u64 = min_u64(end - start, ZIP_CHUNK)
+                    let buffer: Vec<u8> = Vec.zeroed_u8(buf_len)
+                    let cur: u64 = start
+                    while cur < end {
+                        let step: u64 = min_u64(end - cur, ZIP_CHUNK)
+                        let mut_slice: [u8] = buffer.slice_mut(0u64, step)
+                        match try source.read_at(cur, mut mut_slice) {
+                            .Ok(_) => {}
+                            .Err(err) => fail .Source(err)
+                        }
+                        let chunk: [u8] = buffer.view_range(0u64, step)
+                        crc.update(chunk)
+                        save_put(mut out, mut written_bytes, chunk)?
+                        cur += step
+                    }
+                }
+                if crc.finish() != archive_entries[entry_idx].span_crc {
+                    fail .SourceChanged { entry: archive_entries[entry_idx].name.clone() }
+                }
+            }
+            .Write { source: _, written } => {
+                let hdr: Vec<u8> = written.local_header()
+                save_put(mut out, mut written_bytes, hdr.view_of())?
+                save_put(mut out, mut written_bytes, written.payload.view_of())?
+            }
+        }
+        i += 1u64
+    }
+
+    let directory_offset: u64 = written_bytes
+    i = 0u64
+    while i < plan.entries.len() {
+        let entry_offset: u32 = offsets[i]
+        match plan.entries[i] {
+            .Copy(entry_idx) => {
+                let record: Vec<u8> = archive_entries[entry_idx].central_record.clone()
+                // Update ONLY `CENTRAL_LOCAL_OFFSET_AT..+4` in the copied central record.
+                let at: u64 = CENTRAL_LOCAL_OFFSET_AT
+                record[at] = (entry_offset & 0xFFu32).to_u8()
+                record[at + 1u64] = ((entry_offset >> 8u32) & 0xFFu32).to_u8()
+                record[at + 2u64] = ((entry_offset >> 16u32) & 0xFFu32).to_u8()
+                record[at + 3u64] = ((entry_offset >> 24u32) & 0xFFu32).to_u8()
+                save_put(mut out, mut written_bytes, record.view_of())?
+            }
+            .Write { source: _, written } => {
+                let rec: Vec<u8> = written.central_record(entry_offset)
+                save_put(mut out, mut written_bytes, rec.view_of())?
+            }
+        }
+        i += 1u64
+    }
+    let directory_size: u64 = written_bytes - directory_offset
+    let end_rec: Vec<u8> = zip_end_record(
+        plan.entries.len().to_u16(),
+        directory_size.to_u32(),
+        directory_offset.to_u32(),
+        plan.package.archive().comment.view_of(),
+    )
+    save_put(mut out, mut written_bytes, end_rec.view_of())?
+
+    let entries_copied: u64 = plan.copied_entries()
+    SaveReceipt {
+        bytes_written: written_bytes,
+        entries_copied,
+        parts_written: plan.entries.len() - entries_copied,
+        revision: plan.revision,
+        caches_dropped: plan.caches_dropped,
+        sheets_rewritten_for_caches: plan.sheets_rewritten_for_caches,
+        values_written: plan.values_written,
+        values_left_to_excel: plan.values_left_to_excel,
+        gap_bytes_dropped: plan.package.archive().unreferenced_bytes,
+    }
+}
+
+/// Writes the plan's package to `out`, front to back. A workbook that was opened with a password
+/// (or assigned one via `policy.settings.password`) is written encrypted via Agile MS-OFFCRYPTO
+/// (**C3-B1-13**).
+pub fn write(
+    move plan: SavePlan,
+    mut out: PackageSink,
+) -> SaveReceipt needs { ExternalPackageSource, ExternalPackageSink, calc_ovba_api.OvbaBridge } fails { WriteError } {
+    let enc_opt: Option<Encryption> = std.mem.replace(mut plan.encryption, .None)
+    match move enc_opt {
+        .None => save_write_package(move plan, mut out)?
+        .Some(encryption) => {
+            let mem: PackageSink = PackageSink.memory()
+            let receipt: SaveReceipt = save_write_package(move plan, mut mem)?
+            let pkg_bytes: Vec<u8> = mem.into_bytes()
+            let .Some(encrypted) = encryption.encrypt(pkg_bytes.view_of()) else {
+                fail .Sink(SinkError.new("the workbook is too large to be saved with a password"))
+            }
+            match try out.write_all(encrypted.view_of()) {
+                .Ok(_) => {}
+                .Err(err) => fail .Sink(err)
+            }
+            receipt.bytes_written = encrypted.len()
+            receipt
+        }
+    }
+}
+
+/// Convenience helper: writes `plan` into a `Vec<u8>` without needing an `ExternalPackageSink`
+/// layer in scope (**C3-B2-1**).
+pub fn write_to_vec(
+    move plan: SavePlan,
+) -> (Vec<u8>, SaveReceipt) needs { ExternalPackageSource, calc_ovba_api.OvbaBridge } fails { WriteError } {
+    provide { ExternalPackageSink.None } {
+        let sink: PackageSink = PackageSink.memory()
+        let receipt: SaveReceipt = write(move plan, mut sink)?
+        (sink.into_bytes(), move receipt)
+    }
+}
