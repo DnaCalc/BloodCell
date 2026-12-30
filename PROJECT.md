@@ -173,3 +173,116 @@ Strict stage-gating: Chunk N+1 MUST NOT start until Chunk N passes 100% of its h
 
 ### `calc_ffi` ↔ C Callers
 - Re-exports Layers 1 (`dnacalc_functions.h`), 2 (`dnacalc_formulas.h`), and 3 (`dnacalc.h`) with exact struct layouts (`dna_value`, `dna_table`, versioned `dna_settings`), UTF-16 `dna_char`, creator-thread affinity (`DNA_WRONG_THREAD = 4`), `Option<std.ffi.Ptr/MutPtr/CStr>` nullable pointer safety, and CLI `--version`/`--about` per `docs/specs/EDITION_BRANDING.md` §3.4.
+
+---
+
+# Campaign 2: Document Codec + Full-Stack Rust Resync
+
+**Pinned Campaign 2 Rust Oracle SHA (`$DNACALC_ROOT`, strictly read-only throughout C2-0..C2-4):** `df26904663ca356d8e2217c9f84227b7cc408e0c`
+**External Bridge Pin:** `DnaCalc/CalcVBA.git` @ `7b168006edfd7f666313d02928dfe567da9fc30f` (cached locally in `/opt/cargo/git/checkouts/calcvba-348068a480d10b0f/7b16800`)
+**Toolchain:** Blood `v0.0.27` (`export PATH="/home/antigravity/.blood/bin:$PATH"`)
+
+## Campaign 2 Architecture & Dependency DAG
+
+```
+calc_value ──┬──▶ calc_syntax ──▶ calc_doc_model (caps: [], full model + std.json Pull batch codec)
+             │                          │
+             │                          ├──▶ calc_engine (rewired in C2-1b onto calc_doc_model)
+             │                          │
+             ├──▶ calc_func (keeps calc_catalogue; 0 Campaign 1 churn) ──▶ calc_fml
+             │                                                                │
+calc_xml (caps: [], over pkg/xml) ───────────────────────────────────────────▶│
+calc_ovba_api (caps: [], zero ffi: service OvbaBridge + Null/Mock) ──────────▶▼
+                                                                           calc_doc (caps: [], zero ffi, zero unsafe)
+                                                                              ▲
+calc_vba_bridge (ffi: Link vendor/lib/libcalcvba_bridge.a → layer Live) ──────┘ (wired ONLY at binary/test roots)
+```
+
+### Key Campaign 2 Architectural Decisions (Phase 0 Survey Verified)
+1. **Isolated `calcvba-ovba` Bridge (`pkg/calc_ovba_api` + `pkg/calc_vba_bridge` + `tools/bridges/calcvba-bridge`):**
+   - Blood `v0.0.27`'s `Ffi.archives` strictly requires remote `https://` `.tar.gz`/`.zip` URLs (blocked offline). Therefore, our locally compiled Rust `staticlib` (`tools/bridges/calcvba-bridge`, `panic = "abort"`, Cargo artifacts in `BloodCell/target/rust-bridges/`) is staged via atomic file copy (never symlink) into `pkg/calc_vba_bridge/vendor/lib/libcalcvba_bridge.a` (gitignored) and linked via `Ffi.common: Link { lib_dirs: ["vendor/lib"], libs: ["calcvba_bridge"] }`.
+   - Splitting pure `pkg/calc_ovba_api` (`caps: []`, zero `ffi`) from `pkg/calc_vba_bridge` (`ffi: Ffi { ... }`) ensures `pkg/calc_doc` has zero `ffi` and zero `allow_ffi: true` edges, keeps Campaign 1's pure `--emit staticlib` `libdnacalc.a` 100% untouched, and lets Campaign 5 swap in native Blood `CalcVBA` via one `provide` line.
+2. **`pkg/calc_xml` (`caps: []`, `Dep { name: "xml", source: .Blood }`):** Wraps Blood's SIMD `pkg/xml.Scanner` with strict entity decoding (`UndefinedEntity`/`Malformed`), complete & unterminated `<!DOCTYPE` refusal, BOM/UTF-16/`<?xml encoding>` checks, CRLF-before-unescape normalization, namespace/depth/tag stack, legacy drawing `<br>` tolerance, `skip_element()` validation parity, `XmlTree`, `RibbonDocument`, and `RefCell`-free `LiveRibbon`.
+3. **`pkg/calc_doc_model` (`caps: []`) BELOW `pkg/calc_engine` and `pkg/calc_doc`:** Built standalone in C2-1a (value semantics + `Option<Box<T>>` instead of linear `Shared`, `CellPage` 256×16 with `get_view()`, `std.json.Pull.with_surrogates(bytes, .Reject)` duplicate-key-rejecting batch codec), then rewired into `pkg/calc_engine` + 4 external files in C2-1b with zero Campaign 1 `--milestone chunk5` or `@budget` regression.
+4. **Keep `calc_catalogue` inside `pkg/calc_func`:** Zero Campaign 1 churn (`calc-doc` uses only 7 symbols, 100% already exported by `pkg/calc_func`, and `calc-doc` already depends on `calc-fml` → `calc-func`).
+5. **`pkg/calc_doc` (`caps: []`, zero `ffi`, zero `unsafe`):** Built over `std.compress.deflate.inflate_consumed` (exact trailing-byte refusal + `size_hint = min(raw.len() * 2, declared)`), `std.hash.crc32`/`std.crc32_ieee_update`, `std.crypto.{Sha1, Sha256, Sha384, Sha512, md5, HmacSha512}`, pure-Blood FIPS-197 AES-128/192/256 ECB/CBC (~220 LOC), 4 decode-only WHATWG CJK tables (`102.9` KiB), and `service OvbaBridge`. Hoists `zip_write`, `xml_text`, 16-bit XOR `password_verifier`, and 3 small predicates into C2-2 Wave 1 to break Rust's intra-crate circularity cleanly across C2-2 → C2-3 → C2-4.
+
+## Campaign 2 Code Layout Additions
+
+```
+/home/antigravity/DnaCalc/BloodCell/
+├── tools/
+│   ├── bridges/calcvba-bridge/      # Rust staticlib (calcvba-ovba @ 7b168006, target-dir: target/rust-bridges/)
+│   ├── parity-driver-rust/          # Extended with calc-xml + ovba-check/xml-dump/doc-model-batch/doc-open/doc-roundtrip
+│   ├── parity_driver/               # Extended with C2 differential drivers + compare-doc + verify-doc-fault-detection
+│   └── parity-gate                  # Extended with ensure_calcvba_bridge + --milestone c2-0..c2-4 + --suite ovba|xml|doc-*
+├── pkg/
+│   ├── calc_ovba_api/               # caps: [], zero ffi: shareable service OvbaBridge + POD types + Null/Mock layers
+│   ├── calc_vba_bridge/             # ffi: Link vendor/lib/libcalcvba_bridge.a → pub layer Live for OvbaBridge
+│   ├── calc_xml/                    # caps: [], deps: [xml (.Blood)]: XmlReader, XmlTree, RibbonDocument, LiveRibbon
+│   ├── calc_doc_model/              # caps: [], deps: [calc_value, calc_syntax]: full authored model + wire JSON v1
+│   └── calc_doc/                    # caps: [], zero ffi, zero unsafe: zip/opc/crypto/load (C2-2), save/vba/session (C2-3), xlsb/xls (C2-4)
+└── docs/design/
+    ├── calc_vba_bridge-{audit,map}.md
+    ├── calc_xml-{audit,map}.md
+    ├── calc_doc_model-{audit,map}.md
+    ├── calc_doc-{audit,map}.md      # Covers C2-2/C2-3/C2-4 (or per-chunk addendum sections)
+    └── rust-sync-df269046-to-<HEAD>.md
+```
+
+## Campaign 2 Feature Inventory (0 Unassigned)
+
+| # | Feature | Description | Milestone | Source |
+|---|---------|-------------|-----------|--------|
+| C2-F1 | Pure `OvbaBridge` Service Contract (`pkg/calc_ovba_api`) | Stateless `shareable service OvbaBridge` (`write_project`, `compress`, `decompress`, `cfb_entries`, `cfb_read_stream`, `cfb_read_streams`, `cfb_extract_storage`, `cfb_write`), `CFB_SIGNATURE`/`is_compound`, POD types, `Null`/`Mock` layers (`caps: []`, zero `ffi`) | C2-0 | Survey 1 |
+| C2-F2 | Isolated `calcvba-ovba` Rust Bridge (`tools/bridges/calcvba-bridge` + `pkg/calc_vba_bridge`) | Rust `staticlib` pinned to `DnaCalc/CalcVBA.git@7b168006`, 9 C-ABI symbols (`bc_ovba_*`, `bc_cfb_*`), atomic staging into `vendor/lib/libcalcvba_bridge.a`, `pub layer Live`, round-trip + hostile-CFB (`dc-pun36`) tests, `libdnacalc.a` purity check | C2-0 | Survey 1 |
+| C2-F3 | Campaign 2 Differential Parity Harness (`tools/parity-{driver-rust,driver,gate}`) | `ensure_calcvba_bridge()`, package-scoped `--milestone c2-0..c2-4`, `--suite ovba\|xml\|doc-model\|doc-open\|doc-save\|doc-binary\|c2-all`, Rust oracle baseline across `378` fixtures (`120` workbooks), `compare-doc` + planted-fault negative checks, `<25s` `--quick-status` | C2-0 | Survey 1 |
+| C2-F4 | Bounded DTD-Rejecting XML Reader & DOM (`pkg/calc_xml`) | `XmlReader`/`XmlPart`/`XmlLimits`/`XmlError` over `pkg/xml.Scanner` (complete + unterminated `<!DOCTYPE`, strict 5+numeric entities, BOM/UTF-16/`<?xml encoding>`, CRLF-before-unescape, namespaces, depth/attr limits, `<xml><br>` tolerance, `skip_element` parity), `XmlTree` DOM | C2-1 | Survey 2 |
+| C2-F5 | RibbonX Grammar & `LiveRibbon` (`pkg/calc_xml`) | `RibbonDocument`/`RibbonElement`/`RibbonKind` (2006/2009 namespaces, 25 variants, `shown_as`), `LiveRibbon` stateful callback cache (`15` getters, `FILLS`, `getItemCount<=1000`, self-invalidating dynamic menus) without `RefCell` | C2-1 | Survey 2 |
+| C2-F6 | Engine-Neutral Authored Workbook Model (`pkg/calc_doc_model`) | All `34` Rust model modules: `ModelRoot`, `CellPage` (256×16 + `get_view()`), `Definitions`, `NameTable`, `StyleTable`/`StyleRuns` (`builtin_number_format` 55 rows), `AxisLayouts`, `AutoFilter`, `Chart`, `Drawing`, `PresetGeometry` (186 shapes), `PivotState`/`pivot_groups`, `SkinLayout`, `ViewPart`, `Review`, `PageSetup`, `HeaderPicture`, `Sparkline`, `Scenario`, `TableNames`, full `WorkbookOp`/`StructuralChange` | C2-1 | Survey 2 |
+| C2-F7 | Duplicate-Key-Rejecting Batch JSON Wire Codec v1 (`pkg/calc_doc_model`) | `encode_batch`/`decode_batch` over `std.json.Pull.with_surrogates(bytes, .Reject)`: 4 capabilities (`cells`, `axes`, `sheets`, `skin_layout`), 16 ops, exact `format`/`version` precedence, `DuplicateField` refusal, hex `f64`/UTF-16/UUID encoding | C2-1 | Survey 2 |
+| C2-F8 | Zero-Regression `calc_engine` Rewire & `calc_catalogue` Alignment | Migrate `pkg/calc_engine` (+ `calc_ffi/workbook.blood`, `parity_driver/engine_*.blood`) onto `pkg/calc_doc_model` in C2-1b; keep authoritative `calc_catalogue` in `pkg/calc_func` (`7/7` symbols ready); prove `--milestone chunk5` + `@budget` 100% green | C2-1 | Survey 2 |
+| C2-F9 | Output-Bounded OPC ZIP & Container Security (`pkg/calc_doc` `zip/`, `opc`, `policy`) | EOCD/ZIP64/data descriptors, central-dir pre-checks, per-entry + aggregate expansion caps (`p2-02`), `inflate_consumed` (`BytesAfterFinalBlock`) + `size_hint` bomb cap, `span_crc`, `UnsafeName`, `[Content_Types].xml`/`.rels`, irregular-archive auto-rebuild + hoisted `zip_write` & `xml_text` | C2-2 | Survey 3 |
+| C2-F10 | MS-OFFCRYPTO Encryption, Passwords & Format Normalization (`pkg/calc_doc`) | Pure-Blood FIPS-197 AES-128/192/256 ECB/CBC + `std.crypto` hashes, `VelvetSweatshop`, Standard (Excel 2007) & Agile (Excel 2010+, `MAX_SPIN=10M`) open + HMAC-SHA-512 deterministic re-encrypt, `PasswordHash` (ECMA-376 + 16-bit XOR), Strict→Transitional (`strict.rs`), `mc:AlternateContent`, `usual_form.rs`, `blank.rs` | C2-2 | Survey 3 |
+| C2-F11 | Package Extras & Auxiliary Parsers (`pkg/calc_doc`) | Embedded cell/table/pivot style TSVs, `look`, `rich_text`, `custom_xml`, `custom_views`, `queries`, `vba`, `ribbon`, `office_ui`, `mashup` + Power Query M parser, `formula_sources`, `edit` (`prepare_*_edit`) | C2-2 | Survey 3 |
+| C2-F12 | Full OOXML `.xlsx`/`.xlsm` Loader (`pkg/calc_doc` `load/`) | All `35` loader modules: sparse sheet/cell/shared-formula/array/ISO-date load, `LoadRepair` & Excel reader tolerance (`-0.0`/subnormals→`+0.0`, dangling `rId`, dup `sheetId`), styles/theme (`office_formats.xml`), rules/validations/filters/geometry/print, tables/pivots/data_model/review/properties/slicers/manifest, drawings/charts/`cx:chartSpace` | C2-2 | Survey 3 |
+| C2-F13 | Preserving OOXML Writer Core & Feature Parts (`pkg/calc_doc` `save/`) | Byte-preserving untouched copy w/ pre-write `span_crc` atomic refusal, streaming `<sheetData>` rewrite, shared-strings append, canonical XML splice, file-form prefixes (`_xlfn.`/`_xlws.`/`_xlpm.`/`_xleta.`), `array_metadata`, styles/rules/bars/filters/tables/pivots/review/manifest/view_part/controls/shapes (ECMA-376 schema order), encrypted re-save | C2-3 | Survey 3 |
+| C2-F14 | Chart Save, Structural Edits, Template Merge, VBA Write & Session (`pkg/calc_doc`) | `save/chart/*` (17 files: classic & modern `cx:` charts, stored drawing edits), `structural.rs` (row/col/sheet edits across all parts), `template_merge.rs` + `template_styles.rs`, `vba_write.rs` (via `service OvbaBridge`), `session.rs` + `session_look.rs` | C2-3 | Survey 3 |
+| C2-F15 | `.xlsb` BIFF12 Reader & Preserving Writer (`pkg/calc_doc` `xlsb/`) | All `14` `xlsb/` + `12` `xlsb/back/` files: variable-length BIFF12 records, workbook/sheets/macro sheets/styles/parts/filters/protection/ACL, `Rgce`/`Rgcb` RPN formula decoder & encoder (`Ftab`/`Cetab`), preserving binary write-back (`dc-snz.14`) with reconvert-and-compare self-check | C2-4 | Survey 3 |
+| C2-F16 | Legacy `.xls` BIFF3/4/5/7/8 Reader & CJK Codepages (`pkg/calc_doc` `xls/`) | All `22` `xls/` files: OLE2 CFB via `service OvbaBridge`, raw BIFF3/4 & BIFF5/7, FILEPASS XOR/RC4/MD5/CryptoAPI-SHA-1 (`std.crypto`), SBCS + pure-Blood WHATWG CJK tables (`CP932`/`936`/`949`/`950`, `102.9` KiB), workbook/sheets/formulas/styles/features/rules/scenarios/properties/drawings/charts/pivots, hostile BIFF bounds | C2-4 | Survey 3 |
+| C2-F17 | Full-Stack Rust Resync (`df269046` → Latest `DnaCalc` `origin/master`) | Fast-forward `$DNACALC_ROOT` strictly AFTER C2-4 pushes green; diff & resync ALL Campaign 1 + Campaign 2 crates, update `docs/RUST_SYNC.md` & `docs/design/*-map.md`, pass full uncached workspace gate (`BLOOD_NO_VERDICT_CACHE=1`), commit & push | C2-Resync | Request |
+| C2-F18 | One-Shot Independent Victory Audit | Zero-shared-context independent verification across Campaign 1 + Campaign 2 (`BLOOD_NO_VERDICT_CACHE=1`); report verbatim verdict & findings to Sentinel with NO automatic remediation loop | Victory Audit | Request |
+
+## Campaign 2 Milestones (Strictly Stage-Gated)
+
+| # | Name | Scope | Dependencies | Status | Sub-Orch / Conv ID |
+|---|------|-------|-------------|--------|--------------------|
+| C2-P0 | Phase 0 — Campaign 2 Survey & Architecture | 3 parallel Explorers (`bridge_harness`, `xml_model`, `calc_doc`), Blood `0.0.27` API audit, `PROJECT.md` Campaign 2 plan | Campaign 1 (done @ `4466922`) | DONE | `orchestrator_5` |
+| C2-0 | Chunk C2-0 — Differential Parity Harness & `calcvba-ovba` Bridge | `docs/design/calc_vba_bridge-{audit,map}.md` (Critic-approved), `tools/bridges/calcvba-bridge` (`CalcVBA@7b168006`), `pkg/calc_ovba_api`, `pkg/calc_vba_bridge`, `parity-driver-rust`/`parity_driver`/`parity-gate` (`--milestone c2-0..c2-4`), `--self-test` + hostile-CFB + planted-fault checks, commit & push | C2-P0 (done) | DONE (`eb2f424`, unanimous 5/5 Iter 1: `9/9` `--milestone c2-0` in `30.37s`, `15/15` `--self-test`, `38/38` release + `3/3` VM tests, `41/41` `ovba-diff` `0d`, `0` `unsafe`/`std.Unsafe`, `libdnacalc.a` `0` bridge syms, Stop Hook `0.262s`, Forensic Auditor `CLEAN`) | `sub_orch_c2_0` (`c620f9b78011e8a66a9849680c557833`) |
+| C2-1 | Chunk C2-1 — `pkg/calc_xml`, `pkg/calc_doc_model` & `calc_engine` Rewire | Critic-approved `calc_xml-{audit,map}.md` & `calc_doc_model-{audit,map}.md`, `pkg/calc_xml` over `pkg/xml`, `pkg/calc_doc_model` over `std.json.Pull` (C2-1a), zero-regression `calc_engine` rewire (C2-1b), 100% parity + `--milestone c2-1` + `--milestone chunk5` green, commit & push | C2-0 (done) | DONE (`03cd13e`, unanimous 5/5 Iter 2 frozen-corpus: `10/10` `--milestone c2-1` in `43.78s` [`109/109` rel, `25/25` `calc_xml` VM, `44/44` `calc_doc_model` VM, `118/118` `xml-diff` `0d`, `8/8` `doc-model-diff` `0d`], `23/23` `--milestone chunk5` in `305.53s` [`900/900` rel, `6/6` `@budget`], `15/15` `--self-test`, Stop Hook `0.359s`, Forensic Auditor `CLEAN`) | `sub_orch_c2_1` (`60519372a7470954a4b1844a2b3d9fa2`) |
+| C2-2 | Chunk C2-2 — `pkg/calc_doc` Container, Crypto, Policy & OOXML Loader | Critic-approved `calc_doc-{audit,map}.md`, Waves 2.1–2.3 (`zip/`, `opc`, `aes`, `encryption`, `password`, normalization, extras, 35 `load/` files, hoisted `zip_write`/`xml_text`), 100% diff parity on all `.xlsx`/`.xlsm` fixtures + hostile/encrypted/tolerance/strict suites, commit & push | C2-1 (done) | DONE (`595a27c`, unanimous 5/5: `12/12` `--milestone c2-2` in `63.54s`, `257/257` rel [`146/146` `pkg/calc_doc` + `7/7` VM, `0` lint], `115/115` `doc-open-diff` `0d`, `7,274/7,274` novel OOXML workbooks `0d` [BloodCell `1.76×` faster than Rust!], `70/70` hostile/MS-OFFCRYPTO + `300/300` OpenSSL AES `0d`, `15/15` `--self-test`, `14/14` `--quick-status chunk5`, Stop Hook `1.051s`, Forensic Auditor `CLEAN`) | `sub_orch_c2_2` (`0540a760129a0e02d393c8de947479a8`) |
+| C2-3 | Chunk C2-3 — `pkg/calc_doc` Preserving OOXML Writer (`save/`) | Critic-approved C2-3 addendum/audit, Waves 3.1–3.3 (`save/` 51 files + `save/chart/` 16 files + `vba_write` + `session` + `LoadedWorkbook::check_*`), 100% parity on `acceptance`/`d1_*`/`drawing_*`/`preserved_sheets`/`session_file`/`vba_writer` + round-trip diff (`0` diffs), `docs/PROCESS.md` refinements, commit & push | C2-2 (done) | DONE (`ae55539`, unanimous 5/5 Iter 1: `13/13` `--milestone c2-3` in `362.85s` [`434/434` rel, `313/313` `pkg/calc_doc` + `7/7` VM, `0` lint, `108/108` `doc-roundtrip-diff` `0d`, `115/115` `doc-open-diff` `0d`], `914/914` differential `doc-roundtrip` `0d` [`758` unseen real Excel workbooks `23.8%` faster than Rust!], `50/50`+`43/43` adversarial schema/authoring `0d`, `libdnacalc.a` `0` bridge syms, Stop Hook `1.987s`, Forensic Auditor `CLEAN`) | `sub_orch_c2_3` (`032920d3c0613135d33169428e954d17`) |
+| C2-4 | Chunk C2-4 — `pkg/calc_doc` Binary Formats (`xlsb/` & `xls/`) | Critic-approved C2-4 addendum/audit, Waves 4.1–4.3 (`xlsb/` 26 files incl. preserving write-back `dc-snz.14` + `xls/` 22 files + pure-Blood WHATWG CJK tables), 100% diff parity across all `120` `.xlsx`/`.xlsm`/`.xlsb`/`.xls`/`.xlam` fixtures + full workspace `--milestone c2-4` + Campaign 1 regression check + `docs/RUST_SYNC.md` at `df269046`, commit & push | C2-3 (done) | PAUSED (Hard Stop @ 2026-12-30T21:09Z — Next Resume Point) | — |
+| C2-R | Campaign 2 End — Full-Stack Rust Resync (`df269046` → `origin/master`) | Fast-forward read-only `$DNACALC_ROOT` to latest `origin/master`, scoped audit (`docs/design/rust-sync-df269046-to-<HEAD>.md`) + Critic sign-off, sync ALL Campaign 1 + Campaign 2 crate deltas, update `docs/RUST_SYNC.md` & `docs/design/*-map.md`, full uncached workspace gate, commit & push | C2-4 | PLANNED | — |
+| C2-VA | One-Shot Independent Victory Audit | Zero-shared-context independent audit across Campaign 1 + Campaign 2; verbatim verdict & findings reported directly to Sentinel (NO automatic remediation round) | C2-R | PLANNED | — |
+
+## Campaign 2 Interface Contracts
+
+### `pkg/calc_ovba_api` ↔ `pkg/calc_doc` / `pkg/calc_vba_bridge`
+- `pub shareable service OvbaBridge` (`caps: []`, zero `ffi`):
+  - `fn write_project(modules: [OvbaSourceModule]) -> Vec<u8> fails { OvbaWriteError }`
+  - `fn compress(input: [u8]) -> Vec<u8>`
+  - `fn decompress(input: [u8], limit: u64) -> Vec<u8> fails { OvbaDecompressError }`
+  - `fn cfb_entries(data: [u8]) -> Vec<CfbEntry> fails { CfbError }`
+  - `fn cfb_read_stream(data: [u8], path: str) -> Option<Vec<u8>> fails { CfbError }`
+  - `fn cfb_read_streams(data: [u8], paths: [str]) -> Vec<CfbStreamResult> fails { CfbError }`
+  - `fn cfb_extract_storage(data: [u8], path: str) -> Option<Vec<u8>> fails { CfbError }`
+  - `fn cfb_write(root: [CfbNode]) -> Option<Vec<u8>>`
+- `pkg/calc_vba_bridge` provides `pub layer Live: calc_ovba_api.OvbaBridge needs { CalcvbaRaw }` over **10** C-ABI symbols (`bc_ovba_buf_free`, `bc_ovba_buf_copy`, `bc_ovba_write_project`, `bc_ovba_compress`, `bc_ovba_decompress`, `bc_cfb_entries`, `bc_cfb_read_stream`, `bc_cfb_read_streams`, `bc_cfb_extract_storage`, `bc_cfb_write`), achieving zero `unsafe` and zero `std.Unsafe` in `.blood`.
+
+### `tools/parity-gate` Campaign 2 Extension
+- `--milestone c2-0|c2-1|c2-2|c2-3|c2-4` (package-scoped `blood test` for `c2-0..c2-3`; full workspace + Campaign 1 regression + VM tests for `c2-4` and `all`).
+- `--suite ovba|xml|doc-model|doc-open|doc-save|doc-binary|c2-all`.
+- Strict fail-closed JSONL comparator (`compare-doc`) + 4 planted-fault negative checks (`verify-doc-fault-detection`).
+- `--quick-status --milestone c2-*`: completes in `< 25s` (target `< 10s`), concise summary in trailing `1,500` chars.
+
