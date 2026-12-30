@@ -10,13 +10,13 @@ same captured Excel witness/formula corpora.
 | Field | Value |
 |---|---|
 | Upstream repository | `DnaCalc/DnaCalc` |
-| Last synced commit | `487f6c21b10b0bd94f058cc0533047cc2b9bef87` |
-| Sync date | `2026-12-29T23:42:59+02:00` (`+36` commits from `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` / `+936` total from `77ec2d12ff138f566a396ca492e795b833f336f1`) |
+| Last synced commit | `df26904663ca356d8e2217c9f84227b7cc408e0c` *(Pinned Campaign 2 Start SHA)* |
+| Sync date | `2026-12-30` (`+15` commits from `487f6c21`: `0` `.rs` source deltas in Campaign 1 crates; only `calc-host` Excel fixtures + TSV status updates; `+951` total from `77ec2d12`) |
 | Oracle root env var | `DNACALC_ROOT` (default `../DnaCalc`) |
 
 ## Recorded Rust-vs-Excel Baseline
 
-Recorded verbatim against read-only `DnaCalc` commit `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`2026-12-29T23:42:59+02:00`, `BLOOD_NO_VERDICT_CACHE=1`):
+Verified with `BLOOD_NO_VERDICT_CACHE=1` on Blood `v0.0.27` against read-only `DnaCalc` commit `df26904663ca356d8e2217c9f84227b7cc408e0c` (`14/14` `--quick-status` in `5.81s`; `23/23` `--milestone chunk5` in `140.48s`; `12/12` `--self-test` in `31.45s`):
 
 | Corpus | Mode | Files | Passed / Matched | Pinned / Agreed / Deferred | Failed / Mismatched | Total Denominator |
 |---|---|---:|---:|---|---:|---:|

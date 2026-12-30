@@ -1,7 +1,7 @@
 # DNA Calc — BloodCell Edition: Multi-Campaign Roadmap & Campaign 2 Dependency Audit
 
-**Edition:** `DNA Calc — BloodCell Edition` (`DnaCalc/BloodCell`, MIT, Blood `v0.0.25`)  
-**Synced Rust Oracle (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87`  
+**Edition:** `DNA Calc — BloodCell Edition` (`DnaCalc/BloodCell`, MIT, Blood `v0.0.27`)  
+**Synced Rust Oracle (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` *(Pinned Campaign 2 Start SHA)*  
 **Last Updated:** 2026-12-30
 
 ---

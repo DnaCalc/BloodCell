@@ -1,11 +1,11 @@
-# Project: DNA Calc — BloodCell Edition (Campaign 1: Core Calculation Stack)
+# Project: DNA Calc — BloodCell Edition (Campaign 1 Done; Campaign 2 Active)
 
-**Edition:** `DNA Calc — BloodCell Edition` (MIT, Blood `0.0.25`)
+**Edition:** `DNA Calc — BloodCell Edition` (MIT, Blood `0.0.27`)
 **Synced Rust Oracle (`$DNACALC_ROOT`, strictly read-only):** `/home/antigravity/DnaCalc/DnaCalc`
-- Synced HEAD SHA: `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced `+936` commits from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- Synced HEAD SHA: `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, `2026-12-30`; `+15` commits from `487f6c21` with `0` `.rs` deltas in Campaign 1 crates / `+951` total from `77ec2d12`)
 - **Rule:** NEVER modify `$DNACALC_ROOT` and NEVER run `cargo` inside `$DNACALC_ROOT` (keep all Cargo build artifacts in `BloodCell/target/rust-oracle/`).
-**Toolchain:** Blood `0.0.25` (`/home/antigravity/.blood/bin/blood`; prepend `export PATH="/home/antigravity/.blood/bin:$PATH"` in all shells/scripts).
-- Authoritative `0.0.25` API reference: `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}` and `blood guide <topic>` (note `/home/antigravity/ref-blood` HEAD `3c23e0e` is post-`0.0.25`).
+**Toolchain:** Blood `0.0.27` (`/home/antigravity/.blood/bin/blood`; prepend `export PATH="/home/antigravity/.blood/bin:$PATH"` in all shells/scripts).
+- Authoritative `0.0.27` API reference: `/home/antigravity/.blood/toolchains/v0.0.27/share/skill/{std.sig,pkg.sig}` and `blood guide <topic>`.
 **Host CPU & Vendor Rule:** This VM is `GenuineIntel` (Xeon 8581C) while Excel captures/witnesses were recorded on `AuthenticAMD` (Ryzen 7 4800H). Because 4 x87 instructions (`F2XM1`, `FYL2X`, `FPATAN`, `FPTAN`) differ by 1 ULP between AMD and Intel, all AMD-Excel ground-truth runs MUST explicitly select `Processor::Amd`, while `intel-batch` explicitly verifies BOTH `Processor::Amd` and `Processor::Intel`.
 
 ---
