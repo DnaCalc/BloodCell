@@ -1,14 +1,14 @@
 # `calc_ffi` (Layered C ABI — Layers 1, 2, 3 & CLI Branding) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 5), & Synced to `278a68fb` (Wave R5)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`; strictly read-only)
+- **Status:** Approved, Implemented (Chunk 5), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`; strictly read-only)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Target Package:** `pkg/calc_ffi` (`namespace calc_ffi`, `entry: "calc_ffi.main"`, `caps: [.Clock, .Env, .Stdio, .Tty, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_x87_hw (allow_ffi: true), calc_syntax, calc_func, calc_fml, calc_engine]`)
 - **Companion Pre-Code Audit:** [`docs/design/calc_ffi-audit.md`](calc_ffi-audit.md)
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
+  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
     crates/calc-ffi-functions \
     crates/calc-ffi-formulas \
     crates/calc-formula-kernel \
@@ -140,7 +140,7 @@ Every portable native `dna_*` symbol verified via `rg -n 'pub (unsafe )?extern "
 
 ## 4. Intentional Blood-Native Structural Differences (For Future Rust Diffs)
 
-When syncing future commits via `git log 278a68fb..HEAD -- crates/calc-ffi-* crates/calc-formula-* crates/calc-hosting-ffi`:
+When syncing future commits via `git log 487f6c21..HEAD -- crates/calc-ffi-* crates/calc-formula-* crates/calc-hosting-ffi`:
 
 | Upstream Rust Pattern | BloodCell `pkg/calc_ffi` Equivalent | Translation Rule for Future Commits |
 |---|---|---|

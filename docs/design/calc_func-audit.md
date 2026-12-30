@@ -1,9 +1,9 @@
 # `calc_func` (Worksheet Function Bank & Catalogue) — Pre-Code Complication Audit
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`; verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}` and `blood guide`)
 - **BloodCell Target Package:** `pkg/calc_func` (`caps: []`, zero `unsafe`, zero FFI, WASM32-clean, `deps: [calc_value, calc_soft87, calc_syntax]`, `test_deps: [verify]`)
-- **Status:** Approved, Implemented (Chunk 2), & Synced to `278a68fb` (Wave R2)
+- **Status:** Approved, Implemented (Chunk 2), & Synced to `487f6c21` (Deliverable 2b Wave 2b-1)
 - **Scope:**
   - `crates/calc-catalogue/` (`28` source files, `36` families, `549` total declarations = `532` named calls + `15` operators + `2` ref operators `@`/`#`, plus `3` trim-ref ops)
   - `crates/calc-func/` (`call.rs`, `catalogue.rs`, `catalogue/entry.rs` (`484` LOC), `kernel.rs`, `coerce.rs`, `decimal.rs`, `excel_version.rs`, `locale.rs`, `number_text.rs`, `number_words.rs`, `value_text.rs`, `format/*`, `catalogue/*`, `ported/*` incl. pure-Blood PCRE2 `ported/regex/*`, and pure-Blood `FILTERXML` XML 1.0 / XPath 1.0 replacing `sxd-document` + `sxd-xpath`; `fill_line.rs` (`372` LOC, UI drag-fill used solely by `calc-host`) is explicitly deferred to Campaign 2+, and thin re-exports `file_prefix.rs`/`help.rs`/`processor.rs` are absorbed into `catalogue_*.blood` and `calc_value`)
@@ -295,3 +295,13 @@ Every Wave B0–B3 Worker MUST enforce all 7 rules below (verified by Critic & `
 - **Bucket 1 — X7 (`86dabc17d`):** Added `bounds_lifted_text(spelling: str) -> bool` (`CHOOSE`, `IFERROR`, `IFNA`) in `catalogue_types.blood` and updated `ERROR.TYPE` (`fam_information.blood`) to return `3.0` (`#VALUE!`) on text `> 255` UTF-16 code units.
 - **Bucket 1 — X8 (`5c50db974`, `098fb00b7`) + Guardrail G1:** Added non-waiting `CellReader.read_ready_area(area)` (`services.blood`) and excluded-row `open_cells` / `open_rows` / `areas_between` fallback in `fam_conditional.blood` & `kit_aggregate.blood` (`SUMIF*`/`AVERAGEIF*`/`MAXIFS`/`MINIFS`/`COUNTIFS`), eliminating false circularity when own cell sits on an excluded row.
 - **Bucket 1 — X9 (`f54b7d107`):** Added binary-halving `database_ready` + `read_column` fallback across all `D*` functions (`fam_database.blood`, `kit.blood`, `fam_arrays.blood`) so an unread cell in an unmatched record of the field column is non-circular.
+
+---
+
+## 5. Deliverable 2b Wave 2b-1 Sync Audit Addendum (`278a68fb` → `487f6c21b10b0bd94f058cc0533047cc2b9bef87`)
+
+- **Bucket 1 — C2b-1 (`15a13c6bd`):** Added `FunctionFileForm.base(form, count) -> Option<bool>` (`catalogue_types.blood`), returning `.None` below `first_count`, `bases[at]` in-range, and `bases.last()` past-end (consumed by `calc_fml` **F2b-3**).
+- **Bucket 1 — C2b-2 (`7b845bb04`):** Removed multi-area `NotModelled` refusal in `CELL("address", ref)` (`fam_host_facts.blood`) so cross-sheet multi-area unions qualify only the first area with `{sheet}!{local}` (`ms-lookuprefs-*`).
+- **Bucket 1 — C2b-3 (`7b845bb04`) + Guardrail G2b-5:** Added `CellInfoToken.Escaped { ch: u32 }` (`cell_info.blood`), prevented escaped currency letters (`\R 0`) from matching currency (`F0`) while keeping escaped `(` matching parentheses, required another `Placeholder` after consecutive `Group` tokens in `ci_number_class` so trailing scaling commas (`0,`, `0.00,,`, `#,##0,`) do not group, and set `color = true` when `parts.len() > 1` has `.Color` in either `parts[0]` or `parts[1]` (`[Red]0` → `F0`, `[Red]0;0` → `F0-`, `[<1][Red]0;0` → `F0-`).
+- **Bucket 3 — Excluded Campaign 2+ (`307513870`, `eb87ffa90`):** Fast-Calc / Gradients / Goal-Seek `BeyondArguments` / `uses_only_arguments` / `asks_workbook` (`dc-h25d7`) excluded from Campaign 1.
+

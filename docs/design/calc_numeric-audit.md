@@ -1,11 +1,11 @@
 # `calc_numeric` (`calc_soft87` & `calc_x87_hw`) — Pre-Code Complication Audit
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood Toolchain:** `v0.0.25` (verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}`)
 - **BloodCell Target Packages:**
   - `pkg/calc_soft87` (`caps: []`, pure Blood `v0.0.25`, zero FFI, zero `unsafe`, `deps: [calc_value]` + optional `uint` or pure `std.u64.Wide`)
   - `pkg/calc_x87_hw` (`caps: []`, `ffi` C shim `c/x87_hw.c`, zero `unsafe` in `.blood`, `deps: [calc_value, calc_soft87]`, runtime-gated via `std.os.host_arch_raw() is .Some(.X86_64)` + `X87Shim.is_available() == 1`)
-- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
 - **Scope:**
   - `crates/calc-func/src/ported/excel_numeric/` (`mod.rs`, `soft87.rs`, `x87.rs`, `x87_chains.rs`, `gammaln.rs`, `round15.rs`, `crt_pow.rs`, `crt_libm.rs`, `tables.rs`, `x87_excel_ground_truth.tsv`)
   - `crates/calc-func/src/float_status.rs`

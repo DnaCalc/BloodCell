@@ -4,12 +4,12 @@
 - **Synced Rust crate(s):**
   - `$DNACALC_ROOT/crates/calc-value/` (complete crate)
   - `$DNACALC_ROOT/crates/calc-func/src/processor.rs` (`Processor`, `ProcessorUnavailable`)
-- **Synced Rust commit:** `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Synced Rust commit:** `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood toolchain:** `v0.0.25`
-- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
+  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
     crates/calc-value crates/calc-func/src/processor.rs
   ```
 
@@ -136,7 +136,7 @@
 
 ---
 
-## 5. Guide for Translating Future Rust Commits (`git log 278a68fb..HEAD`)
+## 5. Guide for Translating Future Rust Commits (`git log 487f6c21..HEAD`)
 
 1. **New `ValueMetadata` qualification in Rust `value.rs`:** Add a unit variant (if payload-free) or `std.Box<...>` variant (if payload-bearing) to BloodCell's `ValueMetadata` enum in `value.blood`; update `Eq` and `representation_eq` to match Rust's exact rules.
 2. **New `WorksheetErrorCode` variant:** Append in exact declaration order to `WorksheetErrorCode`, update `excel_spelling`, `from_excel_spelling`, `all()`, and the `there_are_N_distinct_worksheet_error_codes` test.

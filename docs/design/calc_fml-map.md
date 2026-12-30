@@ -1,7 +1,7 @@
 # `calc_fml` (Formula Reference Binding, Compiler & Evaluator) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 3), & Synced to `278a68fb` (Wave R3)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Status:** Approved, Implemented (Chunk 3), & Synced to `487f6c21` (Deliverable 2b Wave 2b-2)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Target Package:** `pkg/calc_fml` (`namespace calc_fml`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
@@ -9,7 +9,7 @@
 - **Syntax Cross-Reference (Chunk 1):** `$DNACALC_ROOT/crates/calc-fml/src/syntax/*` (`5` files, `2,762` LOC) already lives in `pkg/calc_syntax` — see [`docs/design/calc_syntax-map.md`](calc_syntax-map.md).
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
+  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
     crates/calc-fml \
     crates/calc-macro-security
   ```
@@ -74,7 +74,7 @@ Note: Blood packages share a flat `namespace calc_fml` across sibling `.blood` f
 
 ## 2. Intentional Blood-Native Structural Differences (For Future Rust Diffs)
 
-When porting future upstream commits from `git log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- crates/calc-fml crates/calc-macro-security`, apply these exact translation rules:
+When porting future upstream commits from `git log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- crates/calc-fml crates/calc-macro-security`, apply these exact translation rules:
 
 | Rust Pattern in `DnaCalc` | BloodCell `pkg/calc_fml` Equivalent | Translation Rule for Future Commits |
 |---|---|---|
@@ -147,3 +147,17 @@ Once Phase B1 compiles and all 163 unit tests pass, Phase B2 lands with strictly
 | `eval/compile.rs` (`31a3d7e4d`, `35f8927c6`) | `compile.blood` | `Lowering.named_span()` 3-D named spans (**F5**); 1-row `[@Column]` `across = true` (**F8**). |
 | `eval/entry.rs` (`f54b7d107`) | `entry.blood` | `without_signed_zeros(text)` (**F10**). |
 | `assist.rs`, `reference/{text,transform,written,tracked}.rs` | `assist.blood`, `ref_text.blood`, `ref_transform.blood`, `ref_written.blood`, `ref_tracked.blood` | `StructuralEdit.overwrites` (**F7**), `worksheet_formula_display` name callback & `bind_name` `BinaryExpr` (**F8**), `whole_lines` & `(1, max)` (**F12**), `bind_text` vs `bind_text_with_spill` (**F13**), `relocated_sorted`/`shortened` preserving `EXCEL_VS_RUST.md` #1 (**F14**), `after_cut()` (**F15**). |
+
+---
+
+## 6. Deliverable 2b Wave 2b-2 Sync Additions (`278a68fb` → `487f6c21b10b0bd94f058cc0533047cc2b9bef87`)
+
+| Upstream Rust File / Feature | BloodCell File (`pkg/calc_fml/`) | Wave 2b-2 Symbols & Notes |
+|---|---|---|
+| `eval/{mod,compile,run}.rs` (`7b845bb04`) | `plan.blood`, `compile.blood`, `run.blood` | `Instruction.LazyCall.fallback_reference`, per-arg `place_for_argument` in `lowering_call` (**G2b-2**), `PendingLazy.range_fallback` + `FrameResume.Lazy.fallback_reference` + `lazy_finish` blank/ref preservation (**F2b-1**, **G2b-3**). |
+| `eval/compile.rs:2538-2595` (`7b845bb04`) | `compile.blood` | Recursive `lowering_span_of_name` with `GroupingExpr`, `depth == 0` shadowing, chained names, and `RangeExpr` (**F2b-2**). |
+| `eval/legacy.rs` (`7b845bb04`, `15a13c6bd`, `87fab80e4`, `74d800aed`) | `legacy.blood` | `ReadbackShape.Untold`, `Place.argument` `IFERROR`/`IFNA` arg 1, `UnionExpr`/`IntersectionExpr`/`GroupingExpr`, `SWITCH`/`IFS` `paired_result`, 2-arg `INDEX` excluding `TRIMRANGE(`, `ff.base`, `@XLOOKUP` `LookupRange` (**F2b-3**, **G2b-6**). |
+| `reference/mod.rs:347-395`, `eval/run.rs:3953-3960` (`7b845bb04`) | `ref_types.blood`, `run.blood` | `ReferenceOperand.instantiate_for_record -> Result<GridArea, PlacementError>` cross-sheet fixed vs unqualified relative (**F2b-4**). |
+| `reference/transform.rs:1632-1645` (`7b845bb04`) | `ref_transform.blood` | `keeps_second` preserving second-end sheet qualifier on copy/fill while preserving `EXCEL_VS_RUST.md` **#1** (`split_range_ends`) (**F2b-5**, **G2b-7**). |
+| Wave 2b-2 unit tests | `sync_r3_tests.blood` | `D2bSheetRead` + 5 dedicated tests covering `F2b-1..5` and Deviation **#1**. |
+

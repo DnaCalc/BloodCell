@@ -4,9 +4,9 @@
 - **Synced Rust oracle sources:**
   - `$DNACALC_ROOT/crates/calc-value/` (`CONTRACT.md`, `Cargo.toml`, `src/{lib,grid,id,numeric,value,name_case,case_folding,combining_marks}.rs`)
   - `$DNACALC_ROOT/crates/calc-func/src/processor.rs` (`Processor`, `ProcessorUnavailable`)
-- **Synced Rust commit:** `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Synced Rust commit:** `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
 - **Blood toolchain:** `v0.0.25` (verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/std.sig`)
-- **Status:** Approved, Implemented (Chunk 1), & Synced to `278a68fb` (Wave R1).
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
 
 ---
 

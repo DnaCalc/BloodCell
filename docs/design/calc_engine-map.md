@@ -1,19 +1,19 @@
 # `calc_engine` (Incremental + Runtime-Discovered DAG Engine) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 4), & Synced to `278a68fb` (Wave R4)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Status:** Approved, Implemented (Chunk 4), & Synced to `487f6c21` (Deliverable 2b Wave 2b-3)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Target Package:** `pkg/calc_engine` (`namespace calc_engine`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func, calc_fml]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
 - **Companion Pre-Code Audit:** [`docs/design/calc_engine-audit.md`](calc_engine-audit.md)
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
+  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
     crates/calc-engine \
     crates/calc-doc-model
   ```
 
-This map establishes a 100% complete, zero-omission correspondence between every `.rs` file in `crates/calc-engine/src/` (`43` files including Wave R4's `table_waits.rs`), `crates/calc-doc-model/src/` (`34` files), and `crates/calc-engine/tests/` (`7` `.rs` files + `7` capture workbooks / `1,719` targets) and every BloodCell file in `pkg/calc_engine/` (`21` production/manifest files including `table_waits.blood` + `12` test/verify/bench files including `sync_r4_tests.blood`) plus Chunk 4 parity-harness files.
+This map establishes a 100% complete, zero-omission correspondence between every `.rs` file in `crates/calc-engine/src/` (`43` files including Wave R4's `table_waits.rs`), `crates/calc-doc-model/src/` (`34` files), and `crates/calc-engine/tests/` (`7` `.rs` files + `7` capture workbooks / `1,719` targets) and every BloodCell file in `pkg/calc_engine/` (`21` production/manifest files including `table_waits.blood` + `13` test/verify/bench files including `sync_r4_tests.blood` and `sync_d2b_tests.blood`) plus Chunk 4 parity-harness files.
 
 ---
 
@@ -131,7 +131,7 @@ Blood packages share a flat `namespace calc_engine` across sibling `.blood` file
 
 ## 2. Intentional Blood-Native Structural Differences (For Future Rust Diffs)
 
-When translating future upstream commits from `git log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- crates/calc-engine crates/calc-doc-model`, apply these exact rules:
+When translating future upstream commits from `git log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- crates/calc-engine crates/calc-doc-model`, apply these exact rules:
 
 | Rust Pattern in `DnaCalc` | BloodCell `pkg/calc_engine` Equivalent | Translation Rule for Future Commits |
 |---|---|---|
@@ -196,4 +196,19 @@ Once Phase B1 compiles and passes all inline unit tests, Phase B2 executes with 
 | `crates/calc-engine/src/data_table.rs` | `data_table.blood` | Sequential `before_cells` trial walk, per-cell `RAND()` seed, `#REF!` on deleted/array inputs, `#SPILL!` on blocked table formula, `HostFactsTried`, `WhatIf` `subtotal_exclusions` (**E8**). |
 | `crates/calc-engine/src/{recalc.rs, state.rs, edit.rs, spill.rs, structural.rs, contract.rs}` | `recalc.blood`, `state.blood`, `edit.blood`, `spill.blood`, `structural.blood`, `contract.blood` | `starting_value` (`""` for `.None`, `0.0` for `.NotModeled`) (**E1**), `set_environment_from_now_on` (**E2**), `EvalSelection.SinglePass` + `divides_cycles` (**E3**), `dynamic_prerequisites` `cell_count() > 1` dedup (**E6**), `calc_value.f64_larger` (**E7**), `SpillIndex.insert_apart` + `cached_arrays` + `show_held`/`spills_changed`/`mark_valueless_pending` (**E9**), `finish` `left_alone` (**E10**), `EngineState.name_lookups` (**E11**), `cell_by_cell` + `CellAttempt.Kept` + `keep_circular` `cached_arrays`/`#SPILL!` + `only_other_formulas_block` + `work.kept_spread` (**E12**), `SetHiddenRows` selective invalidation + `reads_only_spills_from_above` (**E13**), dynamic `wave_limit(state)` (`32..=1024`) (**E14**), `iteration_changed` skipping `cycle_unmet` (**E15**), `prepare_edit_showing` + `shown_rounded` (**E16**), `SetTables` spill blocking over blanks (**E17**), `reach_new_rows` `:` check + `relocate_formula_sorted` (**E18**). |
 | Wave R4 regression tests (`acceptance.rs`, `kept_results.rs`, `engine_review.rs`, `number-formats-by-number.tsv`) | `sync_r4_tests.blood` *(new, 17 tests)*, `acceptance_tests.blood`, `engine_review_tests.blood`, `recalc_tests.blood` | Covers all 21 Wave R4 items (`D1–D3`, `E1–E18`) + Guardrails `G1`, `G2`, `G4` + `CellAttempt.Kept` regression. |
+
+---
+
+## 6. Deliverable 2b Wave 2b-3 Sync Additions (`278a68fb` → `487f6c21b10b0bd94f058cc0533047cc2b9bef87`)
+
+| Rust `$DNACALC_ROOT` File / Feature | BloodCell File (`pkg/calc_engine/` + `tools/`) | Wave 2b-3 Symbols & Notes |
+|---|---|---|
+| `crates/calc-doc-model/src/definitions.rs:1455-1462` (`c1ebf99a3`) | `model_types.blood`, `model_root.blood`, `tools/parity_driver/engine_captures.blood` | Minimal Campaign 1 `AutoFilter { area, columns, filtered_rows }` (`arrows_alone`), `Table.filter: Option<AutoFilter>` (`G2b-1`), `WorkbookOp.SetAutoFilter`, `Definitions.{filters, auto_filter, set_auto_filter, hidden_rows_count_as_filtered}`, structural `move_auto_filter` (**D2b-1**, **G2b-4**). |
+| `crates/calc-engine/src/state.rs:516-520,1982-1985,2380-2392` (`a5c960faf`, `f72e36b3f`, `7b845bb04`) | `state.blood` | `EngineState.{filter_left, filter_reach, filter_goes, filter_reaches}` (initialized in `new` and preserved in `snapshot_for_save`), `rebuilt_holding_results` preserving `entered` (**E2b-1**, **E2b-4**). |
+| `crates/calc-engine/src/read.rs:3130-3135,3375-3377` (`c1ebf99a3`, `a5c960faf`, `7b845bb04`) | `read.blood` | Lossless `AutoFilter.filtered_rows` union + `hidden_rows_count_as_filtered \|\| filter_left == .Some((sheet, true))` in `live_subtotal_exclusions` (**E2b-1**, **G2b-4**); Unicode `HostFacts.sheet_named` via `catalog_sheet_named` (**E2b-2**). Deviations **#3, #4, #5** untouched (**G2b-7**). |
+| `crates/calc-engine/src/edit.rs:706-713,986-1135` (`c1ebf99a3`, `a5c960faf`, `f72e36b3f`) | `edit.blood` | `last_used_column` (via `sheet_cells_all` + `spills` + `cached_arrays` + `filter_reach`), `readers_of_rows`, `EngineState.rows_hidden_again` (with `dirty_closure`), `EngineState.filter_applied_again`, `rows_shown_otherwise` (`SetAutoFilter`/`SetTables` with `below_header` and `last_used_column`) (**E2b-1**, **G2b-4**). |
+| `crates/calc-engine/src/recalc.rs:1651-1655,9666-9683,9724-9860` (`a5c960faf`, `7b845bb04`) | `recalc.blood` | `begin_with_scope` `filter_left` advance, `try_reuse_unchanged` SUBTOTAL `dependencies` check (**E2b-1**), `priv enum CseProbe { Const \| Array }` + `cell_by_cell` adaptive retry loop (**E2b-3**, **G2b-5**). Deviations **#2, #4, #6** untouched (**G2b-7**). |
+| `crates/calc-engine/src/structural.rs:551-565`, `schedule_trace.rs:12-13` (`7b845bb04`) | `structural.blood`, `contract.blood` | `reach_new_rows` reversed-row ranges `A3:A2` (**E2b-5**); `ScheduleStep.Begin { wave_limit: u32 }` without altering `TraceEvent.Begin` (**E2b-6**, **G2b-5**). |
+| `crates/calc-engine/tests/engine_review.rs:481,545` + Wave 2b-3 regression tests | `engine_review_tests.blood`, `sync_d2b_tests.blood` *(new, 7 tests)* | Updated `SUM(Ja!A2:Ja!B3)` (**E2b-7**, paired with **F2b-5**) and added 7 dedicated tests covering **D2b-1** & **E2b-1..6**. |
+
 

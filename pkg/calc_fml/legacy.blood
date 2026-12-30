@@ -53,8 +53,14 @@ pub fn Place.argument(
         return Place.Value.argument(spelling, index, class, lazy)
     }
     if lazy {
+        // The fallback of IFERROR and IFNA keeps its range: `=ROWS(IFNA(A1,B1:B3))` over #N/A is 3
+        // and shows no `@` (Excel 16.0.20729, engine cases ms-emptybranch-positions and -size).
         return match p {
-            .Array => .Aggregate
+            .Array => if index == 1u64 && (spelling == "IFERROR" || spelling == "IFNA") {
+                .Array
+            } else {
+                .Aggregate
+            }
             other => other
         }
     }
@@ -187,6 +193,7 @@ priv enum ReadbackShape {
     Scalar
     Range
     Array
+    Untold
 }
 
 priv fn shape_reference(range: bool) -> ReadbackShape {
@@ -200,7 +207,7 @@ priv fn shape_intersects(shape: ReadbackShape, admission: Admission) -> Option<b
         (.Range, .IntersectAll) | (.Range, .IntersectReferences) => .Some(true)
         (.Array, .IntersectAll) => .Some(true)
         (.Array, .IntersectReferences) => .Some(false)
-        (_, .Refuse) => .None
+        (.Untold, _) | (_, .Refuse) => .None
     }
 }
 
@@ -356,17 +363,37 @@ priv fn readback_visit(
                     acc
                 }
             }
-            .GroupingExpr => {
-                if !st.indirect {
+            .UnionExpr | .IntersectionExpr => {
+                if st.indirect {
                     return .None
                 }
+                let kids: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, nid)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    match readback_visit(mut st, tree, kids[ki], place, .Lift, depth + 1u64, name_is_range) {
+                        .Some(_) => {}
+                        .None => return .None
+                    }
+                    ki += 1u64
+                }
+                .Untold
+            }
+            .GroupingExpr => {
                 let inner: calc_syntax.SyntaxNodeId = match tree.first_child_node(nid) {
                     .Some(c) => c
                     .None => return .None
                 }
-                match readback_visit(mut st, tree, inner, place, admission, depth + 1u64, name_is_range) {
-                    .Some(v) => v
-                    .None => return .None
+                if st.indirect {
+                    match readback_visit(mut st, tree, inner, place, admission, depth + 1u64, name_is_range) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                } else {
+                    // Several areas are no range that is intersected: `=TYPE((A101,A102))`.
+                    let areas: bool =
+                        tree.node_view(inner).kind == .UnionExpr && admission == .IntersectReferences
+                    let inner_adm: Admission = if areas { .Lift } else { admission }
+                    return readback_visit(mut st, tree, inner, place, inner_adm, depth + 1u64, name_is_range)
                 }
             }
             .CallExpr => match readback_call(mut st, tree, nid, place, depth, name_is_range) {
@@ -570,7 +597,16 @@ priv fn readback_call(
             let under: Place = place.argument(upper, pos, class, lazy)
             let legacy_lp: calc_func.LegacyPlace =
                 calc_func.LegacyPlace.for_grouped_position(params.view_of(), groups, pos)
-            let arg_admission: Admission = if !lazy && legacy_lp.intersects_reference(place == .Array) {
+            // What SWITCH and IFS choose is not intersected where several values are taken:
+            // `=COUNT(SWITCH(ISNA(A1),TRUE,B1:B3,A1))` (Excel 16.0.20729, ms-emptybranch-different).
+            let chosen: bool = match entry.traits().paired_result {
+                .None => false
+                .Odd => (pos % 2u64) == 1u64
+                .EvenAfterSelector => pos >= 2u64 && ((pos % 2u64) == 0u64 || pos + 1u64 == args.len())
+            }
+            let arg_admission: Admission = if chosen && (place == .Aggregate || place == .Array) {
+                .Lift
+            } else if !lazy && legacy_lp.intersects_reference(place == .Array) {
                 .IntersectReferences
             } else if class == .Some(.Value) {
                 under.admission()
@@ -610,6 +646,7 @@ priv fn readback_call(
                     }
                 }
                 .Scalar => .Scalar
+                .Untold => .Untold
             }
             shapes.push(final_shape)
         }
@@ -661,16 +698,30 @@ priv fn readback_call(
                 return .Some(.Array)
             }
         }
+        // One selector over a computed array gives a row of it: `=@INDEX(D1:D3+0,2)` (Excel 16.0.20729,
+        // ms-criteriaform-index). TRIMRANGE gives cells: `=ROW(INDEX(TRIMRANGE(A1:A6),1))` (creator-trim-ref).
+        if args.len() == 2u64
+            && !shapes.is_empty()
+            && shapes[0u64] == .Array
+            && tree.node_view(args[0u64]).kind != .ArrayLiteralExpr
+            && !std.text.contains(std.text.ascii_upper_str(tree.node_text(args[0u64])), "TRIMRANGE(")
+        {
+            return .Some(.Array)
+        }
         if args.is_empty() {
             return .None
         }
         let has_zero: bool = false
         let si: u64 = 1u64
         while si < args.len() {
-            let num: f64 = try {
-                std.num.parse_f64(tree.node_text(args[si]))?
+            let num_opt: Option<f64> = try {
+                .Some(std.num.parse_f64(tree.node_text(args[si]))?)
             } catch {
-                std.Malformed => return .None
+                std.Malformed => .None
+            }
+            let num: f64 = match num_opt {
+                .Some(n) => n
+                .None => if st.indirect { return .None } else { return .Some(.Untold) }
             }
             if st.indirect && num < 1.0 {
                 return .None
@@ -683,14 +734,11 @@ priv fn readback_call(
         return .Some(shape_reference(has_zero))
     }
     if st.indirect {
-        if args.len() < ff.first_count {
-            return .None
+        let base_val: bool = match ff.base(args.len()) {
+            .Some(b) => b
+            .None => return .None
         }
-        let base_idx: u64 = args.len() - ff.first_count
-        if base_idx >= ff.bases.len() {
-            return .None
-        }
-        let is_array: bool = ff.bases[base_idx]
+        let is_array: bool = base_val
         if !is_array {
             let si: u64 = 0u64
             while si < shapes.len() {
@@ -724,24 +772,36 @@ priv fn readback_call(
         }
         return .Some(.Array)
     }
-    if args.len() < ff.first_count {
-        return .None
+    let base_val: bool = match ff.base(args.len()) {
+        .Some(b) => b
+        .None => return .None
     }
-    let base_idx: u64 = args.len() - ff.first_count
-    if base_idx >= ff.bases.len() {
-        return .None
-    }
-    if ff.bases[base_idx] {
+    if base_val {
         return .Some(.Array)
     }
     let pi: u64 = 0u64
     while pi < shapes.len() {
-        if shapes[pi] != .Scalar && pi < ff.positions.len() && ff.positions[pi] {
-            return .None
+        if shapes[pi] != .Scalar && calc_func.file_form_lifts_range(entry, ff, pi) {
+            // XLOOKUP gives one cell or a row of its return array as its two arrays lie, which isn't asked here.
+            if pi > 0u64 && calc_func.file_shape_rule(upper) == .LookupRange {
+                return .Some(.Untold)
+            }
+            return .Some(if shapes[pi] == .Untold || lazy { .Untold } else { .Array })
         }
         pi += 1u64
     }
-    .Some(.Scalar)
+    let has_untold: bool = false
+    if lazy {
+        let ui: u64 = 0u64
+        while ui < shapes.len() {
+            if shapes[ui] == .Untold {
+                has_untold = true
+                break
+            }
+            ui += 1u64
+        }
+    }
+    .Some(if lazy && has_untold { .Untold } else { .Scalar })
 }
 
 /// Whether `nid` is a call of `OFFSET` or `INDIRECT`, whose result is a reference.

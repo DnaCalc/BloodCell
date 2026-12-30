@@ -1,7 +1,7 @@
 # `calc_fml` (Formula Reference Binding, Compiler & Evaluator) — Pre-Code Complication Audit
 
-- **Status:** Approved, Implemented (Chunk 3), & Synced to `278a68fb` (Wave R3)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Status:** Approved, Implemented (Chunk 3), & Synced to `487f6c21` (Deliverable 2b Wave 2b-2)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`; verified against `/home/antigravity/.blood/toolchains/v0.0.25/share/skill/{std.sig,pkg.sig}` and `blood guide`)
 - **BloodCell Target Package:** `pkg/calc_fml` (`namespace calc_fml`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
 - **Scope:**
@@ -506,3 +506,17 @@ Synced `45` upstream commits across `crates/calc-fml` (**F1–F15**) + Critic Gu
 - **Bucket 2 — Blood-Native Upgrades (`F6`, `G1`):**
   - **G1 (`sheet_read.blood`):** Added defaulted companion service `pub service SheetReadyRead default SheetReadyRead.None` returning sparse `AreaReadOutcome` (preventing dense whole-column OOM and avoiding churn across all 19 `SheetRead` layers).
   - **F6 (`cfdd7eda1`):** BloodCell's capability-typed `needs { ... }` keeps nested `evaluate_slice` calls isolated without Rust's debug TLS guard.
+
+---
+
+## 8. Deliverable 2b Wave 2b-2 Sync Audit Addendum (`278a68fb` → `487f6c21b10b0bd94f058cc0533047cc2b9bef87`)
+
+Synced `8` upstream commits across `crates/calc-fml` (**F2b-1..5**) + Critic Guardrails **G2b-2**, **G2b-3**, **G2b-6**, **G2b-7**, preserving `docs/deviations/EXCEL_VS_RUST.md` **#1** (`ref_transform.blood:3114-3140` `split_range_ends` R1C1→A1 trim-range fix):
+- **Bucket 1 — Essential Excel Invariants (`F2b-1..5`):**
+  - **F2b-1 (`7b845bb04`) + Guardrails G2b-2, G2b-3:** Added `Instruction.LazyCall.fallback_reference: bool` (`plan.blood`, hashed in `std.Hash`), per-argument `place_for_argument(place, target, li)` lowering in `lowering_call` (`compile.blood`, fixing `G2b-2`), `PendingLazy.range_fallback: bool` and `FrameResume.Lazy.fallback_reference: bool` (`run.blood`), returning un-materialized fallback references for tail `LAMBDA` `IFERROR`/`IFNA` and preserving blank cells in `lazy_finish` (`ms-emptybranch-*`).
+  - **F2b-2 (`7b845bb04`):** Generalized `lowering_named_span` via recursive `lowering_span_of_name(depth)` (`compile.blood`) unwrapping `GroupingExpr`, shadowing-checking only at `depth == 0`, following chained defined names (`depth < MAX_NAME_NESTING`) without recording intermediate name uses, and accepting both `SheetSpan3DReferenceExpr` and `RangeExpr` (`spanwrap-functions`).
+  - **F2b-3 (`7b845bb04`, `15a13c6bd`, `87fab80e4`, `74d800aed`) + Guardrail G2b-6:** Legacy `@` readback overhaul (`legacy.blood`): `IFERROR`/`IFNA` arg 1 staying `Place.Array`, `ReadbackShape.Untold`, `UnionExpr`/`IntersectionExpr`/`GroupingExpr` readback, `SWITCH`/`IFS` `paired_result` lifting, 2-arg `INDEX` computed-array check excluding `TRIMRANGE(`, `ff.base(args.len())` (**C2b-1**), and `LookupRange` (`XLOOKUP`) returning `.Untold` to preserve `@XLOOKUP` on re-entry.
+  - **F2b-4 (`7b845bb04`):** `ReferenceOperand.instantiate_for_record` (`ref_types.blood`, `run.blood`) returns `Result<GridArea, PlacementError>` directly (removing `dc-bto1m` `NotModelled`): unqualified relative refs move over `records.sheet()` while explicit cross-sheet refs stay fixed (`ms-dbcriteria-*`).
+  - **F2b-5 (`7b845bb04`) + Guardrail G2b-7:** Updated `keeps_second` (`ref_transform.blood`) so copy/fill preserves second-end sheet qualifiers (`=SUM(Data!B1:Data!B2)` → `=SUM(Data!B2:Data!B3)`), keeping Deviation **#1** (`split_range_ends`) intact.
+- **Bucket 2 Perf (Deferred to Deliverable 3) & Bucket 3 Excluded:** `numbers.rs:52-56` (`name_bindings.is_empty()` **P8 addendum**) deferred to Deliverable 3; `dc-h25d7` Fast-Calc/Gradients/Goal-Seek (`allows.rs`, `slopes.rs`, `UserFunctionEffects` watching/asked/withholding/beyond) excluded from Campaign 1.
+

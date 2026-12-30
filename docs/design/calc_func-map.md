@@ -1,19 +1,19 @@
 # `calc_func` (Worksheet Function Bank & Catalogue) — Rust ↔ BloodCell Sync Map
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Package:** `pkg/calc_func` (`caps: []`, zero `unsafe`, zero FFI, WASM32-clean, `deps: [calc_value, calc_soft87, calc_syntax]`, `test_deps: [verify]`)
-- **Status:** Approved, Implemented (Chunk 2), & Synced to `278a68fb` (Wave R2)
+- **Status:** Approved, Implemented (Chunk 2), & Synced to `487f6c21` (Deliverable 2b Wave 2b-1)
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 278a68fb4147d0d954cb6c0c8b82d635f5a2d31e..HEAD -- \
+  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
     crates/calc-catalogue \
     crates/calc-func \
     crates/calc-func/function-sweep.tsv
   ```
 
-This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log 278a68fb..HEAD` updates translate cleanly.
+This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log 487f6c21..HEAD` updates translate cleanly.
 
 ---
 
@@ -364,3 +364,15 @@ If a future `$DNACALC_ROOT` commit re-records `r1`/`r2` with an attested `invoca
 | `calc-func/src/call.rs`, `catalogue/{aggregate,conditional}.rs` (`5c50db974`, `098fb00b7`) | `services.blood`, `kit_aggregate.blood`, `fam_conditional.blood` | `CellReader.read_ready_area(area)` + `open_cells` / `open_rows` / `areas_between` excluded-row fallback (**X8**, **G1**). |
 | `calc-func/src/catalogue/{database,kit,arrays}.rs` (`f54b7d107`) | `fam_database.blood`, `kit.blood`, `fam_arrays.blood` | `database_ready` binary-halving + `read_column` fallback across all `D*` functions (**X9**). |
 | `calc-func/src/{format/calendars, ported/depreciation_family, catalogue/*, ported/*}.rs` (`f5bf73c9c`) | `fin_depreciation.blood`, `format_datetime.blood`, `format_engine.blood`, `fam_{rounding,random}.blood`, `dist_{beta_inv,discrete,hypothesis}.blood`, `eng_complex.blood`, `stats_ets.blood` | Zero system `libm` (`calc_soft87.{exp_portable, crt_exp, crt_sin, crt_cos}`) + `calc_value.{f64_larger, f64_smaller, f64_whole_power}` (**X5**). |
+
+---
+
+## 7. Deliverable 2b Wave 2b-1 Sync Additions (`278a68fb` → `487f6c21b10b0bd94f058cc0533047cc2b9bef87`)
+
+| Upstream Rust File / Feature | BloodCell File (`pkg/calc_func/`) | Wave 2b-1 Symbols & Notes |
+|---|---|---|
+| `calc-catalogue/src/lib.rs:161-168` (`15a13c6bd`) | `catalogue_types.blood` | `FunctionFileForm.base(form, count) -> Option<bool>` (**C2b-1**). |
+| `calc-func/src/catalogue/host_facts.rs:324-331` (`7b845bb04`) | `fam_host_facts.blood` | Multi-area cross-sheet `CELL("address", ref)` qualifies only the first area (**C2b-2**). |
+| `calc-func/src/format/cell_info.rs` (`7b845bb04`) | `cell_info.blood` | `CellInfoToken.Escaped { ch: u32 }`, trailing scaling comma rule in `ci_number_class`, 2-section color rule in `cell_info_classify` (**C2b-3**, **G2b-5**). |
+| Wave 2b-1 unit tests | `sync_r2_tests.blood` | 3 dedicated tests (`R2bHostFacts` + `C2b-1..3` incl. all 7 new `cell_info_classify` cases). |
+

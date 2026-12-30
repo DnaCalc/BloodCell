@@ -1,14 +1,14 @@
 # `calc_ffi` (Layered C ABI — Layers 1, 2, 3 & BloodCell Edition CLI Branding) — Pre-Code Complication Audit
 
-- **Status:** Approved, Implemented (Chunk 5), & Synced to `278a68fb` (Wave R5)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `278a68fb4147d0d954cb6c0c8b82d635f5a2d31e` (`master`, `2026-12-29T18:08:42+02:00`; synced from `77ec2d12ff138f566a396ca492e795b833f336f1`; strictly read-only)
+- **Status:** Approved, Implemented (Chunk 5), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`; strictly read-only)
 - **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`; empirically verified via `blood guide ffi`, `blood build --help`, `v0.0.25/share/skill/std.sig`, and live full-stack `cdylib`/`staticlib`/`calc_x87_hw` probes)
 - **BloodCell Target Package:** `pkg/calc_ffi` (`namespace calc_ffi`, `entry: "calc_ffi.main"`, `caps: [.Clock, .Env, .Stdio, .Tty, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_x87_hw (allow_ffi: true), calc_syntax, calc_func, calc_fml, calc_engine]`; all 6 pure core crates remain `caps: []` with zero `ffi`)
 - **Build Outputs:**
   1. Shared library (`--emit cdylib --emit-header target/blood/dnacalc_blood.h --rt-prefix dnacalc_rt -o target/blood/libdnacalc.so`)
   2. Static library (`--emit staticlib --rt-prefix dnacalc_rt -o target/blood/libdnacalc.a`)
   3. Branded CLI binary (`blood build calc_ffi.main --release -o target/blood/dnacalc` implementing `docs/specs/EDITION_BRANDING.md` §3.4 `--version` / `--about` / `--help`)
-- **Upstream Scope Audited Directly on Disk (`$DNACALC_ROOT` @ `278a68fb`):**
+- **Upstream Scope Audited Directly on Disk (`$DNACALC_ROOT` @ `487f6c21`):**
   - `crates/calc-ffi-functions/` (Layer 1): `dnacalc_functions.h` (155 L), `src/{lib,value,direct,fpu,page}.rs` (1,569 L), `tests/{settings,text}.rs` (309 L) — **14** native `dna_*` symbols (+ 2 `wasm32`-only `dna_memory*`, + 7 `static inline` C helpers)
   - `crates/calc-ffi-formulas/` (Layer 2): `dnacalc_formulas.h` (57 L), `src/{lib,session}.rs` (789 L) — **17** native `dna_*` symbols (+ 1 `wasm32`-only `dna_define_number`)
   - `crates/calc-formula-kernel/src/` (Layer 2/3 shared FFI logic): `display.rs` (363 L), `entry.rs` (425 L), `parts.rs` (555 L), `references.rs` (210 L), `result.rs` (770 L), `lib.rs` (9 L)
