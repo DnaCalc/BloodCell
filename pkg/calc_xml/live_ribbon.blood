@@ -1,0 +1,553 @@
+/// Stateful Office RibbonX callback projection and invalidation state machine.
+///
+/// Pure value-typed `LiveRibbon` (`Discard`, zero `RefCell`, zero `Shared`, zero `unsafe`) paired
+/// with a monomorphized `AskRibbon` trait that receives `mut ribbon: LiveRibbon` so callbacks may
+/// synchronously invoke `ribbon.invalidate(...)` during `snapshot()` with compile-time borrow safety.
+namespace calc_xml
+
+/// Attribute set on an unopened dynamic menu in `LiveRibbon.snapshot`.
+pub const RIBBON_FILLS: str = "fillsOnOpen"
+
+/// A question sent to one of an add-in's RibbonX callbacks.
+@derive(Eq, Show)
+pub struct RibbonQuestion {
+    pub id: str
+    pub tag: str
+    pub getter: str
+    pub callback: str
+    pub index: Option<u64>
+    pub image: Option<str>
+}
+
+/// What the add-in answered, as attribute text. `.Ok(.None)` leaves the control as its XML says.
+@derive(Eq, Show)
+pub enum RibbonAnswer {
+    Ok(Option<str>)
+    Err(str)
+}
+
+/// How a person used a control.
+@derive(Eq, Show)
+pub enum RibbonInput {
+    Click
+    Toggle(bool)
+    Text(str)
+    Select(u64)
+}
+
+/// An argument delivered to a control's callback after the control itself.
+@derive(Eq, Show)
+pub enum RibbonArgument {
+    Bool(bool)
+    Text(str)
+    Number(u64)
+}
+
+/// The callback invocation synthesized when a person uses a control.
+@derive(Eq, Show)
+pub struct RibbonCall {
+    pub callback: str
+    pub arguments: Vec<RibbonArgument>
+}
+
+/// Carries a question to the add-in / host. Receives `mut ribbon: LiveRibbon` directly so a
+/// callback may synchronously invoke `ribbon.invalidate(...)` mid-`snapshot()`.
+pub trait AskRibbon {
+    fn ask(mut a: Self, mut ribbon: LiveRibbon, question: RibbonQuestion) -> RibbonAnswer
+}
+
+priv const RIBBON_GETTERS: [(str, str); 15] = [
+    ("getLabel", "label"),
+    ("getVisible", "visible"),
+    ("getEnabled", "enabled"),
+    ("getPressed", "pressed"),
+    ("getText", "text"),
+    ("getTitle", "title"),
+    ("getScreentip", "screentip"),
+    ("getSupertip", "supertip"),
+    ("getKeytip", "keytip"),
+    ("getSelectedItemIndex", "selectedItemIndex"),
+    ("getSelectedItemID", "selectedItemID"),
+    ("getSize", "size"),
+    ("getShowLabel", "showLabel"),
+    ("getShowImage", "showImage"),
+    ("getImage", "image"),
+]
+
+@derive(Eq, Hash)
+priv struct RibbonAnswerKey {
+    id: str
+    getter: str
+    index: Option<u64>
+}
+
+/// The live ribbon state of one loaded add-in.
+pub struct LiveRibbon {
+    priv definition: RibbonDocument
+    priv answers: Map<RibbonAnswerKey, RibbonAnswer>
+    priv pictures: Map<str, Option<str>>
+    priv set: Map<str, (str, str)>
+    priv opened: Set<str>
+    priv again: Set<str>
+    priv revision: u64
+}
+
+priv fn ribbon_is_off(el: RibbonElement, name: str) -> bool {
+    match el.attribute(name) {
+        .Some(v) => v == "false" || v == "0",
+        .None => false,
+    }
+}
+
+priv fn ribbon_is_on(el: RibbonElement, name: str) -> bool {
+    match el.attribute(name) {
+        .Some(v) => v == "true" || v == "1",
+        .None => false,
+    }
+}
+
+priv fn picture_attribute(answer: str) -> str {
+    if std.text.starts_with(answer, "data:") { "image" } else { "imageMso" }
+}
+
+priv fn getter_of(attribute: str) -> Option<str> {
+    for i in 0u64..15u64 {
+        if RIBBON_GETTERS[i].1 == attribute {
+            return .Some(RIBBON_GETTERS[i].0)
+        }
+    }
+    .None
+}
+
+/// Strict unsigned decimal parser for `getItemCount` (`0..=1000`, matching Rust `str::parse::<usize>()`).
+priv fn parse_item_count(s: str) -> Option<u64> {
+    let start: u64 = if s.len() > 0 && s.byte(0) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 1000u64 {
+            return .None
+        }
+    }
+    .Some(val)
+}
+
+/// Creates a `LiveRibbon` from its parsed XML `definition`.
+pub fn LiveRibbon.new(move definition: RibbonDocument) -> LiveRibbon {
+    LiveRibbon {
+        definition,
+        answers: Map.new(),
+        pictures: Map.new(),
+        set: Map.new(),
+        opened: Set.new(),
+        again: Set.new(),
+        revision: 0u64,
+    }
+}
+
+/// Borrows the add-in's original XML ribbon definition.
+pub fn LiveRibbon.definition(r: LiveRibbon) -> view RibbonDocument from { r } {
+    r.definition
+}
+
+/// Monotonic revision counter bumped on every invalidation, menu open, or user state change.
+pub fn LiveRibbon.revision(r: LiveRibbon) -> u64 {
+    r.revision
+}
+
+priv fn LiveRibbon.changed(mut r: LiveRibbon) {
+    r.revision = r.revision.wrapping_add(1u64)
+}
+
+/// `IRibbonUI.Invalidate` (`.None`) or `InvalidateControl` (`.Some(id)`).
+pub fn LiveRibbon.invalidate(mut r: LiveRibbon, id: Option<str>) {
+    r.changed()
+    match id {
+        .Some(target) => {
+            r.answers.retain({ k, _ => k.id != target })
+            r.opened.retain({ known => known != target })
+            r.again.retain({ known => known != target })
+        },
+        .None => {
+            r.answers.clear()
+            r.opened.clear()
+            r.again.clear()
+        },
+    }
+}
+
+priv fn collect_opened_menus(
+    el: RibbonElement,
+    found: bool,
+    menu: str,
+    mut asked: Vec<str>,
+) {
+    let own = match el.id() {
+        .Some(id) => id == menu,
+        .None => false,
+    }
+    let dynamic = el.kind is .DynamicMenu
+    if (own && dynamic && ribbon_is_on(el, RIBBON_FILLS))
+        || ((own || (found && !dynamic)) && ribbon_is_on(el, "invalidateContentOnDrop"))
+    {
+        if el.id() is .Some(id) {
+            asked.push(id.to_owned())
+        }
+    }
+    let next_found = own || (found && !dynamic)
+    for i in 0u64..el.children.len() {
+        collect_opened_menus(el.children[i], next_found, menu, mut asked)
+    }
+}
+
+priv fn is_list_getter(getter: str) -> bool {
+    getter == "getContent"
+        || getter == "getItemCount"
+        || getter == "getItemID"
+        || getter == "getItemLabel"
+}
+
+/// Marks a menu (or context menu) as about to open, scheduling dynamic content / list re-queries.
+/// Returns whether any control will be asked.
+pub fn LiveRibbon.opens(mut r: LiveRibbon, shown: RibbonDocument, menu: str) -> bool {
+    let asked: Vec<str> = []
+    collect_opened_menus(shown.root, false, menu, mut asked)
+    if asked.len() == 0 {
+        return false
+    }
+    for i in 0u64..asked.len() {
+        let _ = r.opened.insert(asked[i].clone())
+    }
+    r.answers.retain({ k, _ => !(is_list_getter(k.getter) && asked.contains(k.id)) })
+    r.changed()
+    true
+}
+
+/// Evaluates the ribbon as currently shown plus any callback error messages.
+pub fn LiveRibbon.snapshot<A: AskRibbon>(
+    mut r: LiveRibbon,
+    mut asker: A,
+) -> (RibbonDocument, Vec<str>) {
+    let document = r.definition.clone()
+    let errors: Vec<str> = []
+    let loader: Option<str> = match document.root.attribute("loadImage") {
+        .Some(name) => {
+            if name.len() > 0 { .Some(name.to_owned()) } else { .None }
+        },
+        .None => .None,
+    }
+    r.project(mut document.root, loader, mut asker, mut errors)
+    (document, errors)
+}
+
+priv fn LiveRibbon.project<A: AskRibbon>(
+    mut r: LiveRibbon,
+    mut element: RibbonElement,
+    loader: Option<str>,
+    mut asker: A,
+    mut errors: Vec<str>,
+) {
+    if element.id() is .Some(id_view) {
+        let id = id_view.to_owned()
+        if r.set.get_view(id) is .Some(entry) {
+            element.set_attribute(entry.0.clone(), entry.1.clone())
+        }
+        for i in 0u64..15u64 {
+            let getter = RIBBON_GETTERS[i].0
+            let attr = RIBBON_GETTERS[i].1
+            match r.answer(element, id, getter, .None, mut asker) {
+                .Ok(.Some(value)) => {
+                    let target_attr = if getter == "getImage" {
+                        picture_attribute(value)
+                    } else {
+                        attr
+                    }
+                    element.set_attribute(target_attr, value)
+                },
+                .Ok(.None) => {},
+                .Err(error) => {
+                    // Without its picture a control still shows its label.
+                    if getter != "getImage" {
+                        errors.push("${id} ${getter}: ${error}")
+                        element.set_attribute("enabled", "false")
+                    }
+                },
+            }
+        }
+        if !ribbon_is_off(element, "visible") {
+            let filled: Result<(), str> = match element.kind {
+                .DropDown | .ComboBox => r.fill_items(mut element, id, mut asker),
+                .DynamicMenu => r.fill_content(mut element, id, mut asker),
+                _ => .Ok(()),
+            }
+            if filled is .Err(error) {
+                errors.push("${id}: ${error}")
+                element.set_attribute("enabled", "false")
+            }
+        }
+    }
+    // live_ribbon.rs:206-216: loadImage runs outside `if let Some(id)` and before `is_off("visible")`.
+    if loader is .Some(loader_cb) {
+        let img_opt: Option<str> = match element.attribute("image") {
+            .Some(image) => {
+                if !std.text.starts_with(image, "data:") {
+                    .Some(image.to_owned())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        if img_opt is .Some(name) {
+            let picture: Option<str> = match r.pictures.get_view(name) {
+                .Some(known) => known.to_owned(),
+                .None => {
+                    let q = RibbonQuestion {
+                        id: "",
+                        tag: "",
+                        getter: "loadImage",
+                        callback: loader_cb.clone(),
+                        index: .None,
+                        image: .Some(name.clone()),
+                    }
+                    let pic = match A.ask(mut asker, mut r, q) {
+                        .Ok(opt) => opt,
+                        .Err(_) => .None,
+                    }
+                    r.pictures.insert(name, pic.clone())
+                    pic
+                },
+            }
+            if picture is .Some(pic) {
+                let target_attr = picture_attribute(pic)
+                element.set_attribute(target_attr, pic)
+            }
+        }
+    }
+    if ribbon_is_off(element, "visible") {
+        return
+    }
+    for i in 0u64..element.children.len() {
+        if !(element.children[i].kind is .Item) {
+            r.project(mut element.children[i], loader, mut asker, mut errors)
+        }
+    }
+}
+
+priv fn LiveRibbon.answer<A: AskRibbon>(
+    mut r: LiveRibbon,
+    element: RibbonElement,
+    id: str,
+    getter: str,
+    index: Option<u64>,
+    mut asker: A,
+) -> RibbonAnswer {
+    let callback = match element.attribute(getter) {
+        .Some(name) => {
+            if name.len() > 0 { name.to_owned() } else { return .Ok(.None) }
+        },
+        .None => return .Ok(.None),
+    }
+    let key = RibbonAnswerKey { id: id.clone(), getter: getter.clone(), index }
+    if r.answers.get_view(key) is .Some(known) {
+        return known.to_owned()
+    }
+    let rev = r.revision
+    let tag = match element.attribute("tag") {
+        .Some(t) => t.to_owned(),
+        .None => "",
+    }
+    let q = RibbonQuestion { id: id.clone(), tag, getter: getter.clone(), callback, index, image: .None }
+    let ans = A.ask(mut asker, mut r, q)
+    if r.revision == rev {
+        r.answers.insert(key, ans.clone())
+    }
+    ans
+}
+
+priv fn LiveRibbon.fill_items<A: AskRibbon>(
+    mut r: LiveRibbon,
+    mut element: RibbonElement,
+    id: str,
+    mut asker: A,
+) -> Result<(), str> {
+    // live_ribbon.rs:243: checks `.is_none()` (NOT empty), so getItemCount="" yields an error.
+    if element.attribute("getItemCount") is .None {
+        return .Ok(())
+    }
+    let count_ans = r.answer(element, id, "getItemCount", .None, mut asker)
+    let count_opt: Option<u64> = match count_ans {
+        .Err(e) => return .Err(e),
+        .Ok(.Some(v)) => parse_item_count(v),
+        .Ok(.None) => .None,
+    }
+    let .Some(count) = count_opt else {
+        return .Err("getItemCount must return an integer from 0 to 1000")
+    }
+    let items: Vec<RibbonElement> = Vec.with_capacity(count)
+    for index in 0u64..count {
+        let named = match r.answer(element, id, "getItemID", .Some(index), mut asker) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(err) => return .Err("getItemID(${index}): ${err}"),
+        }
+        let label = match r.answer(element, id, "getItemLabel", .Some(index), mut asker) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(err) => return .Err("getItemLabel(${index}): ${err}"),
+        }
+        let item_id = if named.len() == 0 { "${index}" } else { named }
+        items.push(RibbonElement.item(item_id, label))
+    }
+    let old = std.mem.replace(mut element.children, move items)
+    for i in 0u64..old.len() {
+        if !(old[i].kind is .Item) {
+            element.children.push(old[i].clone())
+        }
+    }
+    .Ok(())
+}
+
+priv fn LiveRibbon.fill_content<A: AskRibbon>(
+    mut r: LiveRibbon,
+    mut element: RibbonElement,
+    id: str,
+    mut asker: A,
+) -> Result<(), str> {
+    // live_ribbon.rs:266: checks `is_none_or(is_empty)`, so getContent="" returns Ok(()).
+    match element.attribute("getContent") {
+        .None => return .Ok(()),
+        .Some(v) => {
+            if v.len() == 0 {
+                return .Ok(())
+            }
+        },
+    }
+    if !r.opened.contains(id) {
+        element.set_attribute(RIBBON_FILLS, "true")
+        return .Ok(())
+    }
+    let ans = r.answer(element, id, "getContent", .None, mut asker)
+    let key = RibbonAnswerKey { id: id.clone(), getter: "getContent", index: .None }
+    if !r.answers.contains(key) {
+        // Re-entrant invalidation during callback: keep content for currently open menu,
+        // and mark `again` so the next open refreshes it.
+        r.answers.insert(key, ans.clone())
+        if r.opened.insert(id.clone()) {
+            let _ = r.again.insert(id.clone())
+        }
+    }
+    if r.again.contains(id) {
+        element.set_attribute("invalidateContentOnDrop", "true")
+    }
+    match ans {
+        .Err(e) => return .Err(e),
+        .Ok(.Some(xml_text)) => {
+            if !is_all_unicode_whitespace(xml_text) {
+                match RibbonElement.parse_menu(xml_text) {
+                    .Ok(menu) => element.children = menu.children,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        },
+        .Ok(.None) => {},
+    }
+    .Ok(())
+}
+
+/// Finds control `id` in `el` unless it or an ancestor is disabled, hidden, or an inactive `TabSet`.
+priv fn ribbon_available(
+    el: RibbonElement,
+    id: str,
+    in_table: bool,
+) -> Option<view RibbonElement> from { el } {
+    if (el.kind is .TabSet && !(el.is_table_tab_set() && in_table))
+        || ribbon_is_off(el, "enabled")
+        || ribbon_is_off(el, "visible")
+    {
+        return .None
+    }
+    if el.id() is .Some(own_id) {
+        if own_id == id {
+            return .Some(el)
+        }
+    }
+    for i in 0u64..el.children.len() {
+        if ribbon_available(el.children[i], id, in_table) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Handles a person's interaction with control `id` in `shown`, updating cached state and
+/// returning the `RibbonCall` to invoke on the add-in.
+pub fn LiveRibbon.used(
+    mut r: LiveRibbon,
+    shown: RibbonDocument,
+    id: str,
+    move input: RibbonInput,
+    in_table: bool,
+) -> Result<RibbonCall, str> {
+    let .Some(element) = ribbon_available(shown.root, id, in_table) else {
+        return .Err("The ribbon control is unavailable")
+    }
+    let cb_attr: str = ""
+    let set_pair: Option<(str, str)> = .None
+    let arguments: Vec<RibbonArgument> = []
+    match (element.kind, input) {
+        (.Button, .Click) => {
+            cb_attr = "onAction"
+        },
+        (.ToggleButton | .CheckBox, .Toggle(pressed)) => {
+            cb_attr = "onAction"
+            let text_val = if pressed { "true" } else { "false" }
+            set_pair = .Some(("pressed", text_val))
+            arguments.push(RibbonArgument.Bool(pressed))
+        },
+        (.ComboBox | .EditBox, .Text(text)) => {
+            cb_attr = "onChange"
+            set_pair = .Some(("text", text.clone()))
+            arguments.push(RibbonArgument.Text(text))
+        },
+        (.DropDown, .Select(index)) => {
+            let .Some(item) = element.nth_child_of(.Item, index) else {
+                return .Err("The ribbon choice is no longer available")
+            }
+            let .Some(item_id) = item.id() else {
+                return .Err("The ribbon choice is no longer available")
+            }
+            cb_attr = "onAction"
+            set_pair = .Some(("selectedItemIndex", "${index}"))
+            arguments.push(RibbonArgument.Text(item_id.to_owned()))
+            arguments.push(RibbonArgument.Number(index))
+        },
+        _ => return .Err("The input does not match the ribbon control"),
+    }
+    if set_pair is .Some((name, value)) {
+        if getter_of(name) is .Some(getter) {
+            let key = RibbonAnswerKey { id: id.clone(), getter, index: .None }
+            let _ = r.answers.modify(key, { ans => ans = .Ok(.Some(value.clone())) })
+        }
+        if name == "selectedItemIndex" {
+            let sel_key = RibbonAnswerKey { id: id.clone(), getter: "getSelectedItemID", index: .None }
+            let _ = r.answers.remove(sel_key)
+        }
+        r.set.insert(id.clone(), (name, value))
+        r.changed()
+    }
+    let callback = match element.attribute(cb_attr) {
+        .Some(cb) => {
+            if cb.len() > 0 { cb.to_owned() } else { return .Err("This ribbon control has no callback") }
+        },
+        .None => return .Err("This ribbon control has no callback"),
+    }
+    .Ok(RibbonCall { callback, arguments })
+}

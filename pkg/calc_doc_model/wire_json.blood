@@ -1,0 +1,318 @@
+// The JSON layer of the wire codec: parses JSON via `std.json.Pull.with_surrogates(bytes, .Reject)`
+// into a tree that keeps every object member in source order (duplicates included, including
+// JSON-escaped duplicate keys via `Pull.next_field_key_bytes`), plus exact u64 classification via
+// `Pull.read_raw()`, lone-member readers, strict field readers, and lowercase hex / UTF-16 helpers.
+// Mirrors $DNACALC_ROOT/crates/calc-doc-model/src/wire/json.rs.
+
+namespace calc_doc_model
+
+/// A parsed JSON value. Decimal integers fitting `u64` are kept in `Unsigned`;
+/// all other valid JSON numbers are recorded as `OtherNumber`.
+priv enum WireNode {
+    Null
+    Bool(bool)
+    Unsigned(u64)
+    OtherNumber
+    Text(str)
+    Array(Vec<WireNode>)
+    Object(Vec<(str, WireNode)>)
+}
+
+/// Classifies an already RFC-8259-validated raw JSON number token into `Unsigned(u64)` or `OtherNumber`.
+priv fn wire_classify_number(raw: [u8]) -> WireNode {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .OtherNumber
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        if b < '0' || b > '9' {
+            return .OtherNumber
+        }
+        let d: u64 = (b - '0').to_u64()
+        let next: u64 = try {
+            let scaled: u64 = std.u64.checked_mul(acc, 10u64)?
+            std.u64.checked_add(scaled, d)?
+        } catch {
+            std.Overflow => return .OtherNumber
+        }
+        acc = next
+    }
+    .Unsigned(acc)
+}
+
+/// Recursive pull parser keeping duplicate object keys in source order.
+/// Uses a scope-ending `match p.next_field_key_bytes(mut scratch)?` so `kb`'s borrow from
+/// `{ p, scratch }` ends BEFORE recursing into `wire_parse_node_pull(mut p, mut scratch)?`.
+priv fn wire_parse_node_pull(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+) -> WireNode fails { std.json.Bad, std.Malformed } {
+    let kind: std.json.Kind = p.peek_kind()?
+    match kind {
+        .Null => {
+            p.read_null()?
+            .Null
+        }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => {
+            let raw: [u8] = p.read_raw()?
+            wire_classify_number(raw)
+        }
+        .Str => .Text(p.read_str()?)
+        .Array => {
+            p.enter_array()?
+            let items: Vec<WireNode> = []
+            while p.next_elem_kind()? is .Some(_) {
+                items.push(wire_parse_node_pull(mut p, mut scratch)?)
+            }
+            .Array(move items)
+        }
+        .Object => {
+            p.enter_object()?
+            let members: Vec<(str, WireNode)> = []
+            loop {
+                let key_opt: Option<str> = match p.next_field_key_bytes(mut scratch)? {
+                    .Some(kb) => .Some(std.text.from_utf8_slice(kb)?)
+                    .None => .None
+                }
+                // `kb`'s borrow from `{ p, scratch }` has ended here; safe to recurse:
+                match move key_opt {
+                    .Some(key) => {
+                        let val: WireNode = wire_parse_node_pull(mut p, mut scratch)?
+                        members.push((move key, move val))
+                    }
+                    .None => break
+                }
+            }
+            .Object(move members)
+        }
+    }
+}
+
+/// Parses one JSON value from `bytes`. Trailing bytes, empty input, invalid UTF-8,
+/// unpaired surrogate escapes, and nesting deeper than `std.json.MAX_DEPTH` (128) fail `DecodeError.Syntax`.
+priv fn wire_parse_json(bytes: [u8]) -> WireNode fails { DecodeError } {
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail .Syntax { detail: "invalid UTF-8" }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let root: WireNode = try {
+        wire_parse_node_pull(mut p, mut scratch)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let b: std.json.Bad = std.json.Bad { at, field, expected, found }
+            let detail: str = b.format()
+            fail .Syntax {
+                detail: if detail.is_empty() { "malformed JSON" } else { move detail },
+            }
+        }
+        std.Malformed { at } => {
+            fail .Syntax { detail: "invalid UTF-8 in JSON string at byte $at" }
+        }
+    }
+    if !p.at_end() {
+        fail .Syntax { detail: "trailing characters after JSON value" }
+    }
+    root
+}
+
+priv fn wire_malformed(at: str, expected: str) -> DecodeError {
+    .Malformed { at: at.clone(), expected: expected.clone() }
+}
+
+/// The path of the member `name` of the object at `at`.
+priv fn wire_path(at: str, name: str) -> str {
+    "$at.$name"
+}
+
+priv fn wire_as_text(node: WireNode, at: str) -> str fails { DecodeError } {
+    match node {
+        .Text(text) => text.clone()
+        _ => fail wire_malformed(at, "a string")
+    }
+}
+
+priv fn wire_as_unsigned(node: WireNode, at: str) -> u64 fails { DecodeError } {
+    match node {
+        .Unsigned(v) => v
+        _ => fail wire_malformed(at, "an integer from 0 to 18446744073709551615")
+    }
+}
+
+/// Reads member `name` of object `node` before checking other members, so format/capability/version
+/// are judged before unknown fields. Fails `Malformed`, `MissingField`, or `DuplicateField`.
+priv fn wire_lone_member(
+    node: WireNode,
+    at: str,
+    name: str,
+) -> view WireNode from { node } fails { DecodeError } {
+    match node {
+        .Object(members) => {
+            let found_idx: Option<u64> = .None
+            for i in 0u64..members.len() {
+                if members[i].0 == name {
+                    if found_idx is .Some(_) {
+                        fail .DuplicateField { at: at.clone(), field: name.clone() }
+                    }
+                    found_idx = .Some(i)
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .MissingField { at: at.clone(), field: name.clone() }
+            }
+            members[idx].1
+        }
+        _ => fail wire_malformed(at, "an object")
+    }
+}
+
+priv fn wire_lone_text(node: WireNode, at: str, name: str) -> str fails { DecodeError } {
+    let val: view WireNode = wire_lone_member(node, at, name)?
+    wire_as_text(val, wire_path(at, name))?
+}
+
+priv fn wire_lone_unsigned(node: WireNode, at: str, name: str) -> u64 fails { DecodeError } {
+    let val: view WireNode = wire_lone_member(node, at, name)?
+    wire_as_unsigned(val, wire_path(at, name))?
+}
+
+priv fn wire_str_in(needle: str, declared: [str]) -> bool {
+    for i in 0u64..declared.len() {
+        if declared[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that `node` is an object whose every member name is in `declared` and appears at most once.
+priv fn wire_check_fields(
+    node: WireNode,
+    at: str,
+    declared: [str],
+) -> [(str, WireNode)] from { node } fails { DecodeError } {
+    match node {
+        .Object(members) => {
+            let n: u64 = members.len()
+            for i in 0u64..n {
+                let name: str = members[i].0
+                if !wire_str_in(name, declared) {
+                    fail .UnknownField { at: at.clone(), field: name.clone() }
+                }
+                for j in 0u64..i {
+                    if members[j].0 == name {
+                        fail .DuplicateField { at: at.clone(), field: name.clone() }
+                    }
+                }
+            }
+            members.view_of()
+        }
+        _ => fail wire_malformed(at, "an object")
+    }
+}
+
+priv fn wire_field_node(
+    members: [(str, WireNode)],
+    at: str,
+    name: str,
+) -> view WireNode from { members } fails { DecodeError } {
+    for i in 0u64..members.len() {
+        if members[i].0 == name {
+            return members[i].1
+        }
+    }
+    fail .MissingField { at: at.clone(), field: name.clone() }
+}
+
+priv fn wire_field_text(
+    members: [(str, WireNode)],
+    at: str,
+    name: str,
+) -> str fails { DecodeError } {
+    let val: view WireNode = wire_field_node(members, at, name)?
+    wire_as_text(val, wire_path(at, name))?
+}
+
+priv fn wire_field_unsigned(
+    members: [(str, WireNode)],
+    at: str,
+    name: str,
+) -> u64 fails { DecodeError } {
+    let val: view WireNode = wire_field_node(members, at, name)?
+    wire_as_unsigned(val, wire_path(at, name))?
+}
+
+// ---------------------------------------------------------------------------
+// Compact Decimal & Lowercase Hex / UTF-16 Formatting and Parsing
+// ---------------------------------------------------------------------------
+
+priv const WIRE_HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Appends the decimal form of `value`.
+priv fn wire_push_unsigned(mut out: std.bytes.Bytes, value: u64) {
+    out.push_u64(value)
+}
+
+/// Appends the low `digits` hex digits of `value`, most significant first, in lowercase.
+priv fn wire_push_hex(mut out: std.bytes.Bytes, value: u64, digits: u64) {
+    let place: u64 = digits
+    while place > 0u64 {
+        place -= 1u64
+        let nibble: u64 = (value >> (place * 4u64)) & 0xFu64
+        out.push_byte(WIRE_HEX_DIGITS[nibble])
+    }
+}
+
+/// Parses 1..=16 lowercase hex digits into `u64`, or `.None` for any other text.
+priv fn wire_parse_hex_bytes(bs: [u8]) -> Option<u64> {
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 16u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        val = (val << 4u64) | nib
+    }
+    .Some(val)
+}
+
+priv fn wire_parse_hex(text: str) -> Option<u64> {
+    let bs: [u8] = text
+    wire_parse_hex_bytes(bs)
+}
+
+/// Appends 4 lowercase hex digits per UTF-16 code unit.
+priv fn wire_push_units(mut out: std.bytes.Bytes, units: [u16]) {
+    for i in 0u64..units.len() {
+        wire_push_hex(mut out, units[i].to_u64(), 4u64)
+    }
+}
+
+/// Parses 4 lowercase hex digits per UTF-16 code unit, or `.None` for any other text.
+priv fn wire_parse_units(text: str) -> Option<Vec<u16>> {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n % 4u64 != 0u64 {
+        return .None
+    }
+    let count: u64 = n / 4u64
+    let out: Vec<u16> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(unit) = wire_parse_hex_bytes(bs[i..i + 4u64]) else { return .None }
+        out.push(unit.to_u16())
+        i += 4u64
+    }
+    .Some(out)
+}

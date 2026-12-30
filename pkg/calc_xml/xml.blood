@@ -1,0 +1,1458 @@
+/// Bounded pull XML reader over a part's decompressed bytes.
+///
+/// Refuses document type declarations (`<!DOCTYPE`, complete or unterminated, ASCII case-insensitively),
+/// expands only the five predefined XML entities and valid numeric character references,
+/// resolves XML Namespaces 1.0, enforces depth and attribute limits, normalizes CRLF/CR to LF
+/// before entity expansion, and maintains exact byte spans inclusive of a leading UTF-8 BOM.
+namespace calc_xml
+
+/// Bounds on one XML part.
+@derive(Copy, Eq, Show)
+pub struct XmlLimits {
+    /// The deepest element nesting accepted; the document element is at depth 1.
+    pub max_depth: u32 = 256
+    /// The most attributes one element may carry, namespace declarations included.
+    pub max_attributes: u32 = 128
+}
+
+/// Default XML bounds (`max_depth: 256`, `max_attributes: 128`).
+pub fn XmlLimits.default() -> XmlLimits {
+    XmlLimits {}
+}
+
+/// Why an XML part was refused.
+@derive(Eq, Show)
+pub enum XmlError {
+    /// The part holds a document type declaration (`<!DOCTYPE`), which could declare entities.
+    DocumentTypeDeclaration
+    /// The part refers to an entity that is neither predefined nor a character reference.
+    UndefinedEntity { name: str }
+    /// Elements nest deeper than `XmlLimits.max_depth`.
+    DepthLimit { limit: u32 }
+    /// An element carries more attributes than `XmlLimits.max_attributes`.
+    AttributeLimit { limit: u32 }
+    /// A name uses a namespace prefix that no enclosing element declares.
+    UnboundPrefix { prefix: str }
+    /// The part is not encoded as UTF-8.
+    UnsupportedEncoding { encoding: str }
+    /// The part is not well-formed XML.
+    Malformed { position: u64, detail: str }
+}
+
+/// Formats `s` with Rust `{:?}` (`str::fmt::Debug`) string quoting.
+priv fn rust_debug_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < 0x80u8 {
+            match b {
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                0u8 => out.push_str("\\0"),
+                _ => {
+                    if b >= 0x20u8 && b <= 0x7Eu8 {
+                        out.push_byte(b)
+                    } else {
+                        out.push_str("\\u{")
+                        push_hex_minimal(mut out, b.to_u32())
+                        out.push_byte('}')
+                    }
+                },
+            }
+            at += 1
+        } else {
+            let dec = std.text.decode_char(s, at)
+            if dec.c >= 0x80u32 && dec.c <= 0x9Fu32 {
+                out.push_str("\\u{")
+                push_hex_minimal(mut out, dec.c)
+                out.push_byte('}')
+            } else {
+                out.push_str_range(s, at, dec.len)
+            }
+            at += dec.len
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn push_hex_minimal(mut out: std.bytes.Bytes, cp: u32) {
+    let digits = "0123456789abcdef"
+    let started = false
+    let shift: u32 = 28
+    loop {
+        let nibble = ((cp >> shift) & 0xFu32).to_u64()
+        if started || nibble != 0 || shift == 0 {
+            out.push_byte(digits.byte(nibble))
+            started = true
+        }
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+}
+
+/// Formats `XmlError` verbatim to match Rust `calc_xml::XmlError`'s `Display` output.
+pub fn XmlError.display(e: XmlError) -> str {
+    match e {
+        .DocumentTypeDeclaration => "a document type declaration, which is refused",
+        .UndefinedEntity { name } => "the undefined entity &${name};",
+        .DepthLimit { limit } => "elements nest deeper than ${limit}",
+        .AttributeLimit { limit } => "an element carries more than ${limit} attributes",
+        .UnboundPrefix { prefix } => "the namespace prefix ${rust_debug_str(prefix)} is not declared",
+        .UnsupportedEncoding { encoding } => "the encoding ${rust_debug_str(encoding)}, where UTF-8 is required",
+        .Malformed { position, detail } => "malformed XML at byte ${position}: ${detail}",
+    }
+}
+
+/// The namespaces workbook parts use most, returned as static literals to avoid heap allocation.
+priv const COMMON_NAMESPACES: [str; 7] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://schemas.openxmlformats.org/package/2006/relationships",
+    "http://schemas.openxmlformats.org/package/2006/content-types",
+    "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac",
+    "http://schemas.microsoft.com/office/spreadsheetml/2014/revision",
+]
+
+priv const XML_NAMESPACE_URI: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_NAMESPACE_URI: str = "http://www.w3.org/2000/xmlns/"
+
+/// A namespace URI or local name. Common OOXML namespaces share static `.rodata` literals and
+/// names `<= 23` bytes stay inline in Blood's SSO `str` representation.
+@derive(Eq, Ord, Hash, Show)
+pub struct XmlStr {
+    priv text: str
+}
+
+/// Wraps an owned `str` as an `XmlStr`.
+pub fn XmlStr.from_str(s: str) -> XmlStr {
+    XmlStr { text: s.clone() }
+}
+
+/// Borrows the underlying text of `s`.
+pub fn XmlStr.as_str(s: XmlStr) -> view str from { s } {
+    s.text
+}
+
+/// Whether `s` equals `other`.
+pub fn XmlStr.eq_str(s: XmlStr, other: str) -> bool {
+    s.text == other
+}
+
+/// Resolves a namespace URI from validated UTF-8 bytes, sharing common OOXML literals.
+pub fn XmlStr.r#namespace(bytes: [u8], position: u64) -> XmlStr fails { XmlError } {
+    for i in 0u64..7u64 {
+        let common = COMMON_NAMESPACES[i]
+        if std.bytes.eq(bytes, common) {
+            return XmlStr { text: common }
+        }
+    }
+    XmlStr { text: xml_utf8(bytes, position)? }
+}
+
+/// Resolves a namespace URI from an already-decoded `str`, sharing common OOXML literals.
+priv fn xml_str_from_namespace_str(s: str) -> XmlStr {
+    for i in 0u64..7u64 {
+        let common = COMMON_NAMESPACES[i]
+        if s == common {
+            return XmlStr { text: common }
+        }
+    }
+    XmlStr { text: s.clone() }
+}
+
+/// Resolves a local name from validated UTF-8 bytes (names `<= 23` bytes remain inline in SSO).
+pub fn XmlStr.local(bytes: [u8], position: u64) -> XmlStr fails { XmlError } {
+    XmlStr { text: xml_utf8(bytes, position)? }
+}
+
+/// An element or attribute name: its optional namespace URI and its local name.
+@derive(Eq, Show)
+pub struct XmlName {
+    pub r#namespace: Option<XmlStr>
+    pub local: XmlStr
+}
+
+/// Whether the name is `local` in `ns`.
+pub fn XmlName.is(n: XmlName, ns: str, local: str) -> bool {
+    match n.r#namespace {
+        .Some(held) => held.eq_str(ns) && n.local.eq_str(local),
+        .None => false,
+    }
+}
+
+/// Borrows the namespace URI text, if any.
+pub fn XmlName.namespace_str(n: XmlName) -> Option<view str> from { n } {
+    match n.r#namespace {
+        .Some(ns) => .Some(ns.text),
+        .None => .None,
+    }
+}
+
+/// One attribute, with entity and character references replaced in `value`.
+@derive(Eq, Show)
+pub struct XmlAttribute {
+    pub name: XmlName
+    pub value: str
+}
+
+/// A start tag. An empty element (`<a/>`) is emitted as a `Start` followed by an `End`.
+@derive(Eq, Show)
+pub struct XmlElement {
+    pub name: XmlName
+    pub attributes: Vec<XmlAttribute>
+}
+
+/// Returns the value of the first namespace-unqualified attribute named `local`.
+pub fn XmlElement.attribute(el: XmlElement, local: str) -> Option<view str> from { el } {
+    for i in 0u64..el.attributes.len() {
+        if el.attributes[i].name.r#namespace is .None && el.attributes[i].name.local.eq_str(local) {
+            return .Some(el.attributes[i].value)
+        }
+    }
+    .None
+}
+
+/// One event of a part, in document order. Comments and processing instructions are skipped.
+@derive(Eq, Show)
+pub enum XmlEvent {
+    Start(XmlElement)
+    End(XmlName)
+    Text(str)
+}
+
+/// A part's decompressed bytes, ready to be read as XML.
+pub struct XmlPart {
+    priv name: str
+    priv bytes: Vec<u8>
+    priv limits: XmlLimits
+}
+
+/// Creates an `XmlPart` under default limits.
+pub fn XmlPart.from_bytes(name: str, move bytes: Vec<u8>) -> XmlPart {
+    XmlPart.new(name, move bytes, XmlLimits.default())
+}
+
+/// Creates an `XmlPart` with explicit `limits`.
+pub fn XmlPart.new(name: str, move bytes: Vec<u8>, limits: XmlLimits) -> XmlPart {
+    XmlPart { name: name.clone(), bytes, limits }
+}
+
+/// Returns the package part name.
+pub fn XmlPart.name(p: XmlPart) -> view str from { p } {
+    p.name
+}
+
+/// Borrows the original XML payload bytes.
+pub fn XmlPart.bytes(p: XmlPart) -> [u8] from { p } {
+    p.bytes.view_of()
+}
+
+/// Produces a new `XmlPart` preserving `p`'s name and limits with replacement `bytes`.
+pub fn XmlPart.with_bytes(p: XmlPart, move bytes: Vec<u8>) -> XmlPart {
+    XmlPart.new(p.name, move bytes, p.limits)
+}
+
+/// Opens a pull reader from the start of `p`.
+pub fn XmlPart.reader(p: XmlPart) -> XmlReader {
+    XmlReader.new(p.bytes.view_of(), p.limits)
+}
+
+/// One in-scope namespace binding pushed by an open element.
+priv struct NsBinding {
+    prefix: str
+    uri: Option<XmlStr>
+    depth: u32
+}
+
+/// A pull reader over one XML part.
+pub struct XmlReader {
+    priv scanner: xml.Scanner
+    priv origin: u64
+    priv limits: XmlLimits
+    priv depth: u32
+    priv started: bool
+    priv root_closed: bool
+    priv failure: Option<XmlError>
+    priv done: bool
+    priv span: (u64, u64)
+    priv open_tags: Vec<(u64, u64)>
+    priv ns_bindings: Vec<NsBinding>
+    priv default_namespace: Option<Option<XmlStr>>
+    priv html_breaks: bool
+    priv pending_empty_end: Option<XmlName>
+    priv break_end: Option<XmlName>
+}
+
+/// Whether `bytes` begins with the 3-byte UTF-8 BOM (`0xEF 0xBB 0xBF`).
+priv fn starts_with_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8
+}
+
+/// Whether `bytes` begins with a UTF-16 LE (`0xFF 0xFE`) or BE (`0xFE 0xFF`) BOM.
+priv fn starts_with_utf16_bom(bytes: [u8]) -> bool {
+    bytes.len >= 2
+        && ((bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8)
+            || (bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8))
+}
+
+/// Whether `text` is a legacy drawing `<xml ...>` part containing HTML `<br>` line breaks.
+priv fn has_html_breaks(text: [u8]) -> bool {
+    let trimmed = std.bytes.trim_ascii_start(text)
+    if trimmed.len < 5 || !std.bytes.starts_with(trimmed, "<xml ") {
+        return false
+    }
+    std.bytes.find(text, 0, text.len, "<br>") < text.len
+}
+
+/// Whether `buf[at..]` begins with `</br>`.
+priv fn starts_with_close_br(buf: [u8], at: u64) -> bool {
+    at + 5 <= buf.len && std.bytes.eq(buf[at..at + 5], "</br>")
+}
+
+/// Whether `b` is XML 1.0 whitespace (`0x20 | 0x09 | 0x0A | 0x0D`).
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+/// Validates and decodes UTF-8 bytes to `str`, mapping invalid UTF-8 to `XmlError.Malformed`.
+priv fn xml_utf8(bytes: [u8], position: u64) -> str fails { XmlError } {
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        _ => fail XmlError.Malformed {
+            position,
+            detail: "a name or text that is not UTF-8",
+        },
+    }
+}
+
+/// Validates UTF-8 without allocating a `str`.
+priv fn xml_checked_utf8(bytes: [u8], position: u64) fails { XmlError } {
+    try {
+        std.bytes.validate_utf8(bytes)?
+    } catch {
+        _ => fail XmlError.Malformed {
+            position,
+            detail: "a name or text that is not UTF-8",
+        },
+    }
+}
+
+/// Splits a qualified XML name on its FIRST `':'` (matching Rust `quick-xml` `QName::decompose`
+/// and `tree.rs:split`, NOT `pkg/xml`'s last-colon split).
+priv fn split_first_colon(bytes: [u8]) -> Option<u64> {
+    std.bytes.find_byte_opt(bytes, ':')
+}
+
+/// Normalizes `\r\n` and lone `\r` to `\n` in raw UTF-8 bytes (XML 1.0 §2.11).
+priv fn normalize_cr_bytes(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < raw.len && raw[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// Normalizes `\r\n` and lone `\r` to `\n` in a `str`.
+priv fn normalize_cr_str(s: str) -> str {
+    let out = std.bytes.Bytes.from_vec(normalize_cr_bytes(s))
+    out.into_str_lossy()
+}
+
+/// Parses a numeric character reference payload (`pat` after `&#`) with checked `u32` arithmetic
+/// and NO digit-count cap (so leading zeros like `&#0000000065;` / `&#x0000000041;` succeed).
+priv fn parse_char_ref(pat: [u8], pos: u64) -> u32 fails { XmlError } {
+    if pat.len == 0 {
+        fail XmlError.Malformed { position: pos, detail: "empty character reference" }
+    }
+    let code: u32 = 0u32
+    if pat[0] == 'x' {
+        if pat.len < 2 {
+            fail XmlError.Malformed { position: pos, detail: "empty hexadecimal character reference" }
+        }
+        for i in 1u64..pat.len {
+            let b = pat[i]
+            let digit: u32 = if b >= '0' && b <= '9' {
+                (b - '0').to_u32()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u32()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u32()
+            } else {
+                fail XmlError.Malformed { position: pos, detail: "invalid hexadecimal character reference" }
+            }
+            code = try {
+                let shifted = std.u32.checked_mul(code, 16u32)?
+                std.u32.checked_add(shifted, digit)?
+            } catch {
+                _ => fail XmlError.Malformed { position: pos, detail: "character reference out of range" },
+            }
+        }
+    } else {
+        for i in 0u64..pat.len {
+            let b = pat[i]
+            if b < '0' || b > '9' {
+                fail XmlError.Malformed { position: pos, detail: "invalid decimal character reference" }
+            }
+            let digit = (b - '0').to_u32()
+            code = try {
+                let shifted = std.u32.checked_mul(code, 10u32)?
+                std.u32.checked_add(shifted, digit)?
+            } catch {
+                _ => fail XmlError.Malformed { position: pos, detail: "character reference out of range" },
+            }
+        }
+    }
+    // XML 1.0 + quick-xml escape.rs:1829-1835 scalar validation:
+    // reject 0x0, UTF-16 surrogates 0xD800..=0xDFFF, and > 0x10FFFF.
+    if code == 0u32 || (code >= 0xD800u32 && code <= 0xDFFFu32) || code > 0x10FFFFu32 {
+        fail XmlError.Malformed { position: pos, detail: "invalid Unicode scalar in character reference" }
+    }
+    code
+}
+
+/// Strictly unescapes predefined XML entities (`amp`, `lt`, `gt`, `quot`, `apos`) and numeric
+/// character references (`&#...;`, `&#x...;`), refusing all unknown or malformed references.
+/// Never expands recursively (e.g., `&amp;lt;` -> `"&lt;"`).
+priv fn unescape_strict(raw: [u8], pos: u64) -> str fails { XmlError } {
+    let first_amp = std.bytes.find_byte_opt(raw, '&')
+    if first_amp is .None {
+        return xml_utf8(raw, pos)?
+    }
+    xml_checked_utf8(raw, pos)?
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let amp = std.bytes.find_byte(raw, i, raw.len, '&')
+        if amp > i {
+            out.push_bytes(raw[i..amp])
+        }
+        if amp == raw.len {
+            break
+        }
+        let stop = std.bytes.find_byte2(raw, amp + 1, raw.len, ';', '&')
+        if stop == raw.len || raw[stop] != ';' {
+            fail XmlError.Malformed { position: pos, detail: "unterminated entity reference" }
+        }
+        let pat = raw[amp + 1..stop]
+        if pat.len > 0 && pat[0] == '#' {
+            let cp = parse_char_ref(pat[1..pat.len], pos)?
+            let tmp: [u8; 4] = [0u8; 4]
+            let n = try {
+                std.bytes.encode_utf8_at(mut tmp, 0, cp)?
+            } catch {
+                _ => fail XmlError.Malformed { position: pos, detail: "invalid Unicode scalar in character reference" },
+            }
+            out.push_bytes(tmp[0..n])
+        } else if std.bytes.eq(pat, "amp") {
+            out.push_byte('&')
+        } else if std.bytes.eq(pat, "lt") {
+            out.push_byte('<')
+        } else if std.bytes.eq(pat, "gt") {
+            out.push_byte('>')
+        } else if std.bytes.eq(pat, "quot") {
+            out.push_byte('"')
+        } else if std.bytes.eq(pat, "apos") {
+            out.push_byte('\'')
+        } else {
+            let name = xml_utf8(pat, pos)?
+            fail XmlError.UndefinedEntity { name }
+        }
+        i = stop + 1
+    }
+    try {
+        out.into_str()?
+    } catch {
+        _ => fail XmlError.Malformed { position: pos, detail: "a name or text that is not UTF-8" },
+    }
+}
+
+/// Zero-allocation strict entity and character-reference validator used by `skip_element()`.
+/// When `normalize_cr` is `true`, normalizes `\r\n`/`\r` to `\n` in `UndefinedEntity.name` on
+/// the cold error path so `skip_element()` matches `next_event()` identically (`dc-pun36`).
+priv fn validate_entities_strict(raw: [u8], pos: u64, normalize_cr: bool) fails { XmlError } {
+    xml_checked_utf8(raw, pos)?
+    if std.bytes.find_byte_opt(raw, '&') is .None {
+        return
+    }
+    let i: u64 = 0
+    while i < raw.len {
+        let amp = std.bytes.find_byte(raw, i, raw.len, '&')
+        if amp == raw.len {
+            break
+        }
+        let stop = std.bytes.find_byte2(raw, amp + 1, raw.len, ';', '&')
+        if stop == raw.len || raw[stop] != ';' {
+            fail XmlError.Malformed { position: pos, detail: "unterminated entity reference" }
+        }
+        let pat = raw[amp + 1..stop]
+        if pat.len > 0 && pat[0] == '#' {
+            let _ = parse_char_ref(pat[1..pat.len], pos)?
+        } else if !std.bytes.eq(pat, "amp")
+            && !std.bytes.eq(pat, "lt")
+            && !std.bytes.eq(pat, "gt")
+            && !std.bytes.eq(pat, "quot")
+            && !std.bytes.eq(pat, "apos")
+        {
+            let raw_name = xml_utf8(pat, pos)?
+            let name = if normalize_cr && std.bytes.find_byte_opt(pat, '\r') is .Some(_) {
+                normalize_cr_str(raw_name)
+            } else {
+                raw_name
+            }
+            fail XmlError.UndefinedEntity { name }
+        }
+        i = stop + 1
+    }
+}
+
+/// Whether `s` consists solely of Unicode whitespace (matching Rust `str::trim().is_empty()`).
+priv fn is_all_unicode_whitespace(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(dec.c) {
+            return false
+        }
+        at += dec.len
+    }
+    true
+}
+
+/// Whether `buf[at..]` starts with ASCII case-insensitive `"<!DOCTYPE"` immediately followed by
+/// EOF, XML whitespace, or `'['`.
+priv fn is_doctype_prefix(buf: [u8], at: u64) -> bool {
+    if at + 9 > buf.len {
+        return false
+    }
+    if !std.bytes.eq_ignore_ascii_case(buf, at, at + 9, "<!DOCTYPE") {
+        return false
+    }
+    if at + 9 == buf.len {
+        return true
+    }
+    let next = buf[at + 9]
+    is_xml_ws(next) || next == '['
+}
+
+/// Maps a `pkg/xml.Fault` to a human-readable diagnostic string.
+priv fn fault_detail(fault: xml.Fault) -> str {
+    match fault {
+        .MissingName => "missing XML name",
+        .BadName => "invalid XML name",
+        .MissingEquals => "missing '=' in attribute",
+        .MissingQuote => "missing quote in attribute value",
+        .BadAttribute => "malformed or duplicate attribute",
+        .BadMarkup => "malformed XML markup",
+        .InvalidComment => "invalid XML comment",
+        .InvalidPi => "invalid processing instruction",
+        .UnexpectedCdataEnd => "unexpected ']]>' in text",
+        .InvalidUtf8 => "a name or text that is not UTF-8",
+        .InvalidChar => "invalid XML character",
+    }
+}
+
+/// Parses pseudo-attributes of `<?xml ...?>` matching `quick-xml`'s `BytesDecl::encoding()`
+/// (`try_get_attribute("encoding")` with `with_checks(false)`): inspects only the first `encoding`
+/// attribute and fails `Malformed` on invalid attribute syntax before/at `encoding`.
+priv fn parse_xml_decl_encoding(body: [u8], pos: u64) -> Option<str> fails { XmlError } {
+    let i: u64 = 0
+    while i < body.len {
+        while i < body.len && is_xml_ws(body[i]) {
+            i += 1
+        }
+        if i >= body.len {
+            return .None
+        }
+        let name_start = i
+        while i < body.len && !is_xml_ws(body[i]) && body[i] != '=' && body[i] != '"' && body[i] != '\'' {
+            i += 1
+        }
+        if i == name_start {
+            fail XmlError.Malformed { position: pos, detail: "malformed XML declaration attribute" }
+        }
+        let name_end = i
+        while i < body.len && is_xml_ws(body[i]) {
+            i += 1
+        }
+        if i >= body.len || body[i] != '=' {
+            fail XmlError.Malformed { position: pos, detail: "missing '=' in XML declaration" }
+        }
+        i += 1
+        while i < body.len && is_xml_ws(body[i]) {
+            i += 1
+        }
+        if i >= body.len || (body[i] != '"' && body[i] != '\'') {
+            fail XmlError.Malformed { position: pos, detail: "missing quote in XML declaration" }
+        }
+        let quote = body[i]
+        i += 1
+        let val_start = i
+        let val_end = std.bytes.find_byte(body, i, body.len, quote)
+        if val_end == body.len {
+            fail XmlError.Malformed { position: pos, detail: "unterminated attribute in XML declaration" }
+        }
+        if std.bytes.eq(body[name_start..name_end], "encoding") {
+            return .Some(xml_utf8(body[val_start..val_end], pos)?)
+        }
+        i = val_end + 1
+        if i < body.len && !is_xml_ws(body[i]) {
+            fail XmlError.Malformed { position: pos, detail: "missing whitespace between XML declaration attributes" }
+        }
+    }
+    .None
+}
+
+/// Validates a `TokenKind.Declaration` token, refusing `<!DOCTYPE` (ASCII case-insensitively)
+/// with `DocumentTypeDeclaration` unless its body is empty/whitespace (`Malformed`).
+priv fn refuse_declaration(buf: [u8], tok: xml.Token, origin: u64) fails { XmlError } {
+    if std.bytes.eq_ignore_ascii_case(buf, tok.name_start, tok.name_end, "DOCTYPE") {
+        let body = buf[tok.name_end..tok.body_end]
+        let has_non_ws = for i in 0u64..body.len {
+            if !is_xml_ws(body[i]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_non_ws {
+            fail XmlError.Malformed {
+                position: origin + tok.end,
+                detail: "missing DOCTYPE name",
+            }
+        }
+        fail XmlError.DocumentTypeDeclaration
+    }
+    fail XmlError.Malformed {
+        position: origin + tok.end,
+        detail: "unexpected XML declaration",
+    }
+}
+
+/// Maps a `pkg/xml.Error` to `XmlError`, enforcing:
+/// 1. ASCII case-insensitive `<!DOCTYPE` refusal on unterminated/truncated/malformed DTDs,
+/// 2. `root_closed` -> `DepthLimit` -> `AttributeLimit` precedence on `TooManyAttributes`.
+priv fn map_scanner_error(
+    buf: [u8],
+    tok_start: u64,
+    origin: u64,
+    root_closed: bool,
+    depth: u32,
+    limits: XmlLimits,
+    err: xml.Error,
+) -> XmlError {
+    if is_doctype_prefix(buf, tok_start) {
+        return XmlError.DocumentTypeDeclaration
+    }
+    match err {
+        .TooManyAttributes { at, .. } => {
+            if root_closed {
+                XmlError.Malformed {
+                    position: origin + at,
+                    detail: "a second document element",
+                }
+            } else if depth >= limits.max_depth {
+                XmlError.DepthLimit { limit: limits.max_depth }
+            } else {
+                XmlError.AttributeLimit { limit: limits.max_attributes }
+            }
+        },
+        .Malformed { at, fault } => {
+            let detail = if fault is .InvalidPi
+                && at >= 2
+                && at + 3 <= buf.len
+                && std.bytes.eq(buf[at - 2..at + 3], "<?xml")
+            {
+                "an XML declaration after the document start"
+            } else {
+                fault_detail(fault)
+            }
+            XmlError.Malformed {
+                position: origin + at,
+                detail,
+            }
+        },
+        .Truncated { at } => XmlError.Malformed {
+            position: origin + at,
+            detail: "unexpected end of XML input",
+        },
+        .TooLarge { at, .. } | .WrongState { at } => XmlError.Malformed {
+            position: origin + at,
+            detail: "XML scanner error",
+        },
+    }
+}
+
+/// Resolves a namespace prefix against the in-scope bindings (with `xml` and `xmlns` prebound).
+priv fn resolve_prefix(
+    ns_bindings: Vec<NsBinding>,
+    pfx_bytes: [u8],
+    pos: u64,
+) -> XmlStr fails { XmlError } {
+    if std.bytes.eq(pfx_bytes, "xml") {
+        return XmlStr { text: XML_NAMESPACE_URI }
+    }
+    if std.bytes.eq(pfx_bytes, "xmlns") {
+        return XmlStr { text: XMLNS_NAMESPACE_URI }
+    }
+    let idx = ns_bindings.len()
+    while idx > 0 {
+        idx -= 1
+        if std.bytes.eq(pfx_bytes, ns_bindings[idx].prefix) {
+            match ns_bindings[idx].uri {
+                .Some(ns) => return ns.clone(),
+                .None => {
+                    let prefix = xml_utf8(pfx_bytes, pos)?
+                    fail XmlError.UnboundPrefix { prefix }
+                },
+            }
+        }
+    }
+    let prefix = xml_utf8(pfx_bytes, pos)?
+    fail XmlError.UnboundPrefix { prefix }
+}
+
+/// Resolves an element qualified name (using cached default namespace when unprefixed).
+priv fn resolve_elem_name(
+    ns_bindings: Vec<NsBinding>,
+    mut default_namespace: Option<Option<XmlStr>>,
+    qname: [u8],
+    pos: u64,
+) -> XmlName fails { XmlError } {
+    match split_first_colon(qname) {
+        .Some(c) => {
+            let pfx_bytes = qname[0..c]
+            let loc_bytes = qname[c + 1..qname.len]
+            let ns = resolve_prefix(ns_bindings, pfx_bytes, pos)?
+            let local = XmlStr.local(loc_bytes, pos)?
+            XmlName { r#namespace: .Some(ns), local }
+        },
+        .None => {
+            let ns: Option<XmlStr> = match default_namespace {
+                .Some(held) => held.clone(),
+                .None => {
+                    let found: Option<XmlStr> = .None
+                    let idx = ns_bindings.len()
+                    while idx > 0 {
+                        idx -= 1
+                        if ns_bindings[idx].prefix.len() == 0 {
+                            found = ns_bindings[idx].uri.clone()
+                            break
+                        }
+                    }
+                    default_namespace = .Some(found.clone())
+                    found
+                },
+            }
+            let local = XmlStr.local(qname, pos)?
+            XmlName { r#namespace: ns, local }
+        },
+    }
+}
+
+/// Validates an element qualified name without allocating an `XmlName` on the happy path.
+priv fn validate_elem_name(
+    ns_bindings: Vec<NsBinding>,
+    qname: [u8],
+    pos: u64,
+) fails { XmlError } {
+    match split_first_colon(qname) {
+        .Some(c) => {
+            let _ = resolve_prefix(ns_bindings, qname[0..c], pos)?
+            xml_checked_utf8(qname[c + 1..qname.len], pos)?
+        },
+        .None => {
+            xml_checked_utf8(qname, pos)?
+        },
+    }
+}
+
+/// Pushes all `xmlns` and `xmlns:*` declarations from `tok` into `ns_bindings` at `depth`.
+/// Enforces XML Namespaces 1.0 reserved-prefix rules and `limits.max_attributes`.
+priv fn push_tag_namespaces(
+    buf: [u8],
+    tok: xml.Token,
+    depth: u32,
+    limits: XmlLimits,
+    pos: u64,
+    mut ns_bindings: Vec<NsBinding>,
+    mut default_namespace: Option<Option<XmlStr>>,
+) fails { XmlError } {
+    let it = tok.attrs(buf)
+    let count: u32 = 0u32
+    while it.next(buf) is .Some(a) {
+        count += 1u32
+        if count > limits.max_attributes {
+            fail XmlError.AttributeLimit { limit: limits.max_attributes }
+        }
+        let qname = a.qualified(buf)
+        match split_first_colon(qname) {
+            .None => {
+                if std.bytes.eq(qname, "xmlns") {
+                    let val = unescape_strict(a.raw_value(buf), pos)?
+                    if val == XML_NAMESPACE_URI || val == XMLNS_NAMESPACE_URI {
+                        fail XmlError.Malformed {
+                            position: pos,
+                            detail: "cannot bind reserved XML namespace URI as default namespace",
+                        }
+                    }
+                    let uri: Option<XmlStr> = if val.len() == 0 {
+                        .None
+                    } else {
+                        .Some(xml_str_from_namespace_str(val))
+                    }
+                    default_namespace = .Some(uri.clone())
+                    ns_bindings.push(NsBinding { prefix: "", uri, depth })
+                }
+            },
+            .Some(c) => {
+                if std.bytes.eq(qname[0..c], "xmlns") {
+                    let pfx_bytes = qname[c + 1..qname.len]
+                    if pfx_bytes.len == 0 {
+                        fail XmlError.Malformed {
+                            position: pos,
+                            detail: "empty namespace prefix in xmlns declaration",
+                        }
+                    }
+                    let pfx = xml_utf8(pfx_bytes, pos)?
+                    let val = unescape_strict(a.raw_value(buf), pos)?
+                    if pfx == "xmlns" {
+                        fail XmlError.Malformed {
+                            position: pos,
+                            detail: "cannot bind reserved prefix xmlns",
+                        }
+                    }
+                    if pfx == "xml" {
+                        if val != XML_NAMESPACE_URI {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "prefix xml must bind to http://www.w3.org/XML/1998/namespace",
+                            }
+                        }
+                    } else {
+                        if val == XML_NAMESPACE_URI || val == XMLNS_NAMESPACE_URI {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "cannot bind reserved XML namespace URI to another prefix",
+                            }
+                        }
+                        let uri: Option<XmlStr> = if val.len() == 0 {
+                            .None
+                        } else {
+                            .Some(xml_str_from_namespace_str(val))
+                        }
+                        ns_bindings.push(NsBinding { prefix: pfx, uri, depth })
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Pops all namespace bindings declared at `depth`, invalidating cached `default_namespace` if needed.
+priv fn pop_ns_scope(
+    mut ns_bindings: Vec<NsBinding>,
+    mut default_namespace: Option<Option<XmlStr>>,
+    depth: u32,
+) {
+    let popped_default = false
+    while ns_bindings.len() > 0 {
+        let last_idx = ns_bindings.len() - 1
+        if ns_bindings[last_idx].depth != depth {
+            break
+        }
+        if ns_bindings[last_idx].prefix.len() == 0 {
+            popped_default = true
+        }
+        ns_bindings.truncate(last_idx)
+    }
+    if popped_default {
+        default_namespace = .None
+    }
+}
+
+/// Resolves and unescapes all non-`xmlns` attributes of `tok` into a `Vec<XmlAttribute>`.
+priv fn collect_tag_attributes(
+    buf: [u8],
+    tok: xml.Token,
+    ns_bindings: Vec<NsBinding>,
+    pos: u64,
+) -> Vec<XmlAttribute> fails { XmlError } {
+    let attrs: Vec<XmlAttribute> = []
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let qname = a.qualified(buf)
+        let name: XmlName = match split_first_colon(qname) {
+            .None => {
+                if std.bytes.eq(qname, "xmlns") {
+                    continue
+                }
+                XmlName {
+                    r#namespace: .None,
+                    local: XmlStr.local(qname, pos)?,
+                }
+            },
+            .Some(c) => {
+                let pfx_bytes = qname[0..c]
+                if std.bytes.eq(pfx_bytes, "xmlns") {
+                    continue
+                }
+                let ns = resolve_prefix(ns_bindings, pfx_bytes, pos)?
+                let local = XmlStr.local(qname[c + 1..qname.len], pos)?
+                XmlName { r#namespace: .Some(ns), local }
+            },
+        }
+        let value = unescape_strict(a.raw_value(buf), pos)?
+        attrs.push(XmlAttribute { name, value })
+    }
+    attrs
+}
+
+/// Validates all non-`xmlns` attributes of `tok` without allocating `XmlAttribute` entries.
+priv fn validate_tag_attributes(
+    buf: [u8],
+    tok: xml.Token,
+    ns_bindings: Vec<NsBinding>,
+    pos: u64,
+) fails { XmlError } {
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let qname = a.qualified(buf)
+        match split_first_colon(qname) {
+            .None => {
+                if std.bytes.eq(qname, "xmlns") {
+                    continue
+                }
+                xml_checked_utf8(qname, pos)?
+            },
+            .Some(c) => {
+                let pfx_bytes = qname[0..c]
+                if std.bytes.eq(pfx_bytes, "xmlns") {
+                    continue
+                }
+                let _ = resolve_prefix(ns_bindings, pfx_bytes, pos)?
+                xml_checked_utf8(qname[c + 1..qname.len], pos)?
+            },
+        }
+        validate_entities_strict(a.raw_value(buf), pos, false)?
+    }
+}
+
+/// Creates a bounded pull `XmlReader` over `bytes`.
+pub fn XmlReader.new(bytes: [u8], limits: XmlLimits) -> XmlReader {
+    let origin: u64 = if starts_with_utf8_bom(bytes) { 3u64 } else { 0u64 }
+    let after_bom = bytes[origin..bytes.len]
+    let failure: Option<XmlError> = if starts_with_utf16_bom(bytes) {
+        .Some(XmlError.UnsupportedEncoding { encoding: "UTF-16" })
+    } else if starts_with_utf8_bom(after_bom) {
+        .Some(XmlError.Malformed {
+            position: origin,
+            detail: "a second byte order mark",
+        })
+    } else {
+        .None
+    }
+    let html_breaks = has_html_breaks(after_bom)
+    // Accept bare `<?xml?>` at document start (quick-xml BytesDecl permits it without version),
+    // marking `started = true` so a subsequent `<?xml ...?>` is still refused.
+    let started = false
+    if failure is .None && after_bom.len >= 7 && std.bytes.eq(after_bom[0..7], "<?xml?>") {
+        origin += 7u64
+        started = true
+    }
+    let rest = bytes[origin..bytes.len]
+    let opts = xml.Options {
+        max_token_bytes: rest.len + 1,
+        max_attributes: limits.max_attributes.to_u64(),
+        max_buffer_bytes: 0,
+        reject_duplicate_attrs: true,
+    }
+    let scanner = xml.Scanner.with_options(opts)
+    scanner.push(rest)
+    scanner.finish()
+    XmlReader {
+        scanner,
+        origin,
+        limits,
+        depth: 0u32,
+        started,
+        root_closed: false,
+        failure,
+        done: false,
+        span: (0u64, 0u64),
+        open_tags: [],
+        ns_bindings: [],
+        default_namespace: .None,
+        html_breaks,
+        pending_empty_end: .None,
+        break_end: .None,
+    }
+}
+
+/// The byte range `(start, end)` in the original part bytes (inclusive of any UTF-8 BOM)
+/// that the most recently returned event was read from.
+pub fn XmlReader.span(r: XmlReader) -> (u64, u64) {
+    r.span
+}
+
+/// Pulls the next event, `.None` at clean EOF after the document element closes, or fails `XmlError`.
+/// After an error, every subsequent call fails with the same error.
+pub fn XmlReader.next_event(mut r: XmlReader) -> Option<XmlEvent> fails { XmlError } {
+    if r.failure is .Some(err) {
+        fail err.clone()
+    }
+    try {
+        r.advance()?
+    } catch {
+        err => {
+            r.failure = .Some(err.clone())
+            fail err
+        },
+    }
+}
+
+/// Advances past the end of the element whose `XmlEvent.Start` was just returned, performing full
+/// validation identical to `next_event()` without allocating attribute `Vec`s or decoded text.
+/// Returns the byte offset just past the closing tag (inclusive of any leading UTF-8 BOM).
+pub fn XmlReader.skip_element(mut r: XmlReader) -> u64 fails { XmlError } {
+    if r.failure is .Some(err) {
+        fail err.clone()
+    }
+    try {
+        r.advance_skip()?
+    } catch {
+        err => {
+            r.failure = .Some(err.clone())
+            fail err
+        },
+    }
+}
+
+priv fn XmlReader.advance(mut r: XmlReader) -> Option<XmlEvent> fails { XmlError } {
+    if r.pending_empty_end is .Some(name) {
+        let end_name = name.clone()
+        r.pending_empty_end = .None
+        pop_ns_scope(mut r.ns_bindings, mut r.default_namespace, r.depth)
+        r.depth -= 1u32
+        if r.depth == 0u32 {
+            r.root_closed = true
+        }
+        r.span = (r.span.1, r.span.1)
+        return .Some(XmlEvent.End(end_name))
+    }
+    if r.break_end is .Some(name) {
+        let end_name = name.clone()
+        r.break_end = .None
+        r.span = (r.span.1, r.span.1)
+        return .Some(XmlEvent.End(end_name))
+    }
+    loop {
+        if r.done {
+            return .None
+        }
+        let tok_start = r.scanner.offset()
+        let step = try {
+            r.scanner.next()?
+        } catch {
+            err => {
+                let mapped = map_scanner_error(
+                    r.scanner.buffer(),
+                    tok_start,
+                    r.origin,
+                    r.root_closed,
+                    r.depth,
+                    r.limits,
+                    err,
+                )
+                fail mapped
+            },
+        }
+        let first = !r.started
+        match step {
+            .Eof | .NeedMore => {
+                r.started = true
+                if !r.root_closed {
+                    let detail = if r.depth == 0u32 {
+                        "the part has no document element"
+                    } else {
+                        "the part ends inside an element"
+                    }
+                    fail XmlError.Malformed {
+                        position: r.origin + r.scanner.offset(),
+                        detail,
+                    }
+                }
+                r.done = true
+                return .None
+            },
+            .Token { token: tok } => {
+                r.span = (r.origin + tok.start, r.origin + tok.end)
+                r.started = true
+                let pos = r.origin + tok.end
+                let buf = r.scanner.buffer()
+                match tok.kind {
+                    .Declaration => {
+                        refuse_declaration(buf, tok, r.origin)?
+                    },
+                    .Pi => {
+                        if std.bytes.eq(tok.qualified(buf), "xml") {
+                            if !first {
+                                fail XmlError.Malformed {
+                                    position: pos,
+                                    detail: "an XML declaration after the document start",
+                                }
+                            }
+                            if parse_xml_decl_encoding(tok.content(buf), pos)? is .Some(enc) {
+                                if !std.text.eq_ignore_ascii_case(enc, "utf-8") {
+                                    fail XmlError.UnsupportedEncoding { encoding: enc }
+                                }
+                            }
+                        }
+                    },
+                    .Comment => {},
+                    .StartTag => {
+                        if r.root_closed {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a second document element",
+                            }
+                        }
+                        let qname = tok.qualified(buf)
+                        if r.html_breaks
+                            && std.bytes.eq(qname, "br")
+                            && (tok.end - tok.start) == 4
+                            && !starts_with_close_br(buf, tok.end)
+                        {
+                            let name = resolve_elem_name(
+                                r.ns_bindings,
+                                mut r.default_namespace,
+                                qname,
+                                pos,
+                            )?
+                            r.break_end = .Some(name.clone())
+                            return .Some(XmlEvent.Start(XmlElement { name, attributes: [] }))
+                        }
+                        r.open_tags.push((tok.name_start, tok.name_end))
+                        r.depth += 1u32
+                        if r.depth > r.limits.max_depth {
+                            fail XmlError.DepthLimit { limit: r.limits.max_depth }
+                        }
+                        push_tag_namespaces(
+                            buf,
+                            tok,
+                            r.depth,
+                            r.limits,
+                            pos,
+                            mut r.ns_bindings,
+                            mut r.default_namespace,
+                        )?
+                        let name = resolve_elem_name(
+                            r.ns_bindings,
+                            mut r.default_namespace,
+                            qname,
+                            pos,
+                        )?
+                        let attributes = collect_tag_attributes(buf, tok, r.ns_bindings, pos)?
+                        return .Some(XmlEvent.Start(XmlElement { name, attributes }))
+                    },
+                    .EmptyTag => {
+                        if r.root_closed {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a second document element",
+                            }
+                        }
+                        r.depth += 1u32
+                        if r.depth > r.limits.max_depth {
+                            fail XmlError.DepthLimit { limit: r.limits.max_depth }
+                        }
+                        push_tag_namespaces(
+                            buf,
+                            tok,
+                            r.depth,
+                            r.limits,
+                            pos,
+                            mut r.ns_bindings,
+                            mut r.default_namespace,
+                        )?
+                        let name = resolve_elem_name(
+                            r.ns_bindings,
+                            mut r.default_namespace,
+                            tok.qualified(buf),
+                            pos,
+                        )?
+                        let attributes = collect_tag_attributes(buf, tok, r.ns_bindings, pos)?
+                        r.pending_empty_end = .Some(name.clone())
+                        return .Some(XmlEvent.Start(XmlElement { name, attributes }))
+                    },
+                    .EndTag => {
+                        if r.open_tags.len() == 0 {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "an end tag of another element",
+                            }
+                        }
+                        let last_idx = r.open_tags.len() - 1
+                        let (open_start, open_end) = r.open_tags[last_idx]
+                        r.open_tags.truncate(last_idx)
+                        let qname = tok.qualified(buf)
+                        if !std.bytes.eq(buf[open_start..open_end], qname) {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "an end tag of another element",
+                            }
+                        }
+                        let name = resolve_elem_name(
+                            r.ns_bindings,
+                            mut r.default_namespace,
+                            qname,
+                            pos,
+                        )?
+                        pop_ns_scope(mut r.ns_bindings, mut r.default_namespace, r.depth)
+                        r.depth -= 1u32
+                        if r.depth == 0u32 {
+                            r.root_closed = true
+                        }
+                        return .Some(XmlEvent.End(name))
+                    },
+                    .Text => {
+                        let raw = tok.content(buf)
+                        let text = if std.bytes.find_byte_opt(raw, '\r') is .Some(_) {
+                            xml_checked_utf8(raw, pos)?
+                            let norm = normalize_cr_bytes(raw)
+                            unescape_strict(norm.view_of(), pos)?
+                        } else {
+                            unescape_strict(raw, pos)?
+                        }
+                        if r.depth > 0u32 {
+                            return .Some(XmlEvent.Text(text))
+                        }
+                        if !is_all_unicode_whitespace(text) {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "text outside the document element",
+                            }
+                        }
+                    },
+                    .Cdata => {
+                        if r.depth == 0u32 {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a CDATA section outside the document element",
+                            }
+                        }
+                        let raw = tok.content(buf)
+                        let text = if std.bytes.find_byte_opt(raw, '\r') is .Some(_) {
+                            xml_checked_utf8(raw, pos)?
+                            let norm = normalize_cr_bytes(raw)
+                            xml_utf8(norm.view_of(), pos)?
+                        } else {
+                            xml_utf8(raw, pos)?
+                        }
+                        return .Some(XmlEvent.Text(text))
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn XmlReader.advance_skip(mut r: XmlReader) -> u64 fails { XmlError } {
+    if r.pending_empty_end is .Some(_) {
+        r.pending_empty_end = .None
+        pop_ns_scope(mut r.ns_bindings, mut r.default_namespace, r.depth)
+        r.depth -= 1u32
+        if r.depth == 0u32 {
+            r.root_closed = true
+        }
+        r.span = (r.span.1, r.span.1)
+        return r.span.1
+    }
+    if r.break_end is .Some(_) {
+        r.break_end = .None
+        r.span = (r.span.1, r.span.1)
+        return r.span.1
+    }
+    let skip_depth: u32 = 1u32
+    loop {
+        if r.done {
+            fail XmlError.Malformed {
+                position: r.origin + r.scanner.offset(),
+                detail: "the part ends inside an element",
+            }
+        }
+        let tok_start = r.scanner.offset()
+        let step = try {
+            r.scanner.next()?
+        } catch {
+            err => {
+                let mapped = map_scanner_error(
+                    r.scanner.buffer(),
+                    tok_start,
+                    r.origin,
+                    r.root_closed,
+                    r.depth,
+                    r.limits,
+                    err,
+                )
+                fail mapped
+            },
+        }
+        match step {
+            .Eof | .NeedMore => {
+                r.started = true
+                let detail = if r.depth == 0u32 {
+                    "the part has no document element"
+                } else {
+                    "the part ends inside an element"
+                }
+                fail XmlError.Malformed {
+                    position: r.origin + r.scanner.offset(),
+                    detail,
+                }
+            },
+            .Token { token: tok } => {
+                r.span = (r.origin + tok.start, r.origin + tok.end)
+                r.started = true
+                let pos = r.origin + tok.end
+                let buf = r.scanner.buffer()
+                match tok.kind {
+                    .Declaration => {
+                        refuse_declaration(buf, tok, r.origin)?
+                    },
+                    .Pi => {
+                        if std.bytes.eq(tok.qualified(buf), "xml") {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "an XML declaration after the document start",
+                            }
+                        }
+                    },
+                    .Comment => {},
+                    .StartTag => {
+                        if r.root_closed {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a second document element",
+                            }
+                        }
+                        let qname = tok.qualified(buf)
+                        if r.html_breaks
+                            && std.bytes.eq(qname, "br")
+                            && (tok.end - tok.start) == 4
+                            && !starts_with_close_br(buf, tok.end)
+                        {
+                            continue
+                        }
+                        r.open_tags.push((tok.name_start, tok.name_end))
+                        r.depth += 1u32
+                        skip_depth += 1u32
+                        if r.depth > r.limits.max_depth {
+                            fail XmlError.DepthLimit { limit: r.limits.max_depth }
+                        }
+                        push_tag_namespaces(
+                            buf,
+                            tok,
+                            r.depth,
+                            r.limits,
+                            pos,
+                            mut r.ns_bindings,
+                            mut r.default_namespace,
+                        )?
+                        validate_elem_name(r.ns_bindings, qname, pos)?
+                        validate_tag_attributes(buf, tok, r.ns_bindings, pos)?
+                    },
+                    .EmptyTag => {
+                        if r.root_closed {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a second document element",
+                            }
+                        }
+                        r.depth += 1u32
+                        if r.depth > r.limits.max_depth {
+                            fail XmlError.DepthLimit { limit: r.limits.max_depth }
+                        }
+                        push_tag_namespaces(
+                            buf,
+                            tok,
+                            r.depth,
+                            r.limits,
+                            pos,
+                            mut r.ns_bindings,
+                            mut r.default_namespace,
+                        )?
+                        validate_elem_name(r.ns_bindings, tok.qualified(buf), pos)?
+                        validate_tag_attributes(buf, tok, r.ns_bindings, pos)?
+                        pop_ns_scope(mut r.ns_bindings, mut r.default_namespace, r.depth)
+                        r.depth -= 1u32
+                        if r.depth == 0u32 {
+                            r.root_closed = true
+                        }
+                    },
+                    .EndTag => {
+                        if r.open_tags.len() == 0 {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "an end tag of another element",
+                            }
+                        }
+                        let last_idx = r.open_tags.len() - 1
+                        let (open_start, open_end) = r.open_tags[last_idx]
+                        r.open_tags.truncate(last_idx)
+                        let qname = tok.qualified(buf)
+                        if !std.bytes.eq(buf[open_start..open_end], qname) {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "an end tag of another element",
+                            }
+                        }
+                        validate_elem_name(r.ns_bindings, qname, pos)?
+                        pop_ns_scope(mut r.ns_bindings, mut r.default_namespace, r.depth)
+                        r.depth -= 1u32
+                        if r.depth == 0u32 {
+                            r.root_closed = true
+                        }
+                        skip_depth -= 1u32
+                        if skip_depth == 0u32 {
+                            return r.span.1
+                        }
+                    },
+                    .Text => {
+                        validate_entities_strict(tok.content(buf), pos, true)?
+                    },
+                    .Cdata => {
+                        if r.depth == 0u32 {
+                            fail XmlError.Malformed {
+                                position: pos,
+                                detail: "a CDATA section outside the document element",
+                            }
+                        }
+                        xml_checked_utf8(tok.content(buf), pos)?
+                    },
+                }
+            },
+        }
+    }
+}
