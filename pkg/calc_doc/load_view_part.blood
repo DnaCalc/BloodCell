@@ -1,0 +1,1356 @@
+/// Hoisted read pass of the versioned custom XML view part (`urn:dnacalc:views:v1`).
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/save/view_part.rs` (read & reconciliation path)
+/// plus the `save/chart/cache.rs:217-232` sheet-area reference parser needed by `named_place`.
+namespace calc_doc
+
+priv const VIEW_PART_RELOCATION_ORIGIN_LIMIT: u64 = 400_000u64
+priv const VIEW_PART_MAX_HEADING: u32 = 10_000u32
+priv const VIEW_PART_PLACE_ROW_LIMIT: u64 = 2_000u64
+
+priv struct VpStoredAnchor {
+    anchor: calc_doc_model.ViewAnchor
+    fingerprint: Option<str>
+    by_name: Option<str>
+    place: Option<str>
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct VpStoredNote {
+    note: calc_doc_model.ViewNote
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct VpStoredDocument {
+    document: calc_doc_model.ViewDocument
+    start: (u64, u64)
+    whole: (u64, u64)
+}
+
+priv struct VpStoredSkin {
+    start: (u64, u64)
+    whole: (u64, u64)
+    id: str
+    body: Option<str>
+}
+
+priv struct VpStoredTrail {
+    start: (u64, u64)
+    close: u64
+    enabled: bool
+    dropped: u64
+    events: Vec<(calc_doc_model.ViewTrailEvent, (u64, u64))>
+}
+
+priv struct VpIndex {
+    trail: Option<VpStoredTrail>
+    root: (u64, u64)
+    digest: Option<str>
+    root_close: u64
+    prefs: Option<((u64, u64), Option<str>)>
+    anchors: Option<((u64, u64), u64)>
+    known: std.BTreeMap<calc_syntax.AnchorId, VpStoredAnchor>
+    ids: std.BTreeSet<calc_syntax.AnchorId>
+    notes: Option<((u64, u64), u64)>
+    known_notes: std.BTreeMap<calc_syntax.NoteId, VpStoredNote>
+    note_ids: std.BTreeSet<calc_syntax.NoteId>
+    skins: Option<((u64, u64), u64)>
+    skin: Option<VpStoredSkin>
+    declarations: Option<((u64, u64), u64)>
+    known_documents: std.BTreeMap<calc_syntax.DocId, VpStoredDocument>
+    document_ids: std.BTreeSet<calc_syntax.DocId>
+}
+
+@derive(Copy, Eq)
+priv enum VpFormulaSpelling {
+    Stored
+    Display
+}
+
+@derive(Copy, Eq)
+priv enum VpFound {
+    None
+    One(calc_value.GridArea)
+    Ambiguous
+}
+
+priv fn load_view_part_is(element: calc_xml.XmlElement, local: str) -> bool {
+    element.name.is(calc_doc_model.VIEW_PART_NAMESPACE, local)
+}
+
+priv fn load_view_part_strip_dollars(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b != '$' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn load_view_part_parse_u32(text: str) -> Option<u32> {
+    let parsed: Option<u32> = try std.num.parse_u32(text)
+    parsed
+}
+
+priv fn load_view_part_parse_u64(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+priv fn load_view_part_parse_area(
+    el: calc_xml.XmlElement,
+    model: calc_doc_model.ModelRoot,
+    reference_opt: Option<view str>,
+) -> Option<calc_value.GridArea> {
+    let .Some(key_view) = el.attribute("sheet_key") else { return .None }
+    let .Some(key_num) = load_view_part_parse_u32(key_view.to_owned()) else { return .None }
+    let key: calc_doc_model.SheetKey = calc_doc_model.SheetKey.new(key_num)
+    let .Some(sheet_entry) = model.sheet_by_key(key) else { return .None }
+    let sheet: calc_value.SheetId = sheet_entry.id()
+    let .Some(ref_view) = reference_opt else { return .None }
+    let ref_full: str = ref_view.to_owned()
+    let reference: str = match try std.text.rsplit_once(ref_full, "!") {
+        .Ok(p) => p.after
+        .Err(_) => ref_full
+    }
+    let (first_s, last_s): (str, str) = match try std.text.split_once(reference, ":") {
+        .Ok(p) => (p.before, p.after)
+        .Err(_) => (reference.clone(), reference)
+    }
+    let .Some((r1, c1)) = cell_address(load_view_part_strip_dollars(first_s)) else { return .None }
+    let .Some((r2, c2)) = cell_address(load_view_part_strip_dollars(last_s)) else { return .None }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(sheet, r1, c1) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let k2: calc_value.CellKey = match try calc_value.CellKey.new(sheet, r2, c2) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match try calc_value.GridArea.new(k1, k2) {
+        .Ok(area) => .Some(area)
+        .Err(_) => .None
+    }
+}
+
+priv fn load_view_part_parse_anchor(
+    el: calc_xml.XmlElement,
+    model: calc_doc_model.ModelRoot,
+    id: calc_syntax.AnchorId,
+) -> Option<calc_doc_model.ViewAnchor> {
+    let .Some(kind_view) = el.attribute("kind") else { return .None }
+    let kind: str = kind_view.to_owned()
+    let spill: bool = if kind == "cells" {
+        false
+    } else if kind == "spill" {
+        true
+    } else if kind == "object" {
+        let .Some(sk_view) = el.attribute("sheet_key") else { return .None }
+        let .Some(sk_num) = load_view_part_parse_u32(sk_view.to_owned()) else { return .None }
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.object(id, calc_doc_model.SheetKey.new(sk_num), move name))
+    } else if kind == "name" {
+        let scope: Option<calc_doc_model.SheetKey> = match el.attribute("sheet_key") {
+            .Some(sk_view) => {
+                let .Some(sk_num) = load_view_part_parse_u32(sk_view.to_owned()) else { return .None }
+                .Some(calc_doc_model.SheetKey.new(sk_num))
+            }
+            .None => .None
+        }
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.named(id, .Name { scope, name }))
+    } else if kind == "table" {
+        let .Some(name_view) = el.attribute("name") else { return .None }
+        let name: str = name_view.to_owned()
+        if name.len() == 0u64 { return .None }
+        return .Some(calc_doc_model.ViewAnchor.named(id, .Table { name }))
+    } else {
+        return .None
+    }
+    let saved: Option<calc_value.GridArea> = load_view_part_parse_area(el, model, el.attribute("ref"))
+    if el.attribute("state") is .Some(st) && st == "orphan" {
+        return .Some(match saved {
+            .Some(area) => calc_doc_model.ViewAnchor.orphan_saved(id, spill, area)
+            .None => calc_doc_model.ViewAnchor.orphan(id, spill)
+        })
+    }
+    let anchor: calc_doc_model.ViewAnchor = match saved {
+        .Some(area) => {
+            if spill && area.cell_count() == 1u64 {
+                calc_doc_model.ViewAnchor.spill(id, area.first())
+            } else if !spill {
+                calc_doc_model.ViewAnchor.cells(id, area)
+            } else {
+                return .Some(calc_doc_model.ViewAnchor.orphan(id, spill))
+            }
+        }
+        .None => return .Some(calc_doc_model.ViewAnchor.orphan(id, spill))
+    }
+    let from: Option<calc_value.GridArea> =
+        load_view_part_parse_area(el, model, el.attribute("relocated_from"))
+    match from {
+        .Some(f) => .Some(calc_doc_model.ViewAnchor.from_relocation(move anchor, f))
+        .None => .Some(move anchor)
+    }
+}
+
+priv fn load_view_part_parse_document(
+    el: calc_xml.XmlElement,
+    id: calc_syntax.DocId,
+) -> Option<calc_doc_model.ViewDocument> {
+    let .Some(view_v) = el.attribute("view") else { return .None }
+    let sheet: Option<calc_doc_model.SheetKey> = match el.attribute("sheet_key") {
+        .Some(sk_v) => {
+            let .Some(sk_num) = load_view_part_parse_u32(sk_v.to_owned()) else { return .None }
+            .Some(calc_doc_model.SheetKey.new(sk_num))
+        }
+        .None => .None
+    }
+    let .Some(schema_v) = el.attribute("schema") else { return .None }
+    let .Some(schema) = load_view_part_parse_u32(schema_v.to_owned()) else { return .None }
+    .Some(calc_doc_model.ViewDocument {
+        id,
+        view: view_v.to_owned(),
+        sheet,
+        schema,
+        body: "",
+    })
+}
+
+priv fn load_view_part_trail_text(el: calc_xml.XmlElement, attr: str) -> Option<str> {
+    let .Some(val_v) = el.attribute(attr) else { return .None }
+    let units: Vec<u16> = decode_xstring(val_v.to_owned())
+    match try std.utf16.utf16_to_utf8_strict(units.view_of()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn load_view_part_parse_trail_event(
+    el: calc_xml.XmlElement,
+) -> Option<calc_doc_model.ViewTrailEvent> {
+    let .Some(out_v) = el.attribute("outcome") else { return .None }
+    let out_s: str = out_v.to_owned()
+    let outcome: calc_doc_model.ViewTrailOutcome = if out_s == "accepted" {
+        .Accepted
+    } else if out_s == "rejected" {
+        .Rejected
+    } else if out_s == "undone" {
+        .Undone
+    } else {
+        return .None
+    }
+    let .Some(ts_v) = el.attribute("timestamp_millis") else { return .None }
+    let .Some(timestamp_millis) = load_view_part_parse_u64(ts_v.to_owned()) else { return .None }
+    let .Some(agent) = load_view_part_trail_text(el, "agent") else { return .None }
+    let .Some(proposal) = load_view_part_trail_text(el, "proposal") else { return .None }
+    let .Some(unit) = load_view_part_trail_text(el, "unit") else { return .None }
+    let .Some(intent) = load_view_part_trail_text(el, "intent") else { return .None }
+    .Some(calc_doc_model.ViewTrailEvent {
+        timestamp_millis,
+        agent,
+        proposal,
+        unit,
+        intent,
+        targets: [],
+        outcome,
+    })
+}
+
+priv fn load_view_part_index(
+    xml: calc_xml.XmlPart,
+    model: calc_doc_model.ModelRoot,
+) -> Option<VpIndex> {
+    let read: calc_xml.XmlReader = xml.reader()
+    let root_ev: Option<calc_xml.XmlEvent> = match try read.next_event() {
+        .Ok(ev) => ev
+        .Err(_) => return .None
+    }
+    let .Some(.Start(root_el)) = root_ev else { return .None }
+    if !load_view_part_is(root_el, "dnaViews") {
+        return .None
+    }
+    match root_el.attribute("version") {
+        .Some(v) => {
+            if v != "1" { return .None }
+        }
+        .None => return .None
+    }
+    let digest: Option<str> = match root_el.attribute("model") {
+        .Some(m) => .Some(m.to_owned())
+        .None => .None
+    }
+    let root_span: (u64, u64) = read.span()
+    let idx: VpIndex = VpIndex {
+        trail: .None,
+        root: root_span,
+        digest,
+        root_close: root_span.1,
+        prefs: .None,
+        anchors: .None,
+        known: std.BTreeMap.new(),
+        ids: std.BTreeSet.new(),
+        notes: .None,
+        known_notes: std.BTreeMap.new(),
+        note_ids: std.BTreeSet.new(),
+        skins: .None,
+        skin: .None,
+        declarations: .None,
+        known_documents: std.BTreeMap.new(),
+        document_ids: std.BTreeSet.new(),
+    }
+
+    let depth: u64 = 1u64
+    let in_trail: bool = false
+    let pending_trail: Option<(calc_doc_model.ViewTrailEvent, (u64, u64))> = .None
+    let in_anchors: bool = false
+    let in_notes: bool = false
+    let pending_anchor: Option<VpStoredAnchor> = .None
+    let pending_note: Option<VpStoredNote> = .None
+    let in_skins: bool = false
+    let pending_skin: Option<VpStoredSkin> = .None
+    let in_declarations: bool = false
+    let pending_document: Option<VpStoredDocument> = .None
+
+    loop {
+        let ev_opt: Option<calc_xml.XmlEvent> = match try read.next_event() {
+            .Ok(ev) => ev
+            .Err(_) => return .None
+        }
+        let .Some(event) = ev_opt else { break }
+        let span: (u64, u64) = read.span()
+        match event {
+            .Start(el) => {
+                if depth == 1u64 && load_view_part_is(el, "trail") {
+                    if idx.trail is .Some(_) {
+                        return .None
+                    }
+                    let enabled: bool = match el.attribute("enabled") {
+                        .Some(v) => v != "false" && v != "0"
+                        .None => true
+                    }
+                    let dropped: u64 = match el.attribute("dropped") {
+                        .Some(v) => match load_view_part_parse_u64(v.to_owned()) {
+                            .Some(n) => n
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                    idx.trail = .Some(VpStoredTrail {
+                        start: span,
+                        close: span.1,
+                        enabled,
+                        dropped,
+                        events: [],
+                    })
+                    in_trail = true
+                } else if depth == 2u64 && in_trail && load_view_part_is(el, "event") {
+                    pending_trail = match load_view_part_parse_trail_event(el) {
+                        .Some(ev) => .Some((move ev, span))
+                        .None => .None
+                    }
+                } else if depth == 3u64 && in_trail && load_view_part_is(el, "target") {
+                    if pending_trail is .Some((ev, ev_span)) {
+                        if load_view_part_trail_text(el, "ref") is .Some(target) {
+                            let updated: calc_doc_model.ViewTrailEvent = ev.clone()
+                            updated.targets.push(move target)
+                            pending_trail = .Some((move updated, ev_span))
+                        }
+                    }
+                } else if depth == 1u64 && load_view_part_is(el, "prefs") {
+                    if idx.prefs is .Some(_) {
+                        return .None
+                    }
+                    let preferred: Option<str> = match el.attribute("preferred") {
+                        .Some(p) => .Some(p.to_owned())
+                        .None => .None
+                    }
+                    idx.prefs = .Some((span, move preferred))
+                } else if depth == 1u64 && load_view_part_is(el, "anchors") {
+                    if idx.anchors is .Some(_) {
+                        return .None
+                    }
+                    idx.anchors = .Some((span, span.1))
+                    in_anchors = true
+                } else if depth == 2u64 && in_anchors && load_view_part_is(el, "anchor") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let aid_opt: Option<calc_syntax.AnchorId> = try calc_syntax.AnchorId.parse(id_v.to_owned())
+                        if aid_opt is .Some(aid) {
+                            if !idx.ids.insert(aid) {
+                                return .None
+                            }
+                            pending_anchor = match load_view_part_parse_anchor(el, model, aid) {
+                                .Some(anchor) => {
+                                    let fp: Option<str> = match el.attribute("signature") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let bn: Option<str> = match el.attribute("by_name") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let pl: Option<str> = match el.attribute("place") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    .Some(VpStoredAnchor {
+                                        anchor,
+                                        fingerprint: fp,
+                                        by_name: bn,
+                                        place: pl,
+                                        start: span,
+                                        whole: span,
+                                    })
+                                }
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth == 1u64 && load_view_part_is(el, "notes") {
+                    if idx.notes is .Some(_) {
+                        return .None
+                    }
+                    idx.notes = .Some((span, span.1))
+                    in_notes = true
+                } else if depth == 2u64 && in_notes && load_view_part_is(el, "note") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let nid_opt: Option<calc_syntax.NoteId> = try calc_syntax.NoteId.parse(id_v.to_owned())
+                        if nid_opt is .Some(nid) {
+                            if !idx.note_ids.insert(nid) {
+                                return .None
+                            }
+                            pending_note = match el.attribute("anchor") {
+                                .Some(a_v) => match try calc_syntax.AnchorId.parse(a_v.to_owned()) {
+                                    .Ok(aid) => .Some(VpStoredNote {
+                                        note: calc_doc_model.ViewNote {
+                                            id: nid,
+                                            anchor: aid,
+                                            text: "",
+                                        },
+                                        start: span,
+                                        whole: span,
+                                    })
+                                    .Err(_) => .None
+                                }
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth == 1u64 && load_view_part_is(el, "skins") {
+                    if idx.skins is .Some(_) {
+                        return .None
+                    }
+                    idx.skins = .Some((span, span.1))
+                    in_skins = true
+                } else if depth == 2u64
+                    && in_skins
+                    && load_view_part_is(el, "skin")
+                    && idx.skin is .None
+                {
+                    let schema_ok: bool = match el.attribute("schema") {
+                        .None => true
+                        .Some(s) => s == "1"
+                    }
+                    if schema_ok {
+                        if el.attribute("id") is .Some(id_v) {
+                            let id_s: str = id_v.to_owned()
+                            if id_s.len() > 0u64 {
+                                pending_skin = .Some(VpStoredSkin {
+                                    start: span,
+                                    whole: span,
+                                    id: move id_s,
+                                    body: .Some(""),
+                                })
+                            }
+                        }
+                    }
+                } else if depth >= 3u64 && in_skins {
+                    if pending_skin is .Some(sk) {
+                        let updated: VpStoredSkin = sk.clone()
+                        updated.body = .None
+                        pending_skin = .Some(move updated)
+                    }
+                } else if depth == 1u64 && load_view_part_is(el, "decls") {
+                    if idx.declarations is .Some(_) {
+                        return .None
+                    }
+                    idx.declarations = .Some((span, span.1))
+                    in_declarations = true
+                } else if depth == 2u64 && in_declarations && load_view_part_is(el, "decl") {
+                    if el.attribute("id") is .Some(id_v) {
+                        let did_opt: Option<calc_syntax.DocId> = try calc_syntax.DocId.parse(id_v.to_owned())
+                        if did_opt is .Some(did) {
+                            if !idx.document_ids.insert(did) {
+                                return .None
+                            }
+                            pending_document = match load_view_part_parse_document(el, did) {
+                                .Some(doc) => .Some(VpStoredDocument {
+                                    document: move doc,
+                                    start: span,
+                                    whole: span,
+                                })
+                                .None => .None
+                            }
+                        }
+                    }
+                } else if depth >= 3u64 && in_declarations {
+                    pending_document = .None
+                } else if depth >= 3u64 && in_notes {
+                    pending_note = .None
+                }
+                depth += 1u64
+            }
+            .End(_) => {
+                depth -= 1u64
+                if depth == 2u64 {
+                    if pending_anchor is .Some(stored) {
+                        let finished: VpStoredAnchor = stored.clone()
+                        pending_anchor = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let aid: calc_syntax.AnchorId = finished.anchor.id
+                        idx.known.insert(aid, move finished)
+                    }
+                    if pending_note is .Some(stored) {
+                        let finished: VpStoredNote = stored.clone()
+                        pending_note = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let units: Vec<u16> = decode_xstring(finished.note.text)
+                        let dec_opt: Option<str> = try std.utf16.utf16_to_utf8_strict(units.view_of())
+                        if dec_opt is .Some(decoded) {
+                            finished.note.text = move decoded
+                            let nid: calc_syntax.NoteId = finished.note.id
+                            idx.known_notes.insert(nid, move finished)
+                        }
+                    }
+                    if pending_document is .Some(stored) {
+                        let finished: VpStoredDocument = stored.clone()
+                        pending_document = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        let did: calc_syntax.DocId = finished.document.id
+                        idx.known_documents.insert(did, move finished)
+                    }
+                    if pending_skin is .Some(stored) {
+                        let finished: VpStoredSkin = stored.clone()
+                        pending_skin = .None
+                        finished.whole = (finished.whole.0, span.1)
+                        idx.skin = .Some(move finished)
+                    }
+                    if in_trail {
+                        if pending_trail is .Some((ev, ev_start)) {
+                            let finished_ev: calc_doc_model.ViewTrailEvent = ev.clone()
+                            pending_trail = .None
+                            let .Some(tr) = idx.trail else { return .None }
+                            let updated_tr: VpStoredTrail = tr.clone()
+                            updated_tr.events.push((move finished_ev, (ev_start.0, span.1)))
+                            idx.trail = .Some(move updated_tr)
+                        }
+                    }
+                }
+                if depth == 1u64 {
+                    if in_trail {
+                        let .Some(tr) = idx.trail else { return .None }
+                        let updated_tr: VpStoredTrail = tr.clone()
+                        updated_tr.close = span.0
+                        idx.trail = .Some(move updated_tr)
+                        in_trail = false
+                    }
+                    if in_skins {
+                        if idx.skins is .Some((s_start, _)) {
+                            idx.skins = .Some((s_start, span.0))
+                        }
+                        in_skins = false
+                    }
+                    if in_declarations {
+                        if idx.declarations is .Some((d_start, _)) {
+                            idx.declarations = .Some((d_start, span.0))
+                        }
+                        in_declarations = false
+                    }
+                    if in_notes {
+                        if idx.notes is .Some((n_start, _)) {
+                            idx.notes = .Some((n_start, span.0))
+                        }
+                        in_notes = false
+                    }
+                    if in_anchors {
+                        if idx.anchors is .Some((a_start, _)) {
+                            idx.anchors = .Some((a_start, span.0))
+                        }
+                        in_anchors = false
+                    }
+                }
+                if depth == 0u64 {
+                    idx.root_close = span.0
+                }
+            }
+            .Text(text) => {
+                if pending_skin is .Some(sk) {
+                    if sk.body is .Some(b) {
+                        let updated: VpStoredSkin = sk.clone()
+                        let next_body: str = b.clone()
+                        next_body.push(text)
+                        updated.body = .Some(move next_body)
+                        pending_skin = .Some(move updated)
+                    }
+                }
+                if pending_note is .Some(sn) {
+                    let updated: VpStoredNote = sn.clone()
+                    updated.note.text.push(text)
+                    pending_note = .Some(move updated)
+                }
+                if pending_document is .Some(sd) {
+                    let updated: VpStoredDocument = sd.clone()
+                    updated.document.body.push(text)
+                    pending_document = .Some(move updated)
+                }
+            }
+        }
+    }
+    .Some(move idx)
+}
+
+priv fn load_view_part_sha_u8(mut h: std.crypto.Sha256, b: u8) {
+    let arr: [u8; 1] = [b]
+    h.update(arr)
+}
+
+priv fn load_view_part_sha_u32_le(mut h: std.crypto.Sha256, v: u32) {
+    let arr: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    h.update(arr)
+}
+
+priv fn load_view_part_sha_u64_le(mut h: std.crypto.Sha256, v: u64) {
+    let arr: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    h.update(arr)
+}
+
+priv fn load_view_part_sha_str(mut h: std.crypto.Sha256, s: str) {
+    let bs: [u8] = s
+    h.update(bs)
+}
+
+priv fn load_view_part_sha_sized(mut h: std.crypto.Sha256, bytes: [u8]) {
+    load_view_part_sha_u64_le(mut h, bytes.len())
+    h.update(bytes)
+}
+
+priv fn load_view_part_sha_sized_str(mut h: std.crypto.Sha256, s: str) {
+    let bs: [u8] = s
+    load_view_part_sha_sized(mut h, bs)
+}
+
+priv fn load_view_part_sha_text(mut h: std.crypto.Sha256, text: calc_value.ExcelText) {
+    let units: [u16] = text.utf16_code_units()
+    load_view_part_sha_u64_le(mut h, units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u16 = units[i]
+        let arr: [u8; 2] = [(u & 0xFFu16).to_u8(), ((u >> 8u16) & 0xFFu16).to_u8()]
+        h.update(arr)
+        i += 1u64
+    }
+}
+
+priv fn load_view_part_strip_leading_eq(s: str) -> str {
+    let pos: u64 = 0u64
+    while pos < s.len() && s.byte(pos) == '=' {
+        pos += 1u64
+    }
+    if pos == 0u64 {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    match try std.text.from_utf8_slice(bs[pos..bs.len()]) {
+        .Ok(r) => r
+        .Err(_) => ""
+    }
+}
+
+priv fn load_view_part_sha_input(
+    mut h: std.crypto.Sha256,
+    inp: calc_doc_model.CellInput,
+    spelling: VpFormulaSpelling,
+) {
+    match inp {
+        .Number { value } => {
+            load_view_part_sha_u8(mut h, 1u8)
+            load_view_part_sha_u64_le(mut h, value.to_bits())
+        }
+        .Text { value } => {
+            load_view_part_sha_u8(mut h, 2u8)
+            load_view_part_sha_text(mut h, value.text().to_owned())
+        }
+        .Logical { value } => {
+            let arr: [u8; 2] = [3u8, if value { 1u8 } else { 0u8 }]
+            h.update(arr)
+        }
+        .Error { code } => {
+            load_view_part_sha_u8(mut h, 4u8)
+            load_view_part_sha_sized_str(mut h, code.excel_spelling())
+        }
+        .Formula { value } => {
+            load_view_part_sha_u8(mut h, 5u8)
+            let rendered: str = value.rendered().to_string_lossy()
+            let source: str = load_view_part_strip_leading_eq(rendered)
+            match spelling {
+                .Stored => load_view_part_sha_sized_str(mut h, source)
+                .Display => {
+                    let display: str = calc_fml.display_formula_functions("=${source}")
+                    let dbs: [u8] = display
+                    if dbs.len() >= 1u64 {
+                        load_view_part_sha_sized(mut h, dbs[1u64..dbs.len()])
+                    } else {
+                        load_view_part_sha_sized(mut h, dbs)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn load_view_part_format_sha256(mut h: std.crypto.Sha256) -> str {
+    let digest: [u8; 32] = h.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256:")
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push_hex(digest[i].to_u64(), 2u64, .Lower)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn load_view_part_model_digest(model: calc_doc_model.ModelRoot) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    load_view_part_sha_str(mut h, "dnacalc-view-part-cells-v1")
+    let sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        load_view_part_sha_u8(mut h, 1u8)
+        load_view_part_sha_u32_le(mut h, sheets[si].key().get())
+        load_view_part_sha_text(mut h, sheets[si].name().text().to_owned())
+        if model.sheet_cells(sheets[si].id()) is .Some(cells) {
+            let ci: u64 = 0u64
+            while ci < cells.len() {
+                load_view_part_sha_u8(mut h, 2u8)
+                load_view_part_sha_u32_le(mut h, cells[ci].0.row())
+                load_view_part_sha_u32_le(mut h, cells[ci].0.column())
+                load_view_part_sha_input(mut h, cells[ci].1, .Stored)
+                ci += 1u64
+            }
+        }
+        si += 1u64
+    }
+    let names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        load_view_part_sha_u8(mut h, 3u8)
+        let scope: u64 = match names[ni].scope {
+            .Workbook => 0u64
+            .Sheet { sheet } => match model.sheet_by_id(sheet) {
+                .Some(se) => se.key().get().to_u64() + 1u64
+                .None => 0u64
+            }
+        }
+        load_view_part_sha_u64_le(mut h, scope)
+        load_view_part_sha_sized_str(mut h, names[ni].name)
+        load_view_part_sha_sized_str(mut h, names[ni].formula)
+        ni += 1u64
+    }
+    load_view_part_format_sha256(mut h)
+}
+
+priv fn load_view_part_fingerprint(
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+    spelling: VpFormulaSpelling,
+) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    load_view_part_sha_str(mut h, "dnacalc-view-part-anchor-v1")
+    load_view_part_sha_u32_le(mut h, area.row_count())
+    load_view_part_sha_u32_le(mut h, area.column_count())
+    if model.cells(area) is .Some(cells) {
+        let first_row: u32 = area.first().row()
+        let first_col: u32 = area.first().column()
+        let i: u64 = 0u64
+        while i < cells.len() {
+            load_view_part_sha_u32_le(mut h, cells[i].0.row() - first_row)
+            load_view_part_sha_u32_le(mut h, cells[i].0.column() - first_col)
+            load_view_part_sha_input(mut h, cells[i].1, spelling)
+            i += 1u64
+        }
+    }
+    load_view_part_format_sha256(mut h)
+}
+
+/// Hoisted from `save/chart/cache.rs:217-232`: parses `Sheet1!$B$2:$B$4` or `'My Sheet'!$A$1`.
+priv fn load_view_part_chart_reference(
+    model: calc_doc_model.ModelRoot,
+    text: str,
+) -> Option<(calc_value.SheetId, u32, u32, u32, u32)> {
+    let trimmed: str = load_view_part_strip_leading_eq(text)
+    let (sheet_raw, cells_raw): (str, str) = match try std.text.rsplit_once(trimmed, "!") {
+        .Ok(p) => (p.before, p.after)
+        .Err(_) => return .None
+    }
+    let sheet_name: str = match try std.text.strip_prefix(sheet_raw, "'") {
+        .Ok(after_open) => match try std.text.strip_suffix(after_open, "'") {
+            .Ok(quoted) => std.text.replace(quoted, "''", "'")
+            .Err(_) => sheet_raw
+        }
+        .Err(_) => sheet_raw
+    }
+    let sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let id_opt: Option<calc_value.SheetId> = .None
+    let i: u64 = 0u64
+    while i < sheets.len() {
+        if calc_value.workbook_names_equal(sheets[i].name().to_string_lossy(), sheet_name) {
+            id_opt = .Some(sheets[i].id())
+            break
+        }
+        i += 1u64
+    }
+    let .Some(id) = id_opt else { return .None }
+    let .Some((top, left, bottom, right)) = area_address(load_view_part_strip_dollars(cells_raw)) else {
+        return .None
+    }
+    .Some((id, top, left, bottom, right))
+}
+
+priv fn load_view_part_name_area(
+    formula: str,
+    model: calc_doc_model.ModelRoot,
+) -> Option<calc_value.GridArea> {
+    let .Some((sheet, top, left, bottom, right)) = load_view_part_chart_reference(model, formula) else {
+        return .None
+    }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(sheet, top, left) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let k2: calc_value.CellKey = match try calc_value.CellKey.new(sheet, bottom, right) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match try calc_value.GridArea.new(k1, k2) {
+        .Ok(area) => .Some(area)
+        .Err(_) => .None
+    }
+}
+
+priv fn load_view_part_named_place(
+    name: str,
+    saved: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+) -> Option<calc_value.GridArea> {
+    let names: Vec<calc_doc_model.DefinedName> = model.definitions().names()
+    let local_scope: calc_value.NameScope = .Sheet { sheet: saved.sheet() }
+    let found_formula: Option<str> = .None
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i].scope == local_scope && calc_value.workbook_names_equal(names[i].name, name) {
+            found_formula = .Some(names[i].formula.clone())
+            break
+        }
+        i += 1u64
+    }
+    if found_formula is .None {
+        i = 0u64
+        while i < names.len() {
+            if names[i].scope == .Workbook && calc_value.workbook_names_equal(names[i].name, name) {
+                found_formula = .Some(names[i].formula.clone())
+                break
+            }
+            i += 1u64
+        }
+    }
+    let .Some(formula) = found_formula else { return .None }
+    let .Some(area) = load_view_part_name_area(formula, model) else { return .None }
+    if area.sheet() == saved.sheet()
+        && area.row_count() == saved.row_count()
+        && area.column_count() == saved.column_count()
+    {
+        .Some(area)
+    } else {
+        .None
+    }
+}
+
+priv fn load_view_part_row_labels(
+    at: calc_value.CellKey,
+    model: calc_doc_model.ModelRoot,
+) -> Vec<(u32, calc_doc_model.CellInput)> {
+    if at.column() <= 1u32 {
+        return []
+    }
+    let k1: calc_value.CellKey = match try calc_value.CellKey.new(at.sheet(), at.row(), 1u32) {
+        .Ok(k) => k
+        .Err(_) => return []
+    }
+    let k2: calc_value.CellKey = match try calc_value.CellKey.new(at.sheet(), at.row(), at.column() - 1u32) {
+        .Ok(k) => k
+        .Err(_) => return []
+    }
+    let area: calc_value.GridArea = match try calc_value.GridArea.new(k1, k2) {
+        .Ok(a) => a
+        .Err(_) => return []
+    }
+    let .Some(cells) = model.cells(area) else { return [] }
+    let texts: Vec<(u32, calc_doc_model.CellInput)> = []
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if cells[i].1 is .Text { .. } {
+            texts.push((at.column() - cells[i].0.column(), cells[i].1.clone()))
+        }
+        i += 1u64
+    }
+    if !texts.is_empty() {
+        return texts
+    }
+    let all: Vec<(u32, calc_doc_model.CellInput)> = Vec.with_capacity(cells.len())
+    i = 0u64
+    while i < cells.len() {
+        all.push((at.column() - cells[i].0.column(), cells[i].1.clone()))
+        i += 1u64
+    }
+    all
+}
+
+priv fn load_view_part_cell_beside(
+    first: calc_value.CellKey,
+    drow: i64,
+    dcol: i64,
+    model: calc_doc_model.ModelRoot,
+) -> Option<calc_doc_model.CellInput> {
+    let r: i64 = first.row().to_i64() + drow
+    let c: i64 = first.column().to_i64() + dcol
+    if r < 1i64 || r > calc_value.MAX_ROWS.to_i64() || c < 1i64 || c > calc_value.MAX_COLUMNS.to_i64() {
+        return .None
+    }
+    let key: calc_value.CellKey = match try calc_value.CellKey.new(first.sheet(), r.to_u32(), c.to_u32()) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    match model.cell(key) {
+        .Some(inp) => .Some(inp.to_owned())
+        .None => .None
+    }
+}
+
+priv fn load_view_part_place(
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+) -> Option<str> {
+    let first: calc_value.CellKey = area.first()
+    let labels: Vec<(u32, calc_doc_model.CellInput)> = load_view_part_row_labels(first, model)
+    let last_above: Option<calc_doc_model.CellInput> = .None
+    let up: u32 = 1u32
+    while up <= VIEW_PART_MAX_HEADING {
+        match load_view_part_cell_beside(first, -(up.to_i64()), 0i64, model) {
+            .Some(inp) => last_above = .Some(move inp)
+            .None => break
+        }
+        up += 1u32
+    }
+    let heading: Option<calc_doc_model.CellInput> = match last_above {
+        .Some(inp) => if inp is .Text { .. } { .Some(move inp) } else { .None }
+        .None => .None
+    }
+    if labels.is_empty() {
+        let above_is_text: bool = match load_view_part_cell_beside(first, -1i64, 0i64, model) {
+            .Some(.Text { .. }) => true
+            _ => false
+        }
+        let below_empty: bool =
+            load_view_part_cell_beside(first, area.row_count().to_i64(), 0i64, model) is .None
+        if !above_is_text || !below_empty {
+            return .None
+        }
+    }
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    load_view_part_sha_str(mut h, "dnacalc-view-part-place-v1")
+    load_view_part_sha_u32_le(mut h, area.row_count())
+    load_view_part_sha_u32_le(mut h, area.column_count())
+    let li: u64 = 0u64
+    while li < labels.len() {
+        load_view_part_sha_u8(mut h, 1u8)
+        load_view_part_sha_u32_le(mut h, labels[li].0)
+        load_view_part_sha_input(mut h, labels[li].1, .Display)
+        li += 1u64
+    }
+    if heading is .Some(hd) {
+        load_view_part_sha_u8(mut h, 2u8)
+        load_view_part_sha_input(mut h, hd, .Display)
+    }
+    let right_count: u64 = 0u64
+    let on: u32 = 0u32
+    while on < VIEW_PART_MAX_HEADING {
+        if load_view_part_cell_beside(
+            first,
+            0i64,
+            area.column_count().to_i64() + on.to_i64(),
+            model,
+        ) is .Some(_) {
+            right_count += 1u64
+            on += 1u32
+        } else {
+            break
+        }
+    }
+    load_view_part_sha_u8(mut h, 3u8)
+    load_view_part_sha_u64_le(mut h, right_count)
+    if area.first() != area.last() {
+        if model.cells(area) is .Some(cells) {
+            let ci: u64 = 0u64
+            while ci < cells.len() {
+                load_view_part_sha_u8(mut h, 4u8)
+                load_view_part_sha_u32_le(mut h, cells[ci].0.row() - first.row())
+                load_view_part_sha_u32_le(mut h, cells[ci].0.column() - first.column())
+                if cells[ci].1 is .Text { .. } || cells[ci].1 is .Formula { .. } {
+                    load_view_part_sha_input(mut h, cells[ci].1, .Display)
+                }
+                ci += 1u64
+            }
+        }
+    }
+    .Some(load_view_part_format_sha256(mut h))
+}
+
+priv fn load_view_part_make_area(
+    sheet: calc_value.SheetId,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> Option<calc_value.GridArea> {
+    let k1_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet, r1, c1)
+    let .Some(k1) = k1_opt else { return .None }
+    let k2_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet, r2, c2)
+    let .Some(k2) = k2_opt else { return .None }
+    let a_opt: Option<calc_value.GridArea> = try calc_value.GridArea.new(k1, k2)
+    a_opt
+}
+
+priv fn load_view_part_same_place(
+    saved: str,
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+) -> Option<calc_value.GridArea> {
+    let first: calc_value.CellKey = area.first()
+    let same_here: bool = match load_view_part_place(area, model) {
+        .Some(p) => p == saved
+        .None => false
+    }
+    let found: calc_value.GridArea = if same_here {
+        area
+    } else {
+        let .Some(scells) = model.sheet_cells(area.sheet()) else { return .None }
+        let rows: std.BTreeSet<u32> = std.BTreeSet.new()
+        let i: u64 = 0u64
+        while i < scells.len() {
+            if scells[i].0.column() < first.column() {
+                let _ = rows.insert(scells[i].0.row())
+            }
+            i += 1u64
+        }
+        if rows.len() > VIEW_PART_PLACE_ROW_LIMIT {
+            return .None
+        }
+        let row_list: Vec<u32> = rows.to_vec_cloned()
+        let matched: Option<calc_value.GridArea> = .None
+        i = 0u64
+        while i < row_list.len() {
+            let row: u32 = row_list[i]
+            let end_row_u64: u64 = row.to_u64() + (area.row_count() - 1u32).to_u64()
+            if end_row_u64 <= calc_value.MAX_ROWS.to_u64() {
+                if load_view_part_make_area(
+                    area.sheet(),
+                    row,
+                    first.column(),
+                    end_row_u64.to_u32(),
+                    area.last().column(),
+                ) is .Some(cand) {
+                    if load_view_part_place(cand, model) == .Some(saved.clone()) {
+                        if matched is .Some(_) {
+                            return .None
+                        }
+                        matched = .Some(cand)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        let .Some(m) = matched else { return .None }
+        m
+    }
+    let labels: Vec<(u32, calc_doc_model.CellInput)> = load_view_part_row_labels(found.first(), model)
+    if !labels.is_empty() {
+        let .Some(scells) = model.sheet_cells(area.sheet()) else { return .None }
+        let i: u64 = 0u64
+        while i < scells.len() {
+            let at: calc_value.CellKey = scells[i].0
+            if at.row() != found.first().row()
+                && at.column().to_u64() + labels[0u64].0.to_u64() == first.column().to_u64()
+                && scells[i].1 == labels[0u64].1
+            {
+                let check_opt: Option<calc_value.CellKey> =
+                    try calc_value.CellKey.new(area.sheet(), at.row(), first.column())
+                if check_opt is .Some(check_at) {
+                    if load_view_part_row_labels(check_at, model) == labels {
+                        return .None
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    .Some(found)
+}
+
+priv fn load_view_part_matches_fingerprint(
+    stored_fp: Option<str>,
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+) -> bool {
+    let .Some(fp) = stored_fp else { return false }
+    fp == load_view_part_fingerprint(area, model, .Display)
+        || fp == load_view_part_fingerprint(area, model, .Stored)
+}
+
+priv fn load_view_part_find_elsewhere(
+    model: calc_doc_model.ModelRoot,
+    area: calc_value.GridArea,
+    stored_fp: Option<str>,
+) -> VpFound {
+    let sheet: calc_value.SheetId = area.sheet()
+    let rows: u32 = area.row_count()
+    let cols: u32 = area.column_count()
+    let .Some(cells) = model.sheet_cells(sheet) else { return .None }
+    let top: u32 = std.u32.MAX
+    let left: u32 = std.u32.MAX
+    let bottom: u32 = 0u32
+    let right: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let r: u32 = cells[i].0.row()
+        let c: u32 = cells[i].0.column()
+        if r < top { top = r }
+        if c < left { left = c }
+        if r > bottom { bottom = r }
+        if c > right { right = c }
+        i += 1u64
+    }
+    if bottom == 0u32 {
+        return .None
+    }
+    let first_row: u32 = if top > rows - 1u32 {
+        max_u32(top - (rows - 1u32), 1u32)
+    } else {
+        1u32
+    }
+    let first_col: u32 = if left > cols - 1u32 {
+        max_u32(left - (cols - 1u32), 1u32)
+    } else {
+        1u32
+    }
+    let tries: u64 = (bottom - first_row + 1u32).to_u64() * (right - first_col + 1u32).to_u64()
+    if tries > VIEW_PART_RELOCATION_ORIGIN_LIMIT {
+        return .Ambiguous
+    }
+    let found: Option<calc_value.GridArea> = .None
+    let row: u32 = first_row
+    while row <= bottom {
+        let col: u32 = first_col
+        while col <= right {
+            let end_row: u64 = row.to_u64() + (rows - 1u32).to_u64()
+            let end_col: u64 = col.to_u64() + (cols - 1u32).to_u64()
+            if end_row <= calc_value.MAX_ROWS.to_u64() && end_col <= calc_value.MAX_COLUMNS.to_u64() {
+                if load_view_part_make_area(
+                    sheet,
+                    row,
+                    col,
+                    end_row.to_u32(),
+                    end_col.to_u32(),
+                ) is .Some(window) {
+                    if window != area
+                        && load_view_part_matches_fingerprint(stored_fp, window, model)
+                    {
+                        if found is .Some(_) {
+                            return .Ambiguous
+                        }
+                        found = .Some(window)
+                    }
+                }
+            }
+            col += 1u32
+        }
+        row += 1u32
+    }
+    match found {
+        .Some(w) => .One(w)
+        .None => .None
+    }
+}
+
+priv fn load_view_part_reconciled(
+    stored: VpStoredAnchor,
+    area: calc_value.GridArea,
+    model: calc_doc_model.ModelRoot,
+) -> calc_doc_model.ViewAnchor {
+    let anchor: calc_doc_model.ViewAnchor = stored.anchor.clone()
+    if !anchor.spill {
+        if stored.by_name is .Some(name) {
+            if load_view_part_named_place(name, area, model) is .Some(named) {
+                return calc_doc_model.ViewAnchor.cells(anchor.id, named)
+            }
+        }
+    }
+    let around: Option<calc_value.GridArea> = match stored.place {
+        .Some(pl) => load_view_part_same_place(pl, area, model)
+        .None => .None
+    }
+    if around == .Some(area) {
+        return anchor
+    }
+    let moved: Option<calc_value.GridArea> = match around {
+        .Some(m) => .Some(m)
+        .None => {
+            if load_view_part_matches_fingerprint(stored.fingerprint, area, model) {
+                return anchor
+            }
+            match load_view_part_find_elsewhere(model, area, stored.fingerprint) {
+                .One(m) => .Some(m)
+                .None | .Ambiguous => .None
+            }
+        }
+    }
+    if !anchor.spill {
+        if moved is .Some(m) {
+            if anchor.relocated(m) is .Some(rel) {
+                return rel
+            }
+        }
+    }
+    calc_doc_model.ViewAnchor.orphan_saved(anchor.id, anchor.spill, area)
+}
+
+/// Reads and reconciles the package's `urn:dnacalc:views:v*` custom XML part against `model`.
+pub fn load_view_part_read(
+    package: Package,
+    model: calc_doc_model.ModelRoot,
+) -> calc_doc_model.ViewPart needs { ExternalPackageSource } {
+    let parts: Vec<str> = custom_xml_parts_matching(package, { ns =>
+        match try std.text.strip_prefix(ns, "urn:dnacalc:views:v") {
+            .Ok(ver) => {
+                let parsed: Option<u32> = try std.num.parse_u32(ver)
+                parsed is .Some(_)
+            }
+            .Err(_) => false
+        }
+    })
+    if parts.is_empty() {
+        return calc_doc_model.ViewPart.empty()
+    }
+    let path: str = parts[0u64].clone()
+    let bytes: Vec<u8> = match try package.read_part(path) {
+        .Ok(b) => b
+        .Err(_) => return calc_doc_model.ViewPart.opaque([])
+    }
+    if parts.len() != 1u64 {
+        return calc_doc_model.ViewPart.opaque(move bytes)
+    }
+    let xml: calc_xml.XmlPart = calc_xml.XmlPart.from_bytes(path, bytes.clone())
+    match load_view_part_index(xml, model) {
+        .Some(idx) => {
+            let same_model: bool = match idx.digest {
+                .Some(d) => d == load_view_part_model_digest(model)
+                .None => false
+            }
+            let anchor_entries: Vec<(calc_syntax.AnchorId, VpStoredAnchor)> = idx.known.entries_cloned()
+            let anchors: Vec<calc_doc_model.ViewAnchor> = Vec.with_capacity(anchor_entries.len())
+            let ai: u64 = 0u64
+            while ai < anchor_entries.len() {
+                let stored: VpStoredAnchor = anchor_entries[ai].1.clone()
+                let resolved: calc_doc_model.ViewAnchor = match stored.anchor.area() {
+                    .Some(area) => {
+                        if !same_model {
+                            load_view_part_reconciled(stored, area, model)
+                        } else {
+                            stored.anchor
+                        }
+                    }
+                    .None => stored.anchor
+                }
+                anchors.push(move resolved)
+                ai += 1u64
+            }
+            let note_entries: Vec<(calc_syntax.NoteId, VpStoredNote)> = idx.known_notes.entries_cloned()
+            let notes: Vec<calc_doc_model.ViewNote> = Vec.with_capacity(note_entries.len())
+            let ni: u64 = 0u64
+            while ni < note_entries.len() {
+                notes.push(note_entries[ni].1.note.clone())
+                ni += 1u64
+            }
+            let doc_entries: Vec<(calc_syntax.DocId, VpStoredDocument)> =
+                idx.known_documents.entries_cloned()
+            let docs: Vec<calc_doc_model.ViewDocument> = Vec.with_capacity(doc_entries.len())
+            let di: u64 = 0u64
+            while di < doc_entries.len() {
+                docs.push(doc_entries[di].1.document.clone())
+                di += 1u64
+            }
+            let trail_opt: Option<calc_doc_model.ViewTrail> = match idx.trail {
+                .Some(tr) => {
+                    let evs: Vec<calc_doc_model.ViewTrailEvent> = Vec.with_capacity(tr.events.len())
+                    let ei: u64 = 0u64
+                    while ei < tr.events.len() {
+                        evs.push(tr.events[ei].0.clone())
+                        ei += 1u64
+                    }
+                    .Some(calc_doc_model.ViewTrail.from_data(tr.enabled, tr.dropped, move evs))
+                }
+                .None => .None
+            }
+            let pref_opt: Option<str> = match idx.prefs {
+                .Some((_, p)) => p
+                .None => .None
+            }
+            let skin_opt: Option<calc_doc_model.ViewSkin> = match idx.skin {
+                .Some(sk) => match sk.body {
+                    .Some(body) => .Some(calc_doc_model.ViewSkin { id: sk.id, body })
+                    .None => .None
+                }
+                .None => .None
+            }
+            calc_doc_model.ViewPart.loaded(move bytes, move anchors, move notes, move docs)
+                .with_trail(move trail_opt)
+                .with_preferred(move pref_opt)
+                .with_skin(move skin_opt)
+        }
+        .None => calc_doc_model.ViewPart.opaque(move bytes)
+    }
+}

@@ -1,0 +1,846 @@
+/// Workbooks saved with a password to open: an OLE2 compound file whose `EncryptedPackage` stream
+/// is the encrypted `.xlsx` package and whose `EncryptionInfo` stream says how (MS-OFFCRYPTO 2.3.4).
+///
+/// - Agile encryption (Excel 2010 and later): an XML description; AES in CBC mode over 4096-byte
+///   segments (`OpenPolicy.xml` enforced per `p2-02` finding 02-11; `spin <= MAX_SPIN` per 02-02).
+/// - Standard encryption (Excel 2007): binary records; AES in ECB mode, key derived with 50,000
+///   SHA-1 rounds and `0x36`/`0x5c` pads.
+///
+/// Deterministic re-encryption (`Encryption.encrypt`) writes Agile AES-256 + SHA-512 (`SPIN = 100_000`)
+/// deriving all salts/keys via `std.crypto.HmacSha512` over the saved package's SHA-512 digest, and
+/// emits the compound file via `service calc_ovba_api.OvbaBridge`.
+///
+/// Also provides the hoisted `LegacyFormat` / `is_legacy_bytes` 8-byte signature sniffer from
+/// `src/xls/mod.rs:71-102`.
+///
+/// Note: `struct Encryption` and its secret-hiding `Show` impl live in `opc.blood`.
+namespace calc_doc
+
+/// The password of a file that Excel saved as "read-only recommended" or with protected structure.
+pub const ENCRYPTION_DEFAULT_PASSWORD: str = "VelvetSweatshop"
+
+priv const ENC_INFO_STREAM: str = "EncryptionInfo"
+priv const ENC_PACKAGE_STREAM: str = "EncryptedPackage"
+priv const ENC_SEGMENT: u64 = 4096u64
+
+priv const ENC_VERIFIER_INPUT: [u8; 8] = [0xFEu8, 0xA7u8, 0xD2u8, 0x76u8, 0x3Bu8, 0x4Bu8, 0x9Eu8, 0x79u8]
+priv const ENC_VERIFIER_VALUE: [u8; 8] = [0xD7u8, 0xAAu8, 0x0Fu8, 0x6Du8, 0x30u8, 0x61u8, 0x34u8, 0x4Eu8]
+priv const ENC_KEY_VALUE: [u8; 8] = [0x14u8, 0x6Eu8, 0x0Bu8, 0xE7u8, 0xABu8, 0xACu8, 0xD0u8, 0xD6u8]
+priv const ENC_HMAC_KEY: [u8; 8] = [0x5Fu8, 0xB2u8, 0xADu8, 0x01u8, 0x0Cu8, 0xB9u8, 0xE1u8, 0xF6u8]
+priv const ENC_HMAC_VALUE: [u8; 8] = [0xA0u8, 0x67u8, 0x7Fu8, 0x02u8, 0xB2u8, 0x2Cu8, 0x84u8, 0x33u8]
+
+/// A legacy workbook's container, identified without interpreting workbook content
+/// (hoisted from `src/xls/mod.rs:71-102`).
+@derive(Copy, Eq, Show)
+pub enum LegacyFormat {
+    /// Workbook stored in an OLE compound document.
+    Compound
+    /// Standalone BIFF stream.
+    RawBiff {
+        /// BIFF version declared by the stream (2, 3, or 4).
+        version: u8
+    }
+}
+
+/// Sniff an OLE2 CFB signature or an old raw BIFF2/3/4 BOF header from the leading bytes.
+pub fn LegacyFormat.sniff(bytes: [u8]) -> Option<LegacyFormat> {
+    if calc_ovba_api.is_compound(bytes) {
+        return .Some(.Compound)
+    }
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let b0: u8 = bytes[0u64]
+    let b1: u8 = bytes[1u64]
+    let b2: u8 = bytes[2u64]
+    let b3: u8 = bytes[3u64]
+    if b0 == 0x09u8 && b1 == 0x00u8 && b2 == 0x04u8 && b3 == 0x00u8 {
+        return .Some(.RawBiff { version: 2u8 })
+    }
+    if b0 == 0x09u8 && b1 == 0x02u8 && b2 == 0x06u8 && b3 == 0x00u8 {
+        return .Some(.RawBiff { version: 3u8 })
+    }
+    if b0 == 0x09u8 && b1 == 0x04u8 && b2 == 0x06u8 && b3 == 0x00u8 {
+        return .Some(.RawBiff { version: 4u8 })
+    }
+    .None
+}
+
+/// Whether `bytes` start as a legacy workbook container (OLE2 compound file or raw BIFF2/3/4).
+pub fn is_legacy_bytes(bytes: [u8]) -> bool {
+    LegacyFormat.sniff(bytes) is .Some(_)
+}
+
+/// Why an encrypted package was not opened.
+@derive(Eq, Show)
+pub enum DecryptError {
+    WrongPassword
+    TooLarge { length: u64, limit: u64 }
+    Unsupported { detail: str }
+}
+
+priv fn enc_malformed() -> DecryptError {
+    .Unsupported { detail: "an encryption description that is cut short or malformed" }
+}
+
+@derive(Copy, Eq, Show)
+priv enum EncHash {
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+priv fn enc_hash_named(name: str) -> Option<EncHash> {
+    if name == "SHA1" || name == "SHA-1" {
+        .Some(.Sha1)
+    } else if name == "SHA256" || name == "SHA-256" {
+        .Some(.Sha256)
+    } else if name == "SHA384" || name == "SHA-384" {
+        .Some(.Sha384)
+    } else if name == "SHA512" || name == "SHA-512" {
+        .Some(.Sha512)
+    } else {
+        .None
+    }
+}
+
+priv fn enc_hash_of1(kind: EncHash, a: [u8]) -> Vec<u8> {
+    enc_hash_of2(kind, a, "")
+}
+
+priv fn enc_hash_of2(kind: EncHash, a: [u8], b: [u8]) -> Vec<u8> {
+    match kind {
+        .Sha1 => {
+            let h: std.crypto.Sha1 = std.crypto.Sha1.new()
+            h.update(a)
+            h.update(b)
+            let d: [u8; 20] = h.finish()
+            let out: Vec<u8> = Vec.with_capacity_u8(20u64)
+            out.push_bytes(d)
+            out
+        }
+        .Sha256 => {
+            let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+            h.update(a)
+            h.update(b)
+            let d: [u8; 32] = h.finish()
+            let out: Vec<u8> = Vec.with_capacity_u8(32u64)
+            out.push_bytes(d)
+            out
+        }
+        .Sha384 => {
+            let h: std.crypto.Sha384 = std.crypto.Sha384.new()
+            h.update(a)
+            h.update(b)
+            let d: [u8; 48] = h.finish()
+            let out: Vec<u8> = Vec.with_capacity_u8(48u64)
+            out.push_bytes(d)
+            out
+        }
+        .Sha512 => {
+            let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+            h.update(a)
+            h.update(b)
+            let d: [u8; 64] = h.finish()
+            let out: Vec<u8> = Vec.with_capacity_u8(64u64)
+            out.push_bytes(d)
+            out
+        }
+    }
+}
+
+priv fn enc_utf16le_bytes(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out: Vec<u8> = Vec.with_capacity_u8(units.len() * 2u64)
+    let i: u64 = 0u64
+    while i < units.len() {
+        out.push_u16_le(units[i])
+        i += 1u64
+    }
+    out
+}
+
+/// The hash of `salt` and UTF-16LE `password`, hashed `spin` times more with the round's little-endian
+/// `u32` number in front. Reuses one stack hasher via `.reset()` + `.finish_into(...)` (zero heap
+/// allocations per round).
+priv fn enc_hash_spun(kind: EncHash, salt: [u8], password: str, spin: u32) -> Vec<u8> {
+    if kind == .Sha512 {
+        return sha512_spin(salt, password, spin, true)
+    }
+    let pw_bytes: Vec<u8> = enc_utf16le_bytes(password)
+    let round_le: [u8; 4] = [0u8; 4]
+    match kind {
+        .Sha1 => {
+            let h: std.crypto.Sha1 = std.crypto.Sha1.new()
+            h.update(salt)
+            h.update(pw_bytes.view_of())
+            let digest: [u8; 20] = [0u8; 20]
+            h.finish_into(mut digest)
+            let round: u32 = 0u32
+            while round < spin {
+                round_le[0u64] = (round & 0xFFu32).to_u8()
+                round_le[1u64] = ((round >> 8u32) & 0xFFu32).to_u8()
+                round_le[2u64] = ((round >> 16u32) & 0xFFu32).to_u8()
+                round_le[3u64] = ((round >> 24u32) & 0xFFu32).to_u8()
+                h.reset()
+                h.update(round_le)
+                h.update(digest)
+                h.finish_into(mut digest)
+                round += 1u32
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(20u64)
+            out.push_bytes(digest)
+            out
+        }
+        .Sha256 => {
+            let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+            h.update(salt)
+            h.update(pw_bytes.view_of())
+            let digest: [u8; 32] = [0u8; 32]
+            h.finish_into(mut digest)
+            let round: u32 = 0u32
+            while round < spin {
+                round_le[0u64] = (round & 0xFFu32).to_u8()
+                round_le[1u64] = ((round >> 8u32) & 0xFFu32).to_u8()
+                round_le[2u64] = ((round >> 16u32) & 0xFFu32).to_u8()
+                round_le[3u64] = ((round >> 24u32) & 0xFFu32).to_u8()
+                h.reset()
+                h.update(round_le)
+                h.update(digest)
+                h.finish_into(mut digest)
+                round += 1u32
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(32u64)
+            out.push_bytes(digest)
+            out
+        }
+        .Sha384 => {
+            let h: std.crypto.Sha384 = std.crypto.Sha384.new()
+            h.update(salt)
+            h.update(pw_bytes.view_of())
+            let digest: [u8; 48] = [0u8; 48]
+            h.finish_into(mut digest)
+            let round: u32 = 0u32
+            while round < spin {
+                round_le[0u64] = (round & 0xFFu32).to_u8()
+                round_le[1u64] = ((round >> 8u32) & 0xFFu32).to_u8()
+                round_le[2u64] = ((round >> 16u32) & 0xFFu32).to_u8()
+                round_le[3u64] = ((round >> 24u32) & 0xFFu32).to_u8()
+                h.reset()
+                h.update(round_le)
+                h.update(digest)
+                h.finish_into(mut digest)
+                round += 1u32
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(48u64)
+            out.push_bytes(digest)
+            out
+        }
+        .Sha512 => sha512_spin(salt, password, spin, true)
+    }
+}
+
+/// `bytes` cut to `length`, or filled up to it with `0x36`.
+priv fn enc_fit(move bytes: Vec<u8>, length: u64) -> Vec<u8> {
+    bytes.resize_u8(length, 0x36u8)
+    bytes
+}
+
+priv fn enc_block16(bytes: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let n: u64 = min_u64(bytes.len(), 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn enc_u32_le_arr(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn enc_u16_at(bytes: [u8], at: u64) -> u16 fails { DecryptError } {
+    let end: u64 = match try std.u64.checked_add(at, 2u64) {
+        .Ok(e) => e
+        .Err(_) => fail enc_malformed()
+    }
+    if end > bytes.len() {
+        fail enc_malformed()
+    }
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn enc_u32_at(bytes: [u8], at: u64) -> u32 fails { DecryptError } {
+    let end: u64 = match try std.u64.checked_add(at, 4u64) {
+        .Ok(e) => e
+        .Err(_) => fail enc_malformed()
+    }
+    if end > bytes.len() {
+        fail enc_malformed()
+    }
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn enc_fmt_hex06(v: u32) -> str {
+    let raw: str = std.text.fmt_hex_u64(v.to_u64(), 4u64)
+    "0x${raw}"
+}
+
+/// Whether the password is the one every Excel tries by itself (`VelvetSweatshop`).
+pub fn Encryption.is_default(e: Encryption) -> bool {
+    e.password == ENCRYPTION_DEFAULT_PASSWORD
+}
+
+/// For a workbook that gets its first password. The keys of a save come from the password and the
+/// workbook's own bytes, so they are known to nobody without both.
+pub fn Encryption.with_password(password: str) -> Encryption {
+    let pw_bytes: [u8] = password
+    let secret: Vec<u8> = enc_hash_of2(.Sha512, "workbook", pw_bytes)
+    Encryption {
+        password: password.clone(),
+        secret,
+    }
+}
+
+/// The encrypted package's stated plaintext length and the byte length of its whole 16-byte blocks
+/// starting at offset 8 inside `sealed`.
+priv fn enc_payload(sealed: [u8], limits: PackageLimits) -> (u64, u64) fails { DecryptError } {
+    let lo: u64 = enc_u32_at(sealed, 0u64)?.to_u64()
+    let hi: u64 = enc_u32_at(sealed, 4u64)?.to_u64()
+    let length: u64 = lo | (hi << 32u64)
+    if length > limits.max_package_bytes {
+        fail .TooLarge { length, limit: limits.max_package_bytes }
+    }
+    let avail: u64 = sealed.len() - 8u64
+    let block_len: u64 = (avail / 16u64) * 16u64
+    if length > block_len {
+        fail .Unsupported { detail: "an encrypted package shorter than it says" }
+    }
+    (length, block_len)
+}
+
+/// `EncryptionInfo` 2.3.4.5 (binary) and its password check, 2.3.4.7 to 2.3.4.9.
+priv fn enc_standard(
+    info: [u8],
+    sealed: [u8],
+    password: str,
+    limits: PackageLimits,
+) -> (Vec<u8>, Vec<u8>) fails { DecryptError } {
+    let header: u64 = 12u64
+    let header_size: u64 = enc_u32_at(info, 8u64)?.to_u64()
+    let algorithm: u32 = enc_u32_at(info, header + 8u64)?
+    let hash: u32 = enc_u32_at(info, header + 12u64)?
+    let key_bits: u32 = enc_u32_at(info, header + 16u64)?
+    // 0x660E, 0x660F and 0x6610 are AES-128, AES-192 and AES-256; 0 leaves the choice to the flags.
+    let alg_ok: bool = algorithm == 0u32 || (algorithm >= 0x660Eu32 && algorithm <= 0x6610u32)
+    let hash_ok: bool = hash == 0u32 || hash == 0x8004u32
+    if !alg_ok || !hash_ok {
+        fail .Unsupported {
+            detail: "standard encryption with algorithm ${enc_fmt_hex06(algorithm)} and hash ${enc_fmt_hex06(hash)}",
+        }
+    }
+    let verifier: u64 = match try std.u64.checked_add(header, header_size) {
+        .Ok(v) => v
+        .Err(_) => fail enc_malformed()
+    }
+    if enc_u32_at(info, verifier)? != 16u32 {
+        fail enc_malformed()
+    }
+    let verifier_end: u64 = match try std.u64.checked_add(verifier, 72u64) {
+        .Ok(v) => v
+        .Err(_) => fail enc_malformed()
+    }
+    if verifier_end > info.len() {
+        fail enc_malformed()
+    }
+    let salt: [u8] = info[verifier + 4u64 .. verifier + 20u64]
+    let check: Vec<u8> = std.slice.to_vec(info[verifier + 20u64 .. verifier + 36u64])
+    let check_hash: Vec<u8> = std.slice.to_vec(info[verifier + 40u64 .. verifier + 72u64])
+    let spun: Vec<u8> = enc_hash_spun(.Sha1, salt, password, 50_000u32)
+    let zero_le: [u8; 4] = [0u8; 4]
+    let last: Vec<u8> = enc_hash_of2(.Sha1, spun.view_of(), zero_le)
+    let half_36: [u8; 64] = [0x36u8; 64]
+    let half_5c: [u8; 64] = [0x5Cu8; 64]
+    let li: u64 = 0u64
+    while li < last.len() && li < 64u64 {
+        half_36[li] = half_36[li] ^ last[li]
+        half_5c[li] = half_5c[li] ^ last[li]
+        li += 1u64
+    }
+    let d36: [u8; 20] = std.crypto.sha1(half_36)
+    let d5c: [u8; 20] = std.crypto.sha1(half_5c)
+    let key: Vec<u8> = Vec.with_capacity_u8(40u64)
+    key.push_bytes(d36)
+    key.push_bytes(d5c)
+    if key_bits != 128u32 && key_bits != 192u32 && key_bits != 256u32 {
+        fail .Unsupported { detail: "standard encryption with a key of ${key_bits} bits" }
+    }
+    key.truncate((key_bits / 8u32).to_u64())
+    let .Some(aes) = AesKey.new(key.view_of()) else {
+        fail enc_malformed()
+    }
+    {
+        let s: [u8] = check.view_of_mut()
+        let _ = aes.ecb_decrypt_in_place(mut s)
+    }
+    {
+        let s: [u8] = check_hash.view_of_mut()
+        let _ = aes.ecb_decrypt_in_place(mut s)
+    }
+    let check_digest: [u8; 20] = std.crypto.sha1(check.view_of())
+    if !std.bytes.eq(check_digest, check_hash.view_range(0u64, 20u64)) {
+        fail .WrongPassword
+    }
+    let (length, block_len): (u64, u64) = enc_payload(sealed, limits)?
+    let plain: Vec<u8> = std.slice.to_vec(sealed[8u64 .. 8u64 + block_len])
+    {
+        let s: [u8] = plain.view_of_mut()
+        let _ = aes.ecb_decrypt_in_place(mut s)
+    }
+    plain.truncate(length)
+    (plain, key)
+}
+
+/// What `keyData` and `encryptedKey` state alike.
+priv struct EncCipher {
+    hash: EncHash
+    salt: Vec<u8>
+    key_length: u64
+}
+
+priv fn enc_cipher_of(element: calc_xml.XmlElement) -> EncCipher fails { DecryptError } {
+    let .Some(cipher) = element.attribute("cipherAlgorithm") else { fail enc_malformed() }
+    let .Some(chaining) = element.attribute("cipherChaining") else { fail enc_malformed() }
+    let .Some(block_str) = element.attribute("blockSize") else { fail enc_malformed() }
+    let block_opt: Option<u64> = try std.num.parse_u64(block_str)
+    let .Some(block_size) = block_opt else { fail enc_malformed() }
+    if cipher != "AES" || chaining != "ChainingModeCBC" || block_size != 16u64 {
+        fail .Unsupported { detail: "agile encryption with ${cipher} and ${chaining}" }
+    }
+    let .Some(bits_str) = element.attribute("keyBits") else { fail enc_malformed() }
+    let bits_opt: Option<u64> = try std.num.parse_u64(bits_str)
+    let .Some(bits) = bits_opt else { fail enc_malformed() }
+    if bits != 128u64 && bits != 192u64 && bits != 256u64 {
+        fail .Unsupported { detail: "agile encryption with a key of ${bits} bits" }
+    }
+    let .Some(hash_name) = element.attribute("hashAlgorithm") else { fail enc_malformed() }
+    let .Some(hash) = enc_hash_named(hash_name) else {
+        fail .Unsupported { detail: "agile encryption with the hash ${hash_name}" }
+    }
+    let .Some(salt_str) = element.attribute("saltValue") else { fail enc_malformed() }
+    let .Some(salt) = base64_decode(salt_str) else { fail enc_malformed() }
+    EncCipher {
+        hash,
+        salt,
+        key_length: bits / 8u64,
+    }
+}
+
+priv fn EncCipher.iv(c: EncCipher, block_key: [u8]) -> [u8; 16] {
+    let raw: Vec<u8> = enc_fit(enc_hash_of2(c.hash, c.salt.view_of(), block_key), 16u64)
+    enc_block16(raw.view_of())
+}
+
+priv struct EncAgileKey {
+    cipher: EncCipher
+    spin: u32
+    input: Vec<u8>
+    value: Vec<u8>
+    secret: Vec<u8>
+}
+
+priv fn enc_agile_b64_blocks(element: calc_xml.XmlElement, name: str) -> Vec<u8> fails { DecryptError } {
+    let .Some(raw_str) = element.attribute(name) else { fail enc_malformed() }
+    let .Some(bytes) = base64_decode(raw_str) else { fail enc_malformed() }
+    if bytes.len() == 0u64 || bytes.len() % 16u64 != 0u64 {
+        fail enc_malformed()
+    }
+    bytes
+}
+
+priv fn enc_agile_open_field(
+    lock: EncCipher,
+    spun: [u8],
+    iv: [u8; 16],
+    block_key: [u8],
+    mut bytes: Vec<u8>,
+) fails { DecryptError } {
+    let derived: Vec<u8> = enc_fit(enc_hash_of2(lock.hash, spun, block_key), lock.key_length)
+    let .Some(aes) = AesKey.new(derived.view_of()) else {
+        fail enc_malformed()
+    }
+    let s: [u8] = bytes.view_of_mut()
+    let _ = aes.cbc_decrypt_in_place(iv, mut s)
+}
+
+/// Agile encryption, MS-OFFCRYPTO 2.3.4.10 to 2.3.4.15.
+/// Enforces `policy.xml` limits (`p2-02` finding 02-11) and `spin <= MAX_SPIN` (02-02).
+priv fn enc_agile(
+    xml: [u8],
+    sealed: [u8],
+    password: str,
+    policy: OpenPolicy,
+) -> (Vec<u8>, Vec<u8>) fails { DecryptError } {
+    let part: calc_xml.XmlPart = calc_xml.XmlPart.new(
+        ENC_INFO_STREAM,
+        std.slice.to_vec(xml),
+        policy.xml,
+    )
+    let reader: calc_xml.XmlReader = part.reader()
+    let data: Option<EncCipher> = .None
+    let key: Option<EncAgileKey> = .None
+    loop {
+        let ev: Option<calc_xml.XmlEvent> = match try reader.next_event() {
+            .Ok(e) => e
+            .Err(_) => fail enc_malformed()
+        }
+        let .Some(event) = ev else { break }
+        match event {
+            .Start(element) => {
+                if element.name.local.eq_str("keyData") && data is .None {
+                    data = .Some(enc_cipher_of(element)?)
+                } else if element.name.local.eq_str("encryptedKey")
+                    && key is .None
+                    && element.attribute("spinCount") is .Some(_)
+                {
+                    let .Some(spin_str) = element.attribute("spinCount") else {
+                        fail enc_malformed()
+                    }
+                    let spin_opt: Option<u32> = try std.num.parse_u32(spin_str)
+                    let .Some(spin) = spin_opt else { fail enc_malformed() }
+                    if spin > MAX_SPIN {
+                        fail enc_malformed()
+                    }
+                    let cipher: EncCipher = enc_cipher_of(element)?
+                    let input: Vec<u8> = enc_agile_b64_blocks(element, "encryptedVerifierHashInput")?
+                    let value: Vec<u8> = enc_agile_b64_blocks(element, "encryptedVerifierHashValue")?
+                    let secret: Vec<u8> = enc_agile_b64_blocks(element, "encryptedKeyValue")?
+                    key = .Some(EncAgileKey { cipher, spin, input, value, secret })
+                }
+            }
+            _ => {}
+        }
+    }
+    let .Some(data_cipher) = data else { fail enc_malformed() }
+    let .Some(agile_key) = key else {
+        fail .Unsupported { detail: "encryption without a password" }
+    }
+    let EncAgileKey { cipher: lock, spin, input, value, secret } = agile_key
+    let spun: Vec<u8> = enc_hash_spun(lock.hash, lock.salt.view_of(), password, spin)
+    let iv_vec: Vec<u8> = enc_fit(lock.salt.clone(), 16u64)
+    let iv: [u8; 16] = enc_block16(iv_vec.view_of())
+    enc_agile_open_field(lock, spun.view_of(), iv, ENC_VERIFIER_INPUT, mut input)?
+    enc_agile_open_field(lock, spun.view_of(), iv, ENC_VERIFIER_VALUE, mut value)?
+    let expected: Vec<u8> = enc_hash_of1(lock.hash, input.view_of())
+    if value.len() < expected.len()
+        || !std.bytes.eq(value.view_range(0u64, expected.len()), expected.view_of())
+    {
+        fail .WrongPassword
+    }
+    enc_agile_open_field(lock, spun.view_of(), iv, ENC_KEY_VALUE, mut secret)?
+    if secret.len() < data_cipher.key_length {
+        fail enc_malformed()
+    }
+    secret.truncate(data_cipher.key_length)
+    let .Some(aes) = AesKey.new(secret.view_of()) else {
+        fail enc_malformed()
+    }
+    let (length, block_len): (u64, u64) = enc_payload(sealed, policy.package)?
+    let plain: Vec<u8> = std.slice.to_vec(sealed[8u64 .. 8u64 + block_len])
+    let off: u64 = 0u64
+    let seg_idx: u32 = 0u32
+    while off < block_len {
+        let seg_end: u64 = min_u64(off + ENC_SEGMENT, block_len)
+        let seg_iv: [u8; 16] = data_cipher.iv(enc_u32_le_arr(seg_idx))
+        {
+            let s: [u8] = plain.slice_mut(off, seg_end)
+            let _ = aes.cbc_decrypt_in_place(seg_iv, mut s)
+        }
+        off = seg_end
+        seg_idx += 1u32
+    }
+    plain.truncate(length)
+    (plain, secret)
+}
+
+/// The package inside the encrypted workbook `bytes`, and what a save needs to encrypt it again.
+/// Returns `.None` when `bytes` is not a compound file or holds no encrypted package streams
+/// (`EncryptionInfo` and `EncryptedPackage`).
+pub fn decrypt_package(
+    bytes: [u8],
+    password: Option<str>,
+    policy: OpenPolicy,
+) -> Option<(Vec<u8>, Encryption)> needs { calc_ovba_api.OvbaBridge } fails { DecryptError } {
+    let paths: [str; 2] = [ENC_INFO_STREAM, ENC_PACKAGE_STREAM]
+    let results: Vec<calc_ovba_api.CfbStreamResult> = match try calc_ovba_api.OvbaBridge.cfb_read_streams(bytes, paths) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    if results.len() < 2u64 {
+        return .None
+    }
+    let .Some(r0) = results.get_view(0u64) else { return .None }
+    let .Some(r1) = results.get_view(1u64) else { return .None }
+    if r0 is .Missing || r1 is .Missing {
+        return .None
+    }
+    let info: Vec<u8> = match r0 {
+        .Data { bytes: b } => b.clone()
+        .Err { error } => fail .Unsupported { detail: error.detail.clone() }
+        .Missing => fail enc_malformed()
+    }
+    let sealed: Vec<u8> = match r1 {
+        .Data { bytes: b } => b.clone()
+        .Err { error } => fail .Unsupported { detail: error.detail.clone() }
+        .Missing => fail enc_malformed()
+    }
+    let pw: str = match password {
+        .Some(p) => p.clone()
+        .None => ENCRYPTION_DEFAULT_PASSWORD
+    }
+    let major: u16 = enc_u16_at(info.view_of(), 0u64)?
+    let minor: u16 = enc_u16_at(info.view_of(), 2u64)?
+    let (plain, secret): (Vec<u8>, Vec<u8>) = if major == 4u16 && minor == 4u16 {
+        if info.len() < 8u64 {
+            fail enc_malformed()
+        }
+        enc_agile(info.view_range(8u64, info.len()), sealed.view_of(), pw, policy)?
+    } else if major >= 2u16 && major <= 4u16 && minor == 2u16 {
+        enc_standard(info.view_of(), sealed.view_of(), pw, policy.package)?
+    } else {
+        fail .Unsupported { detail: "encryption version ${major}.${minor}" }
+    }
+    .Some((plain, Encryption { password: pw, secret }))
+}
+
+priv fn enc_fresh(secret: [u8], label: str, digest: [u8], length: u64) -> Vec<u8> {
+    let mac: std.crypto.HmacSha512 = std.crypto.HmacSha512.new(secret)
+    let label_bytes: [u8] = label
+    mac.update(label_bytes)
+    mac.update(digest)
+    let full: [u8; 64] = mac.finish()
+    let out: Vec<u8> = Vec.with_capacity_u8(length)
+    let n: u64 = min_u64(length, 64u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(full[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn enc_lock_field(spun: [u8], lock_iv: [u8; 16], block_key: [u8], move bytes: Vec<u8>) -> Option<str> {
+    let key: Vec<u8> = enc_fit(enc_hash_of2(.Sha512, spun, block_key), 32u64)
+    let .Some(aes) = AesKey.new(key.view_of()) else {
+        return .None
+    }
+    {
+        let s: [u8] = bytes.view_of_mut()
+        let _ = aes.cbc_encrypt_in_place(lock_iv, mut s)
+    }
+    .Some(base64_encode(bytes.view_of()))
+}
+
+priv fn enc_ctrl6_name(suffix: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + suffix.len())
+    out.push_byte(0x06u8)
+    out.push_str(suffix)
+    out.into_str_lossy()
+}
+
+priv fn enc_ds_text(mut out: Vec<u8>, value: str) {
+    let units: Vec<u8> = enc_utf16le_bytes(value)
+    out.push_u32_le(units.len().to_u32())
+    out.push_bytes(units.view_of())
+    while out.len() % 4u64 != 0u64 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn enc_ds_versions(mut out: Vec<u8>) {
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+}
+
+/// The `\x06DataSpaces` storage (MS-OFFCRYPTO 2.1 and 2.3.4.1 to 2.3.4.3), identical in every
+/// agile-encrypted workbook.
+priv fn enc_data_spaces() -> calc_ovba_api.CfbNode {
+    let version: Vec<u8> = []
+    enc_ds_text(mut version, "Microsoft.Container.DataSpaces")
+    enc_ds_versions(mut version)
+
+    let map: Vec<u8> = []
+    map.push_u32_le(8u32)
+    map.push_u32_le(1u32)
+    map.push_u32_le(0x68u32)
+    map.push_u32_le(1u32)
+    map.push_u32_le(0u32)
+    enc_ds_text(mut map, ENC_PACKAGE_STREAM)
+    enc_ds_text(mut map, "StrongEncryptionDataSpace")
+
+    let space: Vec<u8> = []
+    space.push_u32_le(8u32)
+    space.push_u32_le(1u32)
+    enc_ds_text(mut space, "StrongEncryptionTransform")
+
+    let primary: Vec<u8> = []
+    primary.push_u32_le(0x58u32)
+    primary.push_u32_le(1u32)
+    enc_ds_text(mut primary, "{FF9A3F03-56EF-4613-BDD5-5A41C1D07246}")
+    enc_ds_text(mut primary, "Microsoft.Container.EncryptionTransform")
+    enc_ds_versions(mut primary)
+    primary.push_u32_le(0u32)
+    primary.push_u32_le(0u32)
+    primary.push_u32_le(0u32)
+    primary.push_u32_le(4u32)
+
+    calc_ovba_api.CfbNode.Storage {
+        name: enc_ctrl6_name("DataSpaces"),
+        children: [
+            calc_ovba_api.CfbNode.Stream { name: "Version", data: version },
+            calc_ovba_api.CfbNode.Stream { name: "DataSpaceMap", data: map },
+            calc_ovba_api.CfbNode.Storage {
+                name: "DataSpaceInfo",
+                children: [
+                    calc_ovba_api.CfbNode.Stream {
+                        name: "StrongEncryptionDataSpace",
+                        data: space,
+                    },
+                ],
+            },
+            calc_ovba_api.CfbNode.Storage {
+                name: "TransformInfo",
+                children: [
+                    calc_ovba_api.CfbNode.Storage {
+                        name: "StrongEncryptionTransform",
+                        children: [
+                            calc_ovba_api.CfbNode.Stream {
+                                name: enc_ctrl6_name("Primary"),
+                                data: primary,
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+/// The compound file Excel opens with the password: `package` encrypted as Agile AES-256 + SHA-512
+/// (`SPIN = 100_000`), and the `\x06DataSpaces` + `EncryptionInfo` streams that describe how.
+pub fn Encryption.encrypt(
+    e: Encryption,
+    package: [u8],
+) -> Option<Vec<u8>> needs { calc_ovba_api.OvbaBridge } {
+    let spin: u32 = 100_000u32
+    let digest: [u8; 64] = std.crypto.sha512(package)
+    let data_salt: Vec<u8> = enc_fresh(e.secret.view_of(), "data salt", digest, 16u64)
+    let data: EncCipher = EncCipher {
+        hash: .Sha512,
+        salt: data_salt,
+        key_length: 32u64,
+    }
+    let secret: Vec<u8> = enc_fresh(e.secret.view_of(), "package key", digest, 32u64)
+    let lock_salt: Vec<u8> = enc_fresh(e.secret.view_of(), "password salt", digest, 16u64)
+    let .Some(aes) = AesKey.new(secret.view_of()) else {
+        return .None
+    }
+
+    let padded_payload: u64 = if package.len() == 0u64 {
+        0u64
+    } else {
+        (((package.len() - 1u64) / 16u64) + 1u64) * 16u64
+    }
+    let sealed: Vec<u8> = Vec.with_capacity_u8(8u64 + padded_payload)
+    sealed.push_u64_le(package.len())
+    sealed.push_bytes(package)
+    sealed.resize_u8(8u64 + padded_payload, 0u8)
+
+    let off: u64 = 0u64
+    let seg_idx: u32 = 0u32
+    while off < padded_payload {
+        let seg_end: u64 = min_u64(off + ENC_SEGMENT, padded_payload)
+        let seg_iv: [u8; 16] = data.iv(enc_u32_le_arr(seg_idx))
+        {
+            let s: [u8] = sealed.slice_mut(8u64 + off, 8u64 + seg_end)
+            let _ = aes.cbc_encrypt_in_place(seg_iv, mut s)
+        }
+        off = seg_end
+        seg_idx += 1u32
+    }
+
+    let integrity_key: Vec<u8> = enc_fresh(e.secret.view_of(), "integrity key", digest, 64u64)
+    let integrity_arr: [u8; 64] = std.crypto.hmac_sha512(integrity_key.view_of(), sealed.view_of())
+    let integrity: Vec<u8> = Vec.with_capacity_u8(64u64)
+    integrity.push_bytes(integrity_arr)
+    {
+        let s: [u8] = integrity_key.view_of_mut()
+        let _ = aes.cbc_encrypt_in_place(data.iv(ENC_HMAC_KEY), mut s)
+    }
+    {
+        let s: [u8] = integrity.view_of_mut()
+        let _ = aes.cbc_encrypt_in_place(data.iv(ENC_HMAC_VALUE), mut s)
+    }
+
+    let spun: Vec<u8> = enc_hash_spun(.Sha512, lock_salt.view_of(), e.password, spin)
+    let lock_iv: [u8; 16] = enc_block16(lock_salt.view_of())
+    let input_plain: Vec<u8> = enc_fresh(e.secret.view_of(), "verifier", digest, 16u64)
+    let value_plain: Vec<u8> = enc_hash_of1(.Sha512, input_plain.view_of())
+    let .Some(input_b64) = enc_lock_field(spun.view_of(), lock_iv, ENC_VERIFIER_INPUT, move input_plain) else {
+        return .None
+    }
+    let .Some(value_b64) = enc_lock_field(spun.view_of(), lock_iv, ENC_VERIFIER_VALUE, move value_plain) else {
+        return .None
+    }
+    let .Some(key_b64) = enc_lock_field(spun.view_of(), lock_iv, ENC_KEY_VALUE, move secret) else {
+        return .None
+    }
+
+    let cipher_attrs: str = "saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashSize=\"64\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\""
+    let salt_b64: str = base64_encode(data.salt.view_of())
+    let ikey_b64: str = base64_encode(integrity_key.view_of())
+    let ival_b64: str = base64_encode(integrity.view_of())
+    let lock_salt_b64: str = base64_encode(lock_salt.view_of())
+
+    let xml: str = ""
+    xml.push("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n")
+    xml.push("<encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\" ")
+    xml.push("xmlns:p=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\" ")
+    xml.push("xmlns:c=\"http://schemas.microsoft.com/office/2006/keyEncryptor/certificate\">")
+    xml.push("<keyData ${cipher_attrs} saltValue=\"${salt_b64}\"/>")
+    xml.push("<dataIntegrity encryptedHmacKey=\"${ikey_b64}\" encryptedHmacValue=\"${ival_b64}\"/>")
+    xml.push("<keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\">")
+    xml.push("<p:encryptedKey spinCount=\"${spin}\" ${cipher_attrs} saltValue=\"${lock_salt_b64}\" ")
+    xml.push("encryptedVerifierHashInput=\"${input_b64}\" encryptedVerifierHashValue=\"${value_b64}\" encryptedKeyValue=\"${key_b64}\"/>")
+    xml.push("</keyEncryptor></keyEncryptors></encryption>")
+
+    let info: Vec<u8> = Vec.with_capacity_u8(8u64 + xml.len())
+    info.push_byte(4u8)
+    info.push_byte(0u8)
+    info.push_byte(4u8)
+    info.push_byte(0u8)
+    info.push_byte(0x40u8)
+    info.push_byte(0u8)
+    info.push_byte(0u8)
+    info.push_byte(0u8)
+    info.push_str(xml)
+
+    let root: Vec<calc_ovba_api.CfbNode> = [
+        enc_data_spaces(),
+        calc_ovba_api.CfbNode.Stream { name: ENC_INFO_STREAM, data: info },
+        calc_ovba_api.CfbNode.Stream { name: ENC_PACKAGE_STREAM, data: sealed },
+    ]
+    calc_ovba_api.OvbaBridge.cfb_write(root.view_of())
+}

@@ -1,0 +1,813 @@
+/// The ZIP container under an OPC package: the end record, the central directory, each entry's
+/// local header and payload.
+///
+/// Every limit that the central directory alone can check is checked before any local header or
+/// payload is read. Each entry's stored bytes (local header, payload and data descriptor) are then
+/// located, checked against its central record and against every other entry's (no two overlap),
+/// and their CRC-32 is recorded, so a save can copy them unchanged and check that what it copied
+/// has the CRC-32 it had when it was opened.
+namespace calc_doc
+
+priv const END_SIGNATURE: u32 = 0x0605_4b50u32
+priv const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50u32
+priv const CENTRAL_SIGNATURE: u32 = 0x0201_4b50u32
+priv const LOCAL_SIGNATURE: u32 = 0x0403_4b50u32
+priv const DESCRIPTOR_SIGNATURE: u32 = 0x0807_4b50u32
+priv const END_LEN: u64 = 22u64
+priv const ZIP64_LOCATOR_LEN: u64 = 20u64
+priv const ZIP64_END_SIGNATURE: u32 = 0x0606_4b50u32
+priv const ZIP64_END_LEN: u64 = 56u64
+priv const ZIP64_EXTRA: u16 = 1u16
+priv const CENTRAL_LEN: u64 = 46u64
+priv const LOCAL_LEN: u64 = 30u64
+priv const MAX_COMMENT: u64 = 0xFFFFu64
+priv const FLAG_ENCRYPTED: u16 = 1u16
+/// The two bits that tell how hard the compressor tried.
+priv const FLAG_LEVEL: u16 = 0b110u16
+priv const FLAG_DESCRIPTOR: u16 = 1u16 << 3u16
+priv const FLAG_STRONG_ENCRYPTION: u16 = 1u16 << 6u16
+priv const FLAG_UTF8: u16 = 1u16 << 11u16
+priv const FLAG_MASKED_HEADER: u16 = 1u16 << 13u16
+/// The offset of the local header offset within a central record.
+pub const CENTRAL_LOCAL_OFFSET_AT: u64 = 42u64
+/// The unit in which stored bytes are read, hashed and copied (64 KiB).
+pub const ZIP_CHUNK: u64 = 65_536u64
+/// Framing allowance in `deflate_bound` for sync/full-flush markers and empty final blocks.
+priv const FRAMING_BYTES: u64 = 1024u64
+
+/// Compression method supported by OPC ZIP archives.
+@derive(Copy, Eq, Show)
+pub enum ZipMethod {
+    Stored
+    Deflated
+}
+
+/// One entry of the archive, as its central record declares it and its local header confirms.
+@derive(Eq, Show)
+pub struct ZipEntry {
+    pub name: str
+    pub method: ZipMethod
+    pub crc32: u32
+    pub compressed_size: u32
+    pub uncompressed_size: u32
+    pub local_offset: u32
+    pub payload_offset: u64
+    /// The end of the entry's stored bytes: its payload, and its data descriptor when it has one.
+    pub span_end: u64
+    /// The CRC-32 of the stored bytes from `local_offset` to `span_end`, as opened.
+    pub span_crc: u32
+    /// The central record's bytes, as opened.
+    pub central_record: Vec<u8>
+}
+
+/// Whether this entry names a directory (ends with `/`).
+pub fn ZipEntry.is_directory(e: ZipEntry) -> bool {
+    e.name.len() > 0u64 && e.name.byte(e.name.len() - 1u64) == '/'
+}
+
+/// Length in bytes of this entry's stored span (local header + payload + optional data descriptor).
+pub fn ZipEntry.span_len(e: ZipEntry) -> u64 {
+    e.span_end - e.local_offset.to_u64()
+}
+
+/// The archive's entries in central directory order, and its comment.
+@derive(Eq, Show)
+pub struct ZipArchive {
+    pub entries: Vec<ZipEntry>
+    pub comment: Vec<u8>
+    /// Bytes before the central directory that lie in no entry's stored bytes.
+    pub unreferenced_bytes: u64
+    /// Whether the archive holds a record a save cannot copy as it is (ZIP64, `\` in name,
+    /// local header flags differing from central record, or wide data descriptor).
+    pub irregular: bool
+}
+
+priv fn zip_le16(bytes: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, at)
+}
+
+priv fn zip_le32(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at)
+}
+
+priv fn zip_le64(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    match try std.u64.checked_add(a, b) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_sub_u64(a: u64, b: u64) -> Option<u64> {
+    if a >= b { .Some(a - b) } else { .None }
+}
+
+priv fn read_source_bytes(
+    source: PackageSource,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> needs { ExternalPackageSource } fails { SourceError } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        let mut_slice: [u8] = bytes.view_of_mut()
+        source.read_at(offset, mut mut_slice)?
+    }
+    bytes
+}
+
+priv fn malformed(offset: u64, detail: str) -> OpenError {
+    .MalformedArchive { offset, detail: detail.clone() }
+}
+
+priv fn decode_entry_name(raw: [u8], flags: u16) -> Option<str> {
+    if (flags & FLAG_UTF8) != 0u16 {
+        match try std.text.from_utf8_slice(raw) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+    } else {
+        match try std.bytes.to_str_ascii(raw) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+    }
+}
+
+/// Where the end record, and the ZIP64 one before it, put the central directory.
+@derive(Copy)
+priv struct DirectoryPlace {
+    disk: u32
+    directory_disk: u32
+    disk_entries: u64
+    total: u64
+    size: u64
+    offset: u64
+    /// The offset of the first record after the central directory.
+    end: u64
+}
+
+/// Reads the archive's structure from `source` under `limits`.
+pub fn zip_read_archive(
+    source: PackageSource,
+    limits: PackageLimits,
+) -> ZipArchive needs { ExternalPackageSource } fails { OpenError } {
+    let length: u64 = source.size()
+    if length > limits.max_package_bytes {
+        fail .PackageTooLarge { length, limit: limits.max_package_bytes }
+    }
+    let (end_offset, end_bytes) = read_end_record(source, length)?
+    let end_view: [u8] = end_bytes.view_of()
+    let place = DirectoryPlace {
+        disk: zip_le16(end_view, 4u64).to_u32(),
+        directory_disk: zip_le16(end_view, 6u64).to_u32(),
+        disk_entries: zip_le16(end_view, 8u64).to_u64(),
+        total: zip_le16(end_view, 10u64).to_u64(),
+        size: zip_le32(end_view, 12u64).to_u64(),
+        offset: zip_le32(end_view, 16u64).to_u64(),
+        end: end_offset,
+    }
+    let saturated: bool = place.disk_entries == 0xFFFFu64
+        || place.total == 0xFFFFu64
+        || place.size == 0xFFFF_FFFFu64
+        || place.offset == 0xFFFF_FFFFu64
+    let zip64: bool = saturated || (checked_add_u64(place.offset, place.size) != .Some(end_offset))
+    if zip64 {
+        let has_zip64: bool = read_zip64_end(source, mut place)?
+        if !has_zip64 && saturated {
+            fail .Zip64Archive
+        }
+    }
+    if place.disk != 0u32 || place.directory_disk != 0u32 || place.disk_entries != place.total {
+        fail .SpannedArchive
+    }
+    if place.total > limits.max_entries.to_u64() {
+        fail .TooManyEntries { declared: place.total, limit: limits.max_entries }
+    }
+    if checked_add_u64(place.offset, place.size) != .Some(place.end) {
+        fail malformed(
+            end_offset,
+            "the central directory does not end where the end record starts",
+        )
+    }
+    let directory_offset: u64 = place.offset
+    let irregular: bool = zip64
+    let directory: Vec<u8> = match try read_source_bytes(source, directory_offset, place.size) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let entries: Vec<ZipEntry> = read_central_directory(
+        directory.view_of(),
+        directory_offset,
+        place.total,
+        limits,
+        mut irregular,
+    )?
+    let idx: u64 = 0u64
+    while idx < entries.len() {
+        let local_irreg: bool = read_local_header(source, mut entries[idx], directory_offset)?
+        if local_irreg {
+            irregular = true
+        }
+        idx += 1u64
+    }
+    check_overlaps(entries.view_of())?
+    let stored: u64 = 0u64
+    idx = 0u64
+    while idx < entries.len() {
+        let scrc: u32 = match try zip_span_crc(source, entries[idx]) {
+            .Ok(c) => c
+            .Err(err) => fail .Source(err)
+        }
+        entries[idx].span_crc = scrc
+        stored += entries[idx].span_len()
+        idx += 1u64
+    }
+    let comment: Vec<u8> = std.slice.to_vec(end_bytes.view_range(END_LEN, end_bytes.len()))
+    ZipArchive {
+        entries,
+        comment,
+        unreferenced_bytes: directory_offset - stored,
+        irregular,
+    }
+}
+
+/// Pure convenience wrapper over `zip_read_archive` for an in-memory `MemorySource`.
+pub fn zip_read_archive_memory(
+    move source: MemorySource,
+    limits: PackageLimits,
+) -> ZipArchive fails { OpenError } {
+    provide { ExternalPackageSource.None } {
+        zip_read_archive(.Memory(source), limits)?
+    }
+}
+
+/// Finds the end-of-central-directory record: the last one whose comment ends exactly at the end
+/// of the source. Returns its offset and its bytes, comment included.
+priv fn read_end_record(
+    source: PackageSource,
+    length: u64,
+) -> (u64, Vec<u8>) needs { ExternalPackageSource } fails { OpenError } {
+    if length < END_LEN {
+        fail .NotAZipArchive
+    }
+    let tail_len: u64 = min_u64(length, END_LEN + MAX_COMMENT)
+    let tail_start: u64 = length - tail_len
+    let tail: Vec<u8> = match try read_source_bytes(source, tail_start, tail_len) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let tail_view: [u8] = tail.view_of()
+    let at: u64 = tail_len - END_LEN
+    loop {
+        if zip_le32(tail_view, at) == END_SIGNATURE
+            && zip_le16(tail_view, at + 20u64).to_u64() == tail_len - at - END_LEN
+        {
+            let slice: Vec<u8> = std.slice.to_vec(tail.view_range(at, tail_len))
+            return (tail_start + at, slice)
+        }
+        if at == 0u64 {
+            fail .NotAZipArchive
+        }
+        at -= 1u64
+    }
+}
+
+/// Replaces `place` by what the ZIP64 end record says, when a ZIP64 locator stands before the end
+/// record (APPNOTE 4.3.14 and 4.3.15); returns whether one does.
+priv fn read_zip64_end(
+    source: PackageSource,
+    mut place: DirectoryPlace,
+) -> bool needs { ExternalPackageSource } fails { OpenError } {
+    let .Some(locator_offset) = checked_sub_u64(place.end, ZIP64_LOCATOR_LEN) else {
+        return false
+    }
+    let locator: Vec<u8> = match try read_source_bytes(source, locator_offset, ZIP64_LOCATOR_LEN) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let loc_view: [u8] = locator.view_of()
+    if zip_le32(loc_view, 0u64) != ZIP64_LOCATOR_SIGNATURE {
+        return false
+    }
+    let offset: u64 = zip_le64(loc_view, 8u64)
+    if zip_le32(loc_view, 4u64) != 0u32 || zip_le32(loc_view, 16u64) > 1u32 {
+        fail .SpannedArchive
+    }
+    // 02-01: subtraction/overflow-safe check that offset + ZIP64_END_LEN <= locator_offset.
+    let .Some(min_end) = checked_add_u64(offset, ZIP64_END_LEN) else {
+        fail .Zip64Archive
+    }
+    if min_end > locator_offset {
+        fail .Zip64Archive
+    }
+    let record: Vec<u8> = match try read_source_bytes(source, offset, ZIP64_END_LEN) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let rec_view: [u8] = record.view_of()
+    // 02-01: overflow-safe check that offset + (le64(record, 4) + 12) == locator_offset.
+    let rec_end: Option<u64> = match checked_add_u64(zip_le64(rec_view, 4u64), 12u64) {
+        .Some(sz) => checked_add_u64(offset, sz)
+        .None => .None
+    }
+    if zip_le32(rec_view, 0u64) != ZIP64_END_SIGNATURE || rec_end != .Some(locator_offset) {
+        fail .Zip64Archive
+    }
+    place = DirectoryPlace {
+        disk: zip_le32(rec_view, 16u64),
+        directory_disk: zip_le32(rec_view, 20u64),
+        disk_entries: zip_le64(rec_view, 24u64),
+        total: zip_le64(rec_view, 32u64),
+        size: zip_le64(rec_view, 40u64),
+        offset: zip_le64(rec_view, 48u64),
+        end: offset,
+    }
+    true
+}
+
+/// Finds the ZIP64 extra field (`0x0001`) body span `(start, end)` inside `extra`.
+priv fn find_zip64_extra(extra: [u8]) -> Option<(u64, u64)> {
+    let extra_len: u64 = extra.len()
+    let at: u64 = 0u64
+    loop {
+        if extra_len < at || extra_len - at < 4u64 {
+            return .None
+        }
+        let tag: u16 = zip_le16(extra, at)
+        let len: u64 = zip_le16(extra, at + 2u64).to_u64()
+        if extra_len - at - 4u64 < len {
+            return .None
+        }
+        if tag == ZIP64_EXTRA {
+            let body_start: u64 = at + 4u64
+            return .Some((body_start, body_start + len))
+        }
+        at = at + 4u64 + len
+    }
+}
+
+priv fn take_zip64_u32(extra: [u8], mut pos: u64, body_end: u64, current: u32) -> Option<u32> {
+    if current != std.u32.MAX {
+        return .Some(current)
+    }
+    if body_end - pos < 8u64 {
+        return .None
+    }
+    let val: u64 = zip_le64(extra, pos)
+    if val >= std.u32.MAX.to_u64() {
+        return .None
+    }
+    pos += 8u64
+    .Some(val.to_u32())
+}
+
+/// Resolves 3 central-record 32-bit fields `(uncompressed, compressed, local_offset)` via ZIP64 extra.
+priv fn zip64_values3(f0: u32, f1: u32, f2: u32, extra: [u8]) -> Option<(u32, u32, u32)> {
+    let .Some((pos, body_end)) = find_zip64_extra(extra) else { return .None }
+    let .Some(r0) = take_zip64_u32(extra, mut pos, body_end, f0) else { return .None }
+    let .Some(r1) = take_zip64_u32(extra, mut pos, body_end, f1) else { return .None }
+    let .Some(r2) = take_zip64_u32(extra, mut pos, body_end, f2) else { return .None }
+    .Some((r0, r1, r2))
+}
+
+/// Resolves 2 local-header 32-bit fields `(uncompressed, compressed)` via ZIP64 extra.
+priv fn zip64_values2(f0: u32, f1: u32, extra: [u8]) -> Option<(u32, u32)> {
+    let .Some((pos, body_end)) = find_zip64_extra(extra) else { return .None }
+    let .Some(r0) = take_zip64_u32(extra, mut pos, body_end, f0) else { return .None }
+    let .Some(r1) = take_zip64_u32(extra, mut pos, body_end, f1) else { return .None }
+    .Some((r0, r1))
+}
+
+priv fn read_central_directory(
+    directory: [u8],
+    directory_offset: u64,
+    total: u64,
+    limits: PackageLimits,
+    mut irregular: bool,
+) -> Vec<ZipEntry> fails { OpenError } {
+    let entries: Vec<ZipEntry> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let declared_total: u64 = 0u64
+    let compressed_total: u64 = 0u64
+    let dir_len: u64 = directory.len()
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while count < total {
+        let record_offset: u64 = directory_offset + at
+        if dir_len < at || dir_len - at < CENTRAL_LEN {
+            fail malformed(record_offset, "the central directory ends inside a record")
+        }
+        if zip_le32(directory, at) != CENTRAL_SIGNATURE {
+            fail malformed(record_offset, "a central record lacks its signature")
+        }
+        let flags: u16 = zip_le16(directory, at + 8u64)
+        let method_code: u16 = zip_le16(directory, at + 10u64)
+        let entry_crc32: u32 = zip_le32(directory, at + 16u64)
+        let compressed_size: u32 = zip_le32(directory, at + 20u64)
+        let uncompressed_size: u32 = zip_le32(directory, at + 24u64)
+        let name_len: u64 = zip_le16(directory, at + 28u64).to_u64()
+        let extra_len: u64 = zip_le16(directory, at + 30u64).to_u64()
+        let comment_len: u64 = zip_le16(directory, at + 32u64).to_u64()
+        let record_len: u64 = CENTRAL_LEN + name_len + extra_len + comment_len
+        let disk_start: u16 = zip_le16(directory, at + 34u64)
+        let local_offset: u32 = zip_le32(directory, at + CENTRAL_LOCAL_OFFSET_AT)
+        if dir_len - at < record_len {
+            fail malformed(record_offset, "the central directory ends inside a record")
+        }
+        let raw_name: [u8] = directory[at + CENTRAL_LEN..at + CENTRAL_LEN + name_len]
+        let .Some(orig_name) = decode_entry_name(raw_name, flags) else {
+            fail .EntryNameEncoding { offset: record_offset }
+        }
+        let usual: str = std.text.replace_ascii_byte(orig_name, '\\', '/')
+        if usual != orig_name {
+            irregular = true
+        }
+        match try check_entry_name(usual) {
+            .Ok(_) => {}
+            .Err(reason) => fail .UnsafeEntryName { name: orig_name, reason }
+        }
+        let name: str = usual
+        let enc_mask: u16 = FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION | FLAG_MASKED_HEADER
+        if (flags & enc_mask) != 0u16 {
+            fail .EncryptedEntry { name }
+        }
+        let method: ZipMethod = match method_code {
+            0u16 => .Stored
+            8u16 => .Deflated
+            _ => fail .UnsupportedCompression { name, method: method_code }
+        }
+        if compressed_size == std.u32.MAX
+            || uncompressed_size == std.u32.MAX
+            || local_offset == std.u32.MAX
+        {
+            let extra_start: u64 = at + CENTRAL_LEN + name_len
+            let extra_slice: [u8] = directory[extra_start..extra_start + extra_len]
+            let .Some((u_val, c_val, o_val)) = zip64_values3(
+                uncompressed_size,
+                compressed_size,
+                local_offset,
+                extra_slice,
+            ) else {
+                fail .Zip64Archive
+            }
+            uncompressed_size = u_val
+            compressed_size = c_val
+            local_offset = o_val
+            irregular = true
+        }
+        if disk_start != 0u16 {
+            fail .SpannedArchive
+        }
+        if method == .Stored && compressed_size != uncompressed_size {
+            fail malformed(
+                record_offset,
+                "a stored entry's compressed and uncompressed sizes differ",
+            )
+        }
+        if name.len() > 0u64 && name.byte(name.len() - 1u64) == '/' && uncompressed_size != 0u32 {
+            fail malformed(record_offset, "a directory entry has content")
+        }
+        let uncomp_u64: u64 = uncompressed_size.to_u64()
+        let comp_u64: u64 = compressed_size.to_u64()
+        if uncomp_u64 > limits.max_part_bytes {
+            fail .PartTooLarge { name, declared: uncomp_u64, limit: limits.max_part_bytes }
+        }
+        if uncomp_u64 > limits.expansion_ratio_floor
+            && uncomp_u64 > std.u64.saturating_mul(comp_u64, limits.max_expansion_ratio)
+        {
+            fail .PartExpansionRatio {
+                name,
+                declared: uncomp_u64,
+                compressed: comp_u64,
+                limit: limits.max_expansion_ratio,
+            }
+        }
+        declared_total = std.u64.saturating_add(declared_total, uncomp_u64)
+        compressed_total = std.u64.saturating_add(compressed_total, comp_u64)
+        if !seen.insert(std.text.ascii_lower_str(name)) {
+            fail .DuplicateEntryName { name }
+        }
+        if local_offset.to_u64() + LOCAL_LEN > directory_offset {
+            fail malformed(
+                record_offset,
+                "a local header offset reaches into the central directory",
+            )
+        }
+        let central_record: Vec<u8> = std.slice.to_vec(directory[at..at + record_len])
+        entries.push(ZipEntry {
+            name,
+            method,
+            crc32: entry_crc32,
+            compressed_size,
+            uncompressed_size,
+            local_offset,
+            payload_offset: 0u64,
+            span_end: 0u64,
+            span_crc: 0u32,
+            central_record,
+        })
+        at += record_len
+        count += 1u64
+    }
+    if at != dir_len {
+        fail malformed(
+            directory_offset + at,
+            "the central directory holds bytes past the records its end record counts",
+        )
+    }
+    // 02-07: aggregate expansion cap checked before any local header or irregular rebuild.
+    let limit: u64 = min_u64(
+        std.u64.saturating_add(
+            std.u64.saturating_mul(compressed_total, limits.max_expansion_ratio),
+            limits.expansion_ratio_floor,
+        ),
+        limits.max_expanded_bytes,
+    )
+    if declared_total > limit {
+        fail .PackageExpansionTooLarge { declared: declared_total, limit }
+    }
+    entries
+}
+
+priv fn local_agrees(local: u32, declared: u32, descriptor: bool) -> bool {
+    local == declared || (descriptor && local == 0u32)
+}
+
+priv fn descriptor_declares_narrow(bytes: [u8], at: u64, entry: ZipEntry) -> bool {
+    bytes.len() >= at + 12u64
+        && zip_le32(bytes, at) == entry.crc32
+        && zip_le32(bytes, at + 4u64) == entry.compressed_size
+        && zip_le32(bytes, at + 8u64) == entry.uncompressed_size
+}
+
+priv fn descriptor_declares_wide(bytes: [u8], at: u64, entry: ZipEntry) -> bool {
+    bytes.len() >= at + 20u64
+        && zip_le32(bytes, at) == entry.crc32
+        && zip_le64(bytes, at + 4u64) == entry.compressed_size.to_u64()
+        && zip_le64(bytes, at + 12u64) == entry.uncompressed_size.to_u64()
+}
+
+/// Checks an entry's local header against its central record and locates its payload and data
+/// descriptor, all before the central directory. Returns whether the header is irregular.
+priv fn read_local_header(
+    source: PackageSource,
+    mut entry: ZipEntry,
+    directory_offset: u64,
+) -> bool needs { ExternalPackageSource } fails { OpenError } {
+    let offset: u64 = entry.local_offset.to_u64()
+    let header: Vec<u8> = match try read_source_bytes(source, offset, LOCAL_LEN) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let hdr_view: [u8] = header.view_of()
+    if zip_le32(hdr_view, 0u64) != LOCAL_SIGNATURE {
+        fail malformed(offset, "a central record points at no local header")
+    }
+    let central_view: [u8] = entry.central_record.view_of()
+    let flags: u16 = zip_le16(hdr_view, 6u64)
+    let central_flags: u16 = zip_le16(central_view, 8u64)
+    let harmless: u16 = FLAG_DESCRIPTOR | FLAG_LEVEL | FLAG_UTF8
+    let not_harmless: u16 = 0xFFFFu16 ^ harmless
+    let irregular: bool = flags != central_flags
+    if ((flags ^ central_flags) & not_harmless) != 0u16
+        || zip_le16(hdr_view, 8u64) != zip_le16(central_view, 10u64)
+    {
+        fail malformed(
+            offset,
+            "a local header's flags or method differ from its central record's",
+        )
+    }
+    let name_len: u64 = zip_le16(hdr_view, 26u64).to_u64()
+    let extra_len: u64 = zip_le16(hdr_view, 28u64).to_u64()
+    let name_offset: u64 = offset + LOCAL_LEN
+    let payload_offset: u64 = name_offset + name_len + extra_len
+    let payload_end: u64 = payload_offset + entry.compressed_size.to_u64()
+    if payload_end > directory_offset {
+        fail malformed(offset, "an entry's payload runs into the central directory")
+    }
+    let central_name_len: u64 = zip_le16(central_view, 28u64).to_u64()
+    let central_name: [u8] = central_view[CENTRAL_LEN..CENTRAL_LEN + central_name_len]
+    let local_name: Vec<u8> = match try read_source_bytes(source, name_offset, name_len) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    if !std.bytes.eq(local_name.view_of(), central_name) {
+        fail malformed(offset, "a local header's name differs from its central record's")
+    }
+    let descriptor: bool = (flags & FLAG_DESCRIPTOR) != 0u16
+    let size_uncomp: u32 = zip_le32(hdr_view, 22u64)
+    let size_comp: u32 = zip_le32(hdr_view, 18u64)
+    if size_uncomp == std.u32.MAX || size_comp == std.u32.MAX {
+        let extra: Vec<u8> = match try read_source_bytes(source, name_offset + name_len, extra_len) {
+            .Ok(b) => b
+            .Err(err) => fail .Source(err)
+        }
+        let .Some((u_val, c_val)) = zip64_values2(size_uncomp, size_comp, extra.view_of()) else {
+            fail .Zip64Archive
+        }
+        size_uncomp = u_val
+        size_comp = c_val
+        irregular = true
+    }
+    if !local_agrees(zip_le32(hdr_view, 14u64), entry.crc32, descriptor)
+        || !local_agrees(size_comp, entry.compressed_size, descriptor)
+        || !local_agrees(size_uncomp, entry.uncompressed_size, descriptor)
+    {
+        fail malformed(
+            offset,
+            "a local header's CRC or sizes differ from its central record's",
+        )
+    }
+    let span_end: u64 = payload_end
+    if descriptor {
+        let available: u64 = min_u64(directory_offset - payload_end, 24u64)
+        let bytes: Vec<u8> = match try read_source_bytes(source, payload_end, available) {
+            .Ok(b) => b
+            .Err(err) => fail .Source(err)
+        }
+        let bview: [u8] = bytes.view_of()
+        let signed: bool = bview.len() >= 4u64 && zip_le32(bview, 0u64) == DESCRIPTOR_SIGNATURE
+        // Check wide before narrow: a narrow descriptor with zero size prefixes a wide one.
+        if signed && descriptor_declares_wide(bview, 4u64, entry) {
+            span_end += 24u64
+            irregular = true
+        } else if signed && descriptor_declares_narrow(bview, 4u64, entry) {
+            span_end += 16u64
+        } else if descriptor_declares_wide(bview, 0u64, entry) {
+            span_end += 20u64
+            irregular = true
+        } else if descriptor_declares_narrow(bview, 0u64, entry) {
+            span_end += 12u64
+        } else {
+            fail malformed(payload_end, "a data descriptor differs from its central record")
+        }
+    }
+    entry.payload_offset = payload_offset
+    entry.span_end = span_end
+    irregular
+}
+
+priv fn check_overlaps(entries: [ZipEntry]) fails { OpenError } {
+    if entries.len() < 2u64 {
+        return ()
+    }
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        order.push(i)
+        i += 1u64
+    }
+    order.sort_by_key { idx => entries[idx].local_offset }
+    i = 0u64
+    while i + 1u64 < order.len() {
+        let a: u64 = order[i]
+        let b: u64 = order[i + 1u64]
+        if entries[b].local_offset.to_u64() < entries[a].span_end {
+            fail .OverlappingEntries {
+                first: entries[a].name.clone(),
+                second: entries[b].name.clone(),
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// The CRC-32 of an entry's stored bytes, from its local header to the end of its span.
+pub fn zip_span_crc(
+    source: PackageSource,
+    entry: ZipEntry,
+) -> u32 needs { ExternalPackageSource } fails { SourceError } {
+    let crc: Crc32 = Crc32.new()
+    let start: u64 = entry.local_offset.to_u64()
+    let end: u64 = entry.span_end
+    if start >= end {
+        return crc.finish()
+    }
+    // 02-12: compute chunk length in 64 bits with explicit min_u64.
+    let buf_len: u64 = min_u64(end - start, ZIP_CHUNK)
+    let buffer: Vec<u8> = Vec.zeroed_u8(buf_len)
+    let offset: u64 = start
+    while offset < end {
+        let step: u64 = min_u64(end - offset, ZIP_CHUNK)
+        let mut_slice: [u8] = buffer.slice_mut(0u64, step)
+        source.read_at(offset, mut mut_slice)?
+        crc.update(buffer.view_range(0u64, step))
+        offset += step
+    }
+    crc.finish()
+}
+
+/// Reads `source` from `start` to `end` in 64 KiB chunks, passing each slice to `visit`.
+pub fn zip_each_chunk<E>(
+    source: PackageSource,
+    start: u64,
+    end: u64,
+    visit: ([u8]) -> () fails E,
+) needs { ExternalPackageSource } fails { SourceError, E } {
+    if start >= end {
+        return ()
+    }
+    let buf_len: u64 = min_u64(end - start, ZIP_CHUNK)
+    let buffer: Vec<u8> = Vec.zeroed_u8(buf_len)
+    let offset: u64 = start
+    while offset < end {
+        let step: u64 = min_u64(end - offset, ZIP_CHUNK)
+        let mut_slice: [u8] = buffer.slice_mut(0u64, step)
+        source.read_at(offset, mut mut_slice)?
+        visit(buffer.view_range(0u64, step))?
+        offset += step
+    }
+}
+
+/// The most compressed bytes a deflated entry of `size` uncompressed bytes may store:
+/// `size + ceil(size / 8) + ceil(size / 64) + 1024`.
+pub fn deflate_bound(size: u32) -> u64 {
+    let s: u64 = size.to_u64()
+    let div8: u64 = (s + 7u64) / 8u64
+    let div64: u64 = (s + 63u64) / 64u64
+    s + div8 + div64 + FRAMING_BYTES
+}
+
+/// Reads and decompresses an entry's content. Refuses over-bound deflated payloads before reading
+/// any payload bytes, bounds decompression strictly at `declared`, rejects trailing bytes after
+/// the final DEFLATE block, rejects short outputs, and verifies CRC-32.
+pub fn zip_read_content(
+    source: PackageSource,
+    entry: ZipEntry,
+) -> Vec<u8> needs { ExternalPackageSource } fails { PartReadError } {
+    let declared: u32 = entry.uncompressed_size
+    if entry.method == .Deflated {
+        let bound: u64 = deflate_bound(declared)
+        let comp: u64 = entry.compressed_size.to_u64()
+        if comp > bound {
+            fail .CompressedPayloadTooLarge {
+                compressed: comp,
+                declared: declared.to_u64(),
+                bound,
+            }
+        }
+    }
+    let raw: Vec<u8> = match try read_source_bytes(source, entry.payload_offset, entry.compressed_size.to_u64()) {
+        .Ok(b) => b
+        .Err(err) => fail .Source(err)
+    }
+    let content: Vec<u8> = match entry.method {
+        .Stored => raw
+        .Deflated => inflate_payload(raw.view_of(), declared)?
+    }
+    if content.len() != declared.to_u64() {
+        fail .ShorterThanDeclared {
+            declared: declared.to_u64(),
+            actual: content.len(),
+        }
+    }
+    let actual: u32 = crc32(content.view_of())
+    if actual != entry.crc32 {
+        fail .CrcMismatch { declared: entry.crc32, actual }
+    }
+    content
+}
+
+/// Pure convenience wrapper over `zip_read_content` for an in-memory `MemorySource`.
+pub fn zip_read_content_memory(
+    move source: MemorySource,
+    entry: ZipEntry,
+) -> Vec<u8> fails { PartReadError } {
+    provide { ExternalPackageSource.None } {
+        zip_read_content(.Memory(source), entry)?
+    }
+}
+
+/// Output-bounded raw DEFLATE via `std.compress.deflate.inflate_consumed` (B1-3):
+/// caps output at `declared`, caps initial `size_hint` at `min(raw.len * 2, declared)` to prevent
+/// bomb preallocation, and rejects any bytes after the final DEFLATE block.
+priv fn inflate_payload(raw: [u8], declared: u32) -> Vec<u8> fails { PartReadError } {
+    let limit: u64 = declared.to_u64()
+    let hint: u64 = min_u64(std.u64.saturating_mul(raw.len(), 2u64), limit)
+    let opts = std.compress.deflate.Options {
+        max_out: limit,
+        max_blocks: std.u64.MAX,
+        size_hint: hint,
+    }
+    let res = match try std.compress.deflate.inflate_consumed(raw, opts, std.compress.deflate.WINDOW) {
+        .Ok(r) => r
+        .Err(err) => match err {
+            .OutputTooLarge => fail .ExpandsPastDeclaredSize { declared: limit }
+            .Truncated => fail .CorruptDeflate { detail: "the stream ends before its final block does" }
+            .Malformed => fail .CorruptDeflate { detail: "the stream is not valid DEFLATE" }
+            .BlockLimit => fail .CorruptDeflate { detail: "the stream is not valid DEFLATE" }
+            .ChecksumMismatch => fail .CorruptDeflate { detail: "the stream is not valid DEFLATE" }
+            .UnsupportedDictionary => fail .CorruptDeflate { detail: "the stream is not valid DEFLATE" }
+        }
+    }
+    if res.consumed != raw.len() {
+        fail .BytesAfterFinalBlock {
+            compressed: raw.len(),
+            consumed: res.consumed,
+        }
+    }
+    res.bytes
+}

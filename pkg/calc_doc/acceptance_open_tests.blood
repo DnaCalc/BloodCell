@@ -1,0 +1,2566 @@
+// Chunk C2-2 open/load acceptance tests for `pkg/calc_doc`.
+//
+// Ported from `$DNACALC_ROOT/crates/calc-doc/tests/acceptance.rs` (ALL 9 C2-2 open/load cases
+// listed in `docs/design/calc_doc-audit.md` §5.3 and `docs/design/calc_doc-map.md` §3 row 10):
+//   1. `cdoc_m1_1__malformed_zip`
+//   2. `cdoc_m1_2__authored_vs_cache`
+//   3. `loading_other_sheets_does_not_copy_previously_loaded_dimensions`
+//   4. `loading_cells_does_not_allocate_a_workbook_sized_input_vector`
+//   5. `cdoc_m1_2__sparse_extent`
+//   6. `dc_0k9__hidden_rows_load`
+//   7. `dc_hsa5_7__sparse_shared_members_retain_one_source`
+//   8. `dc_hsa5_9__cell_edits_prune_members_without_rendering_the_source`
+//   9. `cdoc_m2_1__unknown_version`
+//
+// 100% pure Blood (`caps: []`, zero FFI, zero `calc_vba_bridge`, zero hardcoded home paths).
+// All private helpers are prefixed `acc_*` to prevent flat-namespace symbol collisions.
+
+namespace calc_doc
+
+priv const ACC_SPREADSHEET_MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const ACC_REL_ATTRS: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const ACC_WORKSHEET_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+priv const ACC_WORKSHEET_TYPE: str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+priv const ACC_CUSTOM_XML_REL: str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"
+
+// ---------------------------------------------------------------------------
+// Fixture Resolution & Pure Test Service Layers
+// ---------------------------------------------------------------------------
+
+priv fn acc_resolve_dnacalc_root(rel_probe: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("DNACALC_ROOT") {
+        .Some(v) => v,
+        .None => {
+            let p1: str = std.path.join("../DnaCalc", rel_probe)
+            let exists1: bool = match try std.sys.Fs.exists(p1) {
+                .Ok(b) => b,
+                .Err(_) => false,
+            }
+            if exists1 { "../DnaCalc" } else { "../../DnaCalc" }
+        },
+    }
+}
+
+priv fn acc_read_fixture(rel_fixture: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let rel: str = "crates/calc-doc/tests/fixtures/${rel_fixture}"
+    let root: str = acc_resolve_dnacalc_root(rel)
+    let path: str = std.path.join(root, rel)
+    match try std.sys.Fs.read(path) {
+        .Ok(bs) => bs,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+/// Passthrough backing layer serving `bytes` at handle `0` for `PackageSource.External`.
+priv layer AccSliceSource(bytes: Vec<u8>): ExternalPackageSource {
+    fn read_at(_handle: u64, offset: u64, mut buf: [u8]) fails { SourceError } {
+        let end: u64 = match try std.u64.checked_add(offset, buf.len()) {
+            .Ok(v) => v,
+            .Err(_) => fail SourceError.new("read offset overflow"),
+        }
+        if end > bytes.len() {
+            fail SourceError.new("read past end of source")
+        }
+        let _copied: u64 = std.slice.copy_bytes(mut buf, bytes.view_range(offset, end))
+    }
+}
+
+/// Backing layer that fails with `SourceError` if ANY read overlaps `[forbidden_start, forbidden_end)`.
+/// Proves zero reads touch a bomb's local header or payload when `open` or `read_part` returns its
+/// typed size/bound error rather than `Source`.
+priv layer AccForbidRangeSource(
+    bytes: Vec<u8>,
+    forbidden_start: u64,
+    forbidden_end: u64,
+): ExternalPackageSource {
+    fn read_at(_handle: u64, offset: u64, mut buf: [u8]) fails { SourceError } {
+        let end: u64 = match try std.u64.checked_add(offset, buf.len()) {
+            .Ok(v) => v,
+            .Err(_) => fail SourceError.new("read offset overflow"),
+        }
+        if end > bytes.len() {
+            fail SourceError.new("read past end of source")
+        }
+        if offset < forbidden_end && end > forbidden_start {
+            fail SourceError.new("forbidden range read")
+        }
+        let _copied: u64 = std.slice.copy_bytes(mut buf, bytes.view_range(offset, end))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent Raw ZIP Builder, Raw ZIP Inspector & RFC 1951 DEFLATE Builders
+// ---------------------------------------------------------------------------
+
+priv struct AccRawEntry {
+    name: Vec<u8>
+    flags: u16
+    method: u16
+    entry_crc: u32
+    compressed_size: u32
+    size: u32
+    payload: Vec<u8>
+}
+
+priv fn acc_raw_stored(name: str, content: [u8]) -> AccRawEntry {
+    AccRawEntry {
+        name: std.bytes.of_str(name),
+        flags: 0u16,
+        method: 0u16,
+        entry_crc: crc32(content),
+        compressed_size: content.len().to_u32(),
+        size: content.len().to_u32(),
+        payload: std.slice.to_vec(content),
+    }
+}
+
+priv fn acc_raw_stored_str(name: str, content: str) -> AccRawEntry {
+    let raw: Vec<u8> = std.bytes.of_str(content)
+    acc_raw_stored(name, raw.view_of())
+}
+
+priv fn acc_raw_deflated(name: str, payload: [u8], size: u32, entry_crc: u32) -> AccRawEntry {
+    AccRawEntry {
+        name: std.bytes.of_str(name),
+        flags: 0u16,
+        method: 8u16,
+        entry_crc,
+        compressed_size: payload.len().to_u32(),
+        size,
+        payload: std.slice.to_vec(payload),
+    }
+}
+
+priv fn acc_raw_local(e: AccRawEntry) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x0403_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(e.flags)
+    out.push_u16_le(e.method)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0x21u16)
+    out.push_u32_le(e.entry_crc)
+    out.push_u32_le(e.compressed_size)
+    out.push_u32_le(e.size)
+    out.push_u16_le(e.name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(e.name.view_of())
+    out.push_bytes(e.payload.view_of())
+    out
+}
+
+priv fn acc_raw_central(e: AccRawEntry, offset: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x0201_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(20u16)
+    out.push_u16_le(e.flags)
+    out.push_u16_le(e.method)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0x21u16)
+    out.push_u32_le(e.entry_crc)
+    out.push_u32_le(e.compressed_size)
+    out.push_u32_le(e.size)
+    out.push_u16_le(e.name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(offset)
+    out.push_bytes(e.name.view_of())
+    out
+}
+
+priv fn acc_end_record(count: u16, dir_size: u32, dir_offset: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(dir_size)
+    out.push_u32_le(dir_offset)
+    out.push_u16_le(0u16)
+    out
+}
+
+priv fn acc_build_zip(entries: [AccRawEntry]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let offsets: Vec<u32> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        offsets.push(out.len().to_u32())
+        let loc: Vec<u8> = acc_raw_local(entries[i])
+        out.push_bytes(loc.view_of())
+        i += 1u64
+    }
+    let start: u64 = out.len()
+    i = 0u64
+    while i < entries.len() {
+        let cen: Vec<u8> = acc_raw_central(entries[i], offsets[i])
+        out.push_bytes(cen.view_of())
+        i += 1u64
+    }
+    let dir_size: u32 = (out.len() - start).to_u32()
+    let end_rec: Vec<u8> = acc_end_record(entries.len().to_u16(), dir_size, start.to_u32())
+    out.push_bytes(end_rec.view_of())
+    out
+}
+
+priv struct AccZipEntryInfo {
+    name: str
+    entry_crc: u32
+    compressed_size: u32
+    size: u32
+    local_offset: u32
+    payload_start: u64
+    payload_end: u64
+    span_end: u64
+}
+
+priv fn acc_parse_zip_entries(bytes: [u8]) -> Vec<AccZipEntryInfo> {
+    assert bytes.len() >= 22u64
+    let found_end: Option<u64> = .None
+    let pos: u64 = bytes.len() - 22u64
+    loop {
+        if std.bytes.load_u32_le(bytes, pos) == 0x0605_4b50u32 {
+            let comment_len: u64 = std.bytes.load_u16_le(bytes, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == bytes.len() {
+                found_end = .Some(pos)
+                break
+            }
+        }
+        if pos == 0u64 {
+            break
+        }
+        pos -= 1u64
+    }
+    let .Some(end_at) = found_end else {
+        assert false
+        return []
+    }
+    let count: u64 = std.bytes.load_u16_le(bytes, end_at + 10u64).to_u64()
+    let central_offset: u64 = std.bytes.load_u32_le(bytes, end_at + 16u64).to_u64()
+    let entries: Vec<AccZipEntryInfo> = Vec.with_capacity(count)
+    let at: u64 = central_offset
+    let ci: u64 = 0u64
+    while ci < count {
+        assert std.bytes.load_u32_le(bytes, at) == 0x0201_4b50u32
+        let flags: u16 = std.bytes.load_u16_le(bytes, at + 8u64)
+        let entry_crc: u32 = std.bytes.load_u32_le(bytes, at + 16u64)
+        let compressed_size: u32 = std.bytes.load_u32_le(bytes, at + 20u64)
+        let size: u32 = std.bytes.load_u32_le(bytes, at + 24u64)
+        let name_len: u64 = std.bytes.load_u16_le(bytes, at + 28u64).to_u64()
+        let extra_len: u64 = std.bytes.load_u16_le(bytes, at + 30u64).to_u64()
+        let comment_len: u64 = std.bytes.load_u16_le(bytes, at + 32u64).to_u64()
+        let local_offset: u32 = std.bytes.load_u32_le(bytes, at + 42u64)
+        let name_start: u64 = at + 46u64
+        let .Ok(ename) = try std.text.from_utf8_slice(bytes[name_start..name_start + name_len]) else {
+            assert false
+            return []
+        }
+        let loc: u64 = local_offset.to_u64()
+        assert std.bytes.load_u32_le(bytes, loc) == 0x0403_4b50u32
+        let loc_name_len: u64 = std.bytes.load_u16_le(bytes, loc + 26u64).to_u64()
+        let loc_extra_len: u64 = std.bytes.load_u16_le(bytes, loc + 28u64).to_u64()
+        let payload_start: u64 = loc + 30u64 + loc_name_len + loc_extra_len
+        let payload_end: u64 = payload_start + compressed_size.to_u64()
+        let desc_len: u64 = if (flags & 8u16) == 0u16 {
+            0u64
+        } else if std.bytes.load_u32_le(bytes, payload_end) == 0x0807_4b50u32 {
+            16u64
+        } else {
+            12u64
+        }
+        entries.push(AccZipEntryInfo {
+            name: ename,
+            entry_crc,
+            compressed_size,
+            size,
+            local_offset,
+            payload_start,
+            payload_end,
+            span_end: payload_end + desc_len,
+        })
+        at = name_start + name_len + extra_len + comment_len
+        ci += 1u64
+    }
+    entries
+}
+
+priv fn acc_zip_find(entries: [AccZipEntryInfo], name: str) -> AccZipEntryInfo {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            return entries[i].clone()
+        }
+        i += 1u64
+    }
+    assert false
+    entries[0u64].clone()
+}
+
+priv struct AccBitWriter {
+    bytes: Vec<u8>
+    used: u32
+}
+
+priv fn acc_bw_bit(mut w: AccBitWriter, bit: u32) {
+    if w.used == 0u32 {
+        w.bytes.push(0u8)
+    }
+    let last: u64 = w.bytes.len() - 1u64
+    let mask: u8 = ((bit & 1u32).to_u8()) << w.used.to_u8()
+    w.bytes[last] = w.bytes[last] | mask
+    w.used = (w.used + 1u32) % 8u32
+}
+
+priv fn acc_bw_field(mut w: AccBitWriter, value: u32, count: u32) {
+    let idx: u32 = 0u32
+    while idx < count {
+        acc_bw_bit(mut w, value >> idx)
+        idx += 1u32
+    }
+}
+
+priv fn acc_bw_code(mut w: AccBitWriter, code: u32, count: u32) {
+    let idx: u32 = count
+    while idx > 0u32 {
+        idx -= 1u32
+        acc_bw_bit(mut w, code >> idx)
+    }
+}
+
+priv fn acc_bw_align(mut w: AccBitWriter) {
+    while w.used != 0u32 {
+        acc_bw_bit(mut w, 0u32)
+    }
+}
+
+priv fn acc_final_stored_block(content: [u8]) -> Vec<u8> {
+    let len: u16 = content.len().to_u16()
+    let nlen: u16 = len ^ 0xFFFFu16
+    let out: Vec<u8> = Vec.with_capacity(5u64 + content.len())
+    out.push(0x01u8)
+    out.push_u16_le(len)
+    out.push_u16_le(nlen)
+    out.push_bytes(content)
+    out
+}
+
+priv fn acc_padded_stream(blocks: u64, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(blocks * 5u64 + 5u64 + content.len())
+    let empty_block: [u8; 5] = [0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+    let i: u64 = 0u64
+    while i < blocks {
+        out.push_bytes(empty_block)
+        i += 1u64
+    }
+    let fin: Vec<u8> = acc_final_stored_block(content)
+    out.push_bytes(fin.view_of())
+    out
+}
+
+priv fn acc_flushed(content: [u8]) -> Vec<u8> {
+    let w: AccBitWriter = AccBitWriter { bytes: [], used: 0u32 }
+    if !content.is_empty() {
+        acc_bw_field(mut w, 0u32, 1u32)
+        acc_bw_field(mut w, 1u32, 2u32)
+        let i: u64 = 0u64
+        while i < content.len() {
+            let b: u8 = content[i]
+            if b <= 143u8 {
+                acc_bw_code(mut w, 0x30u32 + b.to_u32(), 8u32)
+            } else {
+                acc_bw_code(mut w, 0x190u32 + (b - 144u8).to_u32(), 9u32)
+            }
+            i += 1u64
+        }
+        acc_bw_code(mut w, 0u32, 7u32)
+    }
+    acc_bw_field(mut w, 0u32, 1u32)
+    acc_bw_field(mut w, 0u32, 2u32)
+    acc_bw_align(mut w)
+    acc_bw_field(mut w, 0u32, 16u32)
+    acc_bw_field(mut w, 0xFFFFu32, 16u32)
+    acc_bw_field(mut w, 1u32, 1u32)
+    acc_bw_field(mut w, 1u32, 2u32)
+    acc_bw_code(mut w, 0u32, 7u32)
+    w.bytes
+}
+
+priv fn acc_fixed_zeros(matches: u64) -> Vec<u8> {
+    let w: AccBitWriter = AccBitWriter { bytes: [], used: 0u32 }
+    acc_bw_field(mut w, 1u32, 1u32)
+    acc_bw_field(mut w, 1u32, 2u32)
+    acc_bw_code(mut w, 0x30u32, 8u32)
+    let i: u64 = 0u64
+    while i < matches {
+        acc_bw_code(mut w, 0xC5u32, 8u32)
+        acc_bw_code(mut w, 0u32, 5u32)
+        i += 1u64
+    }
+    acc_bw_code(mut w, 0u32, 7u32)
+    w.bytes
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Package Builders & Open/Load Helpers
+// ---------------------------------------------------------------------------
+
+priv fn acc_base_content_types() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"${CONTENT_TYPES_NAMESPACE}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>"
+}
+
+priv fn acc_base_relationships() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+}
+
+priv fn acc_base_workbook() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\"><sheets/></workbook>"
+}
+
+priv fn acc_base_entries() -> Vec<AccRawEntry> {
+    [
+        acc_raw_stored_str("[Content_Types].xml", acc_base_content_types()),
+        acc_raw_stored_str("_rels/.rels", acc_base_relationships()),
+        acc_raw_stored_str("xl/workbook.xml", acc_base_workbook()),
+    ]
+}
+
+priv fn acc_package_with(extra: [AccRawEntry]) -> Vec<u8> {
+    let entries: Vec<AccRawEntry> = acc_base_entries()
+    let i: u64 = 0u64
+    while i < extra.len() {
+        entries.push(extra[i].clone())
+        i += 1u64
+    }
+    acc_build_zip(entries.view_of())
+}
+
+priv fn acc_package_replacing(name: str, content: [u8]) -> Vec<u8> {
+    let base: Vec<AccRawEntry> = acc_base_entries()
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let i: u64 = 0u64
+    while i < base.len() {
+        if base[i].name == name_bytes {
+            base[i] = acc_raw_stored(name, content)
+        }
+        i += 1u64
+    }
+    acc_build_zip(base.view_of())
+}
+
+priv fn acc_try_open_mem(bytes: [u8], policy: OpenPolicy) -> std.Result<OpenedDocument, OpenError> {
+    provide { ExternalPackageSource.None, calc_ovba_api.Null } {
+        try open(PackageSource.memory(std.slice.to_vec(bytes)), policy)
+    }
+}
+
+priv fn acc_open_mem(bytes: [u8], policy: OpenPolicy) -> OpenedDocument {
+    match acc_try_open_mem(bytes, policy) {
+        .Ok(doc) => doc,
+        .Err(_) => {
+            assert false
+            let fallback: Vec<u8> = acc_build_zip(acc_base_entries().view_of())
+            acc_open_mem(fallback.view_of(), OpenPolicy.default())
+        },
+    }
+}
+
+priv fn acc_refused_mem(bytes: [u8], policy: OpenPolicy) -> OpenError {
+    match acc_try_open_mem(bytes, policy) {
+        .Err(err) => err,
+        .Ok(_) => {
+            assert false
+            .NotAZipArchive
+        },
+    }
+}
+
+priv fn acc_m1_2_load(
+    bytes: [u8],
+    mut ids: calc_value.IdAllocator<calc_value.SheetId>,
+) -> std.Result<LoadedWorkbook, LoadError> {
+    let doc: OpenedDocument = acc_open_mem(bytes, OpenPolicy.default())
+    provide { ExternalPackageSource.None } {
+        try load(doc, mut ids)
+    }
+}
+
+priv fn acc_m1_2_package(before: str, after: str, sheet_data: str) -> Vec<u8> {
+    let ct: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"${CONTENT_TYPES_NAMESPACE}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"${ACC_WORKSHEET_TYPE}\"/></Types>"
+    let wb: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" xmlns:r=\"${ACC_REL_ATTRS}\">${before}<sheets><sheet name=\"Long\" sheetId=\"1\" r:id=\"rId1\"/></sheets>${after}</workbook>"
+    let wb_rels: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\"><Relationship Id=\"rId1\" Type=\"${ACC_WORKSHEET_REL}\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let sheet: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"${ACC_SPREADSHEET_MAIN}\"><sheetData>${sheet_data}</sheetData></worksheet>"
+    let entries: Vec<AccRawEntry> = [
+        acc_raw_stored_str("[Content_Types].xml", ct),
+        acc_raw_stored_str("_rels/.rels", acc_base_relationships()),
+        acc_raw_stored_str("xl/workbook.xml", wb),
+        acc_raw_stored_str("xl/_rels/workbook.xml.rels", wb_rels),
+        acc_raw_stored_str("xl/worksheets/sheet1.xml", sheet),
+    ]
+    acc_build_zip(entries.view_of())
+}
+
+priv fn acc_m1_2_one_sheet(sheet_data: str) -> Vec<u8> {
+    acc_m1_2_package("", "", sheet_data)
+}
+
+priv fn acc_m1_3_worksheet(inner: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"${ACC_SPREADSHEET_MAIN}\" xmlns:r=\"${ACC_REL_ATTRS}\">${inner}</worksheet>"
+}
+
+priv fn acc_m1_3_sheet_package(sheet_xmls: [str]) -> Vec<u8> {
+    let ct_overrides: str = ""
+    let declarations: str = "<sheets>"
+    let wb_rels_inner: str = ""
+    let entries: Vec<AccRawEntry> = []
+    let i: u64 = 0u64
+    while i < sheet_xmls.len() {
+        let sheet_num: u64 = i + 1u64
+        let rid: str = "rId${sheet_num}"
+        let target: str = "worksheets/sheet${sheet_num}.xml"
+        let full_path: str = "xl/${target}"
+        declarations.push("<sheet name=\"Sheet${sheet_num}\" sheetId=\"${sheet_num}\" r:id=\"${rid}\"/>")
+        wb_rels_inner.push("<Relationship Id=\"${rid}\" Type=\"${ACC_WORKSHEET_REL}\" Target=\"${target}\"/>")
+        ct_overrides.push("<Override PartName=\"/${full_path}\" ContentType=\"${ACC_WORKSHEET_TYPE}\"/>")
+        i += 1u64
+    }
+    declarations.push("</sheets>")
+    let ct: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"${CONTENT_TYPES_NAMESPACE}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>${ct_overrides}</Types>"
+    let wb: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" xmlns:r=\"${ACC_REL_ATTRS}\">${declarations}</workbook>"
+    let wb_rels: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\">${wb_rels_inner}</Relationships>"
+    entries.push(acc_raw_stored_str("[Content_Types].xml", ct))
+    entries.push(acc_raw_stored_str("_rels/.rels", acc_base_relationships()))
+    entries.push(acc_raw_stored_str("xl/workbook.xml", wb))
+    entries.push(acc_raw_stored_str("xl/_rels/workbook.xml.rels", wb_rels))
+    i = 0u64
+    while i < sheet_xmls.len() {
+        let sheet_num: u64 = i + 1u64
+        entries.push(acc_raw_stored_str("xl/worksheets/sheet${sheet_num}.xml", sheet_xmls[i]))
+        i += 1u64
+    }
+    acc_build_zip(entries.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Manifest JSON & Model Value Comparison Helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum AccHeld {
+    Number { bits: u64 }
+    Text { units: Vec<u16> }
+    Logical { value: bool }
+    Error { spelling: str }
+    Formula { units: Vec<u16> }
+}
+
+priv fn acc_cell(sheet: calc_value.SheetId, row: u32, col: u32) -> calc_value.CellKey {
+    match try calc_value.CellKey.new(sheet, row, col) {
+        .Ok(k) => k,
+        .Err(_) => {
+            assert false
+            calc_value.GridArea.full_sheet(sheet).first()
+        },
+    }
+}
+
+priv fn acc_number(v: f64) -> calc_doc_model.CellInput {
+    let .Some(n) = calc_doc_model.FiniteNumber.new(v) else {
+        assert false
+        return .Logical { value: false }
+    }
+    .Number { value: n }
+}
+
+priv fn acc_units(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+priv fn acc_units_of_hex(hex: str) -> Vec<u16> {
+    assert hex.len() % 4u64 == 0u64
+    let out: Vec<u16> = Vec.with_capacity(hex.len() / 4u64)
+    let bs: [u8] = hex
+    let at: u64 = 0u64
+    while at < hex.len() {
+        let .Ok(chunk) = try std.text.from_utf8_slice(bs[at..at + 4u64]) else {
+            assert false
+            return []
+        }
+        let val_opt: Option<u64> = try std.num.parse_u64_radix(chunk, 16u8)
+        let .Some(val) = val_opt else {
+            assert false
+            return []
+        }
+        out.push(val.to_u16())
+        at += 4u64
+    }
+    out
+}
+
+priv fn acc_error_spelling(code: calc_value.WorksheetErrorCode) -> str {
+    match code {
+        .Null => "#NULL!",
+        .Div0 => "#DIV/0!",
+        .Value => "#VALUE!",
+        .Ref => "#REF!",
+        .Name => "#NAME?",
+        .Num => "#NUM!",
+        .NA => "#N/A",
+        _ => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn acc_input_held(input: calc_doc_model.CellInput) -> AccHeld {
+    match input {
+        .Number { value } => .Number { bits: value.to_bits() },
+        .Text { value } => .Text { units: std.slice.to_vec(value.text().utf16_code_units()) },
+        .Logical { value } => .Logical { value },
+        .Error { code } => .Error { spelling: acc_error_spelling(code) },
+        .Formula { value } => .Formula { units: std.slice.to_vec(value.text().utf16_code_units()) },
+    }
+}
+
+priv fn acc_cached_held(value: calc_doc_model.CachedValue) -> AccHeld {
+    match value {
+        .Number { value: n } => .Number { bits: n.to_bits() },
+        .Text { value: t } => .Text { units: std.slice.to_vec(t.text().utf16_code_units()) },
+        .Logical { value: b } => .Logical { value: b },
+        .Error { code } => .Error { spelling: acc_error_spelling(code) },
+        .Image { .. } => .Error { spelling: "#VALUE!" },
+    }
+}
+
+priv fn acc_json_field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } {
+    let .Some(f) = node.get(key) else {
+        assert false
+        return node
+    }
+    f
+}
+
+priv fn acc_json_str(node: std.json.DocNode, key: str) -> str {
+    let f: std.json.DocNode = acc_json_field(node, key)
+    let .Some(s) = f.as_str() else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn acc_json_u64(node: std.json.DocNode, key: str) -> u64 {
+    let f: std.json.DocNode = acc_json_field(node, key)
+    let .Some(v) = f.as_u64() else {
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn acc_json_bool(node: std.json.DocNode, key: str) -> bool {
+    let f: std.json.DocNode = acc_json_field(node, key)
+    let .Some(v) = f.as_bool() else {
+        assert false
+        return false
+    }
+    v
+}
+
+priv fn acc_recorded(node: std.json.DocNode) -> AccHeld {
+    let kind: str = acc_json_str(node, "kind")
+    if kind == "number" {
+        let bits_str: str = acc_json_str(node, "bits")
+        let bits_opt: Option<u64> = try std.num.parse_u64_radix(bits_str, 16u8)
+        let .Some(bits) = bits_opt else {
+            assert false
+            return .Number { bits: 0u64 }
+        }
+        return .Number { bits }
+    }
+    if kind == "text" {
+        return .Text { units: acc_units_of_hex(acc_json_str(node, "units")) }
+    }
+    if kind == "logical" {
+        return .Logical { value: acc_json_bool(node, "value") }
+    }
+    if kind == "error" {
+        return .Error { spelling: acc_json_str(node, "spelling") }
+    }
+    if kind == "formula" {
+        return .Formula { units: acc_units(acc_json_str(node, "text")) }
+    }
+    assert false
+    .Logical { value: false }
+}
+
+priv fn acc_a1(text: str) -> (u32, u32) {
+    let .Some(rc) = cell_address(text) else {
+        assert false
+        return (1u32, 1u32)
+    }
+    rc
+}
+
+priv fn acc_find_package_in_array(
+    pkgs: std.json.DocNode,
+    file: str,
+) -> std.json.DocNode from { pkgs } {
+    let i: u64 = 0u64
+    while i < pkgs.len() {
+        let .Some(pkg) = pkgs.at(i) else { break }
+        if acc_json_str(pkg, "file") == file {
+            return pkg
+        }
+        i += 1u64
+    }
+    assert false
+    pkgs
+}
+
+priv fn acc_first_sheet_cell(loaded: LoadedWorkbook, row: u32, col: u32) -> Option<AccHeld> {
+    let sheet: calc_value.SheetId = loaded.model().sheets()[0u64].id()
+    match loaded.model().cell(acc_cell(sheet, row, col)) {
+        .Some(v) => .Some(acc_input_held(v.to_owned())),
+        .None => .None,
+    }
+}
+
+priv fn acc_sort_style_triples(mut styles: Vec<(u32, u32, u32)>) {
+    styles.sort_by { a, b =>
+        if a.0 < b.0 { return .Less }
+        if a.0 > b.0 { return .Greater }
+        if a.1 < b.1 { return .Less }
+        if a.1 > b.1 { return .Greater }
+        if a.2 < b.2 { return .Less }
+        if a.2 > b.2 { return .Greater }
+        .Equal
+    }
+}
+
+/// Checks a loaded workbook's sheets and every cell/style/formula/cache against the manifest record.
+/// Returns the count of deliberately wrong file caches preserved apart from their formulas.
+priv fn acc_check_loaded(loaded: LoadedWorkbook, record: std.json.DocNode) -> u64 {
+    let model: view calc_doc_model.ModelRoot = loaded.model()
+    assert model.revision() == calc_doc_model.AuthoredRevision.initial()
+    assert loaded.workbook_part() == acc_json_str(record, "workbook_part")
+    assert loaded.cell_formats().to_u64() == acc_json_u64(record, "cell_formats")
+    let expected_ds: DateSystem = match acc_json_u64(record, "date_system") {
+        1900u64 => .Date1900,
+        1904u64 => .Date1904,
+        _ => {
+            assert false
+            .Date1900
+        },
+    }
+    assert loaded.date_system() == expected_ds
+    assert loaded.defined_names_not_loaded() == acc_json_u64(record, "defined_names")
+
+    let sheets_node: std.json.DocNode = acc_json_field(record, "sheets")
+    let model_sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let loaded_sheets: [LoadedSheet] = loaded.sheets()
+    assert model_sheets.len() == sheets_node.len()
+    assert loaded_sheets.len() == sheets_node.len()
+
+    let wrong_caches: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sheets_node.len() {
+        let .Some(rec_sheet) = sheets_node.at(si) else {
+            assert false
+            return 0u64
+        }
+        let entry: calc_doc_model.SheetEntry = model_sheets[si].clone()
+        let sheet: view LoadedSheet = loaded_sheets[si]
+        assert entry.id() == sheet.id()
+        assert std.slice.to_vec(entry.name().text().utf16_code_units())
+            == acc_units_of_hex(acc_json_str(rec_sheet, "name_units"))
+        assert entry.key().get().to_u64() == acc_json_u64(rec_sheet, "sheet_id")
+        let vis_str: str = acc_json_str(rec_sheet, "state")
+        let expected_vis: calc_doc_model.SheetVisibility = if vis_str == "visible" {
+            .Visible
+        } else if vis_str == "hidden" {
+            .Hidden
+        } else {
+            assert false
+            .Visible
+        }
+        assert entry.visibility() == expected_vis
+        assert sheet.relationship() == acc_json_str(rec_sheet, "relationship")
+        let part: view calc_doc_model.SourcePart = sheet.part()
+        assert part.name() == acc_json_str(rec_sheet, "part")
+        assert part.crc32().to_u64() == acc_json_u64(rec_sheet, "part_crc32")
+        assert part.size() == acc_json_u64(rec_sheet, "part_size")
+
+        // Occupied cells in row-major order.
+        let cells_node: std.json.DocNode = acc_json_field(rec_sheet, "cells")
+        let expected_cells: Vec<(u32, u32, AccHeld)> = Vec.with_capacity(cells_node.len())
+        let ci: u64 = 0u64
+        while ci < cells_node.len() {
+            let .Some(rcell) = cells_node.at(ci) else { break }
+            expected_cells.push((
+                acc_json_u64(rcell, "row").to_u32(),
+                acc_json_u64(rcell, "column").to_u32(),
+                acc_recorded(acc_json_field(rcell, "input")),
+            ))
+            ci += 1u64
+        }
+        let .Some(sheet_cells) = model.sheet_cells(entry.id()) else {
+            assert false
+            return 0u64
+        }
+        let held_cells: Vec<(u32, u32, AccHeld)> = Vec.with_capacity(sheet_cells.len())
+        let hi: u64 = 0u64
+        while hi < sheet_cells.len() {
+            let ck: calc_value.CellKey = sheet_cells[hi].0
+            let inp: calc_doc_model.CellInput = sheet_cells[hi].1.clone()
+            held_cells.push((ck.row(), ck.column(), acc_input_held(inp)))
+            hi += 1u64
+        }
+        assert held_cells == expected_cells
+
+        // Styled empty cells.
+        let styled_empty_node: std.json.DocNode = acc_json_field(rec_sheet, "styled_empty")
+        let sei: u64 = 0u64
+        while sei < styled_empty_node.len() {
+            let .Some(emp) = styled_empty_node.at(sei) else { break }
+            let r: u32 = acc_json_u64(emp, "row").to_u32()
+            let c: u32 = acc_json_u64(emp, "column").to_u32()
+            assert model.cell(acc_cell(entry.id(), r, c)) is .None
+            assert sheet.style(r, c).to_u64() == acc_json_u64(emp, "style")
+            sei += 1u64
+        }
+
+        // Unmaterialized cells.
+        let unmat_node: std.json.DocNode = acc_json_field(rec_sheet, "unmaterialized")
+        let ui: u64 = 0u64
+        while ui < unmat_node.len() {
+            let .Some(uitem) = unmat_node.at(ui) else { break }
+            let .Some(addr) = uitem.as_str() else {
+                assert false
+                return 0u64
+            }
+            let (r, c) = acc_a1(addr)
+            assert model.cell(acc_cell(entry.id(), r, c)) is .None
+            assert sheet.style(r, c) == 0u32
+            ui += 1u64
+        }
+
+        // Styled cells list (non-zero style index).
+        let expected_styles: Vec<(u32, u32, u32)> = []
+        ci = 0u64
+        while ci < cells_node.len() {
+            let .Some(rcell) = cells_node.at(ci) else { break }
+            let st: u32 = acc_json_u64(rcell, "style").to_u32()
+            if st != 0u32 {
+                expected_styles.push((
+                    acc_json_u64(rcell, "row").to_u32(),
+                    acc_json_u64(rcell, "column").to_u32(),
+                    st,
+                ))
+            }
+            ci += 1u64
+        }
+        sei = 0u64
+        while sei < styled_empty_node.len() {
+            let .Some(emp) = styled_empty_node.at(sei) else { break }
+            let st: u32 = acc_json_u64(emp, "style").to_u32()
+            if st != 0u32 {
+                expected_styles.push((
+                    acc_json_u64(emp, "row").to_u32(),
+                    acc_json_u64(emp, "column").to_u32(),
+                    st,
+                ))
+            }
+            sei += 1u64
+        }
+        acc_sort_style_triples(mut expected_styles)
+        assert sheet.styled_cells() == expected_styles
+
+        // Formula records, shared groups, and caches.
+        let expected_fpos: Vec<(u32, u32)> = []
+        ci = 0u64
+        while ci < cells_node.len() {
+            let .Some(rcell) = cells_node.at(ci) else { break }
+            if acc_json_str(acc_json_field(rcell, "input"), "kind") == "formula" {
+                expected_fpos.push((
+                    acc_json_u64(rcell, "row").to_u32(),
+                    acc_json_u64(rcell, "column").to_u32(),
+                ))
+            }
+            ci += 1u64
+        }
+        let actual_formulas: Vec<(u32, u32, FormulaRecord)> = sheet.formulas()
+        let actual_fpos: Vec<(u32, u32)> = Vec.with_capacity(actual_formulas.len())
+        let fi: u64 = 0u64
+        while fi < actual_formulas.len() {
+            actual_fpos.push((actual_formulas[fi].0, actual_formulas[fi].1))
+            fi += 1u64
+        }
+        assert actual_fpos == expected_fpos
+
+        ci = 0u64
+        while ci < cells_node.len() {
+            let .Some(rcell) = cells_node.at(ci) else { break }
+            if acc_json_str(acc_json_field(rcell, "input"), "kind") == "formula" {
+                let (r, c) = acc_a1(acc_json_str(rcell, "ref"))
+                let .Some(frec) = sheet.formula(r, c) else {
+                    assert false
+                    return 0u64
+                }
+                let shared_node_opt: Option<std.json.DocNode> = rcell.get("shared")
+                let shared_is_present: bool = match shared_node_opt {
+                    .Some(sn) => !sn.is_null(),
+                    .None => false,
+                }
+                if shared_is_present {
+                    let .Some(sn) = shared_node_opt else { break }
+                    let .Some(group) = frec.shared() else {
+                        assert false
+                        return 0u64
+                    }
+                    let master_rc: (u32, u32) = acc_a1(acc_json_str(sn, "master"))
+                    let area_str: str = acc_json_str(sn, "ref")
+                    let .Ok(pair) = try std.text.split_once(area_str, ":") else {
+                        assert false
+                        return 0u64
+                    }
+                    let (top, left) = acc_a1(pair.before)
+                    let (bottom, right) = acc_a1(pair.after)
+                    assert group.index().to_u64() == acc_json_u64(sn, "si")
+                    assert group.master() == acc_cell(entry.id(), master_rc.0, master_rc.1)
+                    let .Ok(expected_area) = try calc_value.GridArea.new(
+                        acc_cell(entry.id(), top, left),
+                        acc_cell(entry.id(), bottom, right),
+                    ) else {
+                        assert false
+                        return 0u64
+                    }
+                    assert group.area() == expected_area
+                } else {
+                    assert frec.shared() is .None
+                }
+
+                let cache_node_opt: Option<std.json.DocNode> = rcell.get("cache")
+                let cache_is_present: bool = match cache_node_opt {
+                    .Some(cn) => !cn.is_null(),
+                    .None => false,
+                }
+                if cache_is_present {
+                    let .Some(cn) = cache_node_opt else { break }
+                    let .Some(cache) = frec.cache() else {
+                        assert false
+                        return 0u64
+                    }
+                    assert acc_cached_held(cache.value().to_owned()) == acc_recorded(cn)
+                    assert cache.source().name() == sheet.part().name()
+                    assert cache.source().crc32() == sheet.part().crc32()
+                    assert cache.source().size() == sheet.part().size()
+                    if rcell.get("correct") is .Some(corr) {
+                        if !corr.is_null() {
+                            assert acc_cached_held(cache.value().to_owned()) != acc_recorded(corr)
+                            assert model.cell(acc_cell(entry.id(), r, c)) is .Some(.Formula { .. })
+                            wrong_caches += 1u64
+                        }
+                    }
+                } else {
+                    assert frec.cache() is .None
+                }
+            }
+            ci += 1u64
+        }
+        si += 1u64
+    }
+    wrong_caches
+}
+
+// ===========================================================================
+// 1. `cdoc_m1_1__malformed_zip`
+// ===========================================================================
+
+test "cdoc_m1_1__malformed_zip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let m1_1_manifest_raw: Vec<u8> = acc_read_fixture("cdoc_m1_1/manifest.json")
+        let .Ok(m1_1_doc) = try std.json.Doc.parse_bytes(m1_1_manifest_raw.view_of()) else {
+            assert false
+            return
+        }
+        let manifest: std.json.DocNode = m1_1_doc.root()
+        let default_pol: OpenPolicy = OpenPolicy.default()
+
+        // Control: the minimal package opens.
+        let base_bytes: Vec<u8> = acc_build_zip(acc_base_entries().view_of())
+        let base: OpenedDocument = acc_open_mem(base_bytes.view_of(), default_pol)
+        let base_parts: [Part] = base.package().parts()
+        assert base_parts.len() == 2u64
+        assert base_parts[0u64].name() == "_rels/.rels"
+        assert base_parts[1u64].name() == "xl/workbook.xml"
+        assert base.package().relationships()[0u64].items()[0u64].resolved == .Some("xl/workbook.xml")
+
+        // Path traversal names (all 10 cases).
+        let traversal: [(str, UnsafeName); 10] = [
+            ("../cdoc_m1_1_zip_slip.xml", .DotSegment),
+            ("xl/../../cdoc_m1_1_zip_slip.xml", .DotSegment),
+            ("xl/./cdoc_m1_1_zip_slip.xml", .DotSegment),
+            ("/tmp/cdoc_m1_1_zip_slip.xml", .Absolute),
+            ("..\\cdoc_m1_1_zip_slip.xml", .DotSegment),
+            ("C:/cdoc_m1_1_zip_slip.xml", .Colon),
+            ("xl/workbook.xml:cdoc_m1_1_zip_slip", .Colon),
+            ("xl//cdoc_m1_1_zip_slip.xml", .EmptySegment),
+            ("xl/cdoc_m1_1\u{1}zip_slip.xml", .ControlCharacter),
+            ("", .Empty),
+        ]
+        let ti: u64 = 0u64
+        while ti < 10u64 {
+            let (tname, reason) = traversal[ti]
+            let extra: Vec<AccRawEntry> = [acc_raw_stored_str(tname, "planted")]
+            let pkg: Vec<u8> = acc_package_with(extra.view_of())
+            assert acc_refused_mem(pkg.view_of(), default_pol)
+                == .UnsafeEntryName { name: tname.clone(), reason }
+            ti += 1u64
+        }
+
+        // Latin-1 name without UTF-8 flag & invalid UTF-8 name with UTF-8 flag.
+        let unflagged: AccRawEntry = acc_raw_stored_str("x", "planted")
+        let bad_name: Vec<u8> = std.bytes.of_str("xl/caf")
+        bad_name.push(0xE9u8)
+        bad_name.push_bytes(std.bytes.of_str(".bin").view_of())
+        unflagged.name = move bad_name
+        let enc_extra: Vec<AccRawEntry> = [unflagged.clone()]
+        let enc_bytes: Vec<u8> = acc_package_with(enc_extra.view_of())
+        let end_off: u64 = enc_bytes.len() - 22u64
+        let central: u64 = std.bytes.load_u32_le(enc_bytes.view_of(), end_off + 16u64).to_u64()
+        let base_list: Vec<AccRawEntry> = acc_base_entries()
+        let fourth_record: u64 = central
+        let bi: u64 = 0u64
+        while bi < base_list.len() {
+            fourth_record += 46u64 + base_list[bi].name.len()
+            bi += 1u64
+        }
+        assert acc_refused_mem(enc_bytes.view_of(), default_pol)
+            == .EntryNameEncoding { offset: fourth_record }
+
+        let flagged: AccRawEntry = unflagged
+        flagged.flags = 1u16 << 11u16
+        let fl_extra: Vec<AccRawEntry> = [flagged]
+        let fl_bytes: Vec<u8> = acc_package_with(fl_extra.view_of())
+        assert acc_refused_mem(fl_bytes.view_of(), default_pol)
+            == .EntryNameEncoding { offset: fourth_record }
+
+        // Declared-size bomb refused from central directory BEFORE reading its local header or payload.
+        let empty_deflate: [u8; 2] = [0x03u8, 0x00u8]
+        let filler: Vec<u8> = Vec.with_capacity(100_000u64)
+        let fi: u64 = 0u64
+        while fi < 100_000u64 {
+            filler.push(0x5Au8)
+            fi += 1u64
+        }
+        let bomb_entries: Vec<AccRawEntry> = [
+            acc_raw_deflated("xl/media/bomb.bin", empty_deflate, 0xFFFF_FFFEu32, 0u32),
+            acc_raw_stored("xl/media/filler.bin", filler.view_of()),
+        ]
+        bi = 0u64
+        while bi < base_list.len() {
+            bomb_entries.push(base_list[bi].clone())
+            bi += 1u64
+        }
+        let bomb_bytes: Vec<u8> = acc_build_zip(bomb_entries.view_of())
+        let bomb_parsed: Vec<AccZipEntryInfo> = acc_parse_zip_entries(bomb_bytes.view_of())
+        let bomb_entry: AccZipEntryInfo = acc_zip_find(bomb_parsed.view_of(), "xl/media/bomb.bin")
+        provide {
+            AccForbidRangeSource(bomb_bytes, bomb_entry.local_offset.to_u64(), bomb_entry.span_end),
+            calc_ovba_api.Null,
+        } {
+            let ext: PackageSource = PackageSource.external(0u64, bomb_bytes.len())
+            let res: std.Result<OpenedDocument, OpenError> = try open(move ext, default_pol)
+            match res {
+                .Err(e) => assert e == .PartTooLarge {
+                    name: "xl/media/bomb.bin",
+                    declared: 0xFFFF_FFFEu64,
+                    limit: 1_073_741_824u64,
+                },
+                .Ok(_) => assert false,
+            }
+        }
+
+        // Tight max_part_bytes limit.
+        let tight: OpenPolicy = OpenPolicy {
+            package: PackageLimits { max_part_bytes: 1000u64, ..PackageLimits.default() },
+            xml: calc_xml.XmlLimits.default(),
+        }
+        let big_buf: Vec<u8> = Vec.with_capacity(2000u64)
+        let gi: u64 = 0u64
+        while gi < 2000u64 {
+            big_buf.push(7u8)
+            gi += 1u64
+        }
+        let tight_extra: Vec<AccRawEntry> = [acc_raw_stored("xl/media/big.bin", big_buf.view_of())]
+        assert acc_refused_mem(acc_package_with(tight_extra.view_of()).view_of(), tight)
+            == .PartTooLarge { name: "xl/media/big.bin", declared: 2000u64, limit: 1000u64 }
+
+        // Six entries declaring 900 MB each (total expansion limit).
+        let many: Vec<AccRawEntry> = []
+        let mi: u64 = 0u64
+        while mi < 6u64 {
+            many.push(acc_raw_deflated("xl/media/big${mi}.bin", empty_deflate, 900_000_000u32, 0u32))
+            mi += 1u64
+        }
+        let declared_total: u64 = 6u64 * 900_000_000u64
+        bi = 0u64
+        while bi < base_list.len() {
+            declared_total += base_list[bi].size.to_u64()
+            bi += 1u64
+        }
+        let no_ratio: OpenPolicy = OpenPolicy {
+            package: PackageLimits { max_expansion_ratio: std.u64.MAX, ..PackageLimits.default() },
+            xml: calc_xml.XmlLimits.default(),
+        }
+        assert acc_refused_mem(acc_package_with(many.view_of()).view_of(), no_ratio)
+            == .PackageExpansionTooLarge { declared: declared_total, limit: 4_294_967_296u64 }
+
+        // TooManyEntries & PackageTooLarge.
+        let few: OpenPolicy = OpenPolicy {
+            package: PackageLimits { max_entries: 4u32, ..PackageLimits.default() },
+            xml: calc_xml.XmlLimits.default(),
+        }
+        let two_extra: Vec<AccRawEntry> = [
+            acc_raw_stored_str("xl/a.bin", "a"),
+            acc_raw_stored_str("xl/b.bin", "b"),
+        ]
+        assert acc_refused_mem(acc_package_with(two_extra.view_of()).view_of(), few)
+            == .TooManyEntries { declared: 5u64, limit: 4u32 }
+        let small: OpenPolicy = OpenPolicy {
+            package: PackageLimits { max_package_bytes: 100u64, ..PackageLimits.default() },
+            xml: calc_xml.XmlLimits.default(),
+        }
+        assert acc_refused_mem(base_bytes.view_of(), small)
+            == .PackageTooLarge { length: base_bytes.len(), limit: 100u64 }
+
+        // Overlapping entries.
+        let inner: AccRawEntry = acc_raw_stored_str("xl/media/b.bin", "the inner entry")
+        let inner_loc: Vec<u8> = acc_raw_local(inner)
+        let outer: AccRawEntry = acc_raw_stored("xl/media/a.bin", inner_loc.view_of())
+        let overlap: Vec<u8> = []
+        let centrals: Vec<u8> = []
+        bi = 0u64
+        while bi < base_list.len() {
+            let off: u32 = overlap.len().to_u32()
+            overlap.push_bytes(acc_raw_local(base_list[bi]).view_of())
+            centrals.push_bytes(acc_raw_central(base_list[bi], off).view_of())
+            bi += 1u64
+        }
+        let outer_offset: u32 = overlap.len().to_u32()
+        overlap.push_bytes(acc_raw_local(outer).view_of())
+        centrals.push_bytes(acc_raw_central(outer, outer_offset).view_of())
+        centrals.push_bytes(
+            acc_raw_central(inner, outer_offset + 30u32 + outer.name.len().to_u32()).view_of(),
+        )
+        let dir_off: u32 = overlap.len().to_u32()
+        overlap.push_bytes(centrals.view_of())
+        overlap.push_bytes(acc_end_record(5u16, centrals.len().to_u32(), dir_off).view_of())
+        assert acc_refused_mem(overlap.view_of(), default_pol)
+            == .OverlappingEntries { first: "xl/media/a.bin", second: "xl/media/b.bin" }
+
+        // Lying-size fixture: refused by deflate_bound BEFORE reading any payload bytes.
+        let lying_node: std.json.DocNode = acc_json_field(manifest, "lying_size")
+        let declared_size: u64 = acc_json_u64(lying_node, "declared_size")
+        let lying_bytes: Vec<u8> = acc_read_fixture("cdoc_m1_1/lying-size.xlsx")
+        let lying_parsed: Vec<AccZipEntryInfo> = acc_parse_zip_entries(lying_bytes.view_of())
+        let lying_entry: AccZipEntryInfo = acc_zip_find(lying_parsed.view_of(), "xl/media/zeros.bin")
+        let lying_open: std.Result<OpenedDocument, OpenError> = provide {
+            AccSliceSource(lying_bytes),
+            calc_ovba_api.Null,
+        } {
+            try open(PackageSource.external(0u64, lying_bytes.len()), default_pol)
+        }
+        let .Ok(lying_doc) = lying_open else {
+            assert false
+            return
+        }
+        let .Some(zeros_part) = lying_doc.package().part("xl/media/zeros.bin") else {
+            assert false
+            return
+        }
+        assert zeros_part.size() == declared_size
+        assert zeros_part.crc32().to_u64() == acc_json_u64(lying_node, "declared_crc32")
+        assert zeros_part.compressed_size() == lying_entry.compressed_size.to_u64()
+        assert deflate_bound(declared_size.to_u32()) == 5696u64
+        provide {
+            AccForbidRangeSource(lying_bytes, lying_entry.payload_start, lying_entry.payload_end),
+        } {
+            let res: std.Result<Vec<u8>, PartReadError> =
+                try lying_doc.package().read_part("xl/media/zeros.bin")
+            assert res == .Err(.CompressedPayloadTooLarge {
+                compressed: lying_entry.compressed_size.to_u64(),
+                declared: declared_size,
+                bound: 5696u64,
+            })
+            assert (try lying_doc.package().read_xml("xl/media/zeros.bin")) is .Err(_)
+        }
+
+        // Padded DEFLATE stream (800,000 empty stored blocks = 4,000,012 bytes for 7 declared bytes).
+        let content_bytes: Vec<u8> = std.bytes.of_str("content")
+        let padded: Vec<u8> = acc_padded_stream(800_000u64, content_bytes.view_of())
+        assert padded.len() == 4_000_012u64
+        assert deflate_bound(7u32) == 1033u64
+        let .Ok(inflated_padded) = try std.compress.deflate.inflate_raw(padded.view_of(), 64u64) else {
+            assert false
+            return
+        }
+        assert inflated_padded == content_bytes
+        let padded_extra: Vec<AccRawEntry> = [
+            acc_raw_deflated(
+                "xl/media/padded.bin",
+                padded.view_of(),
+                7u32,
+                crc32(content_bytes.view_of()),
+            ),
+        ]
+        let padded_pkg: Vec<u8> = acc_package_with(padded_extra.view_of())
+        let padded_parsed: Vec<AccZipEntryInfo> = acc_parse_zip_entries(padded_pkg.view_of())
+        let padded_entry: AccZipEntryInfo = acc_zip_find(padded_parsed.view_of(), "xl/media/padded.bin")
+        let padded_open: std.Result<OpenedDocument, OpenError> = provide {
+            AccSliceSource(padded_pkg),
+            calc_ovba_api.Null,
+        } {
+            try open(PackageSource.external(0u64, padded_pkg.len()), default_pol)
+        }
+        let .Ok(padded_doc) = padded_open else {
+            assert false
+            return
+        }
+        provide {
+            AccForbidRangeSource(padded_pkg, padded_entry.payload_start, padded_entry.payload_end),
+        } {
+            let res: std.Result<Vec<u8>, PartReadError> =
+                try padded_doc.package().read_part("xl/media/padded.bin")
+            assert res == .Err(.CompressedPayloadTooLarge {
+                compressed: 4_000_012u64,
+                declared: 7u64,
+                bound: 1033u64,
+            })
+        }
+
+        // Same padding on structural `_rels/.rels`: refused at `open`.
+        let rels_str: str = acc_base_relationships()
+        let rels_bytes: Vec<u8> = std.bytes.of_str(rels_str)
+        let rels_stream: Vec<u8> = acc_padded_stream(800_000u64, rels_bytes.view_of())
+        let rels_entries: Vec<AccRawEntry> = acc_base_entries()
+        let rels_name: Vec<u8> = std.bytes.of_str("_rels/.rels")
+        bi = 0u64
+        while bi < rels_entries.len() {
+            if rels_entries[bi].name == rels_name {
+                rels_entries[bi] = acc_raw_deflated(
+                    "_rels/.rels",
+                    rels_stream.view_of(),
+                    rels_bytes.len().to_u32(),
+                    crc32(rels_bytes.view_of()),
+                )
+            }
+            bi += 1u64
+        }
+        assert acc_refused_mem(acc_build_zip(rels_entries.view_of()).view_of(), default_pol)
+            == .Part {
+                part: "_rels/.rels",
+                error: .CompressedPayloadTooLarge {
+                    compressed: rels_stream.len(),
+                    declared: rels_bytes.len(),
+                    bound: deflate_bound(rels_bytes.len().to_u32()),
+                },
+            }
+
+        // Expansion past declared size within compressed-size bound (`fixed_zeros(45_000)`).
+        let zeros_stream: Vec<u8> = acc_fixed_zeros(45_000u64)
+        assert zeros_stream.len() == 73_128u64
+        assert deflate_bound(65_536u32) == 75_776u64
+        let zeros_64k: Vec<u8> = Vec.zeroed_u8(65_536u64)
+        let zeros_extra: Vec<AccRawEntry> = [
+            acc_raw_deflated(
+                "xl/media/zeros.bin",
+                zeros_stream.view_of(),
+                65_536u32,
+                crc32(zeros_64k.view_of()),
+            ),
+        ]
+        let zeros_doc: OpenedDocument =
+            acc_open_mem(acc_package_with(zeros_extra.view_of()).view_of(), default_pol)
+        provide { ExternalPackageSource.None } {
+            assert (try zeros_doc.package().read_part("xl/media/zeros.bin"))
+                == .Err(.ExpandsPastDeclaredSize { declared: 65_536u64 })
+        }
+
+        // Fixed Huffman payload that grows dynamically to 1,000,009 zeros.
+        let grown_stream: Vec<u8> = acc_fixed_zeros(3_876u64)
+        let grown_size: u64 = 1u64 + 258u64 * 3_876u64
+        assert 2u64 * grown_stream.len() < grown_size / 2u64
+        let grown_expected: Vec<u8> = Vec.zeroed_u8(grown_size)
+        let grown_extra: Vec<AccRawEntry> = [
+            acc_raw_deflated(
+                "xl/media/grown.bin",
+                grown_stream.view_of(),
+                grown_size.to_u32(),
+                crc32(grown_expected.view_of()),
+            ),
+        ]
+        let grown_doc: OpenedDocument =
+            acc_open_mem(acc_package_with(grown_extra.view_of()).view_of(), default_pol)
+        provide { ExternalPackageSource.None } {
+            let .Ok(grown_read) = try grown_doc.package().read_part("xl/media/grown.bin") else {
+                assert false
+                return
+            }
+            assert grown_read.len() == grown_size
+            let zi: u64 = 0u64
+            while zi < grown_read.len() {
+                assert grown_read[zi] == 0u8
+                zi += 1u64
+            }
+        }
+
+        // All 16 DEFLATE / CRC / trailing-bytes / bound defect entries.
+        let at_bound: Vec<u8> = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvw")
+        assert deflate_bound(33u32) == 1063u64
+        let at_bound_stream: Vec<u8> = acc_padded_stream(205u64, at_bound.view_of())
+        assert at_bound_stream.len() == 1063u64
+        let past_bound_stream: Vec<u8> = acc_padded_stream(206u64, at_bound.view_of())
+        let flushed_empty: Vec<u8> = acc_flushed([])
+        assert flushed_empty == [0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x03u8, 0x00u8]
+        let one_a: Vec<u8> = std.bytes.of_str("a")
+        let flushed_one: Vec<u8> = acc_flushed(one_a.view_of())
+        assert flushed_one.len() == 9u64
+        let huffman_zeros: Vec<u8> = Vec.zeroed_u8(1u64 + 258u64 * 10u64)
+        let huff10: Vec<u8> = acc_fixed_zeros(10u64)
+        let huff10_trailing: Vec<u8> = huff10.clone()
+        huff10_trailing.push(0xABu8)
+        let content_block: Vec<u8> = acc_final_stored_block(content_bytes.view_of())
+        let trailing_block: Vec<u8> = content_block.clone()
+        trailing_block.push(0x00u8)
+        let trailing_bits: [u8; 3] = [0x03u8, 0x00u8, 0x00u8]
+        let reserved_byte: [u8; 1] = [0x07u8]
+        let truncated_byte: [u8; 1] = [0x02u8]
+        let bad_crc_stored: AccRawEntry = acc_raw_stored("xl/media/crc.bin", content_bytes.view_of())
+        bad_crc_stored.entry_crc = 0u32
+        let conten_bytes: Vec<u8> = std.bytes.of_str("conten")
+        let defect_entries: Vec<AccRawEntry> = [
+            acc_raw_deflated("xl/media/at-bound.bin", at_bound_stream.view_of(), 33u32, crc32(at_bound.view_of())),
+            acc_raw_deflated("xl/media/past-bound.bin", past_bound_stream.view_of(), 33u32, crc32(at_bound.view_of())),
+            acc_raw_deflated("xl/media/huffman.bin", huff10.view_of(), huffman_zeros.len().to_u32(), crc32(huffman_zeros.view_of())),
+            acc_raw_deflated("xl/media/empty.bin", empty_deflate, 0u32, 0u32),
+            acc_raw_deflated("xl/media/flushed-empty.bin", flushed_empty.view_of(), 0u32, 0u32),
+            acc_raw_deflated("xl/media/flushed-one.bin", flushed_one.view_of(), 1u32, crc32(one_a.view_of())),
+            acc_raw_deflated("xl/media/trailing.bin", trailing_block.view_of(), 7u32, crc32(content_bytes.view_of())),
+            acc_raw_deflated("xl/media/trailing-bits.bin", trailing_bits, 0u32, 0u32),
+            acc_raw_deflated("xl/media/huffman-trailing.bin", huff10_trailing.view_of(), huffman_zeros.len().to_u32(), crc32(huffman_zeros.view_of())),
+            acc_raw_deflated("xl/media/short.bin", empty_deflate, 10u32, 0u32),
+            acc_raw_deflated("xl/media/reserved.bin", reserved_byte, 1u32, 0u32),
+            acc_raw_deflated("xl/media/truncated.bin", truncated_byte, 1u32, 0u32),
+            bad_crc_stored,
+            acc_raw_deflated("xl/media/deflated-crc.bin", content_block.view_of(), 7u32, 0u32),
+            acc_raw_deflated("xl/media/deflated.bin", content_block.view_of(), 7u32, crc32(content_bytes.view_of())),
+            acc_raw_deflated("xl/media/one-past.bin", content_block.view_of(), 6u32, crc32(conten_bytes.view_of())),
+        ]
+        let defect_doc: OpenedDocument =
+            acc_open_mem(acc_package_with(defect_entries.view_of()).view_of(), default_pol)
+        provide { ExternalPackageSource.None } {
+            let pkg: view Package = defect_doc.package()
+            let content_crc: u32 = crc32(content_bytes.view_of())
+            assert (try pkg.read_part("xl/media/deflated.bin")) == .Ok(content_bytes.clone())
+            assert (try pkg.read_part("xl/media/deflated-crc.bin"))
+                == .Err(.CrcMismatch { declared: 0u32, actual: content_crc })
+            assert (try pkg.read_part("xl/media/one-past.bin"))
+                == .Err(.ExpandsPastDeclaredSize { declared: 6u64 })
+            assert (try pkg.read_part("xl/media/short.bin"))
+                == .Err(.ShorterThanDeclared { declared: 10u64, actual: 0u64 })
+            assert (try pkg.read_part("xl/media/reserved.bin"))
+                == .Err(.CorruptDeflate { detail: "the stream is not valid DEFLATE" })
+            assert (try pkg.read_part("xl/media/truncated.bin"))
+                == .Err(.CorruptDeflate { detail: "the stream ends before its final block does" })
+            assert (try pkg.read_part("xl/media/crc.bin"))
+                == .Err(.CrcMismatch { declared: 0u32, actual: content_crc })
+            assert (try pkg.read_part("xl/missing.xml"))
+                == .Err(.NotAPart { name: "xl/missing.xml" })
+            assert (try pkg.read_part("xl/media/at-bound.bin")) == .Ok(at_bound)
+            assert (try pkg.read_part("xl/media/past-bound.bin"))
+                == .Err(.CompressedPayloadTooLarge { compressed: 1068u64, declared: 33u64, bound: 1063u64 })
+            assert (try pkg.read_part("xl/media/flushed-empty.bin")) == .Ok([])
+            assert (try pkg.read_part("xl/media/flushed-one.bin")) == .Ok(one_a)
+            assert (try pkg.read_part("xl/media/huffman.bin")) == .Ok(huffman_zeros)
+            assert (try pkg.read_part("xl/media/empty.bin")) == .Ok([])
+            assert (try pkg.read_part("xl/media/trailing.bin"))
+                == .Err(.BytesAfterFinalBlock { compressed: 13u64, consumed: 12u64 })
+            assert (try pkg.read_part("xl/media/trailing-bits.bin"))
+                == .Err(.BytesAfterFinalBlock { compressed: 3u64, consumed: 2u64 })
+            assert (try pkg.read_part("xl/media/huffman-trailing.bin"))
+                == .Err(.BytesAfterFinalBlock { compressed: 20u64, consumed: 19u64 })
+        }
+
+        // `[Content_Types].xml` wrong CRC.
+        let wrong_ct: Vec<AccRawEntry> = acc_base_entries()
+        let actual_ct_crc: u32 = wrong_ct[0u64].entry_crc
+        wrong_ct[0u64].entry_crc = actual_ct_crc ^ 1u32
+        assert acc_refused_mem(acc_build_zip(wrong_ct.view_of()).view_of(), default_pol)
+            == .Part {
+                part: "[Content_Types].xml",
+                error: .CrcMismatch { declared: actual_ct_crc ^ 1u32, actual: actual_ct_crc },
+            }
+
+        // Entity expansion / DOCTYPE in structural parts.
+        let ext_types: str =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE Types [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><Types xmlns=\"${CONTENT_TYPES_NAMESPACE}\"><Default Extension=\"xml\" ContentType=\"&xxe;\"/></Types>"
+        assert acc_refused_mem(
+            acc_package_replacing("[Content_Types].xml", std.bytes.of_str(ext_types).view_of()).view_of(),
+            default_pol,
+        ) == .Xml { part: "[Content_Types].xml", error: .DocumentTypeDeclaration }
+
+        let laughs: str = "<?xml version=\"1.0\"?><!DOCTYPE lolz [<!ENTITY lol0 \"lol\">"
+        let lvl: u64 = 1u64
+        while lvl < 10u64 {
+            let prev: u64 = lvl - 1u64
+            let rep: str = std.text.repeat("&lol${prev};", 10u64)
+            laughs.push("<!ENTITY lol${lvl} \"${rep}\">")
+            lvl += 1u64
+        }
+        laughs.push("]><Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\">&lol9;</Relationships>")
+        assert acc_refused_mem(
+            acc_package_replacing("_rels/.rels", std.bytes.of_str(laughs).view_of()).view_of(),
+            default_pol,
+        ) == .Xml { part: "_rels/.rels", error: .DocumentTypeDeclaration }
+
+        // Lazy XML reader refusals (all 8 cases + UTF-16 + mismatched end tag + control).
+        let lazy_cases: [(str, calc_xml.XmlLimits, calc_xml.XmlError); 8] = [
+            (
+                "<?xml version=\"1.0\"?><!DOCTYPE workbook [<!ENTITY xxe SYSTEM \"http://example.invalid/xxe\">]><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\">&xxe;</workbook>",
+                calc_xml.XmlLimits.default(),
+                .DocumentTypeDeclaration,
+            ),
+            (
+                "<?xml version=\"1.0\"?><!DOCTYPE workbook [<!ENTITY xxe SYSTEM \"http://example.invalid/xxe\">",
+                calc_xml.XmlLimits.default(),
+                .DocumentTypeDeclaration,
+            ),
+            (
+                "<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\">&xxe;</workbook>",
+                calc_xml.XmlLimits.default(),
+                .UndefinedEntity { name: "xxe" },
+            ),
+            (
+                "<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" a=\"&xxe;\"/>",
+                calc_xml.XmlLimits.default(),
+                .UndefinedEntity { name: "xxe" },
+            ),
+            (
+                "<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\"><a><b><c><d/></c></b></a></workbook>",
+                calc_xml.XmlLimits { max_depth: 4u32, ..calc_xml.XmlLimits.default() },
+                .DepthLimit { limit: 4u32 },
+            ),
+            (
+                "<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" a=\"1\" b=\"2\" c=\"3\"/>",
+                calc_xml.XmlLimits { max_attributes: 3u32, ..calc_xml.XmlLimits.default() },
+                .AttributeLimit { limit: 3u32 },
+            ),
+            (
+                "<x:workbook/>",
+                calc_xml.XmlLimits.default(),
+                .UnboundPrefix { prefix: "x" },
+            ),
+            (
+                "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\"/>",
+                calc_xml.XmlLimits.default(),
+                .UnsupportedEncoding { encoding: "ISO-8859-1" },
+            ),
+        ]
+        provide { ExternalPackageSource.None } {
+            let li: u64 = 0u64
+            while li < 8u64 {
+                let wb_xml: str = lazy_cases[li].0.clone()
+                let limits: calc_xml.XmlLimits = lazy_cases[li].1
+                let expected_err: calc_xml.XmlError = lazy_cases[li].2.clone()
+                let pol: OpenPolicy = OpenPolicy { package: PackageLimits.default(), xml: limits }
+                let doc: OpenedDocument = acc_open_mem(
+                    acc_package_replacing("xl/workbook.xml", std.bytes.of_str(wb_xml).view_of()).view_of(),
+                    pol,
+                )
+                let .Ok(part) = try doc.package().read_xml("xl/workbook.xml") else {
+                    assert false
+                    return
+                }
+                let reader: calc_xml.XmlReader = part.reader()
+                let got_err: Option<calc_xml.XmlError> = .None
+                loop {
+                    match try reader.next_event() {
+                        .Ok(.Some(_)) => {},
+                        .Ok(.None) => {
+                            assert false
+                            break
+                        },
+                        .Err(e) => {
+                            got_err = .Some(e.clone())
+                            break
+                        },
+                    }
+                }
+                assert got_err == .Some(expected_err.clone())
+                // Refusal is sticky/repeated.
+                assert (try reader.next_event()) == .Err(expected_err)
+                li += 1u64
+            }
+
+            // UTF-16 BOM workbook refused lazily.
+            let utf16_wb: Vec<u8> = acc_utf16le("<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\"/>")
+            let doc_u16: OpenedDocument = acc_open_mem(
+                acc_package_replacing("xl/workbook.xml", utf16_wb.view_of()).view_of(),
+                default_pol,
+            )
+            let .Ok(u16_part) = try doc_u16.package().read_xml("xl/workbook.xml") else {
+                assert false
+                return
+            }
+            let u16_reader: calc_xml.XmlReader = u16_part.reader()
+            assert (try u16_reader.next_event())
+                == .Err(.UnsupportedEncoding { encoding: "UTF-16" })
+
+            // Mismatched end tag.
+            let doc_mm: OpenedDocument = acc_open_mem(
+                acc_package_replacing(
+                    "xl/workbook.xml",
+                    std.bytes.of_str("<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\"></sheets>").view_of(),
+                ).view_of(),
+                default_pol,
+            )
+            let .Ok(mm_part) = try doc_mm.package().read_xml("xl/workbook.xml") else {
+                assert false
+                return
+            }
+            let mm_reader: calc_xml.XmlReader = mm_part.reader()
+            assert (try mm_reader.next_event()) is .Ok(.Some(.Start(_)))
+            assert (try mm_reader.next_event()) is .Err(.Malformed { .. })
+
+            // Control: limits admit a document within depth 4 and 3 attributes.
+            let within: OpenPolicy = OpenPolicy {
+                package: PackageLimits.default(),
+                xml: calc_xml.XmlLimits { max_depth: 4u32, max_attributes: 3u32 },
+            }
+            let doc_ok: OpenedDocument = acc_open_mem(
+                acc_package_replacing(
+                    "xl/workbook.xml",
+                    std.bytes.of_str("<workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" a=\"1\" b=\"2\"><a><b><c/></b></a></workbook>").view_of(),
+                ).view_of(),
+                within,
+            )
+            let .Ok(ok_part) = try doc_ok.package().read_xml("xl/workbook.xml") else {
+                assert false
+                return
+            }
+            let ok_reader: calc_xml.XmlReader = ok_part.reader()
+            loop {
+                match try ok_reader.next_event() {
+                    .Ok(.Some(_)) => {},
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        assert false
+                        break
+                    },
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// 2. `cdoc_m1_2__authored_vs_cache`
+// ===========================================================================
+
+test "cdoc_m1_2__authored_vs_cache" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let m1_2_manifest_raw: Vec<u8> = acc_read_fixture("cdoc_m1_2/manifest.json")
+        let .Ok(m1_2_doc) = try std.json.Doc.parse_bytes(m1_2_manifest_raw.view_of()) else {
+            assert false
+            return
+        }
+        let manifest: std.json.DocNode = m1_2_doc.root()
+        let pkgs: std.json.DocNode = acc_json_field(manifest, "packages")
+        let record: std.json.DocNode = acc_find_package_in_array(pkgs, "cells.xlsx")
+        let cells_bytes: Vec<u8> = acc_read_fixture("cdoc_m1_2/cells.xlsx")
+        assert cells_bytes.len() == acc_json_u64(record, "length")
+
+        let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+        let .Ok(loaded) = acc_m1_2_load(cells_bytes.view_of(), mut ids) else {
+            assert false
+            return
+        }
+        let model_sheets: [calc_doc_model.SheetEntry] = loaded.model().sheets()
+        let si: u64 = 0u64
+        while si < model_sheets.len() {
+            assert ids.is_live(model_sheets[si].id())
+            si += 1u64
+        }
+        let wrong_caches: u64 = acc_check_loaded(loaded, record)
+        assert wrong_caches > 0u64
+
+        // D8:E9 shared group (si == 3): 4 members with generator's stated text.
+        let rec_sheets_node: std.json.DocNode = acc_json_field(record, "sheets")
+        let .Some(rec_sheet0) = rec_sheets_node.at(0u64) else {
+            assert false
+            return
+        }
+        let sheet0_cells: std.json.DocNode = acc_json_field(rec_sheet0, "cells")
+        let group_count: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < sheet0_cells.len() {
+            let .Some(rcell) = sheet0_cells.at(ci) else { break }
+            if rcell.get("shared") is .Some(sn) {
+                if !sn.is_null() && acc_json_u64(sn, "si") == 3u64 {
+                    let (r, c) = acc_a1(acc_json_str(rcell, "ref"))
+                    let want_text: str = acc_json_str(acc_json_field(rcell, "input"), "text")
+                    assert acc_first_sheet_cell(loaded, r, c)
+                        == .Some(.Formula { units: acc_units(want_text) })
+                    group_count += 1u64
+                }
+            }
+            ci += 1u64
+        }
+        assert group_count == 4u64
+
+        // Excel's 8,192 UTF-16 code unit formula length limit + atomic sheet ID rollback.
+        assert FORMULA_MAX_UTF16_CODE_UNITS == 8_192u64
+        let zeros_8187: str = std.text.repeat("0", FORMULA_MAX_UTF16_CODE_UNITS - 5u64)
+        let zeros_8188: str = std.text.repeat("0", FORMULA_MAX_UTF16_CODE_UNITS - 4u64)
+        let zeros_8186: str = std.text.repeat("0", FORMULA_MAX_UTF16_CODE_UNITS - 6u64)
+        let longest: str = "A9+1.${zeros_8187}"
+        let too_long: str = "A9+1.${zeros_8188}"
+        let slots: u64 = ids.slot_count()
+
+        let too_long_pkg: Vec<u8> = acc_m1_2_one_sheet("<row r=\"1\"><c r=\"A1\"><f>${too_long}</f></c></row>")
+        match acc_m1_2_load(too_long_pkg.view_of(), mut ids) {
+            .Err(e) => assert e == .Cell {
+                part: "xl/worksheets/sheet1.xml",
+                row: 1u32,
+                column: 1u32,
+                error: .FormulaTooLong { units: FORMULA_MAX_UTF16_CODE_UNITS + 1u64 },
+            },
+            .Ok(_) => assert false,
+        }
+        let shared_too_long_pkg: Vec<u8> = acc_m1_2_one_sheet(
+            "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">${longest}</f></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\"/></c></row>",
+        )
+        match acc_m1_2_load(shared_too_long_pkg.view_of(), mut ids) {
+            .Err(e) => assert e == .Cell {
+                part: "xl/worksheets/sheet1.xml",
+                row: 2u32,
+                column: 1u32,
+                error: .FormulaTooLong { units: FORMULA_MAX_UTF16_CODE_UNITS + 1u64 },
+            },
+            .Ok(_) => assert false,
+        }
+        let escaped: str = "A9+1.${zeros_8186}_x0030_"
+        let within_pkg: Vec<u8> = acc_m1_2_one_sheet(
+            "<row r=\"1\"><c r=\"A1\"><f>${escaped}</f><v>1</v></c><c r=\"B1\"><f>LEN(\"_x0041_\")&amp;\"_x005F_x0041_\"</f></c></row>",
+        )
+        let .Ok(within) = acc_m1_2_load(within_pkg.view_of(), mut ids) else {
+            assert false
+            return
+        }
+        assert ids.slot_count() == slots + 1u64
+        assert acc_first_sheet_cell(within, 1u32, 1u32) == .Some(.Formula { units: acc_units(longest) })
+        assert acc_first_sheet_cell(within, 1u32, 2u32)
+            == .Some(.Formula { units: acc_units("LEN(\"A\")&\"_x0041_\"") })
+        let .Some(f_a1) = within.sheets()[0u64].formula(1u32, 1u32) else {
+            assert false
+            return
+        }
+        let .Some(c_a1) = f_a1.cache() else {
+            assert false
+            return
+        }
+        assert acc_cached_held(c_a1.value().to_owned()) == .Number { bits: std.f64.to_bits(1.0) }
+
+        // Empty `<v>` of number-typed vs str-typed formula cells.
+        let built_ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+        let empty_v_pkg: Vec<u8> = acc_m1_2_one_sheet(
+            "<row r=\"1\"><c r=\"A1\"><f>1+1</f><v/></c><c r=\"B1\"><f>2+2</f><v></v></c><c r=\"C1\" t=\"n\"><f>3*3</f><v> </v></c><c r=\"D1\" t=\"str\"><f>\"\"</f><v></v></c></row>",
+        )
+        let .Ok(empty_v) = acc_m1_2_load(empty_v_pkg.view_of(), mut built_ids) else {
+            assert false
+            return
+        }
+        let expected_empty: [(u32, str); 3] = [(1u32, "1+1"), (2u32, "2+2"), (3u32, "3*3")]
+        let ei: u64 = 0u64
+        while ei < 3u64 {
+            let (col, ftext) = expected_empty[ei]
+            assert acc_first_sheet_cell(empty_v, 1u32, col) == .Some(.Formula { units: acc_units(ftext) })
+            let .Some(fr) = empty_v.sheets()[0u64].formula(1u32, col) else {
+                assert false
+                return
+            }
+            assert fr.cache() is .None
+            ei += 1u64
+        }
+        let .Some(f_d1) = empty_v.sheets()[0u64].formula(1u32, 4u32) else {
+            assert false
+            return
+        }
+        let .Some(c_d1) = f_d1.cache() else {
+            assert false
+            return
+        }
+        assert acc_cached_held(c_d1.value().to_owned()) == .Text { units: [] }
+
+        // 6 refused cell cases with exact typed `CellError` variants.
+        let refused_cells: [(str, u32, u32, CellError); 6] = [
+            (
+                "<row r=\"1\"><c r=\"A1\"><f t=\"future\" ref=\"A1\">1+1</f><v>2</v></c></row>",
+                1u32,
+                1u32,
+                .UnsupportedFormula { kind: "future" },
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\" t=\"date\"><v>2026-10-20T00:00:00</v></c></row>",
+                1u32,
+                1u32,
+                .UnsupportedType { kind: "date" },
+            ),
+            (
+                "<row r=\"1048575\"><c r=\"A1048575\"><f t=\"shared\" ref=\"A1048575:A1048576\" si=\"0\">A1048576</f></c></row><row r=\"1048576\"><c r=\"A1048576\"><f t=\"shared\" si=\"0\"/></c></row>",
+                calc_value.MAX_ROWS,
+                1u32,
+                .SharedFormulaPastGrid,
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"5\"/></c></row>",
+                1u32,
+                1u32,
+                .SharedFormula { detail: "a member whose si has no master" },
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">$$XFE1+A1</f></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\"/></c></row>",
+                2u32,
+                1u32,
+                .SharedFormula { detail: "a cell reference outside the grid" },
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">\"_xD800_\"&amp;A1</f></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\"/></c></row>",
+                2u32,
+                1u32,
+                .SharedFormula { detail: "a member of a group whose text holds an unpaired surrogate" },
+            ),
+        ]
+        let ri: u64 = 0u64
+        while ri < 6u64 {
+            let sdata: str = refused_cells[ri].0.clone()
+            let row: u32 = refused_cells[ri].1
+            let col: u32 = refused_cells[ri].2
+            let err: CellError = refused_cells[ri].3.clone()
+            let rpkg: Vec<u8> = acc_m1_2_one_sheet(sdata)
+            match acc_m1_2_load(rpkg.view_of(), mut built_ids) {
+                .Err(e) => assert e == .Cell {
+                    part: "xl/worksheets/sheet1.xml",
+                    row,
+                    column: col,
+                    error: err,
+                },
+                .Ok(_) => assert false,
+            }
+            ri += 1u64
+        }
+
+        // Date system & defined names of workbook part.
+        let two_names: str =
+            "<definedNames><definedName name=\"Rate\">Long!$$A$$1</definedName><definedName name=\"Local\" localSheetId=\"0\">2</definedName></definedNames>"
+        let ds_cases: [(str, str, DateSystem, u64); 6] = [
+            ("", "", .Date1900, 0u64),
+            ("<workbookPr date1904=\"1\"/>", two_names.clone(), .Date1904, 2u64),
+            ("<workbookPr date1904=\"true\" defaultThemeVersion=\"164011\"/>", "", .Date1904, 0u64),
+            ("<workbookPr date1904=\"0\"/>", "<definedNames/>", .Date1900, 0u64),
+            ("<workbookPr date1904=\"false\"/>", two_names, .Date1900, 2u64),
+            ("<workbookPr/>", "", .Date1900, 0u64),
+        ]
+        let di: u64 = 0u64
+        while di < 6u64 {
+            let (before, after, sys, names_count) = ds_cases[di]
+            let pkg: Vec<u8> = acc_m1_2_package(before, after, "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>")
+            let .Ok(wb) = acc_m1_2_load(pkg.view_of(), mut built_ids) else {
+                assert false
+                return
+            }
+            assert wb.date_system() == sys
+            assert wb.defined_names_not_loaded() == names_count
+            di += 1u64
+        }
+
+        let bad_wb_cases: [(str, str); 2] = [
+            ("<workbookPr date1904=\"yes\"/>", "a workbookPr whose date1904 is not a boolean"),
+            ("<workbookPr/><workbookPr date1904=\"1\"/>", "a workbook with two workbookPr elements"),
+        ]
+        let bwi: u64 = 0u64
+        while bwi < 2u64 {
+            let (before, detail) = bad_wb_cases[bwi]
+            let pkg: Vec<u8> = acc_m1_2_package(before, "", "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>")
+            match acc_m1_2_load(pkg.view_of(), mut built_ids) {
+                .Err(e) => assert e == .InvalidPart { part: "xl/workbook.xml", detail: detail.clone() },
+                .Ok(_) => assert false,
+            }
+            bwi += 1u64
+        }
+    }
+}
+
+// ===========================================================================
+// 3. `loading_other_sheets_does_not_copy_previously_loaded_dimensions`
+// ===========================================================================
+
+priv fn acc_load_formatted_sheet_at(formatted: str, sheets: u32, formatted_sheet: u32) -> u64 {
+    let xmls: Vec<str> = Vec.with_capacity(sheets.to_u64())
+    let s: u32 = 1u32
+    while s <= sheets {
+        let rows: str = if s == formatted_sheet { formatted } else { "" }
+        xmls.push(acc_m1_3_worksheet("<sheetData>${rows}</sheetData>"))
+        s += 1u32
+    }
+    let pkg: Vec<u8> = acc_m1_3_sheet_package(xmls.view_of())
+    let doc: OpenedDocument = acc_open_mem(pkg.view_of(), OpenPolicy.default())
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let before: u64 = std.perf.heap_bytes()
+    let load_res: std.Result<LoadedWorkbook, LoadError> = provide { ExternalPackageSource.None } {
+        try load(doc, mut ids)
+    }
+    let .Ok(loaded) = load_res else {
+        assert false
+        return 0u64
+    }
+    let after: u64 = std.perf.heap_bytes()
+    let bytes: u64 = if after >= before { after - before } else { 0u64 }
+    let sheet_id: calc_value.SheetId = loaded.sheets()[(formatted_sheet - 1u32).to_u64()].id()
+    let axes: view calc_doc_model.AxisLayouts = loaded.model().definitions().axis_layouts()
+    assert axes.bands(sheet_id, .Rows).len() == 4096u64
+    assert !axes.get(sheet_id, .Rows, 1u32).hidden()
+    assert axes.get(sheet_id, .Rows, 3u32).collapsed() == 1u8
+    assert axes.get(sheet_id, .Rows, 4u32).hidden()
+    bytes
+}
+
+test "loading_other_sheets_does_not_copy_previously_loaded_dimensions" {
+    let sheets: u32 = 16u32
+    let rows: u32 = 4096u32
+    let formatted: str = ""
+    let r: u32 = 1u32
+    while r <= rows {
+        let outline: str = if r == 1u32 || r == 2u32 {
+            " hidden=\"1\" outlineLevel=\"1\""
+        } else if r == 3u32 {
+            " collapsed=\"1\""
+        } else if r == 4u32 {
+            " hidden=\"1\""
+        } else {
+            ""
+        }
+        formatted.push("<row r=\"${r}\" ht=\"18\" customHeight=\"1\"${outline}/>")
+        r += 1u32
+    }
+    let first: u64 = acc_load_formatted_sheet_at(formatted, sheets, 1u32)
+    let last: u64 = acc_load_formatted_sheet_at(formatted, sheets, sheets)
+    assert first <= last + 128u64 * 1024u64
+}
+
+// ===========================================================================
+// 4. `loading_cells_does_not_allocate_a_workbook_sized_input_vector`
+// ===========================================================================
+
+priv fn acc_load_n_sheets_2048_cells(sheet_count: u64) -> u64 {
+    let rows: str = "<sheetData>"
+    let r: u32 = 1u32
+    while r <= 2048u32 {
+        rows.push("<row r=\"${r}\"><c r=\"A${r}\"><v>${r}</v></c></row>")
+        r += 1u32
+    }
+    rows.push("</sheetData>")
+    let sheet_xml: str = acc_m1_3_worksheet(rows)
+    let xmls: Vec<str> = Vec.with_capacity(sheet_count)
+    let i: u64 = 0u64
+    while i < sheet_count {
+        xmls.push(sheet_xml.clone())
+        i += 1u64
+    }
+    let pkg: Vec<u8> = acc_m1_3_sheet_package(xmls.view_of())
+    let doc: OpenedDocument = acc_open_mem(pkg.view_of(), OpenPolicy.default())
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let before: u64 = std.perf.heap_bytes()
+    let load_res: std.Result<LoadedWorkbook, LoadError> = provide { ExternalPackageSource.None } {
+        try load(doc, mut ids)
+    }
+    let .Ok(loaded) = load_res else {
+        assert false
+        return 0u64
+    }
+    let after: u64 = std.perf.heap_bytes()
+    let loaded_sheets: [LoadedSheet] = loaded.sheets()
+    assert loaded_sheets.len() == sheet_count
+    i = 0u64
+    while i < loaded_sheets.len() {
+        let at: calc_value.CellKey = acc_cell(loaded_sheets[i].id(), 2048u32, 1u32)
+        assert loaded.model().cell(at) == .Some(acc_number(2048.0))
+        i += 1u64
+    }
+    if after >= before { after - before } else { 0u64 }
+}
+
+test "loading_cells_does_not_allocate_a_workbook_sized_input_vector" {
+    // Compare 1 sheet vs 16 sheets of 2048 cells each: per-sheet staging scales linearly
+    // (never quadratic / workbook-sized growth).
+    let bytes_1: u64 = acc_load_n_sheets_2048_cells(1u64)
+    let bytes_16: u64 = acc_load_n_sheets_2048_cells(16u64)
+    assert bytes_16 <= bytes_1 * 24u64 + 512u64 * 1024u64
+}
+
+// ===========================================================================
+// 5. `cdoc_m1_2__sparse_extent`
+// ===========================================================================
+
+priv fn acc_measured_load(bytes: [u8]) -> (LoadedWorkbook, u64) {
+    let doc: OpenedDocument = acc_open_mem(bytes, OpenPolicy.default())
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let before: u64 = std.perf.heap_bytes()
+    let load_res: std.Result<LoadedWorkbook, LoadError> = provide { ExternalPackageSource.None } {
+        try load(doc, mut ids)
+    }
+    let .Ok(loaded) = load_res else {
+        assert false
+        let fallback_ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+        let .Ok(fb) = acc_m1_2_load(acc_m1_2_one_sheet("").view_of(), mut fallback_ids) else {
+            assert false
+            return acc_measured_load(acc_m1_2_one_sheet("").view_of())
+        }
+        return (fb, 0u64)
+    }
+    let after: u64 = std.perf.heap_bytes()
+    let used: u64 = if after >= before { after - before } else { 0u64 }
+    (loaded, used)
+}
+
+test "cdoc_m1_2__sparse_extent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let m1_2_manifest_raw: Vec<u8> = acc_read_fixture("cdoc_m1_2/manifest.json")
+        let .Ok(m1_2_doc) = try std.json.Doc.parse_bytes(m1_2_manifest_raw.view_of()) else {
+            assert false
+            return
+        }
+        let manifest: std.json.DocNode = m1_2_doc.root()
+        let corner_raw: Vec<u8> = acc_read_fixture("cdoc_m1_2/corner.xlsx")
+        let extent_raw: Vec<u8> = acc_read_fixture("cdoc_m1_2/extent.xlsx")
+
+        // Warmup load, then measured loads of corner.xlsx (A1) vs extent.xlsx (XFD1048576).
+        let _warmup = acc_measured_load(corner_raw.view_of())
+        let (corner, corner_bytes) = acc_measured_load(corner_raw.view_of())
+        let (extent, extent_bytes) = acc_measured_load(extent_raw.view_of())
+
+        let sparse_wbs: Vec<LoadedWorkbook> = [move corner, move extent]
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let file: str = if ci == 0u64 { "corner.xlsx" } else { "extent.xlsx" }
+            let raw_len: u64 = if ci == 0u64 { corner_raw.len() } else { extent_raw.len() }
+            let loaded: view LoadedWorkbook = sparse_wbs[ci]
+            let pkgs: std.json.DocNode = acc_json_field(manifest, "packages")
+            let record: std.json.DocNode = acc_find_package_in_array(pkgs, file)
+            assert raw_len == acc_json_u64(record, "length")
+            assert acc_check_loaded(loaded, record) == 0u64
+            let rec_sheets_node: std.json.DocNode = acc_json_field(record, "sheets")
+            let .Some(sheet0_node) = rec_sheets_node.at(0u64) else {
+                assert false
+                return
+            }
+            let sheet0_cells_node: std.json.DocNode = acc_json_field(sheet0_node, "cells")
+            let .Some(rec_cell) = sheet0_cells_node.at(0u64) else {
+                assert false
+                return
+            }
+            let (row, col) = acc_a1(acc_json_str(rec_cell, "ref"))
+            let sheet: calc_value.SheetId = loaded.model().sheets()[0u64].id()
+            let .Some(sheet_pages) = loaded.model().pages(sheet) else {
+                assert false
+                return
+            }
+            assert sheet_pages.len() == 1u64
+            let page: calc_doc_model.CellPage = sheet_pages[0u64].clone()
+            let expected_first_row: u32 = ((row - 1u32) / calc_doc_model.PAGE_ROWS) * calc_doc_model.PAGE_ROWS + 1u32
+            let expected_first_col: u32 = ((col - 1u32) / calc_doc_model.PAGE_COLUMNS) * calc_doc_model.PAGE_COLUMNS + 1u32
+            assert page.first_row() == expected_first_row
+            assert page.first_column() == expected_first_col
+            let page_cells: Vec<(u32, u32, AccHeld)> = []
+            page.for_each_cell { pr, pc, inp =>
+                page_cells.push((pr, pc, acc_input_held(inp.to_owned())))
+                true
+            }
+            let expected_page_cells: Vec<(u32, u32, AccHeld)> = [
+                (row, col, acc_recorded(acc_json_field(rec_cell, "input"))),
+            ]
+            assert page_cells == expected_page_cells
+            let .Some(all_cells) = loaded.model().cells(calc_value.GridArea.full_sheet(sheet)) else {
+                assert false
+                return
+            }
+            assert all_cells.len() == 1u64
+            ci += 1u64
+        }
+
+        assert acc_first_sheet_cell(sparse_wbs[1u64], calc_value.MAX_ROWS, calc_value.MAX_COLUMNS)
+            == .Some(.Number { bits: std.f64.to_bits(42.0) })
+        assert acc_first_sheet_cell(sparse_wbs[1u64], 1u32, 1u32) is .None
+        let extent_sheet: calc_value.SheetId = sparse_wbs[1u64].model().sheets()[0u64].id()
+        assert sparse_wbs[1u64].model().page_of(acc_cell(extent_sheet, 1u32, 1u32)) is .None
+        assert extent_bytes <= corner_bytes + 4096u64
+    }
+}
+
+// ===========================================================================
+// 6. `dc_0k9__hidden_rows_load`
+// ===========================================================================
+
+test "dc_0k9__hidden_rows_load" {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let pkg: Vec<u8> = acc_m1_2_one_sheet(
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\" hidden=\"1\"><c r=\"A2\"><v>2</v></c></row><row r=\"4\" hidden=\"true\"/><row r=\"5\" hidden=\"0\"><c r=\"A5\"><v>5</v></c></row>",
+    )
+    let .Ok(loaded) = acc_m1_2_load(pkg.view_of(), mut ids) else {
+        assert false
+        return
+    }
+    let sheet: calc_value.SheetId = loaded.model().sheets()[0u64].id()
+    let hidden: Vec<(u32, calc_doc_model.RowHidden)> =
+        loaded.model().definitions().hidden_rows(sheet, 1u32, 10u32)
+    assert hidden == [(2u32, .Manual), (4u32, .Manual)]
+}
+
+// ===========================================================================
+// 7. `dc_hsa5_7__sparse_shared_members_retain_one_source`
+// ===========================================================================
+
+priv fn acc_get_formula(
+    root: calc_doc_model.ModelRoot,
+    sheet: calc_value.SheetId,
+    row: u32,
+    col: u32,
+) -> calc_doc_model.FormulaText {
+    match root.cell(acc_cell(sheet, row, col)) {
+        .Some(.Formula { value }) => value.clone(),
+        _ => {
+            assert false
+            calc_doc_model.FormulaText.zero(.Legacy)
+        },
+    }
+}
+
+test "dc_hsa5_7__sparse_shared_members_retain_one_source" {
+    let pkg: Vec<u8> = acc_m1_2_one_sheet(
+        "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:XFD1048576\" si=\"7\" ca=\"1\">$$B$$2+1</f><v>31</v></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><f t=\"shared\" si=\"7\">this dependent text is ignored</f><v>47</v></c></row>",
+    )
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let .Ok(loaded) = acc_m1_2_load(pkg.view_of(), mut ids) else {
+        assert false
+        return
+    }
+    let root: calc_doc_model.ModelRoot = loaded.model().to_owned()
+    let sheet: calc_value.SheetId = root.sheets()[0u64].id()
+    let master: calc_doc_model.FormulaText = acc_get_formula(root, sheet, 1u32, 1u32)
+    let member: calc_doc_model.FormulaText = acc_get_formula(root, sheet, 1_048_576u32, 16_384u32)
+    assert !master.materialized()
+    assert !member.materialized()
+    assert master.block_id() is .Some(_)
+    assert master.block_id() == member.block_id()
+    let .Some(block) = master.block() else {
+        assert false
+        return
+    }
+    assert block.extent().cell_count() == 17_179_869_184u64
+    assert block.member_count() == 2u64
+    match block.membership() {
+        .Runs { runs } => assert runs.len() == 2u64,
+        .Dense => assert false,
+    }
+    assert !block.contains(acc_cell(sheet, 1u32, 2u32))
+    let .Some(sc) = root.sheet_cells(sheet) else {
+        assert false
+        return
+    }
+    assert sc.len() == 2u64
+    let .Some(pgs) = root.pages(sheet) else {
+        assert false
+        return
+    }
+    assert pgs.len() == 2u64
+    assert block.form() == .Legacy
+    let .Some(bkey) = block.key() else {
+        assert false
+        return
+    }
+    assert bkey.evaluation == .Legacy
+    assert block.save_mode() == .SharedGroup
+    assert member.text().to_string_lossy() == "$$B$$2+1"
+    assert !master.materialized()
+
+    let .Some(f_m) = loaded.sheets()[0u64].formula(1u32, 1u32) else {
+        assert false
+        return
+    }
+    let .Some(c_m) = f_m.cache() else {
+        assert false
+        return
+    }
+    assert c_m.value().to_owned() == .Number { value: calc_doc_model.FiniteNumber.new(31.0) ?? calc_doc_model.FiniteNumber.zero() }
+    let .Some(f_dep) = loaded.sheets()[0u64].formula(1_048_576u32, 16_384u32) else {
+        assert false
+        return
+    }
+    let .Some(c_dep) = f_dep.cache() else {
+        assert false
+        return
+    }
+    assert c_dep.value().to_owned() == .Number { value: calc_doc_model.FiniteNumber.new(47.0) ?? calc_doc_model.FiniteNumber.zero() }
+
+    let orig_source: calc_doc_model.FormulaTemplateSource = block.source().to_owned()
+    let orig_block_id: calc_doc_model.FormulaBlockId = block.id()
+    let batch: calc_doc_model.OpBatch = calc_doc_model.OpBatch.new(
+        root.revision(),
+        [.SetCell { at: acc_cell(sheet, 1u32, 1u32), input: acc_number(9.0) }],
+    )
+    let .Ok(next) = try root.apply(batch) else {
+        assert false
+        return
+    }
+    let survivor: calc_doc_model.FormulaText = acc_get_formula(next, sheet, 1_048_576u32, 16_384u32)
+    let .Some(retained) = survivor.block() else {
+        assert false
+        return
+    }
+    assert retained.member_count() == 1u64
+    assert !retained.contains(acc_cell(sheet, 1u32, 1u32))
+    assert retained.contains(acc_cell(sheet, 1_048_576u32, 16_384u32))
+    assert !survivor.materialized()
+    assert retained.source().anchor() == acc_cell(sheet, 1u32, 1u32)
+    assert retained.source().to_owned() == orig_source
+    assert retained.id() == orig_block_id
+    assert survivor.save_mode() == .SharedGroup
+    assert survivor.text().to_string_lossy() == "$$B$$2+1"
+    assert acc_get_formula(root, sheet, 1u32, 1u32).block() is .Some(_)
+}
+
+// ===========================================================================
+// 8. `dc_hsa5_9__cell_edits_prune_members_without_rendering_the_source`
+// ===========================================================================
+
+test "dc_hsa5_9__cell_edits_prune_members_without_rendering_the_source" {
+    let pkg: Vec<u8> = acc_m1_2_one_sheet(
+        "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A4\" si=\"9\">B1+1</f></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"9\"/></c></row><row r=\"3\"><c r=\"A3\"><f t=\"shared\" si=\"9\"/></c></row><row r=\"4\"><c r=\"A4\"><f t=\"shared\" si=\"9\"/></c></row>",
+    )
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let .Ok(loaded) = acc_m1_2_load(pkg.view_of(), mut ids) else {
+        assert false
+        return
+    }
+    let first: calc_doc_model.ModelRoot = loaded.model().to_owned()
+    let sheet: calc_value.SheetId = first.sheets()[0u64].id()
+    let .Some(source_block_v) = acc_get_formula(first, sheet, 1u32, 1u32).block() else {
+        assert false
+        return
+    }
+    let source_block: calc_doc_model.FormulaBlock = source_block_v.to_owned()
+    assert source_block.membership() is .Dense
+
+    // Clear A2: prune member without materializing the shared source.
+    let .Ok(second) = try first.apply(calc_doc_model.OpBatch.new(
+        first.revision(),
+        [.Clear { area: calc_value.GridArea.cell(acc_cell(sheet, 2u32, 1u32)) }],
+    )) else {
+        assert false
+        return
+    }
+    let surv2: calc_doc_model.FormulaText = acc_get_formula(second, sheet, 3u32, 1u32)
+    let .Some(blk2) = surv2.block() else {
+        assert false
+        return
+    }
+    assert blk2.member_count() == 3u64
+    match blk2.membership() {
+        .Runs { runs } => assert runs.len() == 2u64 && runs[0u64] == (0u64, 0u64) && runs[1u64] == (2u64, 3u64),
+        .Dense => assert false,
+    }
+    assert !blk2.contains(acc_cell(sheet, 2u32, 1u32))
+    assert !surv2.materialized()
+    assert blk2.source().to_owned() == source_block.source().to_owned()
+
+    // Overwrite A1 with a constant: A3 and A4 share the pruned block with anchor still at A1.
+    let .Ok(third) = try second.apply(calc_doc_model.OpBatch.new(
+        second.revision(),
+        [.SetCell { at: acc_cell(sheet, 1u32, 1u32), input: acc_number(9.0) }],
+    )) else {
+        assert false
+        return
+    }
+    let a3: calc_doc_model.FormulaText = acc_get_formula(third, sheet, 3u32, 1u32)
+    let a4: calc_doc_model.FormulaText = acc_get_formula(third, sheet, 4u32, 1u32)
+    assert a3.block_id() == a4.block_id()
+    let .Some(blk3) = a3.block() else {
+        assert false
+        return
+    }
+    assert blk3.member_count() == 2u64
+    match blk3.membership() {
+        .Runs { runs } => assert runs.len() == 1u64 && runs[0u64] == (2u64, 3u64),
+        .Dense => assert false,
+    }
+    assert blk3.source().anchor() == acc_cell(sheet, 1u32, 1u32)
+    assert !blk3.contains(blk3.source().anchor())
+    assert blk3.source().to_owned() == source_block.source().to_owned()
+    assert !acc_get_formula(third, sheet, 3u32, 1u32).materialized()
+    assert !acc_get_formula(third, sheet, 4u32, 1u32).materialized()
+    assert source_block.member_count() == 4u64
+    let r: u32 = 1u32
+    while r <= 4u32 {
+        assert !acc_get_formula(first, sheet, r, 1u32).materialized()
+        r += 1u32
+    }
+    assert a3.text().to_string_lossy() == "B3+1"
+    assert a4.text().to_string_lossy() == "B4+1"
+
+    // Mixed batch: Clear A2:A3, restore A2 individually, overwrite A1.
+    let .Some(orig_a2) = first.cell(acc_cell(sheet, 2u32, 1u32)) else {
+        assert false
+        return
+    }
+    let .Ok(clear_area) = try calc_value.GridArea.new(
+        acc_cell(sheet, 2u32, 1u32),
+        acc_cell(sheet, 3u32, 1u32),
+    ) else {
+        assert false
+        return
+    }
+    let .Ok(mixed) = try first.apply(calc_doc_model.OpBatch.new(
+        first.revision(),
+        [
+            .Clear { area: clear_area },
+            .SetCell { at: acc_cell(sheet, 2u32, 1u32), input: orig_a2.to_owned() },
+            .SetCell { at: acc_cell(sheet, 1u32, 1u32), input: acc_number(9.0) },
+        ],
+    )) else {
+        assert false
+        return
+    }
+    assert mixed.cell(acc_cell(sheet, 1u32, 1u32)) == .Some(acc_number(9.0))
+    assert mixed.cell(acc_cell(sheet, 3u32, 1u32)) is .None
+    let restored: calc_doc_model.FormulaText = acc_get_formula(mixed, sheet, 2u32, 1u32)
+    assert restored.block() is .None
+    assert restored.text().to_string_lossy() == "B2+1"
+    let surv_m: calc_doc_model.FormulaText = acc_get_formula(mixed, sheet, 4u32, 1u32)
+    let .Some(blk_m) = surv_m.block() else {
+        assert false
+        return
+    }
+    assert blk_m.member_count() == 1u64
+    assert blk_m.contains(acc_cell(sheet, 4u32, 1u32))
+    assert !blk_m.contains(acc_cell(sheet, 2u32, 1u32))
+    assert !surv_m.materialized()
+    assert blk_m.source().to_owned() == source_block.source().to_owned()
+    assert surv_m.text().to_string_lossy() == "B4+1"
+}
+
+// ===========================================================================
+// 9. `cdoc_m2_1__unknown_version`
+// ===========================================================================
+
+priv fn acc_utf16le(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out: Vec<u8> = Vec.with_capacity(2u64 + units.len() * 2u64)
+    out.push(0xFFu8)
+    out.push(0xFEu8)
+    let i: u64 = 0u64
+    while i < units.len() {
+        out.push_u16_le(units[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn acc_m2_1_load(bytes: [u8]) -> LoadedWorkbook {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let .Ok(wb) = acc_m1_2_load(bytes, mut ids) else {
+        assert false
+        let fb_ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+        let .Ok(fb) = acc_m1_2_load(acc_m1_2_one_sheet("").view_of(), mut fb_ids) else {
+            assert false
+            return acc_m2_1_load(acc_m1_2_one_sheet("").view_of())
+        }
+        return fb
+    }
+    wb
+}
+
+priv fn acc_m2_1_model_cells(
+    model: calc_doc_model.ModelRoot,
+) -> Vec<(str, Vec<(u32, u32, AccHeld)>)> {
+    let sheets: [calc_doc_model.SheetEntry] = model.sheets()
+    let out: Vec<(str, Vec<(u32, u32, AccHeld)>)> = Vec.with_capacity(sheets.len())
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let sname: str = sheets[si].name().text().to_string_lossy()
+        let .Some(sc) = model.sheet_cells(sheets[si].id()) else {
+            assert false
+            return []
+        }
+        let cells: Vec<(u32, u32, AccHeld)> = Vec.with_capacity(sc.len())
+        let ci: u64 = 0u64
+        while ci < sc.len() {
+            let ck: calc_value.CellKey = sc[ci].0
+            let inp: calc_doc_model.CellInput = sc[ci].1.clone()
+            cells.push((ck.row(), ck.column(), acc_input_held(inp)))
+            ci += 1u64
+        }
+        out.push((sname, move cells))
+        si += 1u64
+    }
+    out
+}
+
+priv fn acc_m2_1_recorded_cells(
+    record: std.json.DocNode,
+) -> Vec<(str, Vec<(u32, u32, AccHeld)>)> {
+    let sheets: std.json.DocNode = acc_json_field(record, "sheets")
+    let out: Vec<(str, Vec<(u32, u32, AccHeld)>)> = Vec.with_capacity(sheets.len())
+    let si: u64 = 0u64
+    while si < sheets.len() {
+        let .Some(sh) = sheets.at(si) else { break }
+        let sname: str = acc_json_str(sh, "name")
+        let cells_node: std.json.DocNode = acc_json_field(sh, "cells")
+        let cells: Vec<(u32, u32, AccHeld)> = Vec.with_capacity(cells_node.len())
+        let ci: u64 = 0u64
+        while ci < cells_node.len() {
+            let .Some(rcell) = cells_node.at(ci) else { break }
+            let (r, c) = acc_a1(acc_json_str(rcell, "ref"))
+            cells.push((r, c, acc_recorded(rcell)))
+            ci += 1u64
+        }
+        out.push((sname, move cells))
+        si += 1u64
+    }
+    out
+}
+
+priv fn acc_m2_1_built_bytes(workbook_tail: str, items: [Vec<u8>]) -> Vec<u8> {
+    let ct: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"${CONTENT_TYPES_NAMESPACE}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"${ACC_WORKSHEET_TYPE}\"/></Types>"
+    let wb: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"${ACC_SPREADSHEET_MAIN}\" xmlns:r=\"${ACC_REL_ATTRS}\"><sheets><sheet name=\"Numbers\" sheetId=\"1\" r:id=\"rId1\"/></sheets>${workbook_tail}</workbook>"
+    let rels_inner: str =
+        "<Relationship Id=\"rId1\" Type=\"${ACC_WORKSHEET_REL}\" Target=\"worksheets/sheet1.xml\"/>"
+    let n: u64 = 1u64
+    while n <= items.len() {
+        let rid_num: u64 = n + 1u64
+        rels_inner.push(
+            "<Relationship Id=\"rId${rid_num}\" Type=\"${ACC_CUSTOM_XML_REL}\" Target=\"../customXml/item${n}.xml\"/>",
+        )
+        n += 1u64
+    }
+    let rels: str =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"${RELATIONSHIPS_NAMESPACE}\">${rels_inner}</Relationships>"
+    let sheet: str = acc_m1_3_worksheet("<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>")
+    let entries: Vec<AccRawEntry> = [
+        acc_raw_stored_str("[Content_Types].xml", ct),
+        acc_raw_stored_str("_rels/.rels", acc_base_relationships()),
+        acc_raw_stored_str("xl/workbook.xml", wb),
+        acc_raw_stored_str("xl/_rels/workbook.xml.rels", rels),
+        acc_raw_stored_str("xl/worksheets/sheet1.xml", sheet),
+    ]
+    n = 1u64
+    while n <= items.len() {
+        entries.push(acc_raw_stored("customXml/item${n}.xml", items[n - 1u64].view_of()))
+        n += 1u64
+    }
+    acc_build_zip(entries.view_of())
+}
+
+priv fn acc_m2_1_built(manifest_opt: Option<str>, second_opt: Option<str>) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = []
+    if manifest_opt is .Some(m) {
+        items.push(std.bytes.of_str(m))
+    }
+    if second_opt is .Some(s) {
+        items.push(std.bytes.of_str(s))
+    }
+    acc_m2_1_built_bytes("", items.view_of())
+}
+
+test "cdoc_m2_1__unknown_version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let m2_1_manifest_raw: Vec<u8> = acc_read_fixture("cdoc_m2_1/manifest.json")
+        let .Ok(m2_1_doc) = try std.json.Doc.parse_bytes(m2_1_manifest_raw.view_of()) else {
+            assert false
+            return
+        }
+        let manifest: std.json.DocNode = m2_1_doc.root()
+        let m2_pkgs: std.json.DocNode = acc_json_field(manifest, "packages")
+        let v2_record: std.json.DocNode = acc_find_package_in_array(m2_pkgs, "manifest-v2.xlsx")
+        let v2_bytes: Vec<u8> = acc_read_fixture("cdoc_m2_1/manifest-v2.xlsx")
+        let part: str = "customXml/item2.xml"
+
+        // Version 2 manifest: workbook loads with every cell, empty layout, and UnsupportedVersion warning.
+        let v2: LoadedWorkbook = acc_m2_1_load(v2_bytes.view_of())
+        let expected_v2_warn: Vec<LayoutWarning> = [
+            .UnsupportedVersion { part: part.clone(), version: .Some("2") },
+        ]
+        assert std.slice.eq(v2.layout_warnings(), expected_v2_warn.view_of())
+        assert v2.model().layout().is_empty()
+        assert v2.manifest_part() == .Some(part)
+        assert acc_m2_1_model_cells(v2.model().to_owned()) == acc_m2_1_recorded_cells(v2_record)
+        let rec_names: std.json.DocNode = acc_json_field(v2_record, "defined_names")
+        assert rec_names.len() == 4u64
+        assert v2.defined_names_not_loaded() == 4u64
+
+        let v2_zip: Vec<AccZipEntryInfo> = acc_parse_zip_entries(v2_bytes.view_of())
+        let rec_custom: std.json.DocNode = acc_json_field(v2_record, "custom_xml")
+        let ci: u64 = 0u64
+        while ci < rec_custom.len() {
+            let .Some(cp) = rec_custom.at(ci) else { break }
+            let entry: AccZipEntryInfo = acc_zip_find(v2_zip.view_of(), acc_json_str(cp, "part"))
+            assert entry.entry_crc.to_u64() == acc_json_u64(cp, "crc32")
+            assert entry.size.to_u64() == acc_json_u64(cp, "size")
+            ci += 1u64
+        }
+
+        // Unreadable version 1 manifest (placement names a missing block).
+        let unreadable_bytes: Vec<u8> = acc_read_fixture("cdoc_m2_1/manifest-unreadable.xlsx")
+        let unreadable_record: std.json.DocNode =
+            acc_find_package_in_array(m2_pkgs, "manifest-unreadable.xlsx")
+        let unreadable: LoadedWorkbook = acc_m2_1_load(unreadable_bytes.view_of())
+        let uw: [LayoutWarning] = unreadable.layout_warnings()
+        assert uw.len() == 1u64
+        match uw[0u64] {
+            .UnreadableManifest { part: found, detail } => {
+                assert found == part
+                assert std.text.contains(detail, "6c5d4e3f-2a1b-4c0d-8e9f-a0b1c2d3e4f9")
+            },
+            _ => assert false,
+        }
+        assert unreadable.model().layout().is_empty()
+        assert acc_m2_1_model_cells(unreadable.model().to_owned())
+            == acc_m2_1_recorded_cells(unreadable_record)
+
+        // Synthetic packages: no version, two manifests, and malformed XML manifest.
+        let no_version: Vec<u8> = acc_m2_1_built(
+            .Some("<manifest xmlns=\"${MANIFEST_NAMESPACE}\"><blocks/></manifest>"),
+            .None,
+        )
+        let two_manifests: Vec<u8> = acc_m2_1_built(
+            .Some("<manifest xmlns=\"${MANIFEST_NAMESPACE}\" version=\"1\"></manifest>"),
+            .Some("<manifest xmlns=\"${MANIFEST_NAMESPACE}\" version=\"1\"></manifest>"),
+        )
+        let broken: Vec<u8> = acc_m2_1_built(
+            .Some("<manifest xmlns=\"${MANIFEST_NAMESPACE}\" version=\"1\"><blocks><block></blocks></manifest>"),
+            .None,
+        )
+        let syn_pkgs: Vec<Vec<u8>> = [move no_version, move two_manifests, move broken]
+        let syn_i: u64 = 0u64
+        while syn_i < 3u64 {
+            let wb: LoadedWorkbook = acc_m2_1_load(syn_pkgs[syn_i].view_of())
+            let numbers: calc_value.SheetId = wb.model().sheets()[0u64].id()
+            assert wb.model().cell(acc_cell(numbers, 1u32, 1u32)) == .Some(acc_number(1.0))
+            assert wb.model().layout().is_empty()
+            let warns: [LayoutWarning] = wb.layout_warnings()
+            assert warns.len() == 1u64
+            match warns[0u64] {
+                .UnsupportedVersion { part: wp, version } => {
+                    assert syn_i == 0u64
+                    assert wp == "customXml/item1.xml"
+                    assert version is .None
+                },
+                .UnreadableManifest { part: wp, detail } => {
+                    assert wp == "customXml/item1.xml"
+                    if syn_i == 1u64 {
+                        assert std.text.contains(detail, "customXml/item2.xml")
+                    } else {
+                        assert syn_i == 2u64
+                    }
+                },
+                _ => assert false,
+            }
+            syn_i += 1u64
+        }
+
+        // DNA manifests refused by the XML reader before their document element:
+        // UTF-16, ISO-8859-1, and malformed start tag.
+        let dna_text: str =
+            "<manifest xmlns=\"${MANIFEST_NAMESPACE}\" version=\"1\"><blocks/><views/></manifest>"
+        let utf16_dna: Vec<u8> = acc_utf16le("<?xml version=\"1.0\" encoding=\"UTF-16\"?>${dna_text}")
+        let latin1_dna: Vec<u8> = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>${dna_text}")
+        let bad_tag_dna: Vec<u8> = std.bytes.of_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><manifest xmlns=\"${MANIFEST_NAMESPACE}\" version=1><blocks/></manifest>",
+        )
+        let reasons: [str; 3] = ["UTF-16", "ISO-8859-1", "malformed XML"]
+        let ui: u64 = 0u64
+        while ui < 3u64 {
+            let item: Vec<u8> = match ui {
+                0u64 => utf16_dna.clone(),
+                1u64 => latin1_dna.clone(),
+                _ => bad_tag_dna.clone(),
+            }
+            let item_list: Vec<Vec<u8>> = [move item]
+            let pkg: Vec<u8> = acc_m2_1_built_bytes("", item_list.view_of())
+            let wb: LoadedWorkbook = acc_m2_1_load(pkg.view_of())
+            let warns: [LayoutWarning] = wb.layout_warnings()
+            assert warns.len() == 1u64
+            match warns[0u64] {
+                .UnreadableManifest { part: wp, detail } => {
+                    assert wp == "customXml/item1.xml"
+                    assert std.text.contains(detail, reasons[ui])
+                    assert std.text.contains(detail, "manifest's namespace")
+                },
+                _ => assert false,
+            }
+            assert wb.manifest_part() == .Some("customXml/item1.xml")
+            assert wb.model().layout().is_empty()
+            let numbers: calc_value.SheetId = wb.model().sheets()[0u64].id()
+            assert wb.model().cell(acc_cell(numbers, 1u32, 1u32)) == .Some(acc_number(1.0))
+            ui += 1u64
+        }
+
+        // Readable UTF-8 manifest beside a UTF-16 DNA manifest -> 2 DNA manifests warning.
+        let both_items: Vec<Vec<u8>> = [
+            std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>${dna_text}"),
+            utf16_dna,
+        ]
+        let both_wb: LoadedWorkbook = acc_m2_1_load(acc_m2_1_built_bytes("", both_items.view_of()).view_of())
+        let bw: [LayoutWarning] = both_wb.layout_warnings()
+        assert bw.len() == 1u64
+        match bw[0u64] {
+            .UnreadableManifest { part: wp, detail } => {
+                assert wp == "customXml/item1.xml"
+                assert std.text.contains(detail, "2 DNA manifests")
+                assert std.text.contains(detail, "customXml/item2.xml")
+            },
+            _ => assert false,
+        }
+
+        // Unrelated UTF-16 custom XML item -> no warning and no manifest_part.
+        let unrelated_items: Vec<Vec<u8>> = [
+            acc_utf16le("<?xml version=\"1.0\" encoding=\"UTF-16\"?><properties xmlns=\"urn:example:unrelated\"/>"),
+        ]
+        let unrelated_wb: LoadedWorkbook =
+            acc_m2_1_load(acc_m2_1_built_bytes("", unrelated_items.view_of()).view_of())
+        assert unrelated_wb.layout_warnings().is_empty()
+        assert unrelated_wb.manifest_part() is .None
+    }
+}

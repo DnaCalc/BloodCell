@@ -1,0 +1,704 @@
+// Preparing an authored edit: a batch of cell operations applied to a revision of a loaded
+// workbook's model, refused when the model refuses it or when it sets a formula a save could not
+// write.
+//
+// Mirrors $DNACALC_ROOT/crates/calc-doc/src/edit.rs (including p3-a A-07 SetTextSources admission
+// and rich error constant admission via `is_rich_error`).
+
+namespace calc_doc
+
+/// The revision an edit makes, not yet adopted by anyone: the revision it was prepared against is
+/// unchanged, and the caller decides whether this one replaces it.
+@derive(Eq, Show)
+pub struct PreparedEdit {
+    priv model: calc_doc_model.ModelRoot
+}
+
+/// The revision the edit makes.
+pub fn PreparedEdit.model(e: PreparedEdit) -> view calc_doc_model.ModelRoot from { e } {
+    e.model
+}
+
+/// Consume the prepared edit and return the new authored model.
+pub fn PreparedEdit.into_model(move e: PreparedEdit) -> calc_doc_model.ModelRoot {
+    e.model
+}
+
+/// Why `prepare_edit`, `prepare_structural_edit`, or `prepare_sheet_edit` refused a batch.
+/// Nothing was made, and the revision it was prepared against is unchanged.
+@derive(Eq, Show)
+pub enum EditError {
+    /// The requested worksheet operation could not be applied.
+    SheetOperation(str)
+    /// The model refused the batch.
+    Model(calc_doc_model.ApplyError)
+    /// The formula at `operation` is longer than `FORMULA_MAX_UTF16_CODE_UNITS`.
+    FormulaTooLong { operation: u64, units: u64 }
+    /// The parser read the formula at `operation` with a diagnostic.
+    FormulaSyntax { operation: u64, message: str }
+    /// The operation at `operation` changes part of a legacy array formula anchored at `anchor`.
+    ArrayPart { operation: u64, anchor: calc_value.CellKey }
+    /// The operation at `operation` changes part of a what-if data table's results.
+    DataTablePart { operation: u64, anchor: calc_value.CellKey }
+    /// The operation at `operation` sets an error constant a save could not write (`#BUSY!`).
+    ErrorConstant { operation: u64, code: calc_value.WorksheetErrorCode }
+    /// The operation at `operation` of a structural batch is not a row or column edit.
+    NotAxisEdit { operation: u64 }
+    /// The axis edit at `operation` changes the header/totals/opaque columns of `table`.
+    TablePart { operation: u64, table: str }
+    /// The insertion at `operation` would push cells holding an input off the grid.
+    PushedOffGrid { operation: u64 }
+}
+
+/// Whether a file holds `code` by its name, without value metadata: the seven classic errors.
+pub fn error_constant_writable(code: calc_value.WorksheetErrorCode) -> bool {
+    code is .Null | .Div0 | .Value | .Ref | .Name | .Num | .NA
+}
+
+/// Whether a cell can hold `code` as a constant (the seven classic errors plus the six rich errors;
+/// `#BUSY!` is refused).
+pub fn error_constant_held(code: calc_value.WorksheetErrorCode) -> bool {
+    error_constant_writable(code) || is_rich_error(code)
+}
+
+priv fn edit_error_code_debug(code: calc_value.WorksheetErrorCode) -> str {
+    match code {
+        .Null => "Null",
+        .Div0 => "Div0",
+        .Value => "Value",
+        .Ref => "Ref",
+        .Name => "Name",
+        .Num => "Num",
+        .NA => "NA",
+        .Busy => "Busy",
+        .GettingData => "GettingData",
+        .Spill => "Spill",
+        .Calc => "Calc",
+        .Field => "Field",
+        .Blocked => "Blocked",
+        .Connect => "Connect",
+    }
+}
+
+/// Exact Rust `Display` formatting for `EditError`.
+pub fn EditError.display(e: EditError) -> str {
+    match e {
+        .SheetOperation(reason) => reason.clone(),
+        .Model(error) => {
+            let out: str = "the model refused the batch: "
+            std.Show.show(error, mut out)
+            out
+        },
+        .FormulaTooLong { operation, units } =>
+            "operation ${operation} sets a formula of ${units} UTF-16 code units, more than ${FORMULA_MAX_UTF16_CODE_UNITS}",
+        .FormulaSyntax { operation, message } =>
+            "operation ${operation} sets a formula the parser reads with a diagnostic: ${message}",
+        .ErrorConstant { operation, code } =>
+            "operation ${operation} sets the error ${edit_error_code_debug(code)} as a constant, which a file can't hold",
+        .ArrayPart { operation, anchor } =>
+            "operation ${operation} changes part of the array formula anchored at row ${anchor.row()} column ${anchor.column()}",
+        .DataTablePart { .. } => "Can't change part of a data table.",
+        .NotAxisEdit { operation } =>
+            "operation ${operation} of a structural batch is not a row or column edit",
+        .TablePart { operation, table } =>
+            "operation ${operation} changes the header, totals or columns of the table ${table}",
+        .PushedOffGrid { operation } =>
+            "operation ${operation} would push cells that hold an input off the grid",
+    }
+}
+
+/// Why a formula's text is not one a save writes.
+@derive(Eq, Show)
+pub enum FormulaCheck {
+    /// Longer than `FORMULA_MAX_UTF16_CODE_UNITS`: this many UTF-16 code units.
+    TooLong(u64)
+    /// CalcSyntax's parser reads it with this diagnostic.
+    Syntax(str)
+}
+
+/// Checks a formula's text as the text of an `<f>` element, without the `=` that marks a formula
+/// entry, so a text that itself starts with `=` is refused: at most `FORMULA_MAX_UTF16_CODE_UNITS`
+/// UTF-16 code units, and read by the formula parser without a diagnostic.
+pub fn check_formula(formula: calc_doc_model.FormulaText) fails { FormulaCheck } {
+    let rendered: calc_value.ExcelText = formula.rendered()
+    let units: [u16] = rendered.utf16_code_units()
+    if units.len() > FORMULA_MAX_UTF16_CODE_UNITS {
+        fail .TooLong(units.len())
+    }
+    // An unpaired surrogate can only stand inside a quoted text, where the replacement character
+    // it reads as here is as acceptable to the parser.
+    let source: str = "=${std.utf16.utf16_to_utf8_lossy(units)}"
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(source)
+    let diags: [calc_syntax.SyntaxDiagnostic] = tree.diagnostics_view()
+    if diags.len() > 0u64 {
+        fail .Syntax(diags[0u64].message.clone())
+    }
+}
+
+/// Prepares the next model revision. Refuses invalid edits and formulas with unreadable text,
+/// syntax diagnostics or more than `FORMULA_MAX_UTF16_CODE_UNITS` UTF-16 code units.
+/// Admits `WorkbookOp.SetTextSources` cleanly via `ModelRoot.apply` (`p3-a` `A-07`).
+pub fn prepare_edit(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+) -> PreparedEdit fails { EditError } {
+    edit_check_arrays(model, batch)?
+    edit_check_data_tables(model, batch)?
+    let edited: calc_doc_model.ModelRoot = match try model.apply(batch) {
+        .Ok(m) => m,
+        .Err(e) => fail .Model(e),
+    }
+    // What the copies of a formula share, for those that read well.
+    let read: std.Set<str> = std.Set.new()
+    let operation: u64 = 0u64
+    while operation < batch.operations.len() {
+        let op: view calc_doc_model.WorkbookOp = batch.operations[operation]
+        match op {
+            .SetCell { input: .Error { code }, .. } => {
+                if !error_constant_held(code) {
+                    fail .ErrorConstant { operation, code }
+                }
+            },
+            _ => {},
+        }
+        let check_target: Option<(calc_doc_model.FormulaText, calc_value.CellKey)> = match op {
+            .SetCell { input: .Formula { value }, at } => .Some((value.clone(), at)),
+            .SetArray { input: .Formula { value }, array } => .Some((value.clone(), array.anchor())),
+            _ => .None,
+        }
+        if check_target is .Some((formula, at)) {
+            let rendered: calc_value.ExcelText = formula.rendered()
+            let units: [u16] = rendered.utf16_code_units()
+            let already_checked: bool = false
+            if units.len() <= FORMULA_MAX_UTF16_CODE_UNITS {
+                match try std.utf16.utf16_to_utf8_strict(units) {
+                    .Ok(text) => {
+                        if calc_fml.written_alike_key(text, at) is .Some(key) {
+                            if !read.insert(move key) {
+                                already_checked = true
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            if !already_checked {
+                match try check_formula(formula) {
+                    .Ok(()) => {},
+                    .Err(.TooLong(u)) => fail .FormulaTooLong { operation, units: u },
+                    .Err(.Syntax(message)) => fail .FormulaSyntax { operation, message },
+                }
+            }
+        }
+        operation += 1u64
+    }
+    PreparedEdit { model: edited }
+}
+
+/// Refuse a partial edit of a legacy array. A whole-array Clear releases its cells
+/// for later writes in this batch (for example, a permutation of complete rows).
+priv fn edit_check_arrays(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+) fails { EditError } {
+    let cleared: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
+    let definitions: view calc_doc_model.Definitions = model.definitions()
+    let operation: u64 = 0u64
+    while operation < batch.operations.len() {
+        let op: view calc_doc_model.WorkbookOp = batch.operations[operation]
+        let area_opt: Option<calc_value.GridArea> = match op {
+            .SetCell { at, .. } => .Some(calc_value.GridArea.cell(at)),
+            .Clear { area } => .Some(area),
+            .SetArray { array, .. } => .Some(array.area()),
+            .SetDataTable { table } => .Some(table.area()),
+            _ => .None,
+        }
+        if area_opt is .Some(area) {
+            let meeting: Vec<calc_doc_model.ArrayFormula> = definitions.arrays_meeting(area)
+            let ai: u64 = 0u64
+            while ai < meeting.len() {
+                let array: calc_doc_model.ArrayFormula = meeting[ai]
+                let whole: calc_value.GridArea = array.area()
+                let covers: bool = area.contains(whole.first()) && area.contains(whole.last())
+                let refused: bool = match array.kind() {
+                    .Legacy => whole.cell_count() > 1u64 && !covers && !cleared.contains(array.anchor()),
+                    .Dynamic { .. } => false,
+                }
+                match op {
+                    .Clear { .. } => {
+                        if covers {
+                            let _ = cleared.insert(array.anchor())
+                        }
+                    },
+                    .SetArray { array: new_arr, .. } => {
+                        if new_arr.kind() == .Legacy && new_arr.area().cell_count() > 1u64 {
+                            // Its cells belong to the new array now.
+                            let _ = cleared.remove(array.anchor())
+                        }
+                    },
+                    _ => {},
+                }
+                if refused {
+                    fail .ArrayPart { operation, anchor: array.anchor() }
+                }
+                ai += 1u64
+            }
+        }
+        operation += 1u64
+    }
+}
+
+/// Refuse a partial edit of a data table's results. A Clear of all of them removes the table and
+/// releases its cells for later writes of the batch.
+priv fn edit_check_data_tables(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+) fails { EditError } {
+    let dt_slice: [calc_doc_model.DataTable] = model.definitions().data_tables()
+    if dt_slice.is_empty() {
+        return
+    }
+    let standing: Vec<calc_value.GridArea> = Vec.with_capacity(dt_slice.len())
+    let di: u64 = 0u64
+    while di < dt_slice.len() {
+        standing.push(dt_slice[di].area())
+        di += 1u64
+    }
+    let operation: u64 = 0u64
+    while operation < batch.operations.len() {
+        let info: Option<(calc_value.GridArea, bool)> = match batch.operations[operation] {
+            .SetCell { at, .. } => .Some((calc_value.GridArea.cell(at), false)),
+            .Clear { area } => .Some((area, true)),
+            .SetArray { array, .. } => .Some((array.area(), true)),
+            .SetDataTable { table } => .Some((table.area(), true)),
+            _ => .None,
+        }
+        if info is .Some((area, clears)) {
+            let si: u64 = 0u64
+            while si < standing.len() {
+                let table: calc_value.GridArea = standing[si]
+                let whole: bool = clears && area.contains(table.first()) && area.contains(table.last())
+                if area.intersection(table) is .Some(_) && !whole {
+                    fail .DataTablePart { operation, anchor: table.first() }
+                }
+                si += 1u64
+            }
+            let next_standing: Vec<calc_value.GridArea> = []
+            si = 0u64
+            while si < standing.len() {
+                if area.intersection(standing[si]) is .None {
+                    next_standing.push(standing[si])
+                }
+                si += 1u64
+            }
+            standing = next_standing
+        }
+        operation += 1u64
+    }
+}
+
+/// No sheet is issued by an axis edit.
+priv fn edit_no_sheet() -> calc_value.SheetId {
+    calc_value.SheetId.from_parts(0u32, 0u32)
+}
+
+/// `prepare_edit` for a batch of row and column insertions and deletions (`WorkbookOp.EditAxis`),
+/// rewriting references via `service calc_doc_model.FormulaRewriter`.
+pub fn prepare_structural_edit(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+) -> PreparedEdit needs { calc_doc_model.FormulaRewriter } fails { EditError } {
+    let current: calc_doc_model.ModelRoot = model.clone()
+    let operation: u64 = 0u64
+    while operation < batch.operations.len() {
+        match batch.operations[operation] {
+            .EditAxis { edit } => {
+                edit_check_axis_edit(current, operation, edit)?
+                let single: calc_doc_model.OpBatch = calc_doc_model.OpBatch {
+                    base: current.revision(),
+                    operations: [batch.operations[operation].clone()],
+                }
+                let next: calc_doc_model.ModelRoot = match try current.apply_structural(single, edit_no_sheet) {
+                    .Ok(m) => m,
+                    .Err(e) => fail .Model(e),
+                }
+                current = next
+            },
+            _ => {
+                let filling: Vec<calc_doc_model.WorkbookOp> = []
+                let fi: u64 = operation
+                while fi < batch.operations.len() {
+                    if batch.operations[fi] is .EditAxis { .. } | .EditSheet { .. } {
+                        fail .NotAxisEdit { operation: fi }
+                    }
+                    filling.push(batch.operations[fi].clone())
+                    fi += 1u64
+                }
+                let _ = prepare_edit(
+                    current,
+                    calc_doc_model.OpBatch {
+                        base: current.revision(),
+                        operations: filling,
+                    },
+                )?
+                break
+            },
+        }
+        operation += 1u64
+    }
+    let edited: calc_doc_model.ModelRoot = match try model.apply_structural(batch, edit_no_sheet) {
+        .Ok(m) => m,
+        .Err(e) => fail .Model(e),
+    }
+    PreparedEdit { model: edited }
+}
+
+/// The first and last positions of an area on an axis.
+priv fn edit_span(area: calc_value.GridArea, axis: calc_doc_model.Axis) -> (u32, u32) {
+    match axis {
+        .Rows => (area.first().row(), area.last().row()),
+        .Columns => (area.first().column(), area.last().column()),
+    }
+}
+
+/// Whether columns can be inserted into or deleted from `table` with its part kept consistent:
+/// at most one header row, and no columns of a query or of XML.
+priv fn edit_columns_followed(table: calc_doc_model.Table) -> bool {
+    !table.axis_opaque && table.header_rows <= 1u32
+}
+
+priv fn edit_splits(edit: calc_doc_model.AxisEdit, top: u32, bottom: u32) -> bool {
+    let first: u32 = edit.first()
+    let last: u32 = edit.last()
+    match edit.change() {
+        .Insert => top < first && first <= bottom,
+        .Delete => first <= bottom && top <= last && !(first <= top && bottom <= last),
+    }
+}
+
+priv fn edit_meets(first: u32, last: u32, a: u32, b: u32) -> bool {
+    a <= b && first <= b && a <= last
+}
+
+/// Refuses an axis edit Excel refuses on `root`.
+priv fn edit_check_axis_edit(
+    root: calc_doc_model.ModelRoot,
+    operation: u64,
+    edit: calc_doc_model.AxisEdit,
+) fails { EditError } {
+    let first: u32 = edit.first()
+    let last: u32 = edit.last()
+    let definitions: view calc_doc_model.Definitions = root.definitions()
+    let arrays: Vec<calc_doc_model.ArrayFormula> = definitions.arrays()
+    let ai: u64 = 0u64
+    while ai < arrays.len() {
+        let array: calc_doc_model.ArrayFormula = arrays[ai]
+        if array.area().sheet() == edit.sheet() && array.kind() == .Legacy {
+            let (top, bottom): (u32, u32) = edit_span(array.area(), edit.axis())
+            if edit_splits(edit, top, bottom) {
+                fail .ArrayPart { operation, anchor: array.anchor() }
+            }
+        }
+        ai += 1u64
+    }
+    // The row and the column of the values and the formulas count too, but the results can be deleted
+    // without them (Excel 16.0.20625, dc-v3ikr.46).
+    let dts: [calc_doc_model.DataTable] = definitions.data_tables()
+    let di: u64 = 0u64
+    while di < dts.len() {
+        let table: calc_doc_model.DataTable = dts[di]
+        let (top, bottom): (u32, u32) = edit_span(table.area(), edit.axis())
+        let results: bool = edit.change() == .Delete && first <= top && bottom <= last
+        let (wtop, wbottom): (u32, u32) = edit_span(table.whole(), edit.axis())
+        if table.area().sheet() == edit.sheet() && !results && edit_splits(edit, wtop, wbottom) {
+            fail .DataTablePart { operation, anchor: table.area().first() }
+        }
+        di += 1u64
+    }
+    let tables: [calc_doc_model.Table] = definitions.tables()
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        let table: view calc_doc_model.Table = tables[ti]
+        if table.area.sheet() == edit.sheet() {
+            let (top, bottom): (u32, u32) = edit_span(table.area, .Rows)
+            let (left, right): (u32, u32) = edit_span(table.area, .Columns)
+            let refused: bool = match (edit.axis(), edit.change()) {
+                (.Columns, .Insert) =>
+                    left < first && first <= right && !edit_columns_followed(table),
+                (.Columns, .Delete) =>
+                    first <= right
+                        && left <= last
+                        && (!edit_columns_followed(table) || (first <= left && right <= last)),
+                (.Rows, .Insert) => {
+                    let header: u32 = top + table.header_rows
+                    let totals: u32 = bottom + 1u32 - table.totals_rows
+                    top < first
+                        && (first < header
+                            || (table.totals_rows > 0u32 && first > totals - 1u32 && first <= bottom))
+                },
+                (.Rows, .Delete) => {
+                    let meets_header: bool = table.header_rows > 0u32
+                        && edit_meets(first, last, top, top + table.header_rows - 1u32)
+                    let meets_totals: bool = table.totals_rows > 0u32
+                        && edit_meets(first, last, bottom + 1u32 - table.totals_rows, bottom)
+                    meets_header || meets_totals || (first <= top && bottom <= last)
+                },
+            }
+            if refused {
+                fail .TablePart { operation, table: table.display_name.clone() }
+            }
+        }
+        ti += 1u64
+    }
+    if edit.change() == .Insert {
+        let size: u32 = edit.axis().size()
+        let band_first: u32 = size - edit.count() + 1u32
+        let band_opt: Option<calc_value.GridArea> = try {
+            let area: calc_value.GridArea = match edit.axis() {
+                .Rows => {
+                    let c1: calc_value.CellKey =
+                        calc_value.CellKey.new(edit.sheet(), band_first, 1u32)?
+                    let c2: calc_value.CellKey =
+                        calc_value.CellKey.new(edit.sheet(), size, calc_value.MAX_COLUMNS)?
+                    calc_value.GridArea.new(c1, c2)?
+                },
+                .Columns => {
+                    let c1: calc_value.CellKey =
+                        calc_value.CellKey.new(edit.sheet(), 1u32, band_first)?
+                    let c2: calc_value.CellKey =
+                        calc_value.CellKey.new(edit.sheet(), calc_value.MAX_ROWS, size)?
+                    calc_value.GridArea.new(c1, c2)?
+                },
+            }
+            .Some(area)
+        } catch {
+            calc_value.GridError.RowOutOfRange { .. }
+            | calc_value.GridError.ColumnOutOfRange { .. }
+            | calc_value.GridError.SheetMismatch { .. } => .None,
+        }
+        if band_opt is .Some(band) {
+            if root.cells(band) is .Some(occupied) {
+                if !occupied.is_empty() {
+                    fail .PushedOffGrid { operation }
+                }
+            }
+        }
+        // A table keeps all its columns, a row of data and its total row; its empty last rows can give way.
+        let pushed: bool = false
+        ti = 0u64
+        while ti < tables.len() {
+            let table: view calc_doc_model.Table = tables[ti]
+            if table.sheet == edit.sheet() {
+                let tfirst: calc_value.CellKey = table.area.first()
+                let tlast: calc_value.CellKey = table.area.last()
+                let table_pushed: bool = match edit.axis() {
+                    .Columns => edit.first() <= tlast.column() && tlast.column() >= band_first,
+                    .Rows => {
+                        if edit.first() <= tlast.row() && tlast.row() >= band_first {
+                            let ttop: u32 = if edit.first() <= tfirst.row() {
+                                tfirst.row() + edit.count()
+                            } else {
+                                tfirst.row()
+                            }
+                            table.totals_rows > 0u32 || ttop + table.header_rows > size
+                        } else {
+                            false
+                        }
+                    },
+                }
+                if table_pushed {
+                    pushed = true
+                    break
+                }
+            }
+            ti += 1u64
+        }
+        if pushed {
+            fail .PushedOffGrid { operation }
+        }
+    }
+}
+
+/// Whether the batch moves the chart of a chart sheet to another sheet and then removes the chart sheet.
+pub fn vacates_chart_sheet(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+) -> bool {
+    let n: u64 = batch.operations.len()
+    if n < 2u64 {
+        return false
+    }
+    let sheet_opt: Option<calc_value.SheetId> = match batch.operations[n - 1u64] {
+        .EditSheet { edit: .Remove { sheet } } => .Some(sheet),
+        _ => .None,
+    }
+    let .Some(sheet) = sheet_opt else { return false }
+    let i: u64 = 0u64
+    while i < n - 1u64 {
+        if !(batch.operations[i] is .SetCharts { .. }) {
+            return false
+        }
+        i += 1u64
+    }
+    match model.sheet_by_id(sheet) {
+        .Some(entry) => entry.kind() == .Chart,
+        .None => false,
+    }
+}
+
+/// Whether the batch takes a worksheet away, hides it or shows it, after the names and the view
+/// documents that go with it.
+pub fn accompanies_sheet(batch: calc_doc_model.OpBatch) -> bool {
+    let n: u64 = batch.operations.len()
+    if n < 2u64 {
+        return false
+    }
+    let last_ok: bool = match batch.operations[n - 1u64] {
+        .EditSheet { edit: .Remove { .. } | .SetVisibility { .. } } => true,
+        _ => false,
+    }
+    if !last_ok {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n - 1u64 {
+        if !(batch.operations[i] is .EditView { .. } | .SetNameFormula { .. } | .RestoreNames { .. }) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Applies worksheet lifecycle operations using `service calc_doc_model.FormulaRewriter`.
+/// Sheet identities are supplied by the host via `issue` and retained across Undo and Redo.
+pub fn prepare_sheet_edit(
+    model: calc_doc_model.ModelRoot,
+    batch: calc_doc_model.OpBatch,
+    issue: () -> calc_value.SheetId,
+) -> PreparedEdit needs { calc_doc_model.FormulaRewriter } fails { EditError } {
+    let initializing: Option<calc_value.SheetId> = if batch.operations.len() > 1u64 {
+        match batch.operations[0u64] {
+            .EditSheet { edit: .Insert { .. } | .InsertChartSheet { .. } } => .Some(issue()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let moves_pivot: bool = false
+    if initializing is .Some(_) {
+        let pi: u64 = 0u64
+        while pi < batch.operations.len() {
+            if batch.operations[pi] is .SetPivots { .. } {
+                moves_pivot = true
+                break
+            }
+            pi += 1u64
+        }
+    }
+    let operation: u64 = 0u64
+    while operation < batch.operations.len() {
+        let allowed: bool = match batch.operations[operation] {
+            .EditSheet { edit: .SetVisibility { sheet, .. } } => {
+                if initializing == .Some(sheet) {
+                    true
+                } else {
+                    initializing is .None || operation == 0u64
+                }
+            },
+            .EditSheet { .. } => initializing is .None || operation == 0u64,
+            .SetCell { at, input } => {
+                if moves_pivot || initializing == .Some(at.sheet()) {
+                    if input is .Error { code } {
+                        if !error_constant_held(code) {
+                            fail .ErrorConstant { operation, code }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+            .SetArray { array, .. } => moves_pivot || initializing == .Some(array.area().sheet()),
+            .SetDataTable { table } => initializing == .Some(table.area().sheet()),
+            .Clear { area } => moves_pivot || initializing == .Some(area.sheet()),
+            .EditAxis { .. } => false,
+            .SetCharts { .. } => initializing is .Some(_) || vacates_chart_sheet(model, batch),
+            _ => initializing is .Some(_) || accompanies_sheet(batch),
+        }
+        if !allowed {
+            fail .NotAxisEdit { operation }
+        }
+        operation += 1u64
+    }
+    let edited: calc_doc_model.ModelRoot = match try model.apply_structural(
+        batch,
+        { () -> calc_value.SheetId =>
+            match initializing {
+                .Some(id) => id,
+                .None => issue(),
+            }
+        },
+    ) {
+        .Ok(m) => m,
+        .Err(e) => fail .Model(e),
+    }
+    let edited_sheets: [calc_doc_model.SheetEntry] = edited.sheets()
+    let has_visible: bool = false
+    let si: u64 = 0u64
+    while si < edited_sheets.len() {
+        if edited_sheets[si].visibility() == .Visible {
+            has_visible = true
+            break
+        }
+        si += 1u64
+    }
+    if !has_visible {
+        fail .SheetOperation("Keep at least one visible worksheet")
+    }
+    let keys: std.BTreeSet<calc_doc_model.SheetKey> = std.BTreeSet.new()
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    si = 0u64
+    while si < edited_sheets.len() {
+        let entry: view calc_doc_model.SheetEntry = edited_sheets[si]
+        let folded: str = calc_value.fold_workbook_name(entry.name().to_string_lossy())
+        if !keys.insert(entry.key()) || !names.insert(move folded) {
+            fail .SheetOperation("A worksheet with that name or key already exists")
+        }
+        si += 1u64
+    }
+    si = 0u64
+    while si < edited_sheets.len() {
+        let sheet_id: calc_value.SheetId = edited_sheets[si].id()
+        let check_this: bool = match initializing {
+            .Some(id) => sheet_id == id,
+            .None => true,
+        }
+        if check_this {
+            if edited.sheet_cells(sheet_id) is .Some(cells) {
+                let ci: u64 = 0u64
+                while ci < cells.len() {
+                    let at: calc_value.CellKey = cells[ci].0
+                    let unchanged: bool = match model.cell(at) {
+                        .Some(prev) => prev == cells[ci].1,
+                        .None => false,
+                    }
+                    if !unchanged {
+                        if cells[ci].1 is .Formula { value } {
+                            match try check_formula(value) {
+                                .Ok(()) => {},
+                                .Err(.TooLong(u)) =>
+                                    fail .FormulaTooLong { operation: 0u64, units: u },
+                                .Err(.Syntax(message)) =>
+                                    fail .FormulaSyntax { operation: 0u64, message },
+                            }
+                        }
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+        si += 1u64
+    }
+    PreparedEdit { model: edited }
+}

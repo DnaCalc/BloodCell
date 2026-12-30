@@ -50,7 +50,8 @@ idiomatic Blood architecture inside each package.
 | `CalcVBA` (`calcvba-ovba`, isolated bridge) | `calc_ovba_api`, `calc_vba_bridge` | `docs/design/calc_vba_bridge-map.md` | 2 (Chunk C2-0) | Synced to `df269046` (`CalcVBA` `7b168006` — `ovba-diff` `41/41` 0d SHA-256) |
 | `calc-xml` | `calc_xml` | `docs/design/calc_xml-map.md` | 2 (Chunk C2-1) | Synced to `df269046` (`caps: []`, `pkg/xml`, `xml-diff` `118/118` 0d, `25/25` rel+VM) |
 | `calc-doc-model` | `calc_doc_model` | `docs/design/calc_doc_model-map.md` | 2 (Chunk C2-1) | Synced to `df269046` (`caps: []`, `std.json.Pull`, `doc-model-diff` `8/8` 0d, `44/44` rel+VM) |
-| `calc-doc`, `calc-host`, `CalcVBA` (native), `CalcForms`, add-ins, UI | Campaign 2+ packages (`C2-2..C2-4+`) | TBD | 2+ | Planned |
+| `calc-doc` (C2-2 Container, Crypto, Policy & OOXML Loader) | `calc_doc` | `docs/design/calc_doc-map.md` | 2 (Chunk C2-2) | Synced to `df269046` (`caps: []`, `doc-open-diff` `115/115` 0d, `146/146` rel + `7/7` VM pure; C2-3 writer & C2-4 binary formats planned next) |
+| `calc-host`, `CalcVBA` (native), `CalcForms`, add-ins, UI | Campaign 2+ packages (`C2-3..C2-4+`) | TBD | 2+ | Planned |
 
 ## Chunk 1 BloodCell Parity Verification
 
@@ -208,6 +209,40 @@ RESULT: PASS (10/10 checks, BLOOD_NO_VERDICT_CACHE=1, 43.78s)
 | Zero-Regression Campaign 1 Gate (`./tools/parity-gate --milestone chunk5`) | Full 23-check uncached gate + `@budget` probe | `23 / 23 PASS` (`900 / 900` `--all-reaching --release` + `4 / 4` VM, `305.53s`; `6 / 6` `@budget(max_heap_allocs: 0)` verified via `blood test pkg/calc_engine --release -k budget` `9 / 9 PASS`; `0` diffs across all Campaign 1 corpora & FFI) |
 | Harness Self-Test & Quick Status (`--self-test`, `--suite c2-all`, `--quick-status --milestone c2-1`) | Uncached (`BLOOD_NO_VERDICT_CACHE=1`) | `--self-test` `15 / 15 PASS` (`56.94s`), `--suite c2-all` `8 / 8 PASS` (`1.78s`), `--quick-status --milestone c2-1` `6 / 6 PASS` (`0.21s`, `494` chars) |
 | Independent Forensic Audit (`auditor_c2_1_forensic`) | Anti-hardcoding, zero-FFI/unsafe, `libdnacalc.a` purity, deterministic `gen_preset_shapes.py`, `$DNACALC_ROOT` purity | **CLEAN** (`0` integrity violations, `0` `unsafe`/FFI leaks, `DNACALC_DIRTY=0`) |
+
+## Campaign 2 — Chunk C2-2 Parity Verification (`pkg/calc_doc` Container, Crypto, Policy & OOXML Loader)
+
+Verified uncached (`BLOOD_NO_VERDICT_CACHE=1`) on Blood `v0.0.27` against pinned read-only `DnaCalc` commit `df26904663ca356d8e2217c9f84227b7cc408e0c` (`DNACALC_DIRTY=0`). Implemented 100% pure-Blood `pkg/calc_doc` (`caps: []`, `81` `.blood` files, zero `ffi`/`unsafe`/`std.Unsafe`/`libm`, abstract `service calc_ovba_api.OvbaBridge` for OLE2 CFB decoupling): output-bounded OPC ZIP over `std.compress.deflate.inflate_consumed` + `std.crc32_ieee_update` (irregular-archive preservation, checked ZIP64 arithmetic, pre-rebuild aggregate expansion cap), pure-Blood FIPS-197 AES-128/192/256 ECB/CBC + MS-OFFCRYPTO Standard/Agile decryption + ECMA-376/XOR password verifiers (`MAX_SPIN = 10_000_000`, attribute escaping, `OpenPolicy.xml` enforcement), Strict Open XML & Hancom `mc:AlternateContent` normalization, deterministic `assets_data.blood` via `tools/gen_calc_doc_assets.py` (`4` assets, `95,156` raw bytes), and the complete `.xlsx`/`.xlsm`/`.xlam` OOXML loader (`load/` + `usual_form` retry). Fixed a genuine cross-page shared-formula pruning bug in `pkg/calc_doc_model/input.blood:FormulaText.same_storage` caught by ported upstream test `dc_hsa5_7__sparse_shared_members_retain_one_source`. Critic-approved [`docs/design/calc_doc-audit.md`](design/calc_doc-audit.md) and [`docs/design/calc_doc-map.md`](design/calc_doc-map.md).
+
+### Verbatim `./tools/parity-gate --milestone c2-2` Totals (`12/12 PASS`, `63.54s`)
+
+```text
+=== BloodCell Parity Gate --milestone c2-2 ===
+  [PASS] blood check                    ok: check [0.03s]
+  [PASS] blood lint                     ok (0 warnings/errors; 7 advice) [3.76s]
+  [PASS] blood test (c2-2, --release)   ok passed=257/257 (failed=0 skipped=0 refused=0) [50.92s]
+  [PASS] calc_ovba_api (VM)             ok passed=3/3 (VM pure) [1.45s]
+  [PASS] calc_doc (VM pure)             ok passed=7/7 (VM pure) [5.70s]
+  [PASS] calcvba-bridge cargo test      ok 3/3 Rust C-ABI tests passed [0.41s]
+  [PASS] xml-diff                       118/118 (0d, xml=78 rels=29 ui=5 probes=6) [0.04s]
+  [PASS] doc-model-diff                 8/8 (0d, batches=4 nf=55 probes=3) [0.03s]
+  [PASS] ovba-diff                      41/41 (0d, Rust==Blood SHA-256) [0.03s]
+  [PASS] doc-open-diff                  115/115 (0d, 109+6p open=109 load=108) [0.69s]
+  [PASS] c2-planted-faults (neg)        driver=4/4 + file-level=4/4 caught (sha256, status, count, drop) [0.02s]
+  [PASS] libdnacalc.a purity            dag=clean archive=regular libdnacalc.a bridge_syms=0 [0.41s]
+RESULT: PASS (12/12 checks, BLOOD_NO_VERDICT_CACHE=1, 63.54s)
+```
+
+| Check / Corpus | Mode / Scope | Result |
+|---|---|---|
+| Canonical C2-2 Gate (`./tools/parity-gate --milestone c2-2`) | Uncached (`BLOOD_NO_VERDICT_CACHE=1`) | `12 / 12 PASS` (`63.54s`, `257/257` C2-2 release tests, `0` lint warnings/errors, `libdnacalc.a` `bridge_syms=0`) |
+| `doc-open-diff` (`pkg/calc_doc` vs Rust `calc-doc`) | Live `$DNACALC_ROOT` OOXML fixtures + encrypted password probes | `115 / 115` (`0d`, `109` `.xlsx`/`.xlsm`/`.xlam` + `6` password probes, `open=109`, `load=108`; byte-identical JSONL SHA-256 `ed173af1...`) |
+| `pkg/calc_doc` unit & integration suites | `--release` & `--engine vm` (`caps: []`, `blood lint pkg/calc_doc`) | `146 / 146` native release (`72` unit incl. `4` FIPS-197/SP-800-38A AES + `74` integration) + `7 / 7` VM pure (`0` failed/skipped/refused, `0` lint findings) |
+| `tools/parity_driver` live CFB encrypted & driver tests | `--release` (wired with `calc_vba_bridge.Live`) | `32 / 32` native release PASS (incl. live OLE2 CFB encrypted-fixture decrypt & wrong/missing password checks) |
+| Adversarial Differential Probes (`challenger_c2_2_ooxml_diff` & `challenger_c2_2_security_crypto`) | Live Rust vs BloodCell `compare-doc` + OpenSSL (`cryptography`) | `7,134 / 7,134` novel `$DNACALC_ROOT` workbooks `0d` (`213.95 MiB`, `9,739` sheets, `680,847` cells, `7,834 ms` vs Rust `13,793 ms` — **1.76× faster than Rust**, byte-identical SHA-256 `6598ba02...`) + `25 / 25` rich synthetic OOXML `0d` + `70 / 70` hostile ZIP/OPC/XML/MS-OFFCRYPTO `0d` + `300 / 300` randomized OpenSSL AES-128/192/256 ECB/CBC vectors `0d` |
+| Zero-Regression Campaign 1 Checks | `--suite ffi`, `--quick-status --milestone chunk5`, `calc_doc_model`+`calc_engine` | `--suite ffi` `5 / 5 PASS` (`51/51 dna_* + 5/5 rt`, `0` leaks, `10/10 C11` incl. `unload.c`); `--quick-status --milestone chunk5` `14 / 14 PASS` (`5.84s`, `ffi-build: fresh`); `calc_doc_model` + `calc_engine` `366 / 366 PASS` (`0` regressions from `input.blood` fix) |
+| Harness Self-Test, Quick Status & Stop Hook | `--self-test`, `--suite c2-all`, `--quick-status --milestone c2-2`, clean-env `parity-stop-hook.sh` | `--self-test` `15 / 15 PASS` (`58.31s`), `--suite c2-all` `8 / 8 PASS` (`1.28s`), `--quick-status --milestone c2-2` `7 / 7 PASS` (`0.90s`, `572` chars), clean-env `parity-stop-hook.sh` `EXIT=0` (`1.05s`, empty stdout) |
+| Independent Forensic Audit (`auditor_c2_2_forensic`) | Anti-hardcoding, `caps: []`/zero-FFI/unsafe, `gen_calc_doc_assets.py` reproducibility, 4 fresh runtime-nonce `.xlsx` probes (`0d`), `libdnacalc.a` purity | **CLEAN** (`0` integrity violations, `libdnacalc.a` `bridge_syms=0`, `DNACALC_DIRTY=0`) |
 
 ## Ongoing Sync Workflow
 

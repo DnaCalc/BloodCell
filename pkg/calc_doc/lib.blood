@@ -1,0 +1,270 @@
+/// Entry points for opening CalcDoc packages (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`,
+/// MS-OFFCRYPTO encrypted packages, Strict Open XML, and Hancom AlternateContent styles).
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/lib.rs` (C2-2 scope; `.xls` and `.xlsb` binary
+/// conversion pipelines wire in Chunk C2-4 per `docs/design/calc_doc-audit.md` §4.3).
+namespace calc_doc
+
+/// The content type of an Excel binary workbook's workbook part (`.xlsb`).
+priv const XLSB_BINARY_MAIN: str =
+    "application/vnd.ms-excel.sheet.binary.macroEnabled.main"
+
+/// A document opened from a package.
+@derive(Show)
+pub struct OpenedDocument {
+    priv package: Package
+    priv legacy: Option<Vec<u8>>
+}
+
+/// Constructs an `OpenedDocument` directly from an already opened `Package`.
+pub fn OpenedDocument.of(move package: Package) -> OpenedDocument {
+    OpenedDocument { package, legacy: .None }
+}
+
+/// Borrows the opened workbook's underlying OPC package.
+pub fn OpenedDocument.package(d: OpenedDocument) -> view Package from { d } {
+    d.package
+}
+
+/// The bytes of the legacy Excel workbook (`.xls`, `.xla`, `.xlt`) this document was converted
+/// from, `.None` for any other document.
+pub fn OpenedDocument.legacy_source(d: OpenedDocument) -> Option<[u8]> from { d } {
+    match d.legacy {
+        .Some(bytes) => .Some(bytes.view_of())
+        .None => .None
+    }
+}
+
+/// Convenience helper for opening an in-memory workbook buffer without needing an
+/// `ExternalPackageSource` service in scope.
+pub fn OpenedDocument.open_memory(
+    move bytes: Vec<u8>,
+    name: Option<str>,
+    password: Option<str>,
+    policy: OpenPolicy,
+) -> OpenedDocument needs { calc_ovba_api.OvbaBridge } fails { OpenError } {
+    let mem: MemorySource = MemorySource.new(move bytes)
+    if name is .Some(n) {
+        mem = mem.named(n)
+    }
+    let src: PackageSource = PackageSource.from_memory(move mem)
+    provide { ExternalPackageSource.None } {
+        open_with_password(move src, policy, password)?
+    }
+}
+
+/// The files of any ZIP archive, by name, without its folders: for a package that is not a
+/// workbook.
+pub fn archive_files(
+    move bytes: Vec<u8>,
+    limits: PackageLimits,
+) -> std.Result<Vec<(str, Vec<u8>)>, str> {
+    let source: MemorySource = MemorySource.new(move bytes)
+    let archive: ZipArchive = match try zip_read_archive_memory(source.clone(), limits) {
+        .Ok(a) => a
+        .Err(why) => return .Err(why.display())
+    }
+    let out: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0u64
+    while i < archive.entries.len() {
+        if !archive.entries[i].is_directory() {
+            let entry_name: str = archive.entries[i].name.clone()
+            let content: Vec<u8> = match try zip_read_content_memory(source.clone(), archive.entries[i]) {
+                .Ok(c) => c
+                .Err(why) => return .Err("${entry_name}: ${why.display()}")
+            }
+            out.push((move entry_name, move content))
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// The workbook part of an Excel binary workbook (`.xlsb`), when `package` is one.
+pub fn binary_workbook_part(package: Package) -> Option<str> {
+    let .Some(rels) = package.relationships_of(.None) else {
+        return .None
+    }
+    let items: [Relationship] = rels.items()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].kind == OFFICE_DOCUMENT && items[i].mode == .Internal {
+            if items[i].resolved is .Some(resolved) {
+                if package.part(resolved) is .Some(part) {
+                    if part.content_type() == .Some(XLSB_BINARY_MAIN) {
+                        return .Some(part.name().to_owned())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The bytes of `source` when it is a legacy workbook container (OLE2 CFB or raw BIFF), within
+/// the policy's package size limit.
+priv fn lib_legacy_bytes(
+    source: PackageSource,
+    policy: OpenPolicy,
+) -> Option<Vec<u8>> needs { ExternalPackageSource } fails { OpenError } {
+    let length: u64 = source.size()
+    if length < 8u64 {
+        return .None
+    }
+    let signature: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    match try source.read_at(0u64, mut signature) {
+        .Ok(_) => {}
+        .Err(err) => fail .Source(err)
+    }
+    if !is_legacy_bytes(signature) {
+        return .None
+    }
+    if length > policy.package.max_package_bytes {
+        fail .PackageTooLarge {
+            length,
+            limit: policy.package.max_package_bytes,
+        }
+    }
+    let bytes: Vec<u8> = Vec.zeroed_u8(length)
+    let mut_slice: [u8] = bytes.view_of_mut()
+    match try source.read_at(0u64, mut mut_slice) {
+        .Ok(_) => {}
+        .Err(err) => fail .Source(err)
+    }
+    .Some(move bytes)
+}
+
+priv fn lib_rebuilt(
+    move bytes: Vec<u8>,
+    name: Option<str>,
+    policy: OpenPolicy,
+) -> Package needs { ExternalPackageSource } fails { OpenError } {
+    let mem: MemorySource = MemorySource.new(move bytes)
+    if name is .Some(n) {
+        mem = mem.named(n)
+    }
+    Package.open(PackageSource.from_memory(move mem), policy)?
+}
+
+/// Opens the package in `source` under `policy`. An encrypted workbook needs a source that knows
+/// its password (`PackageSource.password`).
+pub fn open(
+    move source: PackageSource,
+    policy: OpenPolicy,
+) -> OpenedDocument needs { ExternalPackageSource, calc_ovba_api.OvbaBridge } fails { OpenError } {
+    let pw: Option<str> = match source.password() {
+        .Some(p) => .Some(p.to_owned())
+        .None => .None
+    }
+    open_with_password(move source, policy, pw)?
+}
+
+priv fn lib_open_encrypted_or_legacy(
+    source: PackageSource,
+    src_name: Option<str>,
+    policy: OpenPolicy,
+    password: Option<str>,
+) -> (Package, Option<Encryption>) needs { ExternalPackageSource, calc_ovba_api.OvbaBridge } fails { OpenError } {
+    let .Some(bytes) = lib_legacy_bytes(source, policy)? else {
+        fail .NotAZipArchive
+    }
+    let dec_opt: Option<(Vec<u8>, Encryption)> = match try decrypt_package(
+        bytes.view_of(),
+        password,
+        policy,
+    ) {
+        .Ok(res) => res
+        .Err(.WrongPassword) => {
+            if password is .Some(_) {
+                fail .WrongPassword
+            } else {
+                fail .PasswordRequired
+            }
+        }
+        .Err(.TooLarge { length, limit }) => fail .PackageTooLarge { length, limit }
+        .Err(.Unsupported { detail }) => {
+            fail .LegacyWorkbook { stream: "EncryptionInfo", detail }
+        }
+    }
+    match move dec_opt {
+        .Some(pair) => {
+            let pkg: Package = lib_rebuilt(move pair.0, src_name, policy)?
+            (move pkg, .Some(move pair.1))
+        }
+        .None => {
+            // Unencrypted OLE2 CFB / raw BIFF legacy workbook (.xls/.xla/.xlt):
+            // binary converter lands in Chunk C2-4.
+            fail .LegacyWorkbook {
+                stream: "Workbook",
+                detail: "legacy binary workbook (.xls) conversion is deferred to C2-4",
+            }
+        }
+    }
+}
+
+priv fn lib_open_initial(
+    source: PackageSource,
+    src_name: Option<str>,
+    policy: OpenPolicy,
+    password: Option<str>,
+) -> (Package, Option<Encryption>) needs { ExternalPackageSource, calc_ovba_api.OvbaBridge } fails { OpenError } {
+    try {
+        let pkg: Package = Package.open(source.clone(), policy)?
+        (move pkg, .None)
+    } catch {
+        OpenError.NotAZipArchive => lib_open_encrypted_or_legacy(source, src_name, policy, password)?
+        _ => ?
+    }
+}
+
+/// `open` with the password of an encrypted workbook: an encrypted OOXML package (`.xlsx`,
+/// `.xlsm`, `.xlsb`: AES), whose saves are encrypted again with the same password. `.None` tries
+/// only the default Excel read-only password (`VelvetSweatshop`); a workbook that needs another
+/// fails with `OpenError.PasswordRequired`, and a wrong one with `OpenError.WrongPassword`. A
+/// workbook without a password ignores it.
+pub fn open_with_password(
+    move source: PackageSource,
+    policy: OpenPolicy,
+    password: Option<str>,
+) -> OpenedDocument needs { ExternalPackageSource, calc_ovba_api.OvbaBridge } fails { OpenError } {
+    let src_len: u64 = source.size()
+    if src_len > policy.package.max_package_bytes {
+        fail .PackageTooLarge {
+            length: src_len,
+            limit: policy.package.max_package_bytes,
+        }
+    }
+    let src_name: Option<str> = match source.name() {
+        .Some(n) => .Some(n.to_owned())
+        .None => .None
+    }
+    let (pkg_init, encryption) = lib_open_initial(source, src_name, policy, password)?
+    let package: Package = move pkg_init
+    // A strict workbook is read, and saved, as the transitional package it stands for.
+    let strict_out: Option<Vec<u8>> = strict_convert(package)?
+    match move strict_out {
+        .Some(converted) => {
+            package = lib_rebuilt(move converted, src_name, policy)?
+        }
+        .None => {}
+    }
+    let alt_out: Option<Vec<u8>> = alternate_styles_resolve(package)?
+    match move alt_out {
+        .Some(resolved) => {
+            package = lib_rebuilt(move resolved, src_name, policy)?
+        }
+        .None => {}
+    }
+    // An Excel binary workbook (.xlsb): binary converter lands in Chunk C2-4.
+    if binary_workbook_part(package) is .Some(wb_part) {
+        fail .BinaryWorkbook {
+            part: move wb_part,
+            detail: "Excel binary workbook (.xlsb) conversion is deferred to C2-4",
+        }
+    }
+    OpenedDocument {
+        package: package.with_encryption(move encryption),
+        legacy: .None,
+    }
+}

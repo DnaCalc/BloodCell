@@ -1,0 +1,2750 @@
+/// Worksheet cells and selected view, geometry and rule metadata, read in document order.
+/// Other elements remain in the package for the save path to preserve.
+///
+/// Mirrors `$DNACALC_ROOT/crates/calc-doc/src/load/sheet.rs` (+ 3 unit tests),
+/// `FormulaRecord`/`SharedFormula` from `src/load/mod.rs:499-541`, and hoisted
+/// `load_sheet_text_sources` from `src/save/sheet.rs:104-209`.
+namespace calc_doc
+
+/// How many formula templates of one sheet are kept while it is read.
+priv const SHEET_KEPT_TEMPLATES: u64 = 4_096u64
+
+/// The namespace of an Excel 4.0 macro sheet's document element (`xm:macrosheet`).
+priv const SHEET_MACRO_NAMESPACE: str = "http://schemas.microsoft.com/office/excel/2006/main"
+
+/// A shared formula group as the file wrote it: its index (`si`), the master cell that holds its
+/// text, and the area (`ref`) its members lie in.
+@derive(Copy, Eq, Show)
+pub struct SharedFormula {
+    pub index: u32
+    pub master: calc_value.CellKey
+    pub area: calc_value.GridArea
+}
+
+pub fn SharedFormula.index(s: SharedFormula) -> u32 { s.index }
+pub fn SharedFormula.master(s: SharedFormula) -> calc_value.CellKey { s.master }
+pub fn SharedFormula.area(s: SharedFormula) -> calc_value.GridArea { s.area }
+
+/// What the worksheet part records beside a formula cell: its shared group (if any) and the
+/// cached result the file stored beside it.
+@derive(Eq, Show)
+pub struct FormulaRecord {
+    pub shared: Option<SharedFormula>
+    pub cache: Option<calc_doc_model.FileCached>
+}
+
+pub fn FormulaRecord.shared(r: FormulaRecord) -> Option<SharedFormula> {
+    r.shared
+}
+
+pub fn FormulaRecord.cache(r: FormulaRecord) -> Option<view calc_doc_model.FileCached> from { r } {
+    match r.cache {
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+}
+
+/// Validated once by the shared-reference occurrence mover (`Moves`), converting directly into
+/// `calc_doc_model.FormulaTemplateSource` (Audit B2-6).
+@derive(Eq, Show)
+pub struct SharedSource {
+    pub anchor: calc_value.CellKey
+    pub source: calc_value.ExcelText
+    pub moves: Option<Moves>
+}
+
+pub fn SharedSource.from_source(
+    anchor: calc_value.CellKey,
+    move source: calc_value.ExcelText,
+) -> Option<SharedSource> {
+    let spelling_opt: Option<str> = try std.utf16.utf16_to_utf8_strict(source.utf16_code_units())
+    let .Some(spelling) = spelling_opt else { return .None }
+    let moves: Moves = match try Moves.new(spelling) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    .Some(SharedSource {
+        anchor,
+        source: move source,
+        moves: .Some(move moves),
+    })
+}
+
+pub fn SharedSource.try_render(
+    s: SharedSource,
+    at: calc_value.CellKey,
+) -> Option<calc_value.ExcelText> {
+    if at.sheet() != s.anchor.sheet() {
+        return .None
+    }
+    if at == s.anchor {
+        return .Some(s.source.clone())
+    }
+    let .Some(moves) = s.moves else { return .None }
+    let drow: i64 = at.row().to_i64() - s.anchor.row().to_i64()
+    let dcol: i64 = at.column().to_i64() - s.anchor.column().to_i64()
+    let text: str = match try moves.apply(drow, dcol) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    .Some(calc_value.ExcelText.from_utf16_code_units(move units))
+}
+
+/// Converts `SharedSource` into the concrete `calc_doc_model.FormulaTemplateSource` (Audit B2-6).
+pub fn SharedSource.into_template_source(move s: SharedSource) -> calc_doc_model.FormulaTemplateSource {
+    let pieces: Vec<calc_doc_model.FormulaTemplatePiece> = match s.moves {
+        .Some(m) => m.into_pieces()
+        .None => []
+    }
+    calc_doc_model.FormulaTemplateSource.new(s.anchor, move s.source, move pieces)
+}
+
+/// What every sheet's cells are read against: the workbook's shared strings, the number of its
+/// cell formats, date system, and its cell and value metadata.
+pub struct SheetContext {
+    pub shared_strings: Vec<calc_value.ExcelText>
+    pub cell_formats: u32
+    pub date1904: bool
+    pub metadata: Metadata
+}
+
+/// One sheet's cells as read: the inputs for the model and the records kept beside it.
+pub struct SheetLoad {
+    pub pivots: calc_doc_model.SheetPivots
+    pub page_setup: calc_doc_model.PageSetup
+    pub tab_color: Option<calc_doc_model.StyleColor>
+    pub conditional_sources: Vec<calc_doc_model.ConditionalRuleSource>
+    pub review: SheetReview
+    pub protected: bool
+    /// `sheetPr transitionEvaluation`: the sheet's Lotus evaluation option (`dc-4oy5`).
+    pub lotus_evaluation: bool
+    /// `sheetPr transitionEntry`: formulas are entered as in Lotus 1-2-3.
+    pub lotus_entry: bool
+    pub consolidation: Option<Consolidation>
+    /// The `codeName` of the part's first `sheetPr` when that comes before `sheetData`.
+    pub code_name: Option<Option<str>>
+    pub protection: Option<FileProtection>
+    pub edit_ranges: Vec<EditRange>
+    pub merged_areas: Vec<calc_value.GridArea>
+    pub ignored_number_text: Vec<calc_value.GridArea>
+    pub part: calc_doc_model.SourcePart
+    pub inputs: Vec<(calc_value.CellKey, calc_doc_model.CellInput)>
+    pub styles: std.BTreeMap<(u32, u32), u32>
+    pub last_row: u32
+    pub row_styles: std.BTreeMap<u32, u32>
+    pub column_styles: Vec<(u32, u32, u32)>
+    pub formulas: std.BTreeMap<(u32, u32), FormulaRecord>
+    /// The formula cells every calculation calculates, as the file says (`ca`).
+    pub always: std.BTreeSet<(u32, u32)>
+    /// The sheet's array formulas.
+    pub arrays: Vec<calc_doc_model.ArrayFormula>
+    /// The sheet's what-if data tables (L3, `dc-m3u`).
+    pub data_tables: Vec<calc_doc_model.DataTable>
+    /// The cells the model holds no input for, with why.
+    pub unloaded: Vec<(calc_value.CellKey, calc_doc_model.UnloadedCell)>
+    /// What the file cached for cells the model holds no input for.
+    pub value_caches: std.BTreeMap<(u32, u32), calc_doc_model.FileCached>
+    /// The rows `<row hidden="1">` marks hidden, in order.
+    pub hidden_rows: Vec<u32>
+    /// The sheet's `<autoFilter ref>` range, `(top, left, bottom, right)`.
+    pub auto_filter: Option<(u32, u32, u32, u32)>
+    pub filter: Option<calc_doc_model.AutoFilter>
+    pub filter_manual: Option<std.BTreeSet<u32>>
+    /// The rows' and columns' sizes and hidden flags (`dc-09v`).
+    pub geometry: SheetGeometry
+    /// The first window's top left and active cells (`dc-uar`).
+    pub view: SheetView
+    /// The sheet's conditional formats (`dc-6yw`).
+    pub conditional_formats: Vec<ConditionalFormat>
+    /// The sheet's data validations (`dc-6yw`).
+    pub validations: Vec<calc_doc_model.Validation>
+    pub scenarios: Option<calc_doc_model.WorksheetScenarios>
+    /// The cells of `cellWatches`.
+    pub watches: Vec<calc_value.CellKey>
+    /// The sheet's sparkline groups (`dc-zjsg.7`).
+    pub sparklines: Vec<calc_doc_model.SparklineGroup>
+    pub repairs: Vec<LoadRepair>
+    /// A text cell carries an inline string, an extension list or a phonetic flag.
+    pub text_cell_markup: bool
+    /// A text cell carries a value, which may name a decorated shared string.
+    pub text_cell_values: bool
+}
+
+/// An area some of whose cells are still to be read, whose cells are not inputs.
+@derive(Copy, Eq)
+priv struct SheetFilled {
+    area: (u32, u32, u32, u32)
+    data_table: bool
+    dynamic_array: bool
+    rejection: Option<calc_fml.Rejection>
+}
+
+/// A shared formula group's master, once read.
+priv struct SheetGroup {
+    master: (u32, u32)
+    text: Option<str>
+    rejection: Option<calc_fml.Rejection>
+    area: (u32, u32, u32, u32)
+}
+
+/// A member of a shared formula group, waiting for every master of the sheet to be read.
+priv struct SheetMember {
+    row: u32
+    column: u32
+    index: u32
+    cache: Option<calc_doc_model.CachedValue>
+}
+
+/// A cell's `<f>` element.
+priv struct SheetFormulaElem {
+    kind: Option<str>
+    index: Option<str>
+    area: Option<str>
+    /// A data table's `dt2D`, `dtr`, `r1`, `r2`, `del1` and `del2`.
+    data_table: [Option<str>; 6]
+    text: str
+    calculate_always: bool
+}
+
+priv struct SheetState {
+    macro_sheet: bool
+    id: calc_value.SheetId
+    a1: calc_value.CellKey
+    part: calc_doc_model.SourcePart
+    load: SheetLoad
+    groups: std.BTreeMap<u32, SheetGroup>
+    members: Vec<SheetMember>
+    filled: Vec<SheetFilled>
+    formulas: Vec<((u32, u32), FormulaRecord)>
+    styles: Vec<((u32, u32), u32)>
+    checked_units: Vec<u16>
+    has_checked: bool
+    checked_rule: Option<calc_fml.Rejection>
+    checked_templates: std.Map<str, Option<calc_fml.Rejection>>
+}
+
+/// A numeric constant as Excel opens it: `-0.0` and IEEE-754 subnormals normalize to `+0.0`,
+/// every other finite number stays bit-exact (`NUM.SUBNORMAL.CELL-WRITE`).
+priv fn load_sheet_opened(number: calc_doc_model.FiniteNumber) -> calc_doc_model.FiniteNumber {
+    let abs_bits: u64 = number.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    if abs_bits < 0x0010_0000_0000_0000u64 {
+        calc_doc_model.FiniteNumber.zero()
+    } else {
+        number
+    }
+}
+
+priv fn load_sheet_key(
+    sheet_id: calc_value.SheetId,
+    fallback: calc_value.CellKey,
+    row: u32,
+    column: u32,
+) -> calc_value.CellKey {
+    match try calc_value.CellKey.new(sheet_id, row, column) {
+        .Ok(k) => k
+        .Err(_) => fallback
+    }
+}
+
+priv fn load_sheet_grid_area(
+    sheet_id: calc_value.SheetId,
+    top: u32,
+    left: u32,
+    bottom: u32,
+    right: u32,
+) -> Option<calc_value.GridArea> {
+    let k1_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet_id, top, left)
+    let .Some(k1) = k1_opt else { return .None }
+    let k2_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet_id, bottom, right)
+    let .Some(k2) = k2_opt else { return .None }
+    let a_opt: Option<calc_value.GridArea> = try calc_value.GridArea.new(k1, k2)
+    a_opt
+}
+
+priv fn load_sheet_cell_error(
+    part_name: str,
+    row: u32,
+    column: u32,
+    move error: CellError,
+) -> LoadError {
+    .Cell {
+        part: part_name.clone(),
+        row,
+        column,
+        error: move error,
+    }
+}
+
+priv fn load_sheet_text(move units: Vec<u16>) -> calc_doc_model.CellText fails { CellError } {
+    let count: u64 = units.len()
+    let et: calc_value.ExcelText = calc_value.ExcelText.from_utf16_code_units(move units)
+    match calc_doc_model.CellText.new(move et) {
+        .Some(ct) => ct
+        .None => fail .TextTooLong { units: count }
+    }
+}
+
+priv fn load_sheet_value(
+    context: SheetContext,
+    kind: Option<str>,
+    text: str,
+) -> calc_doc_model.CachedValue fails { CellError } {
+    match kind {
+        .None => {
+            let trimmed: str = collapsed(text)
+            let parsed: Option<f64> = try std.num.parse_f64(trimmed)
+            match parsed {
+                .Some(v) => match calc_doc_model.FiniteNumber.new(v) {
+                    .Some(f) => .Number { value: f }
+                    .None => fail .InvalidNumber { text: text.clone() }
+                }
+                .None => fail .InvalidNumber { text: text.clone() }
+            }
+        }
+        .Some(k) => {
+            if k == "n" {
+                let trimmed: str = collapsed(text)
+                let parsed: Option<f64> = try std.num.parse_f64(trimmed)
+                match parsed {
+                    .Some(v) => match calc_doc_model.FiniteNumber.new(v) {
+                        .Some(f) => .Number { value: f }
+                        .None => fail .InvalidNumber { text: text.clone() }
+                    }
+                    .None => fail .InvalidNumber { text: text.clone() }
+                }
+            } else if k == "s" {
+                let count: u64 = context.shared_strings.len()
+                let idx_opt: Option<u64> = try std.num.parse_u64(collapsed(text))
+                match idx_opt {
+                    .Some(index) => {
+                        if index >= count {
+                            fail .SharedStringIndex { text: text.clone(), count }
+                        }
+                        let units: Vec<u16> = std.slice.to_vec(
+                            context.shared_strings[index].utf16_code_units(),
+                        )
+                        .Text { value: load_sheet_text(move units)? }
+                    }
+                    .None => fail .SharedStringIndex { text: text.clone(), count }
+                }
+            } else if k == "str" {
+                let units: Vec<u16> = decode_xstring(text)
+                .Text { value: load_sheet_text(move units)? }
+            } else if k == "d" {
+                match iso_date_serial(text, context.date1904) {
+                    .Some(serial) => match calc_doc_model.FiniteNumber.new(serial) {
+                        .Some(f) => .Number { value: f }
+                        .None => fail .Malformed {
+                            detail: "a date that is not an ISO 8601 date of the workbook's date system",
+                        }
+                    }
+                    .None => fail .Malformed {
+                        detail: "a date that is not an ISO 8601 date of the workbook's date system",
+                    }
+                }
+            } else if k == "b" {
+                let trimmed: str = collapsed(text)
+                if trimmed == "0" || trimmed == "false" {
+                    .Logical { value: false }
+                } else if trimmed == "1" || trimmed == "true" {
+                    .Logical { value: true }
+                } else {
+                    fail .InvalidBoolean { text: text.clone() }
+                }
+            } else if k == "e" {
+                match calc_value.WorksheetErrorCode.from_excel_spelling(collapsed(text)) {
+                    .Some(code) => .Error { code }
+                    .None => fail .UnknownError { text: text.clone() }
+                }
+            } else {
+                fail .UnsupportedType { kind: k.clone() }
+            }
+        }
+    }
+}
+
+priv enum SheetCachedOutcome {
+    Value(calc_doc_model.CachedValue)
+    Unloaded(calc_doc_model.UnloadedCell)
+}
+
+priv fn load_sheet_cached(
+    context: SheetContext,
+    kind: Option<str>,
+    text: str,
+    vm: Option<u32>,
+) -> SheetCachedOutcome fails { CellError } {
+    let .Some(vm_idx) = vm else {
+        return .Value(load_sheet_value(context, kind, text)?)
+    }
+    match context.metadata.value(vm_idx) {
+        .Mdx => .Value(load_sheet_value(context, kind, text)?)
+        .Error(code) => .Value(.Error { code })
+        .Image(image) => .Value(.Image { value: move image })
+        .UnknownErrorType { error_type } => .Unloaded(.RichValue {
+            structure: "_error with errorType ${error_type}",
+        })
+        .OtherRichValue { structure } => .Unloaded(.RichValue { structure })
+        .Unresolved { reason } => .Unloaded(.UnresolvedValueMetadata { reason })
+    }
+}
+
+priv fn load_sheet_unloaded_rich(
+    mut state: SheetState,
+    context: SheetContext,
+    row: u32,
+    column: u32,
+    kind: Option<str>,
+    text: str,
+    move why: calc_doc_model.UnloadedCell,
+) {
+    let fb_opt: Option<calc_doc_model.CachedValue> = try load_sheet_value(context, kind, text)
+    if fb_opt is .Some(fallback) {
+        let cache: calc_doc_model.FileCached =
+            calc_doc_model.FileCached.new(move fallback, state.part.clone())
+        state.load.value_caches.insert((row, column), move cache)
+    }
+    let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+    state.load.unloaded.push((key, move why))
+}
+
+priv fn load_sheet_has_signed_zero_pair(units: [u16]) -> bool {
+    if units.len() < 2u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < units.len() {
+        let u0: u16 = units[i]
+        let u1: u16 = units[i + 1u64]
+        if (u0 == 0x2Du16 || u0 == 0x2Bu16) && (u1 == 0x30u16 || u1 == 0x2Eu16) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The input of a formula whose text is `units`, checked against `FORMULA_MAX_UTF16_CODE_UNITS`
+/// and normalizing signed zero literals via `calc_fml.without_signed_zeros`.
+priv fn load_sheet_formula_units(
+    move units: Vec<u16>,
+) -> calc_doc_model.CellInput fails { CellError } {
+    if units.len() > FORMULA_MAX_UTF16_CODE_UNITS {
+        fail .FormulaTooLong { units: units.len() }
+    }
+    let final_units: Vec<u16> = if load_sheet_has_signed_zero_pair(units.view_of()) {
+        let utf8_opt: Option<str> = try std.utf16.utf16_to_utf8_strict(units.view_of())
+        match utf8_opt {
+            .Some(text) => match calc_fml.without_signed_zeros(text) {
+                .Some(rewritten) => std.utf16.utf8_to_utf16(rewritten)
+                .None => move units
+            }
+            .None => move units
+        }
+    } else {
+        move units
+    }
+    let et: calc_value.ExcelText = calc_value.ExcelText.from_utf16_code_units(move final_units)
+    match try calc_doc_model.FormulaText.with_form(move et, .Legacy) {
+        .Ok(ft) => .Formula { value: move ft }
+        .Err(_) => fail .EmptyFormula
+    }
+}
+
+priv fn load_sheet_formula_input(text: str) -> calc_doc_model.CellInput fails { CellError } {
+    load_sheet_formula_units(decode_xstring(text))?
+}
+
+priv fn load_sheet_checked_rejection(text: calc_doc_model.FormulaText) -> Option<calc_fml.Rejection> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text.text().to_string_lossy())
+    match calc_fml.check_entry(tree, true) {
+        .Ok(_) => .None
+        .Err(entry_rej) => {
+            if entry_rej.rejection.is_measured() {
+                .Some(entry_rej.rejection)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn load_sheet_u16_slices_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn load_sheet_rejection(
+    mut state: SheetState,
+    text: calc_doc_model.FormulaText,
+    row: u32,
+    column: u32,
+) -> Option<calc_fml.Rejection> {
+    let rendered: calc_value.ExcelText = text.text()
+    let units: [u16] = rendered.utf16_code_units()
+    if state.has_checked && load_sheet_u16_slices_eq(state.checked_units.view_of(), units) {
+        return state.checked_rule
+    }
+    let anchor: calc_fml.FormulaAnchor =
+        calc_fml.FormulaAnchor.from_cell(load_sheet_key(state.id, state.a1, row, column))
+    let template_opt: Option<str> = calc_fml.template_key(rendered.to_string_lossy(), anchor)
+    let known: Option<Option<calc_fml.Rejection>> = match template_opt {
+        .Some(tpl) => state.checked_templates.get_cloned_str(tpl)
+        .None => .None
+    }
+    let rule: Option<calc_fml.Rejection> = match known {
+        .Some(cached) => cached
+        .None => load_sheet_checked_rejection(text)
+    }
+    if known is .None {
+        if template_opt is .Some(tpl) {
+            if state.checked_templates.len() < SHEET_KEPT_TEMPLATES {
+                state.checked_templates.insert(move tpl, rule)
+            }
+        }
+    }
+    state.checked_units = std.slice.to_vec(units)
+    state.has_checked = true
+    state.checked_rule = rule
+    rule
+}
+
+/// Excel removes a rejected formula, keeping a cached scalar as a constant.
+priv fn load_sheet_repair_rejected(
+    mut state: SheetState,
+    row: u32,
+    column: u32,
+    move cache: Option<calc_doc_model.CachedValue>,
+    rejection: calc_fml.Rejection,
+) {
+    let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+    let constant: Option<calc_doc_model.CellInput> = match cache {
+        .Some(.Number { value }) => .Some(.Number { value })
+        .Some(.Text { value }) => .Some(.Text { value: value.clone() })
+        .Some(.Logical { value }) => .Some(.Logical { value })
+        .Some(.Error { code }) => .Some(.Error { code })
+        .Some(.Image { .. }) | .None => .None
+    }
+    let rule: str = calc_fml.rejection_detail(rejection)
+    if constant is .Some(_) || cache is .None {
+        state.load.repairs.push(.RejectedFormulaValue {
+            at: key,
+            rule: rule.clone(),
+        })
+    }
+    if constant is .Some(input) {
+        state.load.inputs.push((key, move input))
+        return
+    }
+    if cache is .Some(cached_val) {
+        let cached: calc_doc_model.FileCached =
+            calc_doc_model.FileCached.new(move cached_val, state.part.clone())
+        state.load.value_caches.insert((row, column), move cached)
+        state.load.unloaded.push((
+            key,
+            .RejectedFormula { rule, cached: true },
+        ))
+    }
+}
+
+priv fn load_sheet_record(
+    mut state: SheetState,
+    row: u32,
+    column: u32,
+    shared: Option<SharedFormula>,
+    move cache: Option<calc_doc_model.CachedValue>,
+) {
+    let fc: Option<calc_doc_model.FileCached> = match cache {
+        .Some(v) => .Some(calc_doc_model.FileCached.new(move v, state.part.clone()))
+        .None => .None
+    }
+    state.formulas.push(((row, column), FormulaRecord { shared, cache: move fc }))
+}
+
+priv fn load_sheet_shared(
+    sheet_id: calc_value.SheetId,
+    fallback: calc_value.CellKey,
+    index: u32,
+    group: SheetGroup,
+) -> SharedFormula {
+    let (top, left, bottom, right): (u32, u32, u32, u32) = group.area
+    let master: calc_value.CellKey = load_sheet_key(sheet_id, fallback, group.master.0, group.master.1)
+    let area: calc_value.GridArea = match load_sheet_grid_area(sheet_id, top, left, bottom, right) {
+        .Some(a) => a
+        .None => calc_value.GridArea.cell(master)
+    }
+    SharedFormula { index, master, area }
+}
+
+priv fn load_sheet_filled_at(
+    mut state: SheetState,
+    row: u32,
+    column: u32,
+) -> Option<SheetFilled> {
+    let kept: Vec<SheetFilled> = Vec.with_capacity(state.filled.len())
+    let i: u64 = 0u64
+    while i < state.filled.len() {
+        if state.filled[i].area.2 >= row {
+            kept.push(state.filled[i])
+        }
+        i += 1u64
+    }
+    state.filled = move kept
+    i = 0u64
+    while i < state.filled.len() {
+        let f: SheetFilled = state.filled[i]
+        let (top, left, bottom, right): (u32, u32, u32, u32) = f.area
+        if row >= top && row <= bottom && column >= left && column <= right
+            && (row != top || column != left)
+        {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn load_sheet_formula_is_plain(f: SheetFormulaElem) -> bool {
+    let kind_ok: bool = match f.kind {
+        .None => true
+        .Some(k) => k == "normal"
+    }
+    if !kind_ok || f.index is .Some(_) || f.area is .Some(_) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if f.data_table[i] is .Some(_) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn load_sheet_is_empty_number_value(kind: Option<str>, text: str) -> bool {
+    let is_num_kind: bool = match kind {
+        .None => true
+        .Some(k) => k == "n"
+    }
+    is_num_kind && collapsed(text).len() == 0u64
+}
+
+priv fn load_sheet_dt_flag(formula: SheetFormulaElem, idx: u64) -> bool {
+    match formula.data_table[idx] {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+}
+
+priv fn load_sheet_attr_owned(element: calc_xml.XmlElement, local: str) -> Option<str> {
+    match element.attribute(local) {
+        .Some(s) => .Some(s.to_owned())
+        .None => .None
+    }
+}
+
+priv fn load_sheet_attr_is_on(element: calc_xml.XmlElement, name: str) -> bool {
+    match element.attribute(name) {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+}
+
+priv fn load_sheet_attr_is_off(element: calc_xml.XmlElement, name: str) -> bool {
+    match element.attribute(name) {
+        .Some(v) => v == "0" || v == "false"
+        .None => false
+    }
+}
+
+priv fn load_sheet_attr_collapsed_on(element: calc_xml.XmlElement, name: str) -> bool {
+    match element.attribute(name) {
+        .Some(v) => {
+            let c: str = collapsed(v.to_owned())
+            c == "1" || c == "true"
+        }
+        .None => false
+    }
+}
+
+priv fn load_sheet_zoom_attr(element: calc_xml.XmlElement, attr: str) -> Option<u16> {
+    match element.attribute(attr) {
+        .Some(s) => {
+            let p: Option<u16> = try std.num.parse_u16(std.text.trim(s.to_owned()))
+            match p {
+                .Some(n) => if n >= 10u16 && n <= 400u16 { .Some(n) } else { .None }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn load_sheet_xml_bool_attr(element: calc_xml.XmlElement, name: str) -> Option<bool> {
+    match element.attribute(name) {
+        .Some(s) => {
+            let c: str = collapsed(s.to_owned())
+            if c == "1" || c == "true" {
+                .Some(true)
+            } else if c == "0" || c == "false" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn load_sheet_pane_position(child: calc_xml.XmlElement, attr: str) -> Option<f64> {
+    let raw: str = match child.attribute(attr) {
+        .Some(s) => std.text.trim(s.to_owned())
+        .None => "0"
+    }
+    let p: Option<f64> = try std.num.parse_f64(raw)
+    match p {
+        .Some(n) => if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn load_sheet_pane_count_attr(child: calc_xml.XmlElement, attr: str) -> Option<u32> {
+    let raw: str = match child.attribute(attr) {
+        .Some(s) => s.to_owned()
+        .None => "0"
+    }
+    load_sheet_pane_count(raw)
+}
+
+priv fn load_sheet_data_table(
+    sheet_id: calc_value.SheetId,
+    fallback: calc_value.CellKey,
+    formula: SheetFormulaElem,
+    area: (u32, u32, u32, u32),
+) -> Option<calc_doc_model.DataTable> {
+    let two: bool = load_sheet_dt_flag(formula, 0u64)
+    let is_row: bool = load_sheet_dt_flag(formula, 1u64)
+    let del1: bool = load_sheet_dt_flag(formula, 4u64)
+    let del2: bool = load_sheet_dt_flag(formula, 5u64)
+    let deleted: [bool; 2] = [del1, del2]
+    let any_deleted: bool = del1 || del2
+
+    let r1_key: Option<calc_value.CellKey> = match formula.data_table[2u64] {
+        .Some(t) => match cell_address(std.text.trim(t)) {
+            .Some((r, c)) => .Some(load_sheet_key(sheet_id, fallback, r, c))
+            .None => .None
+        }
+        .None => if any_deleted { .Some(fallback) } else { .None }
+    }
+    let r2_key: Option<calc_value.CellKey> = match formula.data_table[3u64] {
+        .Some(t) => match cell_address(std.text.trim(t)) {
+            .Some((r, c)) => .Some(load_sheet_key(sheet_id, fallback, r, c))
+            .None => .None
+        }
+        .None => if any_deleted { .Some(fallback) } else { .None }
+    }
+
+    let inputs: calc_doc_model.DataTableInputs = if two {
+        let .Some(k1) = r1_key else { return .None }
+        let .Some(k2) = r2_key else { return .None }
+        .Both { row: k1, column: k2 }
+    } else if is_row {
+        let .Some(k1) = r1_key else { return .None }
+        .Row { input: k1 }
+    } else {
+        let .Some(k1) = r1_key else { return .None }
+        .Column { input: k1 }
+    }
+    let (top, left, bottom, right): (u32, u32, u32, u32) = area
+    let .Some(grid) = load_sheet_grid_area(sheet_id, top, left, bottom, right) else {
+        return .None
+    }
+    let .Some(dt) = calc_doc_model.DataTable.new(grid, inputs) else {
+        return .None
+    }
+    .Some(dt.with_deleted(deleted))
+}
+
+priv fn load_sheet_formula(
+    mut state: SheetState,
+    context: SheetContext,
+    row: u32,
+    column: u32,
+    move formula: SheetFormulaElem,
+    move cache: Option<calc_doc_model.CachedValue>,
+    cm: Option<u32>,
+) fails { CellError } {
+    if formula.calculate_always {
+        let _ = state.load.always.insert((row, column))
+    }
+    let kind_opt: Option<str> = formula.kind.clone()
+    match kind_opt {
+        .Some(kind) => {
+            if kind == "array" || kind == "dataTable" {
+                let .Some(area_str) = formula.area else {
+                    fail .ArrayFormula { detail: "an array or data table formula without a ref" }
+                }
+                let .Some(area) = area_address(area_str) else {
+                    fail .ArrayFormula { detail: "a ref that is not an area" }
+                }
+                let (top, left, bottom, right): (u32, u32, u32, u32) = area
+                if top != row || left != column {
+                    fail .ArrayFormula { detail: "a ref that does not start at the formula's cell" }
+                }
+                let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+                if kind == "dataTable" {
+                    if load_sheet_data_table(state.id, state.a1, formula, area) is .Some(dt) {
+                        state.load.data_tables.push(dt)
+                    }
+                    state.load.unloaded.push((key, .DataTable))
+                    if cache is .Some(cval) {
+                        let fc: calc_doc_model.FileCached =
+                            calc_doc_model.FileCached.new(move cval, state.part.clone())
+                        state.load.value_caches.insert((row, column), move fc)
+                    }
+                    state.filled.push(SheetFilled {
+                        area,
+                        data_table: true,
+                        dynamic_array: false,
+                        rejection: .None,
+                    })
+                    return
+                }
+                let arr_kind: calc_doc_model.ArrayKind = match cm {
+                    .None => .Legacy
+                    .Some(cm_idx) => match context.metadata.cell(cm_idx) {
+                        .DynamicArray { dynamic: false, .. } => .Legacy
+                        .DynamicArray { dynamic: true, collapsed: c } => .Dynamic { collapsed: c }
+                        .Other { .. } | .Unresolved { .. } => fail .UnsupportedMetadata
+                    }
+                }
+                let fml_input: calc_doc_model.CellInput = load_sheet_formula_input(formula.text)?
+                let text: calc_doc_model.FormulaText = match fml_input {
+                    .Formula { value } => value
+                    _ => fail .EmptyFormula
+                }
+                let singleton: bool = top == bottom && left == right
+                if singleton || arr_kind == .Legacy {
+                    if load_sheet_rejection(mut state, text, row, column) is .Some(rule) {
+                        load_sheet_repair_rejected(mut state, row, column, move cache, rule)
+                        if !singleton {
+                            state.filled.push(SheetFilled {
+                                area,
+                                data_table: false,
+                                dynamic_array: false,
+                                rejection: .Some(rule),
+                            })
+                        }
+                        return
+                    }
+                }
+                let dyn_fml: calc_doc_model.FormulaText = match try calc_doc_model.FormulaText.with_form(
+                    text.text(),
+                    .Dynamic,
+                ) {
+                    .Ok(ft) => ft
+                    .Err(_) => fail .EmptyFormula
+                }
+                state.load.inputs.push((key, .Formula { value: move dyn_fml }))
+                let arr_area: calc_value.GridArea = match load_sheet_grid_area(
+                    state.id,
+                    top,
+                    left,
+                    bottom,
+                    right,
+                ) {
+                    .Some(a) => a
+                    .None => calc_value.GridArea.cell(key)
+                }
+                state.load.arrays.push(calc_doc_model.ArrayFormula.new(arr_area, arr_kind))
+                if !singleton {
+                    let is_dyn: bool = arr_kind is .Dynamic { .. }
+                    state.filled.push(SheetFilled {
+                        area,
+                        data_table: false,
+                        dynamic_array: is_dyn,
+                        rejection: .None,
+                    })
+                }
+                load_sheet_record(mut state, row, column, .None, move cache)
+                return
+            } else if kind == "normal" {
+                let input: calc_doc_model.CellInput = load_sheet_formula_input(formula.text)?
+                if input is .Formula { value: ftext } {
+                    if load_sheet_rejection(mut state, ftext, row, column) is .Some(rule) {
+                        load_sheet_repair_rejected(mut state, row, column, move cache, rule)
+                        return
+                    }
+                }
+                let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+                state.load.inputs.push((key, move input))
+                load_sheet_record(mut state, row, column, .None, move cache)
+                return
+            } else if kind == "shared" {
+                let index_opt: Option<u32> = match formula.index {
+                    .Some(idx_s) => {
+                        let p: Option<u32> = try std.num.parse_u32(collapsed(idx_s))
+                        p
+                    }
+                    .None => .None
+                }
+                let .Some(index) = index_opt else {
+                    fail .SharedFormula { detail: "a shared formula without an si that is a number" }
+                }
+                let .Some(area_str) = formula.area else {
+                    state.members.push(SheetMember {
+                        row,
+                        column,
+                        index,
+                        cache: move cache,
+                    })
+                    return
+                }
+                let .Some(area) = area_address(area_str) else {
+                    fail .SharedFormula { detail: "a ref that is not an area" }
+                }
+                let (top, left, bottom, right): (u32, u32, u32, u32) = area
+                if row < top || row > bottom || column < left || column > right {
+                    fail .SharedFormula { detail: "a master outside its ref" }
+                }
+                if state.groups.contains(index) {
+                    fail .SharedFormula { detail: "two masters for one si" }
+                }
+                let units: Vec<u16> = decode_xstring(formula.text)
+                let text_opt: Option<str> = try std.utf16.utf16_to_utf8_strict(units.view_of())
+                let input: calc_doc_model.CellInput = load_sheet_formula_units(move units)?
+                let rejection: Option<calc_fml.Rejection> = match input {
+                    .Formula { value: ftext } => load_sheet_rejection(mut state, ftext, row, column)
+                    _ => .None
+                }
+                let group: SheetGroup = SheetGroup {
+                    master: (row, column),
+                    text: move text_opt,
+                    rejection,
+                    area,
+                }
+                if rejection is .Some(rule) {
+                    state.groups.insert(index, move group)
+                    load_sheet_repair_rejected(mut state, row, column, move cache, rule)
+                    return
+                }
+                let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+                state.load.inputs.push((key, move input))
+                let shared: SharedFormula = load_sheet_shared(state.id, state.a1, index, group)
+                state.groups.insert(index, move group)
+                load_sheet_record(mut state, row, column, .Some(shared), move cache)
+                return
+            } else {
+                fail .UnsupportedFormula { kind }
+            }
+        }
+        .None => {
+            let input: calc_doc_model.CellInput = load_sheet_formula_input(formula.text)?
+            if input is .Formula { value: ftext } {
+                if load_sheet_rejection(mut state, ftext, row, column) is .Some(rule) {
+                    load_sheet_repair_rejected(mut state, row, column, move cache, rule)
+                    return
+                }
+            }
+            let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+            state.load.inputs.push((key, move input))
+            load_sheet_record(mut state, row, column, .None, move cache)
+        }
+    }
+}
+
+priv fn load_sheet_cell(
+    mut state: SheetState,
+    context: SheetContext,
+    mut events: Events,
+    element: calc_xml.XmlElement,
+    row: u32,
+    previous: u32,
+) -> u32 fails { LoadError } {
+    let part_name: str = events.part().to_owned()
+    let (cell_row, column): (u32, u32) = match element.attribute("r") {
+        .Some(r_v) => {
+            let r_str: str = r_v.to_owned()
+            match cell_address(r_str) {
+                .Some(rc) => rc
+                .None => fail .InvalidCellAddress { part: part_name, text: r_str }
+            }
+        }
+        .None => {
+            if previous < calc_value.MAX_COLUMNS {
+                (row, previous + 1u32)
+            } else {
+                fail .InvalidCellAddress { part: part_name, text: "" }
+            }
+        }
+    }
+    if cell_row != row || column <= previous {
+        fail load_sheet_cell_error(part_name, cell_row, column, .OutOfOrder)
+    }
+    let cm: Option<u32> = match element.attribute("cm") {
+        .None => .None
+        .Some(v) => {
+            let parsed: Option<u32> = try std.num.parse_u32(collapsed(v.to_owned()))
+            match parsed {
+                .Some(n) => .Some(n)
+                .None => fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell whose cm or vm is not a count" },
+                )
+            }
+        }
+    }
+    let vm: Option<u32> = match element.attribute("vm") {
+        .None => .None
+        .Some(v) => {
+            let parsed: Option<u32> = try std.num.parse_u32(collapsed(v.to_owned()))
+            match parsed {
+                .Some(n) => .Some(n)
+                .None => fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell whose cm or vm is not a count" },
+                )
+            }
+        }
+    }
+    let has_style: bool = element.attribute("s") is .Some(_)
+    let style: u32 = match element.attribute("s") {
+        .None => 0u32
+        .Some(s_v) => {
+            let s_str: str = s_v.to_owned()
+            let parsed: Option<u32> = try std.num.parse_u32(collapsed(s_str))
+            match parsed {
+                .Some(st) => {
+                    if st == 0u32 || st < context.cell_formats {
+                        st
+                    } else {
+                        fail load_sheet_cell_error(
+                            part_name,
+                            cell_row,
+                            column,
+                            .StyleIndex { text: s_str, cell_formats: context.cell_formats },
+                        )
+                    }
+                }
+                .None => fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .StyleIndex { text: s_str, cell_formats: context.cell_formats },
+                )
+            }
+        }
+    }
+    let kind: Option<str> = match element.attribute("t") {
+        .Some(t_v) => {
+            let k: str = t_v.to_owned()
+            if k != "n" && k != "s" && k != "str" && k != "b" && k != "e" && k != "d" && k != "inlineStr" {
+                fail load_sheet_cell_error(part_name, cell_row, column, .UnsupportedType { kind: k })
+            }
+            .Some(move k)
+        }
+        .None => .None
+    }
+
+    let formula: Option<SheetFormulaElem> = .None
+    let value: Option<str> = .None
+    let inline: Option<Vec<u16>> = .None
+    let extension: bool = false
+    loop {
+        let child: calc_xml.XmlElement = match events.next()? {
+            .Some(.Start(c)) => c
+            .Some(.Text(t)) => {
+                if std.text.trim(t).len() == 0u64 {
+                    continue
+                }
+                fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell holds text outside its elements" },
+                )
+            }
+            .Some(.End(_)) => break
+            .None => fail events.invalid("the part ends inside a cell")
+        }
+        if child.name.is(MAIN_NAMESPACE, "f") {
+            let ftext: str = events.text()?
+            if formula is .Some(_) {
+                fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell with two formulas" },
+                )
+            }
+            let ca: bool = load_sheet_attr_is_on(child, "ca")
+            formula = .Some(SheetFormulaElem {
+                kind: load_sheet_attr_owned(child, "t"),
+                index: load_sheet_attr_owned(child, "si"),
+                area: load_sheet_attr_owned(child, "ref"),
+                data_table: [
+                    load_sheet_attr_owned(child, "dt2D"),
+                    load_sheet_attr_owned(child, "dtr"),
+                    load_sheet_attr_owned(child, "r1"),
+                    load_sheet_attr_owned(child, "r2"),
+                    load_sheet_attr_owned(child, "del1"),
+                    load_sheet_attr_owned(child, "del2"),
+                ],
+                text: move ftext,
+                calculate_always: ca,
+            })
+        } else if child.name.is(MAIN_NAMESPACE, "v") {
+            let vtext: str = events.text()?
+            if value is .Some(_) {
+                fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell with two values" },
+                )
+            }
+            value = .Some(move vtext)
+        } else if child.name.is(MAIN_NAMESPACE, "is") {
+            let units: Vec<u16> = read_string_item(mut events)?
+            if inline is .Some(_) {
+                fail load_sheet_cell_error(
+                    part_name,
+                    cell_row,
+                    column,
+                    .Malformed { detail: "a cell with two inline strings" },
+                )
+            }
+            inline = .Some(move units)
+        } else if child.name.is(MAIN_NAMESPACE, "extLst") {
+            extension = true
+            events.skip()?
+        } else {
+            fail load_sheet_cell_error(
+                part_name,
+                cell_row,
+                column,
+                .Malformed { detail: "an element a cell does not hold" },
+            )
+        }
+    }
+
+    if has_style {
+        state.styles.push(((row, column), style))
+    }
+    let is_text_kind: bool = match kind {
+        .Some(k) => k == "s" || k == "inlineStr"
+        .None => false
+    }
+    if is_text_kind {
+        if inline is .Some(_) || extension || element.attribute("ph") is .Some(_) {
+            state.load.text_cell_markup = true
+        }
+        if value is .Some(_) {
+            state.load.text_cell_values = true
+        }
+    }
+
+    if state.macro_sheet && formula is .Some(_) {
+        if value is .Some(vtext) {
+            if !load_sheet_is_empty_number_value(kind, vtext) {
+                let outcome: SheetCachedOutcome = match try load_sheet_cached(context, kind, vtext, vm) {
+                    .Ok(o) => o
+                    .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                }
+                if outcome is .Value(cval) {
+                    let fc: calc_doc_model.FileCached =
+                        calc_doc_model.FileCached.new(move cval, state.part.clone())
+                    state.load.value_caches.insert((row, column), move fc)
+                }
+            }
+        }
+        let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+        state.load.unloaded.push((key, .MacroSheet))
+        return column
+    }
+
+    if load_sheet_filled_at(mut state, row, column) is .Some(filled) {
+        let has_formula: bool = formula is .Some(_)
+        let cache_marker: bool = !filled.data_table && match formula {
+            .Some(f) => f.calculate_always && f.text.len() == 0u64 && load_sheet_formula_is_plain(f)
+            .None => false
+        }
+        let dropped: bool = !filled.data_table && !filled.dynamic_array && match formula {
+            .Some(f) => f.text.len() > 0u64 && load_sheet_formula_is_plain(f)
+            .None => false
+        }
+        if dropped && filled.rejection is .None {
+            state.load.repairs.push(.FormulaInsideArray {
+                sheet: state.id,
+                row,
+                column,
+            })
+        } else if has_formula && !cache_marker && !dropped {
+            fail load_sheet_cell_error(
+                part_name,
+                cell_row,
+                column,
+                .Malformed { detail: "a formula inside the area an array formula or data table fills" },
+            )
+        }
+        let cache_outcome: Option<SheetCachedOutcome> = match move inline {
+            .Some(units) => {
+                let ct: calc_doc_model.CellText = match try load_sheet_text(move units) {
+                    .Ok(t) => t
+                    .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                }
+                .Some(.Value(.Text { value: move ct }))
+            }
+            .None => match move value {
+                .Some(vtext) => {
+                    if load_sheet_is_empty_number_value(kind, vtext) {
+                        .None
+                    } else {
+                        match try load_sheet_cached(context, kind, vtext, vm) {
+                            .Ok(o) => .Some(move o)
+                            .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                        }
+                    }
+                }
+                .None => .None
+            }
+        }
+        let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+        match move cache_outcome {
+            .Some(.Value(cval)) => match filled.rejection {
+                .Some(rule) => {
+                    load_sheet_repair_rejected(mut state, row, column, .Some(move cval), rule)
+                }
+                .None => {
+                    let fc: calc_doc_model.FileCached =
+                        calc_doc_model.FileCached.new(move cval, state.part.clone())
+                    state.load.value_caches.insert((row, column), move fc)
+                    if filled.data_table {
+                        state.load.unloaded.push((key, .DataTable))
+                    }
+                }
+            }
+            .Some(.Unloaded(why)) => {
+                state.load.unloaded.push((key, move why))
+            }
+            .None => match filled.rejection {
+                .Some(rule) => {
+                    if has_formula {
+                        load_sheet_repair_rejected(mut state, row, column, .None, rule)
+                    } else if filled.data_table {
+                        state.load.unloaded.push((key, .DataTable))
+                    }
+                }
+                .None => {
+                    if filled.data_table {
+                        state.load.unloaded.push((key, .DataTable))
+                    }
+                }
+            }
+        }
+        return column
+    }
+
+    if formula is .Some(fml_elem) {
+        let is_inline_kind: bool = match kind {
+            .Some(k) => k == "inlineStr"
+            .None => false
+        }
+        if is_inline_kind || inline is .Some(_) {
+            fail load_sheet_cell_error(
+                part_name,
+                cell_row,
+                column,
+                .Malformed { detail: "a formula cell with an inline string" },
+            )
+        }
+        let cache: Option<calc_doc_model.CachedValue> = match value {
+            .Some(vtext) => {
+                if load_sheet_is_empty_number_value(kind, vtext) {
+                    .None
+                } else {
+                    match try load_sheet_cached(context, kind, vtext, vm) {
+                        .Ok(.Value(v)) => .Some(move v)
+                        .Ok(.Unloaded(_)) => .None
+                        .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                    }
+                }
+            }
+            .None => .None
+        }
+        match try load_sheet_formula(mut state, context, row, column, move fml_elem, move cache, cm) {
+            .Ok(_) => {}
+            .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+        }
+        return column
+    }
+
+    let is_inline_kind: bool = match kind {
+        .Some(k) => k == "inlineStr"
+        .None => false
+    }
+    let input: Option<calc_doc_model.CellInput> = if is_inline_kind {
+        match (value, inline) {
+            (.None, .None) => .None
+            (.None, .Some(units)) => {
+                let ct: calc_doc_model.CellText = match try load_sheet_text(move units) {
+                    .Ok(t) => t
+                    .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                }
+                .Some(.Text { value: move ct })
+            }
+            _ => fail load_sheet_cell_error(
+                part_name,
+                cell_row,
+                column,
+                .Malformed { detail: "an inline string cell without exactly its is element" },
+            )
+        }
+    } else if inline is .Some(_) {
+        fail load_sheet_cell_error(
+            part_name,
+            cell_row,
+            column,
+            .Malformed { detail: "an is element in a cell that is not an inline string" },
+        )
+    } else {
+        match value {
+            .None => .None
+            .Some(vtext) => {
+                let is_str_kind: bool = match kind {
+                    .Some(k) => k == "str"
+                    .None => false
+                }
+                if !is_str_kind && collapsed(vtext).len() == 0u64 {
+                    .None
+                } else {
+                    let outcome: SheetCachedOutcome =
+                        match try load_sheet_cached(context, kind, vtext, vm) {
+                            .Ok(o) => o
+                            .Err(ce) => fail load_sheet_cell_error(part_name, cell_row, column, move ce)
+                        }
+                    match outcome {
+                        .Value(.Number { value: num }) => .Some(.Number { value: load_sheet_opened(num) })
+                        .Value(.Text { value: txt }) => .Some(.Text { value: move txt })
+                        .Value(.Logical { value: b }) => .Some(.Logical { value: b })
+                        .Value(.Error { code }) => .Some(.Error { code })
+                        .Value(.Image { .. }) => {
+                            load_sheet_unloaded_rich(
+                                mut state,
+                                context,
+                                row,
+                                column,
+                                kind,
+                                vtext,
+                                .RichValue { structure: "_webimage" },
+                            )
+                            .None
+                        }
+                        .Unloaded(why) => {
+                            load_sheet_unloaded_rich(
+                                mut state,
+                                context,
+                                row,
+                                column,
+                                kind,
+                                vtext,
+                                move why,
+                            )
+                            .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if input is .Some(inp) {
+        let key: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+        state.load.inputs.push((key, move inp))
+    }
+    column
+}
+
+priv enum SheetMovesEntry {
+    Ready(Moves)
+    Refused(str)
+}
+
+/// Validates member spellings, then retains one `FormulaBlock` source and explicit actual membership.
+priv fn load_sheet_finish_members(mut state: SheetState) fails { LoadError } {
+    let part_name: str = state.part.name().to_owned()
+    let moves_map: std.BTreeMap<u32, SheetMovesEntry> = std.BTreeMap.new()
+    let members: Vec<SheetMember> = move state.members
+    state.members = []
+    let positions: std.BTreeMap<u32, Vec<calc_value.CellKey>> = std.BTreeMap.new()
+
+    let mi: u64 = 0u64
+    while mi < members.len() {
+        let row: u32 = members[mi].row
+        let column: u32 = members[mi].column
+        let idx: u32 = members[mi].index
+        let .Some(group_v) = state.groups.get_view(idx) else {
+            fail load_sheet_cell_error(
+                part_name,
+                row,
+                column,
+                .SharedFormula { detail: "a member whose si has no master" },
+            )
+        }
+        let (top, left, bottom, right): (u32, u32, u32, u32) = group_v.area
+        if row < top || row > bottom || column < left || column > right {
+            fail load_sheet_cell_error(
+                part_name,
+                row,
+                column,
+                .SharedFormula { detail: "a member outside its group's ref" },
+            )
+        }
+        if group_v.rejection is .Some(_) {
+            mi += 1u64
+            continue
+        }
+        if !moves_map.contains(idx) {
+            let built: SheetMovesEntry = match group_v.text {
+                .Some(t) => match try Moves.new(t) {
+                    .Ok(m) => .Ready(move m)
+                    .Err(u) => .Refused(u.detail)
+                }
+                .None => .Refused("a member of a group whose text holds an unpaired surrogate")
+            }
+            moves_map.insert(idx, move built)
+        }
+        let .Some(entry_v) = moves_map.get_view(idx) else {
+            fail load_sheet_cell_error(
+                part_name,
+                row,
+                column,
+                .SharedFormula { detail: "a member whose si has no master" },
+            )
+        }
+        let moved_text: str = match entry_v {
+            .Ready(m) => {
+                let drow: i64 = row.to_i64() - group_v.master.0.to_i64()
+                let dcol: i64 = column.to_i64() - group_v.master.1.to_i64()
+                match try m.apply(drow, dcol) {
+                    .Ok(s) => s
+                    .Err(_) => fail load_sheet_cell_error(
+                        part_name,
+                        row,
+                        column,
+                        .SharedFormulaPastGrid,
+                    )
+                }
+            }
+            .Refused(detail) => fail load_sheet_cell_error(
+                part_name,
+                row,
+                column,
+                .SharedFormula { detail: detail.clone() },
+            )
+        }
+        // Preserve post-shift length validation; discard expanded text afterwards.
+        match try load_sheet_formula_units(std.utf16.utf8_to_utf16(moved_text)) {
+            .Ok(_) => {}
+            .Err(ce) => fail load_sheet_cell_error(part_name, row, column, move ce)
+        }
+        let pos_list: Vec<calc_value.CellKey> = match positions.remove(idx) {
+            .Some(existing) => existing
+            .None => []
+        }
+        pos_list.push(load_sheet_key(state.id, state.a1, row, column))
+        positions.insert(idx, move pos_list)
+        mi += 1u64
+    }
+
+    let masters: std.BTreeMap<calc_value.CellKey, u32> = std.BTreeMap.new()
+    let group_entries: Vec<(u32, SheetGroup)> = state.groups.entries_cloned()
+    let gi: u64 = 0u64
+    while gi < group_entries.len() {
+        let idx: u32 = group_entries[gi].0
+        if group_entries[gi].1.rejection is .None {
+            let mkey: calc_value.CellKey = load_sheet_key(
+                state.id,
+                state.a1,
+                group_entries[gi].1.master.0,
+                group_entries[gi].1.master.1,
+            )
+            masters.insert(mkey, idx)
+        }
+        gi += 1u64
+    }
+
+    let sources: std.BTreeMap<u32, calc_value.ExcelText> = std.BTreeMap.new()
+    let ii: u64 = 0u64
+    while ii < state.load.inputs.len() {
+        let at: calc_value.CellKey = state.load.inputs[ii].0
+        if masters.get_cloned(at) is .Some(idx) {
+            if state.load.inputs[ii].1 is .Formula { value: ftext } {
+                sources.insert(idx, ftext.text())
+            }
+        }
+        ii += 1u64
+    }
+
+    let blocks: std.BTreeMap<u32, calc_doc_model.FormulaBlock> = std.BTreeMap.new()
+    gi = 0u64
+    while gi < group_entries.len() {
+        let idx: u32 = group_entries[gi].0
+        let grp: SheetGroup = group_entries[gi].1.clone()
+        if grp.rejection is .Some(_) {
+            gi += 1u64
+            continue
+        }
+        let master: calc_value.CellKey = load_sheet_key(state.id, state.a1, grp.master.0, grp.master.1)
+        let .Some(source_text) = sources.get_cloned(idx) else {
+            gi += 1u64
+            continue
+        }
+        let skey: Option<calc_syntax.SemanticTemplateKey> = match grp.text {
+            .Some(t) => match calc_fml.template_key(t, calc_fml.FormulaAnchor.from_cell(master)) {
+                .Some(ir) => .Some(calc_syntax.SemanticTemplateKey {
+                    normalized_ir: move ir,
+                    placement: .Cell,
+                    evaluation: .Legacy,
+                })
+                .None => .None
+            }
+            .None => .None
+        }
+        let pieces: Vec<calc_doc_model.FormulaTemplatePiece> = match moves_map.remove(idx) {
+            .Some(.Ready(m)) => m.into_pieces()
+            _ => []
+        }
+        let tpl_source: calc_doc_model.FormulaTemplateSource =
+            calc_doc_model.FormulaTemplateSource.new(master, move source_text, move pieces)
+        let area: calc_value.GridArea = load_sheet_shared(state.id, state.a1, idx, grp).area
+        let cells: Vec<calc_value.CellKey> = match positions.remove(idx) {
+            .Some(list) => list
+            .None => []
+        }
+        cells.push(master)
+        if calc_doc_model.FormulaBlock.new(
+            calc_doc_model.FormulaBlockId { sheet: master.sheet(), local: idx },
+            area,
+            cells.view_of(),
+            move skey,
+            .Legacy,
+            move tpl_source,
+        ) is .Some(block) {
+            blocks.insert(idx, move block)
+        }
+        gi += 1u64
+    }
+
+    ii = 0u64
+    while ii < state.load.inputs.len() {
+        let at: calc_value.CellKey = state.load.inputs[ii].0
+        if masters.get_cloned(at) is .Some(idx) {
+            if blocks.get_cloned(idx) is .Some(block) {
+                if calc_doc_model.FormulaText.member(move block, at) is .Some(mft) {
+                    state.load.inputs[ii] = (at, .Formula { value: move mft })
+                }
+            }
+        }
+        ii += 1u64
+    }
+
+    mi = 0u64
+    while mi < members.len() {
+        let row: u32 = members[mi].row
+        let column: u32 = members[mi].column
+        let idx: u32 = members[mi].index
+        let mcache: Option<calc_doc_model.CachedValue> = members[mi].cache.clone()
+        if state.groups.get_cloned(idx) is .Some(grp) {
+            if grp.rejection is .Some(rule) {
+                load_sheet_repair_rejected(mut state, row, column, move mcache, rule)
+            } else {
+                let at: calc_value.CellKey = load_sheet_key(state.id, state.a1, row, column)
+                if blocks.get_cloned(idx) is .Some(block) {
+                    if calc_doc_model.FormulaText.member(move block, at) is .Some(mft) {
+                        state.load.inputs.push((at, .Formula { value: move mft }))
+                    }
+                }
+                let shared: SharedFormula = load_sheet_shared(state.id, state.a1, idx, grp)
+                load_sheet_record(mut state, row, column, .Some(shared), move mcache)
+            }
+        }
+        mi += 1u64
+    }
+}
+
+priv fn load_sheet_data(
+    mut state: SheetState,
+    context: SheetContext,
+    mut events: Events,
+) fails { LoadError } {
+    let part_name: str = events.part().to_owned()
+    let previous_row: u32 = 0u32
+    loop {
+        let row_el: calc_xml.XmlElement = match events.next()? {
+            .Some(.Start(r)) => {
+                if r.name.is(MAIN_NAMESPACE, "row") {
+                    r
+                } else {
+                    fail events.invalid("an element other than row in sheetData")
+                }
+            }
+            .Some(.Text(t)) => {
+                if std.text.trim(t).len() == 0u64 {
+                    continue
+                }
+                fail events.invalid("sheetData holds text")
+            }
+            .Some(.End(_)) => return
+            .None => fail events.invalid("the part ends inside sheetData")
+        }
+        let number: u32 = match row_el.attribute("r") {
+            .Some(r_v) => {
+                let r_str: str = r_v.to_owned()
+                match row_number(collapsed(r_str)) {
+                    .Some(n) => n
+                    .None => fail .InvalidRowNumber { part: part_name, text: r_str }
+                }
+            }
+            .None => {
+                if previous_row < calc_value.MAX_ROWS {
+                    previous_row + 1u32
+                } else {
+                    fail .InvalidRowNumber { part: part_name, text: "" }
+                }
+            }
+        }
+        if number <= previous_row {
+            fail events.invalid("a row that is not after the row before it")
+        }
+        previous_row = number
+        state.load.last_row = number
+        if load_manifest_is_true(row_el.attribute("hidden")) {
+            state.load.hidden_rows.push(number)
+        }
+        state.load.geometry.read_row(number, row_el)
+        if row_el.attribute("customFormat") is .Some(cf) && (cf == "1" || cf == "true") {
+            if row_el.attribute("s") is .Some(s_v) {
+                let st_opt: Option<u32> = try std.num.parse_u32(collapsed(s_v.to_owned()))
+                if st_opt is .Some(style) {
+                    state.load.row_styles.insert(number, style)
+                }
+            }
+        }
+        let previous_column: u32 = 0u32
+        loop {
+            match events.next()? {
+                .Some(.Start(el)) => {
+                    if el.name.is(MAIN_NAMESPACE, "c") {
+                        previous_column =
+                            load_sheet_cell(mut state, context, mut events, el, number, previous_column)?
+                    } else if el.name.is(MAIN_NAMESPACE, "extLst") {
+                        events.skip()?
+                    } else {
+                        fail events.invalid("an element other than c in a row")
+                    }
+                }
+                .Some(.Text(t)) => {
+                    if std.text.trim(t).len() > 0u64 {
+                        fail events.invalid("a row holds text")
+                    }
+                }
+                .Some(.End(_)) => break
+                .None => fail events.invalid("the part ends inside a row")
+            }
+        }
+    }
+}
+
+priv fn load_sheet_file_protection(element: calc_xml.XmlElement) -> FileProtection {
+    let allow: [bool; 11] = [
+        load_sheet_attr_is_off(element, "formatCells"),
+        load_sheet_attr_is_off(element, "formatColumns"),
+        load_sheet_attr_is_off(element, "formatRows"),
+        load_sheet_attr_is_off(element, "insertColumns"),
+        load_sheet_attr_is_off(element, "insertRows"),
+        load_sheet_attr_is_off(element, "insertHyperlinks"),
+        load_sheet_attr_is_off(element, "deleteColumns"),
+        load_sheet_attr_is_off(element, "deleteRows"),
+        load_sheet_attr_is_off(element, "sort"),
+        load_sheet_attr_is_off(element, "autoFilter"),
+        load_sheet_attr_is_off(element, "pivotTables"),
+    ]
+    FileProtection {
+        password: PasswordHash.of(element),
+        objects: load_sheet_attr_is_on(element, "objects"),
+        scenarios: load_sheet_attr_is_on(element, "scenarios"),
+        allow,
+        no_select: [
+            load_sheet_attr_is_on(element, "selectLockedCells"),
+            load_sheet_attr_is_on(element, "selectUnlockedCells"),
+        ],
+    }
+}
+
+priv fn load_sheet_chart_protection(
+    xml: calc_xml.XmlPart,
+) -> Option<(FileProtection, bool)> fails { LoadError } {
+    let events: Events = Events.new(xml)
+    let .Some(.Start(root)) = events.next()? else { return .None }
+    if !root.name.is(MAIN_NAMESPACE, "chartsheet") {
+        return .None
+    }
+    loop {
+        let .Some(ev) = events.next()? else { break }
+        if ev is .Start(element) {
+            if element.name.is(MAIN_NAMESPACE, "sheetProtection") {
+                let content: bool = match element.attribute("content") {
+                    .Some(v) => v == "1" || v == "true"
+                    .None => false
+                }
+                return .Some((load_sheet_file_protection(element), content))
+            }
+            events.skip()?
+        }
+    }
+    .None
+}
+
+priv fn load_sheet_empty_load(move source: calc_doc_model.SourcePart) -> SheetLoad {
+    SheetLoad {
+        pivots: calc_doc_model.SheetPivots { tables: [], issues: [] },
+        page_setup: calc_doc_model.PageSetup.default(),
+        tab_color: .None,
+        conditional_sources: [],
+        review: SheetReview.default(),
+        protected: false,
+        lotus_evaluation: false,
+        lotus_entry: false,
+        consolidation: .None,
+        code_name: .None,
+        protection: .None,
+        edit_ranges: [],
+        merged_areas: [],
+        ignored_number_text: [],
+        part: move source,
+        inputs: [],
+        styles: std.BTreeMap.new(),
+        last_row: 0u32,
+        row_styles: std.BTreeMap.new(),
+        column_styles: [],
+        formulas: std.BTreeMap.new(),
+        always: std.BTreeSet.new(),
+        arrays: [],
+        data_tables: [],
+        unloaded: [],
+        value_caches: std.BTreeMap.new(),
+        hidden_rows: [],
+        auto_filter: .None,
+        filter: .None,
+        filter_manual: .None,
+        geometry: SheetGeometry.default(),
+        view: SheetView.default(),
+        conditional_formats: [],
+        validations: [],
+        scenarios: .None,
+        watches: [],
+        sparklines: [],
+        repairs: [],
+        text_cell_markup: false,
+        text_cell_values: false,
+    }
+}
+
+/// The records of a chart sheet or dialog sheet: its part, zoom, protection, and print setup.
+pub fn load_sheet_preserved(
+    package: Package,
+    part: str,
+) -> SheetLoad needs { ExternalPackageSource } fails { LoadError } {
+    let .Some(found) = package.part(part) else {
+        fail .MissingPart { part: part.clone() }
+    }
+    let found_name: str = found.name().to_owned()
+    let load: SheetLoad = load_sheet_empty_load(calc_doc_model.SourcePart.new(
+        found_name.clone(),
+        found.crc32(),
+        found.size(),
+    ))
+    let xml: calc_xml.XmlPart = match try read_xml(package, found_name) {
+        .Ok(x) => x
+        .Err(_) => return load
+    }
+    match try load_sheet_view_from_xml(xml) {
+        .Ok(view) => {
+            let next_view: SheetView = SheetView.default()
+            next_view.zoom = view.zoom
+            next_view.zoom_to_fit = view.zoom_to_fit
+            load.view = next_view
+        }
+        .Err(_) => {}
+    }
+    match try load_sheet_chart_protection(xml) {
+        .Ok(.Some((prot, content))) => {
+            load.protected = content
+            load.protection = .Some(move prot)
+        }
+        _ => {}
+    }
+    if std.text.contains(found_name, "/chartsheets/") {
+        match try load_page_setup_read(xml) {
+            .Ok(setup) => load.page_setup = move setup
+            .Err(_) => {}
+        }
+    }
+    load
+}
+
+/// The records of a sheet that has no part (`r:id=""`, or an `r:id` no relationship defines).
+pub fn load_sheet_partless(name: str) -> SheetLoad {
+    let loaded: SheetLoad = load_sheet_empty_load(calc_doc_model.SourcePart.new(
+        name.clone(),
+        0u32,
+        0u64,
+    ))
+    loaded.code_name = .Some(.None)
+    loaded
+}
+
+/// Reads the cells and metadata of the worksheet (or macro sheet) part `part` for sheet `id`.
+pub fn load_sheet_read(
+    package: Package,
+    context: SheetContext,
+    id: calc_value.SheetId,
+    part: str,
+    macro_sheet: bool,
+) -> SheetLoad needs { ExternalPackageSource } fails { LoadError } {
+    let .Some(found) = package.part(part) else {
+        fail .MissingPart { part: part.clone() }
+    }
+    let source: calc_doc_model.SourcePart = calc_doc_model.SourcePart.new(
+        found.name().to_owned(),
+        found.crc32(),
+        found.size(),
+    )
+    let xml: calc_xml.XmlPart = read_xml(package, part)?
+    let events: Events = Events.new(xml)
+    if macro_sheet {
+        let _ = events.root(
+            SHEET_MACRO_NAMESPACE,
+            "macrosheet",
+            "the document element is not an Excel macro sheet",
+        )?
+    } else {
+        let _ = events.root(
+            MAIN_NAMESPACE,
+            "worksheet",
+            "the document element is not a SpreadsheetML worksheet",
+        )?
+    }
+    let a1: calc_value.CellKey = match try calc_value.CellKey.new(id, 1u32, 1u32) {
+        .Ok(k) => k
+        .Err(_) => fail events.invalid("sheet cell A1 is unavailable")
+    }
+
+    let initial_load: SheetLoad = load_sheet_empty_load(source.clone())
+    initial_load.review = load_review_read(package, part, id)
+    initial_load.code_name = .Some(.None)
+
+    let state: SheetState = SheetState {
+        macro_sheet,
+        id,
+        a1,
+        part: move source,
+        load: move initial_load,
+        groups: std.BTreeMap.new(),
+        members: [],
+        filled: [],
+        formulas: [],
+        styles: [],
+        checked_units: [],
+        has_checked: false,
+        checked_rule: .None,
+        checked_templates: std.Map.new(),
+    }
+
+    let sheet_data: bool = false
+    let sheet_properties: bool = false
+    let bars: std.BTreeMap<str, DataBarExtension> = std.BTreeMap.new()
+    let extension_rules: Vec<ExtensionRule> = []
+
+    loop {
+        match events.next()? {
+            .Some(.Start(element)) => {
+                if element.name.is(MAIN_NAMESPACE, "ignoredErrors") {
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(rule)) => {
+                                if rule.name.is(MAIN_NAMESPACE, "ignoredError") {
+                                    if rule.attribute("numberStoredAsText") is .Some(v)
+                                        && (v == "1" || v == "true")
+                                    {
+                                        let sqref: str = match rule.attribute("sqref") {
+                                            .Some(s) => s.to_owned()
+                                            .None => ""
+                                        }
+                                        let areas: Vec<(u32, u32, u32, u32)> =
+                                            load_conditional_areas(sqref)
+                                        let ai: u64 = 0u64
+                                        while ai < areas.len() {
+                                            let a: (u32, u32, u32, u32) = areas[ai]
+                                            if load_sheet_grid_area(id, a.0, a.1, a.2, a.3) is .Some(ga) {
+                                                state.load.ignored_number_text.push(ga)
+                                            }
+                                            ai += 1u64
+                                        }
+                                    }
+                                }
+                                events.skip()?
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside ignoredErrors")
+                        }
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "sheetProtection") {
+                    state.load.protected = match element.attribute("sheet") {
+                        .Some(v) => v == "1" || v == "true"
+                        .None => false
+                    }
+                    state.load.protection = .Some(load_sheet_file_protection(element))
+                    events.skip()?
+                } else if element.name.is(MAIN_NAMESPACE, "protectedRanges") {
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(range)) => {
+                                if range.name.is(MAIN_NAMESPACE, "protectedRange") {
+                                    let sqref: str = match range.attribute("sqref") {
+                                        .Some(s) => s.to_owned()
+                                        .None => ""
+                                    }
+                                    let raw_areas: Vec<(u32, u32, u32, u32)> =
+                                        load_conditional_areas(sqref)
+                                    let areas: Vec<calc_value.GridArea> = []
+                                    let ai: u64 = 0u64
+                                    while ai < raw_areas.len() {
+                                        let a: (u32, u32, u32, u32) = raw_areas[ai]
+                                        if load_sheet_grid_area(id, a.0, a.1, a.2, a.3) is .Some(ga) {
+                                            areas.push(ga)
+                                        }
+                                        ai += 1u64
+                                    }
+                                    let rname: str = match range.attribute("name") {
+                                        .Some(s) => s.to_owned()
+                                        .None => ""
+                                    }
+                                    let sec: Option<str> = match range.attribute("securityDescriptor") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    state.load.edit_ranges.push(EditRange {
+                                        name: move rname,
+                                        areas,
+                                        password: PasswordHash.of(range),
+                                        security: move sec,
+                                    })
+                                }
+                                events.skip()?
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside protectedRanges")
+                        }
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "conditionalFormatting") {
+                    let block: ConditionalFormat = load_conditional_read(mut events, element)?
+                    state.load.conditional_formats.push(move block)
+                } else if element.name.is(MAIN_NAMESPACE, "extLst") {
+                    let (unread, cond_ext, ranges): (u64, bool, Option<Vec<(u32, u32, u32, u32)>>) =
+                        load_conditional_read_x14(
+                            mut events,
+                            mut bars,
+                            mut extension_rules,
+                            mut state.load.validations,
+                            mut state.load.sparklines,
+                        )?
+                    if cond_ext {
+                        if state.load.review.conditional_extensions {
+                            match (state.load.review.conditional_extension_areas, ranges) {
+                                (.Some(old), .Some(next)) => {
+                                    let merged: Vec<(u32, u32, u32, u32)> = old.clone()
+                                    let ri: u64 = 0u64
+                                    while ri < next.len() {
+                                        merged.push(next[ri])
+                                        ri += 1u64
+                                    }
+                                    state.load.review.conditional_extension_areas = .Some(move merged)
+                                }
+                                _ => state.load.review.conditional_extension_areas = .None
+                            }
+                        } else {
+                            state.load.review.conditional_extension_areas = move ranges
+                        }
+                        state.load.review.conditional_extensions = true
+                    }
+                    if unread > 0u64 {
+                        state.load.review.unsupported.push(
+                            "${unread} extension-only conditional rules are preserved but cannot be displayed or edited (dc-971p)",
+                        )
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "hyperlinks") {
+                    state.load.review.links = load_review_links(mut events, package, part, id)?
+                } else if element.name.is(MAIN_NAMESPACE, "dataValidations") {
+                    let read_vals: Vec<calc_doc_model.Validation> = load_validation_read(mut events)?
+                    let vi: u64 = 0u64
+                    while vi < read_vals.len() {
+                        state.load.validations.push(read_vals[vi].clone())
+                        vi += 1u64
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "dataConsolidate") {
+                    let fn_name: str = match element.attribute("function") {
+                        .Some(s) => s.to_owned()
+                        .None => "sum"
+                    }
+                    let own: Consolidation = Consolidation {
+                        function: move fn_name,
+                        top_labels: load_sheet_attr_collapsed_on(element, "topLabels"),
+                        left_labels: load_sheet_attr_collapsed_on(element, "leftLabels"),
+                        start_labels: load_sheet_attr_collapsed_on(element, "startLabels"),
+                        links: load_sheet_attr_collapsed_on(element, "link"),
+                        areas: [],
+                    }
+                    let kept: bool = element.attribute("function") is .Some(_)
+                        || element.attribute("startLabels") is .Some(_)
+                        || element.attribute("leftLabels") is .Some(_)
+                        || element.attribute("topLabels") is .Some(_)
+                        || element.attribute("link") is .Some(_)
+                    loop {
+                        let .Some(ev) = events.next()? else { break }
+                        match ev {
+                            .Start(child) => {
+                                if child.name.is(MAIN_NAMESPACE, "dataRefs") {
+                                    kept = true
+                                } else {
+                                    kept = true
+                                    let outside: bool = false
+                                    let ai: u64 = 0u64
+                                    while ai < child.attributes.len() {
+                                        let loc: str = child.attributes[ai].name.local.as_str().to_owned()
+                                        if loc != "ref" && loc != "sheet" {
+                                            outside = true
+                                            break
+                                        }
+                                        ai += 1u64
+                                    }
+                                    let entry: Option<(str, str)> = if !outside {
+                                        match (child.attribute("sheet"), child.attribute("ref")) {
+                                            (.Some(sh), .Some(rf)) => .Some((sh.to_owned(), rf.to_owned()))
+                                            _ => .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                    own.areas.push(move entry)
+                                    events.skip()?
+                                }
+                            }
+                            .End(name) => {
+                                if name.is(MAIN_NAMESPACE, "dataConsolidate") {
+                                    break
+                                }
+                            }
+                            .Text(_) => {}
+                        }
+                    }
+                    if kept {
+                        state.load.consolidation = .Some(move own)
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "pivotParts") {
+                    load_pivot_read_parts(package, part, id, mut events, mut state.load.pivots)?
+                } else if element.name.is(MAIN_NAMESPACE, "scenarios") {
+                    let read_sc: calc_doc_model.WorksheetScenarios = load_scenario_read(mut events, id)?
+                    match state.load.scenarios {
+                        .Some(prev) => {
+                            let merged: calc_doc_model.WorksheetScenarios = prev.clone()
+                            merged.unread = merged.unread
+                                + merged.entries.len()
+                                + read_sc.entries.len()
+                                + read_sc.unread
+                            merged.entries = []
+                            state.load.scenarios = .Some(move merged)
+                        }
+                        .None => state.load.scenarios = .Some(move read_sc)
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "sheetData") {
+                    if sheet_data {
+                        fail events.invalid("a worksheet with two sheetData elements")
+                    }
+                    sheet_data = true
+                    load_sheet_data(mut state, context, mut events)?
+                } else if element.name.is(MAIN_NAMESPACE, "autoFilter") {
+                    state.load.auto_filter = match element.attribute("ref") {
+                        .Some(r_v) => area_address(r_v.to_owned())
+                        .None => .None
+                    }
+                    let (flt, flt_man): (Option<calc_doc_model.AutoFilter>, Option<std.BTreeSet<u32>>) =
+                        load_filter_read(mut events, element, id)?
+                    state.load.filter = move flt
+                    state.load.filter_manual = move flt_man
+                } else if element.name.is(MAIN_NAMESPACE, "sheetViews") {
+                    state.load.view = load_sheet_read_view(mut events)?
+                } else if element.name.is(MAIN_NAMESPACE, "sheetPr") {
+                    state.load.lotus_evaluation = match element.attribute("transitionEvaluation") {
+                        .Some(v) => v == "1" || v == "true"
+                        .None => false
+                    }
+                    state.load.lotus_entry = match element.attribute("transitionEntry") {
+                        .Some(v) => v == "1" || v == "true"
+                        .None => false
+                    }
+                    if !sheet_properties && !sheet_data {
+                        let cn: Option<str> = match element.attribute("codeName") {
+                            .Some(s) => .Some(s.to_owned())
+                            .None => .None
+                        }
+                        state.load.code_name = .Some(move cn)
+                    }
+                    sheet_properties = true
+                    load_page_setup_read_section(
+                        mut events,
+                        element,
+                        mut state.load.page_setup,
+                        mut state.load.tab_color,
+                        !macro_sheet,
+                    )?
+                } else if element.name.is(MAIN_NAMESPACE, "sheetFormatPr") {
+                    state.load.geometry.read_format(element)
+                    events.skip()?
+                } else if element.name.is(MAIN_NAMESPACE, "cellWatches") {
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(child)) => {
+                                if child.attribute("r") is .Some(r_v) {
+                                    if cell_address(collapsed(r_v.to_owned())) is .Some((wr, wc)) {
+                                        let key_opt: Option<calc_value.CellKey> =
+                                            try calc_value.CellKey.new(id, wr, wc)
+                                        if key_opt is .Some(at) {
+                                            if !state.load.watches.contains(at) {
+                                                state.load.watches.push(at)
+                                            }
+                                        }
+                                    }
+                                }
+                                events.skip()?
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside cellWatches")
+                        }
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "mergeCells") {
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(child)) => {
+                                if child.name.is(MAIN_NAMESPACE, "mergeCell") {
+                                    if child.attribute("ref") is .Some(r_v) {
+                                        if area_address(r_v.to_owned()) is .Some((top, left, bottom, right)) {
+                                            if load_sheet_grid_area(id, top, left, bottom, right) is .Some(area) {
+                                                state.load.merged_areas.push(area)
+                                            }
+                                        }
+                                    }
+                                }
+                                events.skip()?
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside mergeCells")
+                        }
+                    }
+                } else if element.name.is(MAIN_NAMESPACE, "cols") {
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(col)) => {
+                                if col.name.is(MAIN_NAMESPACE, "col") {
+                                    state.load.geometry.read_column(col)
+                                    let min_opt: Option<u32> = match col.attribute("min") {
+                                        .Some(s) => {
+                                            let p: Option<u32> = try std.num.parse_u32(collapsed(s.to_owned()))
+                                            p
+                                        }
+                                        .None => .None
+                                    }
+                                    let max_opt: Option<u32> = match col.attribute("max") {
+                                        .Some(s) => {
+                                            let p: Option<u32> = try std.num.parse_u32(collapsed(s.to_owned()))
+                                            p
+                                        }
+                                        .None => .None
+                                    }
+                                    let st_opt: Option<u32> = match col.attribute("style") {
+                                        .Some(s) => {
+                                            let p: Option<u32> = try std.num.parse_u32(collapsed(s.to_owned()))
+                                            p
+                                        }
+                                        .None => .None
+                                    }
+                                    match (min_opt, max_opt, st_opt) {
+                                        (.Some(first), .Some(last), .Some(st)) => {
+                                            if first >= 1u32 && first <= last && last <= calc_value.MAX_COLUMNS {
+                                                state.load.column_styles.push((first, last, st))
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                events.skip()?
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside cols")
+                        }
+                    }
+                } else {
+                    load_page_setup_read_section(
+                        mut events,
+                        element,
+                        mut state.load.page_setup,
+                        mut state.load.tab_color,
+                        !macro_sheet,
+                    )?
+                }
+            }
+            .Some(.Text(t)) => {
+                if std.text.trim(t).len() > 0u64 {
+                    fail events.invalid("worksheet holds text")
+                }
+            }
+            .Some(.End(_)) => break
+            .None => fail events.invalid("the part ends inside worksheet")
+        }
+    }
+
+    events.end()?
+    if !sheet_data {
+        fail events.invalid("a worksheet without sheetData")
+    }
+    load_sheet_finish_members(mut state)?
+
+    let fi: u64 = 0u64
+    while fi < state.formulas.len() {
+        state.load.formulas.insert(state.formulas[fi].0, state.formulas[fi].1.clone())
+        fi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < state.styles.len() {
+        state.load.styles.insert(state.styles[si].0, state.styles[si].1)
+        si += 1u64
+    }
+    let load: SheetLoad = move state.load
+    load_pivot_read_related(package, part, id, mut load.pivots)
+    load_outline_read(xml, mut load.geometry)?
+    if load.geometry.outline_unsupported {
+        load.review.unsupported.push(
+            "Imported outline metadata cannot be edited here (dc-971p); its source is retained",
+        )
+    }
+
+    let bar_keys: Vec<str> = bars.keys_cloned()
+    let unread_bars: u64 = 0u64
+    let bki: u64 = 0u64
+    while bki < bar_keys.len() {
+        let bk: str = bar_keys[bki]
+        let matched: bool = false
+        let cfi: u64 = 0u64
+        while cfi < load.conditional_formats.len() && !matched {
+            let ri: u64 = 0u64
+            while ri < load.conditional_formats[cfi].rules.len() {
+                if load.conditional_formats[cfi].rules[ri].extension_id == .Some(bk.clone()) {
+                    matched = true
+                    break
+                }
+                ri += 1u64
+            }
+            cfi += 1u64
+        }
+        if !matched {
+            unread_bars += 1u64
+        }
+        bki += 1u64
+    }
+    if unread_bars > 0u64 {
+        load.review.unsupported.push(
+            "${unread_bars} extension-only data bars are preserved but cannot be displayed or edited (dc-971p)",
+        )
+    }
+
+    load.conditional_formats =
+        load_conditional_with_extensions(move load.conditional_formats, bars)
+    let eri: u64 = 0u64
+    while eri < extension_rules.len() {
+        load.conditional_formats.push(extension_rules[eri].block())
+        eri += 1u64
+    }
+    if !load.conditional_formats.is_empty() {
+        load.conditional_sources = match try load_conditional_sources(xml, id) {
+            .Ok(s) => s
+            .Err(_) => fail .InvalidPart {
+                part: part.clone(),
+                detail: "conditional source could not be retained",
+            }
+        }
+    }
+    if !load.validations.is_empty() {
+        let sources: Vec<Vec<u8>> = match try load_validation_sources(xml) {
+            .Ok(s) => s
+            .Err(_) => fail .InvalidPart {
+                part: part.clone(),
+                detail: "validation source could not be retained",
+            }
+        }
+        if sources.len() != load.validations.len() {
+            fail .InvalidPart {
+                part: part.clone(),
+                detail: "validation source count differs",
+            }
+        }
+        let vi: u64 = 0u64
+        while vi < load.validations.len() {
+            load.validations[vi].source = .Some(sources[vi].clone())
+            vi += 1u64
+        }
+    }
+    load
+}
+
+/// The top left and active cells of the first `<sheetView>` of `<sheetViews>` (`dc-uar`).
+pub fn load_sheet_view_from_xml(xml: calc_xml.XmlPart) -> SheetView fails { LoadError } {
+    let events: Events = Events.new(xml)
+    loop {
+        let .Some(event) = events.next()? else { break }
+        if event is .Start(e) {
+            if e.name.is(MAIN_NAMESPACE, "sheetViews") {
+                return load_sheet_read_view(mut events)?
+            }
+        }
+    }
+    SheetView.default()
+}
+
+/// The one area an `sqref` states when it is larger than a cell and the active cell is at one of
+/// its corners; anything else (several areas, a single cell) is not kept as a range.
+pub fn load_sheet_selection_of(
+    active: Option<(u32, u32)>,
+    sqref: str,
+) -> Option<(u32, u32, u32, u32)> {
+    let .Some((r, c, b, d)) = area_address(std.text.trim(sqref)) else { return .None }
+    let .Some((row, column)) = active else { return .None }
+    if (r != b || c != d) && (row == r || row == b) && (column == c || column == d) {
+        .Some((r, c, b, d))
+    } else {
+        .None
+    }
+}
+
+/// Frozen split attributes have XML Schema double syntax, while their values count bands.
+pub fn load_sheet_pane_count(text: str) -> Option<u32> {
+    let parsed: Option<f64> = try std.num.parse_f64(collapsed(text))
+    let .Some(n) = parsed else { return .None }
+    if std.f64.is_finite(n)
+        && n >= 0.0
+        && std.f64.fract(n) == 0.0
+        && n <= std.u32.MAX.to_f64()
+    {
+        .Some(n.to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn load_sheet_read_view(mut events: Events) -> SheetView fails { LoadError } {
+    let view: SheetView = SheetView.default()
+    let first: bool = true
+    loop {
+        match events.next()? {
+            .Some(.Start(element)) => {
+                if first && element.name.is(MAIN_NAMESPACE, "sheetView") {
+                    first = false
+                    view.mode = match element.attribute("view") {
+                        .Some(v) => SheetViewMode.from_xml(v.to_owned())
+                        .None => .None
+                    }
+                    let mi: u64 = 0u64
+                    while mi < 3u64 {
+                        let mode: SheetViewMode = SHEET_VIEW_MODES[mi]
+                        if load_sheet_zoom_attr(element, mode.zoom_attribute()) is .Some(percent) {
+                            view.zooms.set(mode, percent)
+                        }
+                        mi += 1u64
+                    }
+                    view.zoom = match load_sheet_zoom_attr(element, "zoomScale") {
+                        .Some(z) => .Some(z)
+                        .None => view.zooms.get(view.active_mode())
+                    }
+                    view.top_left = match element.attribute("topLeftCell") {
+                        .Some(s) => cell_address(s.to_owned())
+                        .None => .None
+                    }
+                    view.show_grid_lines = load_sheet_xml_bool_attr(element, "showGridLines")
+                    view.show_row_col_headers = load_sheet_xml_bool_attr(element, "showRowColHeaders")
+                    view.show_formulas = load_sheet_xml_bool_attr(element, "showFormulas")
+                    view.show_zeros = load_sheet_xml_bool_attr(element, "showZeros")
+                    view.right_to_left = load_sheet_xml_bool_attr(element, "rightToLeft")
+                    view.show_outline_symbols = load_sheet_xml_bool_attr(element, "showOutlineSymbols")
+                    view.grid_color = match element.attribute("colorId") {
+                        .Some(s) => {
+                            let p: Option<u8> = try std.num.parse_u8(std.text.trim(s.to_owned()))
+                            match p {
+                                .Some(cid) => {
+                                    if cid < 64u8 && load_sheet_xml_bool_attr(element, "defaultGridColor") == .Some(false) {
+                                        .Some(cid)
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                .None => .None
+                            }
+                        }
+                        .None => .None
+                    }
+                    view.zoom_to_fit = load_sheet_xml_bool_attr(element, "zoomToFit") == .Some(true)
+
+                    let active_pane: str = "topLeft"
+                    let selections: Vec<(str, Option<(u32, u32)>, Option<str>)> = []
+                    loop {
+                        match events.next()? {
+                            .Some(.Start(child)) => {
+                                if child.name.is(MAIN_NAMESPACE, "pane") {
+                                    view.pane_top_left = match child.attribute("topLeftCell") {
+                                        .Some(s) => cell_address(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let frozen: bool = match child.attribute("state") {
+                                        .Some(st) => st == "frozen" || st == "frozenSplit"
+                                        .None => false
+                                    }
+                                    let xc: Option<u32> = load_sheet_pane_count_attr(child, "xSplit")
+                                    let yc: Option<u32> = load_sheet_pane_count_attr(child, "ySplit")
+                                    view.frozen = if frozen {
+                                        match (yc, xc) {
+                                            (.Some(r), .Some(c)) => calc_doc_model.FrozenPanes.new(r, c)
+                                            _ => .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                    view.split_window = (!frozen || view.frozen is .None)
+                                        && (xc != .Some(0u32) || yc != .Some(0u32))
+                                    if !frozen {
+                                        view.split = match (
+                                            load_sheet_pane_position(child, "xSplit"),
+                                            load_sheet_pane_position(child, "ySplit"),
+                                        ) {
+                                            (.Some(x), .Some(y)) => {
+                                                if x > 0.0 || y > 0.0 {
+                                                    .Some((std.f64.to_bits(x), std.f64.to_bits(y)))
+                                                } else {
+                                                    .None
+                                                }
+                                            }
+                                            _ => .None
+                                        }
+                                    }
+                                    if child.attribute("activePane") is .Some(p) {
+                                        active_pane = std.text.trim(p.to_owned())
+                                    }
+                                    events.skip()?
+                                } else if child.name.is(MAIN_NAMESPACE, "selection") {
+                                    let pane: str = match child.attribute("pane") {
+                                        .Some(p) => std.text.trim(p.to_owned())
+                                        .None => "topLeft"
+                                    }
+                                    let active_c: Option<(u32, u32)> = match child.attribute("activeCell") {
+                                        .Some(s) => cell_address(s.to_owned())
+                                        .None => .None
+                                    }
+                                    let sqref: Option<str> = match child.attribute("sqref") {
+                                        .Some(s) => .Some(s.to_owned())
+                                        .None => .None
+                                    }
+                                    selections.push((move pane, active_c, move sqref))
+                                    events.skip()?
+                                } else {
+                                    events.skip()?
+                                }
+                            }
+                            .Some(.Text(_)) => {}
+                            .Some(.End(_)) => break
+                            .None => fail events.invalid("the part ends inside sheetView")
+                        }
+                    }
+                    view.active_pane = if active_pane == "topRight" {
+                        1u8
+                    } else if active_pane == "bottomLeft" {
+                        2u8
+                    } else if active_pane == "bottomRight" {
+                        3u8
+                    } else {
+                        0u8
+                    }
+                    let si: u64 = 0u64
+                    while si < selections.len() {
+                        if selections[si].0 == active_pane {
+                            view.active_cell = selections[si].1
+                            view.selection = match selections[si].2 {
+                                .Some(sq) => load_sheet_selection_of(selections[si].1, sq)
+                                .None => .None
+                            }
+                            break
+                        }
+                        si += 1u64
+                    }
+                } else {
+                    events.skip()?
+                }
+            }
+            .Some(.Text(_)) => {}
+            .Some(.End(_)) => return view
+            .None => fail events.invalid("the part ends inside sheetViews")
+        }
+    }
+}
+
+/// Hoisted from `save/sheet.rs:104-209`: keeps the complete text cell record (including inline
+/// runs, shared-string identity and phonetics) with the namespace declarations it inherits.
+/// Single pass over `worksheet/sheetData/row/c` via `xml_reader.Reader`.
+pub fn load_sheet_text_sources(
+    xml: calc_xml.XmlPart,
+    sheet: calc_value.SheetId,
+    decorated: std.BTreeSet<u32>,
+) -> std.BTreeMap<calc_value.CellKey, Vec<u8>> fails { ReaderError } {
+    let path: [str; 3] = ["worksheet", "sheetData", "row"]
+    let reader: Reader = Reader.new(xml)
+    let xml_bytes: [u8] = xml.bytes()
+    let parents: Vec<Vec<u8>> = []
+    let depth: u64 = 0u64
+    let sources: std.BTreeMap<calc_value.CellKey, Vec<u8>> = std.BTreeMap.new()
+    let row: u32 = 0u32
+    let column: u32 = 0u32
+
+    loop {
+        let .Some(sp) = reader.next()? else { break }
+        match sp.event {
+            .Start(e) => {
+                if depth < 3u64 {
+                    if !e.name.is(MAIN_NAMESPACE, path[depth]) {
+                        let _ = reader.element_end()?
+                        continue
+                    }
+                    let tag: RawTag = RawTag.parse(xml_bytes[sp.span.0..sp.span.1])
+                    let opening: Vec<u8> = if parents.len() > 0u64 {
+                        let parent_bytes: [u8] = parents[parents.len() - 1u64].view_of()
+                        tag.with_inherited_namespaces(RawTag.parse(parent_bytes))
+                    } else {
+                        tag.rebuilt([], tag.is_empty())
+                    }
+                    parents.push(move opening)
+                    depth += 1u64
+                    if depth == 3u64 {
+                        let next_row_opt: Option<u32> = match e.attribute("r") {
+                            .Some(t) => row_number(std.text.trim(t.to_owned()))
+                            .None => .Some(row + 1u32)
+                        }
+                        let .Some(next_row) = next_row_opt else {
+                            fail reader.invalid("a row has no valid number")
+                        }
+                        row = next_row
+                        column = 0u32
+                    }
+                    continue
+                }
+                if !e.name.is(MAIN_NAMESPACE, "c") {
+                    let _ = reader.element_end()?
+                    continue
+                }
+                let at: Option<(u32, u32)> = match e.attribute("r") {
+                    .Some(t) => cell_address(t.to_owned())
+                    .None => .Some((row, column + 1u32))
+                }
+                if at is .Some((_, c)) {
+                    column = c
+                }
+                let is_text: bool = match e.attribute("t") {
+                    .Some(t) => t == "s" || t == "inlineStr"
+                    .None => false
+                }
+                if !is_text {
+                    let _ = reader.element_end()?
+                    continue
+                }
+                let key_opt: Option<calc_value.CellKey> = match at {
+                    .Some((r, c)) => {
+                        let k: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet, r, c)
+                        k
+                    }
+                    .None => .None
+                }
+                let .Some(key) = key_opt else {
+                    fail reader.invalid("text cell has no valid address")
+                }
+                let keep: bool = e.attribute("ph") is .Some(_)
+                let in_value: bool = false
+                let cell_depth: u32 = 1u32
+                let end: u64 = sp.span.1
+                loop {
+                    let inner: Spanned = reader.expect()?
+                    match inner.event {
+                        .Start(child) => {
+                            cell_depth += 1u32
+                            in_value = child.name.is(MAIN_NAMESPACE, "v")
+                            if child.name.is(MAIN_NAMESPACE, "r")
+                                || child.name.is(MAIN_NAMESPACE, "rPh")
+                                || child.name.is(MAIN_NAMESPACE, "phoneticPr")
+                            {
+                                keep = true
+                            }
+                        }
+                        .Text(t) => {
+                            if in_value {
+                                let idx_opt: Option<u32> = try std.num.parse_u32(std.text.trim(t))
+                                if idx_opt is .Some(i) {
+                                    if decorated.contains(i) {
+                                        keep = true
+                                    }
+                                }
+                            }
+                        }
+                        .End(_) => {
+                            in_value = false
+                            cell_depth -= 1u32
+                            if cell_depth == 0u32 {
+                                end = inner.span.1
+                                break
+                            }
+                        }
+                    }
+                }
+                if keep {
+                    let tag: RawTag = RawTag.parse(xml_bytes[sp.span.0..sp.span.1])
+                    let bytes: Vec<u8> = if parents.len() > 0u64 {
+                        let parent_bytes: [u8] = parents[parents.len() - 1u64].view_of()
+                        tag.with_inherited_namespaces(RawTag.parse(parent_bytes))
+                    } else {
+                        tag.rebuilt([], tag.is_empty())
+                    }
+                    bytes.push_bytes(xml_bytes[sp.span.1..end])
+                    sources.insert(key, move bytes)
+                }
+            }
+            .End(_) => {
+                let _ = parents.try_pop()
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            .Text(_) => {}
+        }
+    }
+    sources
+}
+
+test "load_sheet: frozen_counts_accept_integral_double_syntax_only" {
+    let ok_cases: [str; 4] = ["1", "1.0", "1E0", " 1.0 "]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert load_sheet_pane_count(ok_cases[i]) == .Some(1u32)
+        i += 1u64
+    }
+    let bad_cases: [str; 7] = ["-1", "0.5", "NaN", "INF", "inf", "4294967296", ""]
+    i = 0u64
+    while i < 7u64 {
+        assert load_sheet_pane_count(bad_cases[i]) == .None
+        i += 1u64
+    }
+    assert load_sheet_pane_count("-0.0") == .Some(0u32)
+}
+
+test "load_sheet: shared_cell_callee_text_and_template_operands_move_together" {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> = calc_value.IdAllocator.new()
+    let sheet: calc_value.SheetId = match try ids.issue() {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            calc_value.SheetId.from_parts(0u32, 1u32)
+        }
+    }
+    let master_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet, 1u32, 2u32)
+    let member_opt: Option<calc_value.CellKey> = try calc_value.CellKey.new(sheet, 1u32, 3u32)
+    let .Some(master) = master_opt else {
+        assert false
+        return
+    }
+    let .Some(member) = member_opt else {
+        assert false
+        return
+    }
+    let text: str = "A1(2)+Module1.A1(2)+LOG10(100)"
+    let source_opt: Option<SharedSource> = SharedSource.from_source(
+        master,
+        calc_value.ExcelText.from_utf16_code_units(std.utf16.utf8_to_utf16(text)),
+    )
+    let .Some(source) = source_opt else {
+        assert false
+        return
+    }
+    let moved_opt: Option<calc_value.ExcelText> = source.try_render(member)
+    let .Some(moved_et) = moved_opt else {
+        assert false
+        return
+    }
+    let moved: str = moved_et.to_string_lossy()
+    assert moved == "B1(2)+Module1.A1(2)+LOG10(100)"
+    let tk_master: Option<str> = calc_fml.template_key(text, calc_fml.FormulaAnchor.from_cell(master))
+    let tk_moved: Option<str> = calc_fml.template_key(moved, calc_fml.FormulaAnchor.from_cell(member))
+    let tk_unmoved: Option<str> = calc_fml.template_key(text, calc_fml.FormulaAnchor.from_cell(member))
+    assert tk_master == tk_moved
+    assert tk_master != tk_unmoved
+}
+
+test "load_sheet: first_window_origins_and_fractional_twip_splits_remain_distinct" {
+    let xml_str: str = "<sheetViews xmlns=\"${MAIN_NAMESPACE}\"><sheetView workbookViewId=\"0\" topLeftCell=\"C5\"><pane xSplit=\"2400.5\" ySplit=\"1800\" topLeftCell=\"H100\" activePane=\"bottomRight\" state=\"split\"/><selection pane=\"topLeft\" activeCell=\"C5\"/><selection pane=\"bottomRight\" activeCell=\"J101\"/></sheetView></sheetViews>"
+    let xml: calc_xml.XmlPart = calc_xml.XmlPart.new(
+        "views.xml",
+        std.bytes.of_str(xml_str),
+        calc_xml.XmlLimits.default(),
+    )
+    let events: Events = Events.new(xml)
+    let root_ok: bool = match try events.root(MAIN_NAMESPACE, "sheetViews", "views") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert root_ok
+    let view: SheetView = match try load_sheet_read_view(mut events) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            SheetView.default()
+        }
+    }
+    assert view.top_left == .Some((5u32, 3u32))
+    assert view.pane_top_left == .Some((100u32, 8u32))
+    assert view.active_cell == .Some((101u32, 10u32))
+    assert view.active_pane == 3u8
+    assert view.frozen == .None
+    assert view.split_window
+    assert view.split == .Some((std.f64.to_bits(2400.5), std.f64.to_bits(1800.0)))
+}

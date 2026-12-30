@@ -1,0 +1,999 @@
+/// Pure-Blood MS-OFFCRYPTO encryption & decryption test suite (Agile AES-128/192/256 with
+/// SHA-1/256/384/512, `VelvetSweatshop` default password, Standard Excel 2007 AES-128/192/256 ECB,
+/// `02-11` `OpenPolicy.xml` enforcement, `02-02` `spinCount > MAX_SPIN` refusal, and
+/// `calc_ovba_api.{Null, Mock}` integration).
+///
+/// 100% pure Blood (zero native bridge / zero FFI; executes via `--release` since `open`/`load`
+/// exercises `std.compress.deflate` host runtime support).
+namespace calc_doc
+
+// ---------------------------------------------------------------------------
+// Constants, workbook builder & OvbaBridge capture/mock helpers (`enct_*`)
+// ---------------------------------------------------------------------------
+
+priv const ENCT_PASSWORD: str = "p\u{e4}ssw\u{f6}rd"
+
+priv const ENCT_VERIFIER_INPUT: [u8; 8] = [0xFEu8, 0xA7u8, 0xD2u8, 0x76u8, 0x3Bu8, 0x4Bu8, 0x9Eu8, 0x79u8]
+priv const ENCT_VERIFIER_VALUE: [u8; 8] = [0xD7u8, 0xAAu8, 0x0Fu8, 0x6Du8, 0x30u8, 0x61u8, 0x34u8, 0x4Eu8]
+priv const ENCT_KEY_VALUE: [u8; 8] = [0x14u8, 0x6Eu8, 0x0Bu8, 0xE7u8, 0xABu8, 0xACu8, 0xD0u8, 0xD6u8]
+
+priv fn enct_cfb_stub() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(16u64)
+    out.push_bytes(calc_ovba_api.CFB_SIGNATURE)
+    let pad: [u8; 8] = [0u8; 8]
+    out.push_bytes(pad)
+    out
+}
+
+/// Builds a valid `.xlsx` package with A1 = 42.5 and B1 = "classified".
+/// When `pad_xml_comment` is true, pads `sheet1.xml` with high-entropy deterministic alphanumeric
+/// comment data so the compressed `.xlsx` package exceeds 9 KiB and spans 3 × 4096B CBC segments.
+priv fn enct_sample_workbook(pad_xml_comment: bool) -> Vec<u8> {
+    let base: Vec<u8> = blank_package()
+    let pad: str = if pad_xml_comment {
+        let alphabet: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        let buf: Vec<u8> = Vec.with_capacity_u8(16_000u64)
+        buf.push_bytes("<!--")
+        let st: u64 = 0x9E37_79B9_7F4A_7C15u64
+        let i: u64 = 0u64
+        while i < 15_000u64 {
+            st = st ^ (st << 13u64)
+            st = st ^ (st >> 7u64)
+            st = st ^ (st << 17u64)
+            buf.push(alphabet[st % 62u64])
+            i += 1u64
+        }
+        buf.push_bytes("-->")
+        match try std.text.from_utf8_slice(buf.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    let sheet: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">${pad}<sheetData><row r=\"1\"><c r=\"A1\"><v>42.5</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>classified</t></is></c></row></sheetData></worksheet>"
+    provide { ExternalPackageSource.None, calc_ovba_api.Null } {
+        let .Ok(doc) = try open(PackageSource.memory(move base), OpenPolicy.default()) else {
+            assert false
+            return []
+        }
+        let .Ok(.Some(updated)) = try doc.package().with_part("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet)) else {
+            assert false
+            return []
+        }
+        updated
+    }
+}
+
+/// Loads `doc` and asserts A1 == 42.5 and B1 == "classified".
+priv fn enct_assert_sample_cells(doc: OpenedDocument) {
+    let ids: calc_value.IdAllocator<calc_value.SheetId> =
+        calc_value.IdAllocator.new<calc_value.SheetId>()
+    provide { ExternalPackageSource.None } {
+        let .Ok(loaded) = try load(doc, mut ids) else {
+            assert false
+            return
+        }
+        let model = loaded.model()
+        let sheet_id: calc_value.SheetId = model.sheets()[0u64].id()
+        let .Ok(k_a1) = try calc_value.CellKey.new(sheet_id, 1u32, 1u32) else {
+            assert false
+            return
+        }
+        let .Ok(k_b1) = try calc_value.CellKey.new(sheet_id, 1u32, 2u32) else {
+            assert false
+            return
+        }
+        match model.cell(k_a1) {
+            .Some(.Number { value }) => assert value.get() == 42.5
+            _ => assert false
+        }
+        match model.cell(k_b1) {
+            .Some(.Text { value }) => assert value.to_string_lossy() == "classified"
+            _ => assert false
+        }
+    }
+}
+
+/// Captures streams written by `Encryption.encrypt` via `OvbaBridge.cfb_write` in pure Blood.
+priv struct EnctCaptureState {
+    info: Option<Vec<u8>>
+    sealed: Option<Vec<u8>>
+    saw_data_spaces: bool
+    saw_version: bool
+    saw_map: bool
+    saw_space_info: bool
+    saw_primary: bool
+}
+
+priv fn enct_capture_state_empty() -> EnctCaptureState {
+    EnctCaptureState {
+        info: .None,
+        sealed: .None,
+        saw_data_spaces: false,
+        saw_version: false,
+        saw_map: false,
+        saw_space_info: false,
+        saw_primary: false,
+    }
+}
+
+priv fn enct_walk_cfb_nodes(nodes: [calc_ovba_api.CfbNode], mut st: EnctCaptureState) {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        match nodes[i] {
+            .Stream { name, data } => {
+                if name == "EncryptionInfo" {
+                    st.info = .Some(data.clone())
+                } else if name == "EncryptedPackage" {
+                    st.sealed = .Some(data.clone())
+                } else if name == "Version" {
+                    st.saw_version = data.len() > 0u64
+                } else if name == "DataSpaceMap" {
+                    st.saw_map = data.len() > 0u64
+                } else if name == "StrongEncryptionDataSpace" {
+                    st.saw_space_info = data.len() > 0u64
+                } else if name.len() == 8u64 && name.byte(0u64) == 0x06u8 && std.text.ends_with(name, "Primary") {
+                    st.saw_primary = data.len() > 0u64
+                }
+            }
+            .Storage { name, children } => {
+                if name.len() == 11u64 && name.byte(0u64) == 0x06u8 && std.text.ends_with(name, "DataSpaces") {
+                    st.saw_data_spaces = true
+                }
+                enct_walk_cfb_nodes(children.view_of(), mut st)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv layer EnctCaptureBridge(state: std.sync.Shared<std.sync.Mutex<EnctCaptureState>>): calc_ovba_api.OvbaBridge {
+    fn write_project(_modules: [calc_ovba_api.OvbaSourceModule]) -> Vec<u8> fails { calc_ovba_api.OvbaWriteError } {
+        fail calc_ovba_api.OvbaWriteError.Codec { detail: "EnctCaptureBridge: write_project unused" }
+    }
+    fn compress(_input: [u8]) -> Vec<u8> { [] }
+    fn decompress(_input: [u8], _limit: u64) -> Vec<u8> fails { calc_ovba_api.OvbaDecompressError } {
+        fail calc_ovba_api.OvbaDecompressError.Invalid { what: "unused" }
+    }
+    fn cfb_entries(_data: [u8]) -> Vec<calc_ovba_api.CfbEntry> fails { calc_ovba_api.CfbError } {
+        fail calc_ovba_api.CfbError { detail: "EnctCaptureBridge: cfb_entries unused" }
+    }
+    fn cfb_read_stream(_data: [u8], _path: str) -> Option<Vec<u8>> fails { calc_ovba_api.CfbError } {
+        fail calc_ovba_api.CfbError { detail: "EnctCaptureBridge: cfb_read_stream unused" }
+    }
+    fn cfb_read_streams(_data: [u8], _paths: [str]) -> Vec<calc_ovba_api.CfbStreamResult> fails { calc_ovba_api.CfbError } {
+        fail calc_ovba_api.CfbError { detail: "EnctCaptureBridge: cfb_read_streams unused" }
+    }
+    fn cfb_extract_storage(_data: [u8], _path: str) -> Option<Vec<u8>> fails { calc_ovba_api.CfbError } {
+        fail calc_ovba_api.CfbError { detail: "EnctCaptureBridge: cfb_extract_storage unused" }
+    }
+    fn cfb_write(root: [calc_ovba_api.CfbNode]) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            enct_walk_cfb_nodes(root, mut st)
+        }
+        .Some(enct_cfb_stub())
+    }
+}
+
+priv fn enct_mock_config(move info: Vec<u8>, move sealed: Vec<u8>) -> calc_ovba_api.MockOvbaConfig {
+    let cfg: calc_ovba_api.MockOvbaConfig = calc_ovba_api.mock_config_empty()
+    cfg.streams = [
+        ("EncryptionInfo", move info),
+        ("EncryptedPackage", move sealed),
+    ]
+    cfg
+}
+
+priv fn enct_encrypt_and_capture(enc: Encryption, package: [u8]) -> EnctCaptureState {
+    let cap_mtx: std.sync.Shared<std.sync.Mutex<EnctCaptureState>> =
+        std.sync.Shared.new_mutex(enct_capture_state_empty())
+    let cfb_opt: Option<Vec<u8>> = provide { EnctCaptureBridge(cap_mtx) } {
+        enc.encrypt(package)
+    }
+    let st: EnctCaptureState = match std.sync.Shared.try_unwrap_mutex(move cap_mtx) {
+        .Ok(v) => v,
+        .Err(sh) => {
+            std.sync.Shared.release_mutex(move sh)
+            assert false
+            enct_capture_state_empty()
+        },
+    }
+    match cfb_opt {
+        .Some(bytes) => assert calc_ovba_api.is_compound(bytes.view_of())
+        .None => assert false
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood MS-OFFCRYPTO Agile & Standard stream builders for test vectors
+// ---------------------------------------------------------------------------
+
+priv fn enct_utf16le(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out: Vec<u8> = Vec.with_capacity_u8(units.len() * 2u64)
+    let i: u64 = 0u64
+    while i < units.len() {
+        out.push_u16_le(units[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn enct_hash2(alg: str, a: [u8], b: [u8]) -> Vec<u8> {
+    if alg == "SHA1" || alg == "SHA-1" {
+        let h: std.crypto.Sha1 = std.crypto.Sha1.new()
+        h.update(a)
+        h.update(b)
+        let d: [u8; 20] = h.finish()
+        let out: Vec<u8> = Vec.with_capacity_u8(20u64)
+        out.push_bytes(d)
+        out
+    } else if alg == "SHA256" || alg == "SHA-256" {
+        let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+        h.update(a)
+        h.update(b)
+        let d: [u8; 32] = h.finish()
+        let out: Vec<u8> = Vec.with_capacity_u8(32u64)
+        out.push_bytes(d)
+        out
+    } else if alg == "SHA384" || alg == "SHA-384" {
+        let h: std.crypto.Sha384 = std.crypto.Sha384.new()
+        h.update(a)
+        h.update(b)
+        let d: [u8; 48] = h.finish()
+        let out: Vec<u8> = Vec.with_capacity_u8(48u64)
+        out.push_bytes(d)
+        out
+    } else {
+        let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+        h.update(a)
+        h.update(b)
+        let d: [u8; 64] = h.finish()
+        let out: Vec<u8> = Vec.with_capacity_u8(64u64)
+        out.push_bytes(d)
+        out
+    }
+}
+
+priv fn enct_hash1(alg: str, a: [u8]) -> Vec<u8> {
+    let empty: [u8] = ""
+    enct_hash2(alg, a, empty)
+}
+
+priv fn enct_u32_le(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn enct_hash_spun(alg: str, salt: [u8], password: str, spin: u32) -> Vec<u8> {
+    if alg == "SHA512" || alg == "SHA-512" {
+        return sha512_spin(salt, password, spin, true)
+    }
+    let pw: Vec<u8> = enct_utf16le(password)
+    let digest: Vec<u8> = enct_hash2(alg, salt, pw.view_of())
+    let round: u32 = 0u32
+    while round < spin {
+        let rle: [u8; 4] = enct_u32_le(round)
+        digest = enct_hash2(alg, rle, digest.view_of())
+        round += 1u32
+    }
+    digest
+}
+
+priv fn enct_fit36(move bs: Vec<u8>, length: u64) -> Vec<u8> {
+    bs.resize_u8(length, 0x36u8)
+    bs
+}
+
+priv fn enct_pad16_zero(move bs: Vec<u8>) -> Vec<u8> {
+    if bs.len() == 0u64 {
+        bs.resize_u8(16u64, 0u8)
+    } else if bs.len() % 16u64 != 0u64 {
+        let target: u64 = ((bs.len() / 16u64) + 1u64) * 16u64
+        bs.resize_u8(target, 0u8)
+    }
+    bs
+}
+
+priv fn enct_block16(bs: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let n: u64 = min_u64(bs.len(), 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = bs[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn enct_build_agile_streams(
+    plain: [u8],
+    password: str,
+    key_bits: u64,
+    hash_alg: str,
+    spin: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let key_len: u64 = key_bits / 8u64
+    let hash_size: u64 = if hash_alg == "SHA1" || hash_alg == "SHA-1" {
+        20u64
+    } else if hash_alg == "SHA256" || hash_alg == "SHA-256" {
+        32u64
+    } else if hash_alg == "SHA384" || hash_alg == "SHA-384" {
+        48u64
+    } else {
+        64u64
+    }
+    let data_salt: Vec<u8> = std.Vec.from_fn(16u64, { i => (0x10u64 + i * 3u64).to_u8() })
+    let lock_salt: Vec<u8> = std.Vec.from_fn(16u64, { i => (0x40u64 + i * 5u64).to_u8() })
+    let pkg_key: Vec<u8> = std.Vec.from_fn(key_len, { i => (0x80u64 + i * 7u64).to_u8() })
+    let verifier_in: Vec<u8> = std.Vec.from_fn(16u64, { i => (0xA0u64 + i).to_u8() })
+
+    let .Some(pkg_aes) = AesKey.new(pkg_key.view_of()) else {
+        assert false
+        return ([], [])
+    }
+
+    // Encrypt package in 4096-byte CBC segments.
+    let padded_len: u64 = if plain.len() == 0u64 {
+        0u64
+    } else {
+        (((plain.len() - 1u64) / 16u64) + 1u64) * 16u64
+    }
+    let sealed: Vec<u8> = Vec.with_capacity_u8(8u64 + padded_len)
+    sealed.push_u64_le(plain.len())
+    sealed.push_bytes(plain)
+    sealed.resize_u8(8u64 + padded_len, 0u8)
+
+    let off: u64 = 0u64
+    let seg_idx: u32 = 0u32
+    while off < padded_len {
+        let seg_end: u64 = min_u64(off + 4096u64, padded_len)
+        let iv_vec: Vec<u8> = enct_fit36(
+            enct_hash2(hash_alg, data_salt.view_of(), enct_u32_le(seg_idx)),
+            16u64,
+        )
+        let seg_iv: [u8; 16] = enct_block16(iv_vec.view_of())
+        {
+            let s: [u8] = sealed.slice_mut(8u64 + off, 8u64 + seg_end)
+            assert pkg_aes.cbc_encrypt_in_place(seg_iv, mut s)
+        }
+        off = seg_end
+        seg_idx += 1u32
+    }
+
+    // Encrypt password verifier & key value.
+    let spun: Vec<u8> = enct_hash_spun(hash_alg, lock_salt.view_of(), password, spin)
+    let lock_iv: [u8; 16] = enct_block16(lock_salt.view_of())
+
+    let k_in: Vec<u8> = enct_fit36(enct_hash2(hash_alg, spun.view_of(), ENCT_VERIFIER_INPUT), key_len)
+    let .Some(aes_in) = AesKey.new(k_in.view_of()) else {
+        assert false
+        return ([], [])
+    }
+    let enc_in: Vec<u8> = verifier_in.clone()
+    {
+        let s: [u8] = enc_in.view_of_mut()
+        assert aes_in.cbc_encrypt_in_place(lock_iv, mut s)
+    }
+
+    let k_val: Vec<u8> = enct_fit36(enct_hash2(hash_alg, spun.view_of(), ENCT_VERIFIER_VALUE), key_len)
+    let .Some(aes_val) = AesKey.new(k_val.view_of()) else {
+        assert false
+        return ([], [])
+    }
+    let enc_val: Vec<u8> = enct_pad16_zero(enct_hash1(hash_alg, verifier_in.view_of()))
+    {
+        let s: [u8] = enc_val.view_of_mut()
+        assert aes_val.cbc_encrypt_in_place(lock_iv, mut s)
+    }
+
+    let k_key: Vec<u8> = enct_fit36(enct_hash2(hash_alg, spun.view_of(), ENCT_KEY_VALUE), key_len)
+    let .Some(aes_key) = AesKey.new(k_key.view_of()) else {
+        assert false
+        return ([], [])
+    }
+    let enc_key: Vec<u8> = enct_pad16_zero(pkg_key)
+    {
+        let s: [u8] = enc_key.view_of_mut()
+        assert aes_key.cbc_encrypt_in_place(lock_iv, mut s)
+    }
+
+    let cipher_attrs: str = "saltSize=\"16\" blockSize=\"16\" keyBits=\"${key_bits}\" hashSize=\"${hash_size}\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"${hash_alg}\""
+    let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\" xmlns:p=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\"><keyData ${cipher_attrs} saltValue=\"${base64_encode(data_salt.view_of())}\"/><keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\"><p:encryptedKey spinCount=\"${spin}\" ${cipher_attrs} saltValue=\"${base64_encode(lock_salt.view_of())}\" encryptedVerifierHashInput=\"${base64_encode(enc_in.view_of())}\" encryptedVerifierHashValue=\"${base64_encode(enc_val.view_of())}\" encryptedKeyValue=\"${base64_encode(enc_key.view_of())}\"/></keyEncryptor></keyEncryptors></encryption>"
+
+    let info: Vec<u8> = Vec.with_capacity_u8(8u64 + xml.len())
+    info.push_u16_le(4u16)
+    info.push_u16_le(4u16)
+    info.push_u32_le(0x40u32)
+    info.push_str(xml)
+    (move info, move sealed)
+}
+
+priv fn enct_build_standard_streams(
+    plain: [u8],
+    password: str,
+    major: u16,
+    algorithm: u32,
+    hash_id: u32,
+    key_bits: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let salt: [u8; 16] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ]
+    let verifier_plain: [u8; 16] = [
+        0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8,
+        0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8, 0x1Eu8,
+    ]
+
+    // MS-OFFCRYPTO 2.3.4.7 key derivation (50,000 SHA-1 rounds + 0x36/0x5c pads).
+    let pw: Vec<u8> = enct_utf16le(password)
+    let h: std.crypto.Sha1 = std.crypto.Sha1.new()
+    h.update(salt)
+    h.update(pw.view_of())
+    let digest: [u8; 20] = [0u8; 20]
+    h.finish_into(mut digest)
+    let round_le: [u8; 4] = [0u8; 4]
+    let round: u32 = 0u32
+    while round < 50_000u32 {
+        round_le[0u64] = (round & 0xFFu32).to_u8()
+        round_le[1u64] = ((round >> 8u32) & 0xFFu32).to_u8()
+        round_le[2u64] = ((round >> 16u32) & 0xFFu32).to_u8()
+        round_le[3u64] = ((round >> 24u32) & 0xFFu32).to_u8()
+        h.reset()
+        h.update(round_le)
+        h.update(digest)
+        h.finish_into(mut digest)
+        round += 1u32
+    }
+    let zero_le: [u8; 4] = [0u8; 4]
+    h.reset()
+    h.update(digest)
+    h.update(zero_le)
+    let last: [u8; 20] = [0u8; 20]
+    h.finish_into(mut last)
+
+    let half_36: [u8; 64] = [0x36u8; 64]
+    let half_5c: [u8; 64] = [0x5Cu8; 64]
+    let li: u64 = 0u64
+    while li < 20u64 {
+        half_36[li] = half_36[li] ^ last[li]
+        half_5c[li] = half_5c[li] ^ last[li]
+        li += 1u64
+    }
+    let d36: [u8; 20] = std.crypto.sha1(half_36)
+    let d5c: [u8; 20] = std.crypto.sha1(half_5c)
+    let key: Vec<u8> = Vec.with_capacity_u8(40u64)
+    key.push_bytes(d36)
+    key.push_bytes(d5c)
+    key.truncate((key_bits / 8u32).to_u64())
+
+    let .Some(aes) = AesKey.new(key.view_of()) else {
+        assert false
+        return ([], [])
+    }
+
+    let enc_verifier: Vec<u8> = Vec.with_capacity_u8(16u64)
+    enc_verifier.push_bytes(verifier_plain)
+    {
+        let s: [u8] = enc_verifier.view_of_mut()
+        assert aes.ecb_encrypt_in_place(mut s)
+    }
+
+    let vhash: [u8; 20] = std.crypto.sha1(verifier_plain)
+    let enc_vhash: Vec<u8> = Vec.with_capacity_u8(32u64)
+    enc_vhash.push_bytes(vhash)
+    enc_vhash.resize_u8(32u64, 0u8)
+    {
+        let s: [u8] = enc_vhash.view_of_mut()
+        assert aes.ecb_encrypt_in_place(mut s)
+    }
+
+    // Build EncryptionInfo binary stream (12B prefix + 32B header + 72B verifier = 116 bytes).
+    let info: Vec<u8> = Vec.with_capacity_u8(116u64)
+    info.push_u16_le(major)
+    info.push_u16_le(2u16)
+    info.push_u32_le(0x24u32) // flags: fCryptoAPI | fAES
+    info.push_u32_le(32u32) // headerSize
+    // EncryptionHeader (32 bytes)
+    info.push_u32_le(0x24u32)
+    info.push_u32_le(0u32)
+    info.push_u32_le(algorithm)
+    info.push_u32_le(hash_id)
+    info.push_u32_le(key_bits)
+    info.push_u32_le(0x18u32)
+    info.push_u32_le(0u32)
+    info.push_u32_le(0u32)
+    // EncryptionVerifier (72 bytes)
+    info.push_u32_le(16u32) // saltSize
+    info.push_bytes(salt)
+    info.push_bytes(enc_verifier.view_of())
+    info.push_u32_le(20u32) // verifierHashSize
+    info.push_bytes(enc_vhash.view_of())
+
+    // Build EncryptedPackage stream (8B length + AES-ECB padded payload).
+    let padded_len: u64 = if plain.len() == 0u64 {
+        0u64
+    } else {
+        (((plain.len() - 1u64) / 16u64) + 1u64) * 16u64
+    }
+    let sealed: Vec<u8> = Vec.with_capacity_u8(8u64 + padded_len)
+    sealed.push_u64_le(plain.len())
+    sealed.push_bytes(plain)
+    sealed.resize_u8(8u64 + padded_len, 0u8)
+    {
+        let s: [u8] = sealed.slice_mut(8u64, 8u64 + padded_len)
+        assert aes.ecb_encrypt_in_place(mut s)
+    }
+    (move info, move sealed)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Agile Encryption.with_password -> .encrypt -> Mock -> decrypt/open round-trip
+// ---------------------------------------------------------------------------
+
+test "encrypted: agile_encrypt_round_trip_with_unicode_password_and_refusals" {
+    let wb_zip: Vec<u8> = enct_sample_workbook(false)
+    let enc: Encryption = Encryption.with_password(ENCT_PASSWORD)
+    assert !enc.is_default()
+    // Encryption Show must hide both password and secret key.
+    let shown: str = std.text.show(enc)
+    assert shown == "Encryption"
+    assert !std.text.contains(shown, ENCT_PASSWORD)
+
+    let cap: EnctCaptureState = enct_encrypt_and_capture(enc, wb_zip.view_of())
+    assert cap.saw_data_spaces
+    assert cap.saw_version
+    assert cap.saw_map
+    assert cap.saw_space_info
+    assert cap.saw_primary
+    let .Some(info) = cap.info else {
+        assert false
+        return
+    }
+    let .Some(sealed) = cap.sealed else {
+        assert false
+        return
+    }
+
+    let cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(info.clone(), sealed.clone())
+    let cfb: Vec<u8> = enct_cfb_stub()
+
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg) } {
+        // Direct decrypt_package round-trip
+        let .Ok(.Some(pair)) = try decrypt_package(cfb.view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()) else {
+            assert false
+            return
+        }
+        assert pair.0 == wb_zip
+        assert !pair.1.is_default()
+
+        // open_with_password succeeds with right password and loads exact cell contents
+        let .Ok(doc) = try open_with_password(
+            PackageSource.memory(cfb.clone()),
+            OpenPolicy.default(),
+            .Some(ENCT_PASSWORD),
+        ) else {
+            assert false
+            return
+        }
+        assert doc.package().encryption() is .Some(_)
+        enct_assert_sample_cells(doc)
+
+        // open() using MemorySource.with_password also succeeds
+        let src_with_pw: PackageSource = PackageSource.from_memory(
+            MemorySource.new(cfb.clone()).with_password(ENCT_PASSWORD),
+        )
+        let .Ok(doc2) = try open(move src_with_pw, OpenPolicy.default()) else {
+            assert false
+            return
+        }
+        enct_assert_sample_cells(doc2)
+
+        // None -> PasswordRequired; wrong password -> WrongPassword
+        assert (try open_with_password(
+            PackageSource.memory(cfb.clone()),
+            OpenPolicy.default(),
+            .None,
+        )) is .Err(.PasswordRequired)
+        assert (try open_with_password(
+            PackageSource.memory(cfb.clone()),
+            OpenPolicy.default(),
+            .Some("wrong"),
+        )) is .Err(.WrongPassword)
+
+        // Re-encrypting with the recovered Encryption secret produces a distinct EncryptionInfo
+        // XML (fresh salts/keys derived from the new secret) that still opens with ENCT_PASSWORD.
+        let cap2: EnctCaptureState = enct_encrypt_and_capture(pair.1, wb_zip.view_of())
+        let .Some(info2) = cap2.info else {
+            assert false
+            return
+        }
+        let .Some(sealed2) = cap2.sealed else {
+            assert false
+            return
+        }
+        assert info2 != info
+        let cfg2: calc_ovba_api.MockOvbaConfig = enct_mock_config(move info2, move sealed2)
+        provide { calc_ovba_api.Mock(cfg2) } {
+            let .Ok(doc3) = try open_with_password(
+                PackageSource.memory(enct_cfb_stub()),
+                OpenPolicy.default(),
+                .Some(ENCT_PASSWORD),
+            ) else {
+                assert false
+                return
+            }
+            enct_assert_sample_cells(doc3)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Agile AES-128 / AES-192 / AES-256 × SHA-1 / SHA-256 / SHA-384 / SHA-512
+// ---------------------------------------------------------------------------
+
+test "encrypted: agile_all_key_sizes_and_hash_algorithms_round_trip_multi_segment" {
+    // > 9 KiB workbook spans 3 independent 4096-byte MS-OFFCRYPTO CBC segments.
+    let wb_zip: Vec<u8> = enct_sample_workbook(true)
+    assert wb_zip.len() > 8192u64
+
+    let key_sizes: [u64; 3] = [128u64, 192u64, 256u64]
+    let hashes: [str; 4] = ["SHA1", "SHA256", "SHA384", "SHA512"]
+    let ki: u64 = 0u64
+    while ki < 3u64 {
+        let hi: u64 = 0u64
+        while hi < 4u64 {
+            let (info, sealed) = enct_build_agile_streams(
+                wb_zip.view_of(),
+                ENCT_PASSWORD,
+                key_sizes[ki],
+                hashes[hi],
+                32u32,
+            )
+            let cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(move info, move sealed)
+            let cfb: Vec<u8> = enct_cfb_stub()
+            provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg) } {
+                let .Ok(.Some(dec)) = try decrypt_package(
+                    cfb.view_of(),
+                    .Some(ENCT_PASSWORD),
+                    OpenPolicy.default(),
+                ) else {
+                    assert false
+                    return
+                }
+                assert dec.0 == wb_zip
+                let .Ok(doc) = try open_with_password(
+                    PackageSource.memory(cfb.clone()),
+                    OpenPolicy.default(),
+                    .Some(ENCT_PASSWORD),
+                ) else {
+                    assert false
+                    return
+                }
+                enct_assert_sample_cells(doc)
+                assert (try open_with_password(
+                    PackageSource.memory(cfb.clone()),
+                    OpenPolicy.default(),
+                    .None,
+                )) is .Err(.PasswordRequired)
+                assert (try open_with_password(
+                    PackageSource.memory(cfb.clone()),
+                    OpenPolicy.default(),
+                    .Some("wrong"),
+                )) is .Err(.WrongPassword)
+            }
+            hi += 1u64
+        }
+        ki += 1u64
+    }
+
+    // Hyphenated hash algorithm spellings ("SHA-1", "SHA-256", "SHA-384", "SHA-512") also work.
+    let hyphen_hashes: [str; 4] = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"]
+    let hhi: u64 = 0u64
+    while hhi < 4u64 {
+        let (info, sealed) = enct_build_agile_streams(
+            wb_zip.view_of(),
+            ENCT_PASSWORD,
+            192u64,
+            hyphen_hashes[hhi],
+            8u32,
+        )
+        let cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(move info, move sealed)
+        provide { calc_ovba_api.Mock(cfg) } {
+            let .Ok(.Some(dec)) = try decrypt_package(
+                enct_cfb_stub().view_of(),
+                .Some(ENCT_PASSWORD),
+                OpenPolicy.default(),
+            ) else {
+                assert false
+                return
+            }
+            assert dec.0 == wb_zip
+        }
+        hhi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: VelvetSweatshop default-password encryption & passwordless open
+// ---------------------------------------------------------------------------
+
+test "encrypted: velvet_sweatshop_default_password_opens_without_password" {
+    let wb_zip: Vec<u8> = enct_sample_workbook(false)
+    let enc: Encryption = Encryption.with_password(ENCRYPTION_DEFAULT_PASSWORD)
+    assert enc.is_default()
+
+    let cap: EnctCaptureState = enct_encrypt_and_capture(enc, wb_zip.view_of())
+    let .Some(info) = cap.info else {
+        assert false
+        return
+    }
+    let .Some(sealed) = cap.sealed else {
+        assert false
+        return
+    }
+    let cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(move info, move sealed)
+    let cfb: Vec<u8> = enct_cfb_stub()
+
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg) } {
+        // Passwordless open succeeds by trying VelvetSweatshop automatically.
+        let .Ok(doc) = try open_with_password(
+            PackageSource.memory(cfb.clone()),
+            OpenPolicy.default(),
+            .None,
+        ) else {
+            assert false
+            return
+        }
+        match doc.package().encryption() {
+            .Some(e) => assert e.is_default()
+            .None => assert false
+        }
+        enct_assert_sample_cells(doc)
+
+        // Explicit wrong password is still refused with WrongPassword.
+        assert (try open_with_password(
+            PackageSource.memory(cfb.clone()),
+            OpenPolicy.default(),
+            .Some("wrong"),
+        )) is .Err(.WrongPassword)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Standard (Excel 2007, 50,000 SHA-1 rounds + AES-128/192/256 ECB)
+// ---------------------------------------------------------------------------
+
+test "encrypted: standard_excel_2007_aes_128_192_256_ecb_decrypt_and_refusals" {
+    let wb_zip: Vec<u8> = enct_sample_workbook(false)
+    // (major, algorithm_id, hash_id, key_bits)
+    let specs: [(u16, u32, u32, u32); 4] = [
+        (3u16, 0x660Eu32, 0x8004u32, 128u32), // AES-128 v3.2
+        (4u16, 0x660Fu32, 0x8004u32, 192u32), // AES-192 v4.2
+        (3u16, 0x6610u32, 0x8004u32, 256u32), // AES-256 v3.2
+        (2u16, 0u32, 0u32, 128u32),           // default flags alg=0/hash=0 v2.2
+    ]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let spec: (u16, u32, u32, u32) = specs[si]
+        let (info, sealed) = enct_build_standard_streams(
+            wb_zip.view_of(),
+            ENCT_PASSWORD,
+            spec.0,
+            spec.1,
+            spec.2,
+            spec.3,
+        )
+        let cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(move info, move sealed)
+        let cfb: Vec<u8> = enct_cfb_stub()
+        provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg) } {
+            let .Ok(.Some(dec)) = try decrypt_package(
+                cfb.view_of(),
+                .Some(ENCT_PASSWORD),
+                OpenPolicy.default(),
+            ) else {
+                assert false
+                return
+            }
+            assert dec.0 == wb_zip
+            let .Ok(doc) = try open_with_password(
+                PackageSource.memory(cfb.clone()),
+                OpenPolicy.default(),
+                .Some(ENCT_PASSWORD),
+            ) else {
+                assert false
+                return
+            }
+            enct_assert_sample_cells(doc)
+            assert (try open_with_password(
+                PackageSource.memory(cfb.clone()),
+                OpenPolicy.default(),
+                .None,
+            )) is .Err(.PasswordRequired)
+            assert (try open_with_password(
+                PackageSource.memory(cfb.clone()),
+                OpenPolicy.default(),
+                .Some("wrong"),
+            )) is .Err(.WrongPassword)
+        }
+        si += 1u64
+    }
+
+    // Unsupported Standard algorithm (0x6601) -> DecryptError.Unsupported -> OpenError.LegacyWorkbook
+    let (bad_alg_info, bad_alg_sealed) = enct_build_standard_streams(
+        wb_zip.view_of(),
+        ENCT_PASSWORD,
+        3u16,
+        0x6601u32,
+        0x8004u32,
+        128u32,
+    )
+    let bad_cfg: calc_ovba_api.MockOvbaConfig = enct_mock_config(move bad_alg_info, move bad_alg_sealed)
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(bad_cfg) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Err(.Unsupported { .. })
+        assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), OpenPolicy.default(), .Some(ENCT_PASSWORD)))
+            is .Err(.LegacyWorkbook { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Hostile EncryptionInfo XML limits (02-11) & spinCount > MAX_SPIN (02-02)
+// ---------------------------------------------------------------------------
+
+test "encrypted: hostile_encryption_info_xml_limits_02_11_and_spin_count_02_02" {
+    let wb_zip: Vec<u8> = enct_sample_workbook(false)
+    let (valid_info, valid_sealed) = enct_build_agile_streams(
+        wb_zip.view_of(),
+        ENCT_PASSWORD,
+        256u64,
+        "SHA512",
+        16u32,
+    )
+
+    // 02-11: OpenPolicy.xml max_depth & max_attributes govern EncryptionInfo XML parsing.
+    let cfg_valid: calc_ovba_api.MockOvbaConfig = enct_mock_config(valid_info.clone(), valid_sealed.clone())
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg_valid) } {
+        // Default policy succeeds.
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Ok(.Some(_))
+
+        // Shallow max_depth=2 refuses valid 4-deep Agile EncryptionInfo.
+        let shallow_policy: OpenPolicy = OpenPolicy {
+            package: PackageLimits.default(),
+            xml: calc_xml.XmlLimits { max_depth: 2u32, max_attributes: 128u32 },
+        }
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), shallow_policy))
+            is .Err(.Unsupported { .. })
+        assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), shallow_policy, .Some(ENCT_PASSWORD)))
+            is .Err(.LegacyWorkbook { .. })
+
+        // Tight max_attributes=3 refuses valid Agile EncryptionInfo.
+        let narrow_policy: OpenPolicy = OpenPolicy {
+            package: PackageLimits.default(),
+            xml: calc_xml.XmlLimits { max_depth: 256u32, max_attributes: 3u32 },
+        }
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), narrow_policy))
+            is .Err(.Unsupported { .. })
+    }
+
+    // 02-11: DTD / entity declaration inside EncryptionInfo is refused.
+    let dtd_xml: str = "<?xml version=\"1.0\"?><!DOCTYPE encryption [<!ENTITY a \"aaaaaaaaaa\">]><encryption xmlns=\"http://schemas.microsoft.com/office/2006/encryption\"><keyData cipherAlgorithm=\"&a;\"/></encryption>"
+    let dtd_info: Vec<u8> = Vec.with_capacity_u8(8u64 + dtd_xml.len())
+    dtd_info.push_u16_le(4u16)
+    dtd_info.push_u16_le(4u16)
+    dtd_info.push_u32_le(0x40u32)
+    dtd_info.push_str(dtd_xml)
+    let cfg_dtd: calc_ovba_api.MockOvbaConfig = enct_mock_config(move dtd_info, valid_sealed.clone())
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg_dtd) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Err(.Unsupported { .. })
+        assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), OpenPolicy.default(), .Some(ENCT_PASSWORD)))
+            is .Err(.LegacyWorkbook { .. })
+    }
+
+    // 02-02: spinCount > MAX_SPIN (10_000_001 and u32::MAX) is refused immediately BEFORE spinning.
+    let .Ok(valid_xml_str) = try std.text.from_utf8_slice(valid_info.view_range(8u64, valid_info.len())) else {
+        assert false
+        return
+    }
+    let bad_spins: [str; 2] = ["${MAX_SPIN + 1u32}", "4294967295"]
+    let bi: u64 = 0u64
+    while bi < 2u64 {
+        let hostile_xml: str = std.text.replace(
+            valid_xml_str,
+            "spinCount=\"16\"",
+            "spinCount=\"${bad_spins[bi]}\"",
+        )
+        let spin_info: Vec<u8> = Vec.with_capacity_u8(8u64 + hostile_xml.len())
+        spin_info.push_u16_le(4u16)
+        spin_info.push_u16_le(4u16)
+        spin_info.push_u32_le(0x40u32)
+        spin_info.push_str(hostile_xml)
+        let cfg_spin: calc_ovba_api.MockOvbaConfig = enct_mock_config(move spin_info, valid_sealed.clone())
+        provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg_spin) } {
+            assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+                is .Err(.Unsupported { .. })
+            assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), OpenPolicy.default(), .Some(ENCT_PASSWORD)))
+                is .Err(.LegacyWorkbook { .. })
+        }
+        bi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Malformed versions, size limits, and calc_ovba_api.Null behavior
+// ---------------------------------------------------------------------------
+
+test "encrypted: malformed_version_limits_and_null_bridge_behavior" {
+    let wb_zip: Vec<u8> = enct_sample_workbook(false)
+    let (valid_info, valid_sealed) = enct_build_agile_streams(
+        wb_zip.view_of(),
+        ENCT_PASSWORD,
+        128u64,
+        "SHA256",
+        8u32,
+    )
+
+    // A. Declared plaintext length > max_package_bytes -> DecryptError.TooLarge -> OpenError.PackageTooLarge
+    let tiny_policy: OpenPolicy = OpenPolicy {
+        package: PackageLimits { max_package_bytes: 64u64 },
+        xml: calc_xml.XmlLimits.default(),
+    }
+    let cfg_big: calc_ovba_api.MockOvbaConfig = enct_mock_config(valid_info.clone(), valid_sealed.clone())
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg_big) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), tiny_policy))
+            is .Err(.TooLarge { .. })
+        assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), tiny_policy, .Some(ENCT_PASSWORD)))
+            is .Err(.PackageTooLarge { .. })
+    }
+
+    // B. Unsupported EncryptionInfo version (5.5) -> DecryptError.Unsupported
+    let v55_info: Vec<u8> = []
+    v55_info.push_u16_le(5u16)
+    v55_info.push_u16_le(5u16)
+    v55_info.push_u32_le(0u32)
+    let cfg_v55: calc_ovba_api.MockOvbaConfig = enct_mock_config(move v55_info, valid_sealed.clone())
+    provide { calc_ovba_api.Mock(cfg_v55) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Err(.Unsupported { .. })
+    }
+
+    // C. Truncated EncryptedPackage (shorter than declared plaintext length) -> DecryptError.Unsupported
+    let short_sealed: Vec<u8> = std.slice.to_vec(valid_sealed.view_range(0u64, 24u64))
+    let cfg_short: calc_ovba_api.MockOvbaConfig = enct_mock_config(valid_info.clone(), move short_sealed)
+    provide { calc_ovba_api.Mock(cfg_short) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Err(.Unsupported { .. })
+    }
+
+    // D. Missing EncryptionInfo / EncryptedPackage streams -> .Ok(.None) (non-encrypted CFB)
+    let cfg_empty: calc_ovba_api.MockOvbaConfig = calc_ovba_api.mock_config_empty()
+    provide { ExternalPackageSource.None, calc_ovba_api.Mock(cfg_empty) } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .None, OpenPolicy.default()))
+            is .Ok(.None)
+        assert (try open_with_password(PackageSource.memory(enct_cfb_stub()), OpenPolicy.default(), .None))
+            is .Err(.LegacyWorkbook { .. })
+    }
+
+    // E. calc_ovba_api.Null: decrypt_package yields .Ok(.None), CFB open yields LegacyWorkbook,
+    //    while plain unencrypted ZIP workbook opens cleanly under Null.
+    provide { ExternalPackageSource.None, calc_ovba_api.Null } {
+        assert (try decrypt_package(enct_cfb_stub().view_of(), .Some(ENCT_PASSWORD), OpenPolicy.default()))
+            is .Ok(.None)
+        assert (try open(PackageSource.memory(enct_cfb_stub()), OpenPolicy.default()))
+            is .Err(.LegacyWorkbook { .. })
+        let .Ok(doc) = try open(PackageSource.memory(move wb_zip), OpenPolicy.default()) else {
+            assert false
+            return
+        }
+        enct_assert_sample_cells(doc)
+    }
+}
