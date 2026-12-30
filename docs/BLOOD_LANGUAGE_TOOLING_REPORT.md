@@ -3,10 +3,10 @@
 **Addressed To:** The Blood Language, Compiler, Runtime, Stdlib & Tooling Team (`anomalyco/blood`)  
 **From:** DNA Calc — BloodCell Edition (`DnaCalc/BloodCell`, MIT)  
 **Toolchain Evaluated:** `blood 0.0.25 (store vintage #e480e909)` on `x86_64` Linux (Ubuntu 24.04, `Intel Xeon Platinum 8581C @ 2.10GHz`, 4 vCPUs, KVM)  
-**Comparison Oracle:** Rust `DnaCalc` (`rustc 1.100.0 (0ef1bc386 2026-11-09)`, synced commit `77ec2d12ff138f566a396ca492e795b833f336f1`, strictly read-only, `DNACALC_DIRTY=0`)  
-**Campaign Scope:** Campaign 1 Complete (Chunks 0–5 pushed to `origin/main`: `cad54b3` → `9626787` → `c5372e5` → `aea8814` → `13b1350` → `dbd4625`)  
-**Report Date:** 2026-12-29  
-**Report Status:** Final Campaign 1 Baseline (Deliverable 1; Deliverable 3 will append Rust-resync lessons and post-optimization B1–B3 benchmark deltas)
+**Comparison Oracle:** Rust `DnaCalc` (`rustc 1.100.0 (0ef1bc386 2026-11-09)`, Campaign 1 baseline `77ec2d12ff`, resynced in Deliverables 2 & 2b to `487f6c21b10b0bd94f058cc0533047cc2b9bef87`, strictly read-only, `DNACALC_DIRTY=0`)  
+**Campaign Scope:** Campaign 1 Complete (Chunks 0–5: `cad54b3` → `dbd4625`) + Deliverables 2 & 2b (`+936`-commit resync to `487f6c21`) + Deliverable 3 (Post-Parity Performance & Hygiene Optimization Pass)  
+**Report Date:** 2026-12-29 (Updated 2026-12-30 with Deliverables 2, 2b & 3 Addendum)  
+**Report Status:** Final Campaign 1 Report + Post-Campaign-1 Resync & Optimization Addendum (see §5 and [`docs/benchmarks/post-campaign1-opt-profile.md`](benchmarks/post-campaign1-opt-profile.md))
 
 ---
 
@@ -251,6 +251,47 @@ Measured directly via `blood lint` across all 9 workspace packages (`270,346` LO
 
 ---
 
+## Section 5 — Post-Campaign-1 Addendum (2026-12-30): Rust Resync (Deliverables 2 & 2b) & Optimization Pass (Deliverable 3)
+
+Following Campaign 1 (`dbd4625`), we executed the two post-Chunk-5 follow-up phases against live upstream `DnaCalc/DnaCalc` `master` while holding **100.0% 0-ULP parity**, **`0` `unsafe` in `.blood`**, **`0` `std.Unsafe` outside `pkg/calc_ffi`**, and **`6/6` pure core packages at `caps: []`** (workspace scale now **`272` `.blood` files / `283,639` LOC**).
+
+### 5.1 Deliverables 2 & 2b — `+936`-Commit Resync (`77ec2d12` → `487f6c21`) & FFI Tooling Lessons
+
+- **Full Core Resync (`+936` Upstream Commits, `DNACALC_DIRTY=0`):** Synced all 8 Campaign 1 packages across `+900` commits (`77ec2d12` → `278a68fb`, 51/51 Must-Port items in `docs/design/rust-sync-77ec2d12-to-278a68fb.md`) plus `+36` catch-up commits (`278a68fb` → `487f6c21`, 16/16 Must-Port items in `docs/design/rust-sync-278a68fb-to-487f6c21.md`), strictly preserving all `6/6` Excel-exact fixes in [`docs/deviations/EXCEL_VS_RUST.md`](deviations/EXCEL_VS_RUST.md).
+- **`558/558` Intel Silicon Closure & Zero System `libm`:** Upgraded the Intel x87 float80 model (closing row `87` `EXP` `0x3fe9beba0a17700f` to **`558 / 558` vs. both Rust and live Intel silicon, `0` diffs**), updated Apple Silicon `DNA_PROCESSOR_DEFAULT` → `DNA_PROCESSOR_INTEL`, and eliminated all remaining production `std.f64.{sin,cos,tan,exp,ln,log,pow,min,max,clamp}` calls across `calc_value`/`calc_soft87`/`calc_func` (`0` system `libm` dependencies).
+- **New FFI Tooling Finding (`F10`) — `ld_flags` `-Wl,-z,nodelete` Preflight Rejection & `bc_pin_dso_nodelete` Workaround for `unload.c`:**
+  - *Observed constraint:* Upstream `calc-hosting-ffi/tests/unload.c` exercises `dlopen`/`dlclose` survival on `libdnacalc.so` (which Rust handles via `-Wl,-z,nodelete`). In Blood `v0.0.25`, adding `ld_flags: ["-Wl,-z,nodelete"]` to `pkg/calc_ffi/package.blood` is **rejected at preflight** by `--emit staticlib` (`T7`/`F7`), breaking dual `cdylib`+`staticlib` emission from one package.
+  - *Verified workaround:* Added a zero-export `static void __attribute__((constructor)) bc_pin_dso_nodelete(void)` in `pkg/calc_ffi/c/fpu_guard.c` (`#define _GNU_SOURCE` at line 1 + `<dlfcn.h>` guarded to `__APPLE__` or Linux `__GLIBC__ >= 2.34` where `dladdr`/`dlopen` reside in `libc` with zero `-ldl` dependency) that pins the DSO via `dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE)`. Result: verbatim upstream `unload.c` passes (`ended\n`, `EXIT=0`, `10/10 C11 PASS`) while preserving `0` external `libs`/`ld_flags` and **`51/51 dna_* + 5/5 dnacalc_rt_*` (`0` leaks)** on BOTH `libdnacalc.so` and `libdnacalc.a`.
+  - *Recommendation (`P1-6`):* Support target-scoped `cdylib_ld_flags` (ignored by `--emit staticlib`) or a native `@cdylib(nodelete: true)` manifest flag so DSO lifecycle flags do not break dual `cdylib`/`staticlib` packages.
+
+### 5.2 Deliverable 3 — Post-Parity Performance & Hygiene Optimization Pass (vs. Rust `487f6c21`)
+
+Targeting the exact bottlenecks identified in §2.2 (**R1**) and §4 (`ModelRoot.apply_in_place` + zero-alloc `hash_op_batch`, borrowed `FormulaInstance` + `EvalScratch.arena` reuse, P2/P4/P8 zero-allocation `over_ordinary_numbers`, P9 inline 3-cell `CellReads` + empty-spill fast path, zero-copy streaming `SheetCells.for_each_view_in` + `CellSumDirect.Live`, and P12 `WhatIfReader` row coalescing), all 14 parity-gate suites (`19/19` checks, `0` diffs), `318/318` native + `3/3` VM `calc_engine` tests, and `20,800` `plain_numbers_tests` pairs remained **100.0% 0-ULP PASS**. Full report: [`docs/benchmarks/post-campaign1-opt-profile.md`](benchmarks/post-campaign1-opt-profile.md).
+
+#### Idle-VM Head-to-Head Results (`blood profile --against`, 6× ABBA + 1 Warmup, `load 0.27/4`, `ck=verified` on all 18/18 ABBA pairs)
+
+| Workload | Pre-D3 BloodCell | Post-D3 BloodCell | Speedup (`Pre → Post`) | Rust `487f6c21` | Wall Ratio (`rival/blood`, 95% CI) | Allocs (`Pre → Post`) | Buf-Copies (`Pre → Post`) | BloodCell RSS (`Pre → Post`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **B1** (`10,000` static cells) | `396.74 ms` | **`235.82 ms`** | **`1.68×`** (`-40.6%`) | `86.37 ms` | `0.22x` → **`0.36x`** `[0.32..0.38]` | `1.19M` → **`423.1K`** (**`-64.4%`**) | `663.6K` → **`288.0K`** (**`-56.6%`**) | `91.6` → **`85.4 MiB`** (`-6.2 MiB`) |
+| **B2** (`500` `INDIRECT`s) | `76.72 ms` | **`57.11 ms`** | **`1.34×`** (`-25.6%`) | `26.50 ms` | `0.36x` → **`0.46x`** `[0.44..0.50]` | `272.1K` → **`180.3K`** (**`-33.7%`**) | `135.3K` → **`87.5K`** (**`-35.3%`**) | `29.6` → **`28.4 MiB`** (`-1.2 MiB`) |
+| **B3** (`1,000` running totals) | `220.28 ms` | **`112.69 ms`** | **`1.95×`** (`-48.8%`) | `67.77 ms` | `0.30x` → **`0.60x`** `[0.57..0.68]` | `178.8K` → **`96.1K`** (**`-46.3%`**) | `62.3K` → **`50.0K`** (**`-19.7%`**) | `22.7` → `23.3 MiB` (`+0.6 MiB`) |
+
+#### `blood bench pkg/calc_engine` Microbenchmark Deltas (`pre_d3` → `post_d3`, `--compare pre_d3` & `--compare chunk4`: `0` `BENCH_REGRESSION` alerts)
+
+| Benchmark | `pre_d3` Median | `post_d3` Median | Speedup | Allocs/iter (`pre → post`) | Buf-Copies/iter (`pre → post`) | Heap Bytes/iter (`pre → post`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `bench_b1_static_10k_leaf_edit` | `1,098 µs` | **`338 µs`** | **`3.24×`** | `10,944` → **`195`** (`-98.2%`) | `10,733` → **`34`** (`-99.7%`) | `2.94 MB` → **`1.08 MB`** (`-63.4%`) |
+| `bench_b1_static_10k_root_edit` | `138.84 ms` | **`53.42 ms`** | **`2.60×`** | `379,205` → **`2,451`** (**`-99.35%`**) | `180,664` → **`2`** (**`-99.999%`**) | `118.17 MB` → **`21.36 MB`** (`-81.9%`) |
+| `bench_b2_indirect_500_warm` | `7.00 ms` | **`5.80 ms`** | **`1.21×`** | `35,852` → **`26,628`** (`-25.7%`) | `19,681` → **`13,500`** (`-31.4%`) | `8.02 MB` → **`5.76 MB`** (`-28.2%`) |
+| `bench_b3_running_total_1000_a1` | `99.66 ms` | **`52.37 ms`** | **`1.90×`** | `67,316` → **`25,988`** (`-61.4%`) | `17,150` → **`11,002`** (`-35.8%`) | `419.59 MB` → **`6.33 MB`** (**`-98.49%`**, `66.3×` less) |
+| `bench_b3_running_total_1000_a1000` | `308 µs` | **`127 µs`** | **`2.42×`** | `1,391` → **`177`** (`-87.3%`) | `1,166` → **`13`** (`-98.9%`) | `1.15 MB` → **`122.9 KB`** (`-89.3%`) |
+
+- **`@budget(max_heap_allocs: 0)` Probes (`6/6 PASS`):** Doubled steady-state zero-allocation probes from `3/3` to **`6/6 PASS`** (`BLOOD_NO_VERDICT_CACHE=1 blood test pkg/calc_engine -k "budget:" --release`), statically enforcing `0` heap allocations on `over_ordinary_numbers_eval`, `ModelRoot.apply_in_place` existing numeric cell updates, and `NodeMeta.SoA` scans via `state.meta.get_view(i)`.
+- **`blood lint` Hygiene (`165 → 8` Advice, `95.2%` Reduction):** Resolved **100% of actionable advice** across all 9 packages (`0` errors, `0` warnings): `needless_clone` (`103 → 0`), `unused_needs` (`27 → 0`), `unmarked_copy` (`10 → 0`), `large_copy_struct` (`7 → 0`), `unused_fails` (`2 → 0`), `while_push_grow` (`1 → 0`), `lex_make_constructor` (`1 → 0`), and `bool_param_flag` (`12 → 6`). Only `8` Rust-mirrored public API items remain (`6` `bool_param_flag`, `1` `swappable_str_params`, `1` `lex_of_prefix`).
+- **New Bench Tooling Note (`T8` — `blood bench --compare` `ips` Auto-Scaling vs. `CHECKSUM_MISMATCH`):** When a benchmark accelerates `2–3×` and `blood bench` auto-doubles `ips` (`8 → 16` on `leaf_edit`, `16 → 32 → 64` on `a1000`), benchmarks that accumulate `acc` over `b.step()` emit `CHECKSUM_MISMATCH` against the slower baseline despite identical per-step results (confirmed `ck=verified` in `blood profile --against`). Pinning `ips` to the baseline's `ips` during `--compare` (or hashing a single step) would eliminate false checksum warnings on major speedups.
+
+---
+
 ## Appendix — Independent Verification & Scope Caveats
 
 ### Verification Commands (Reproducible From `/home/antigravity/DnaCalc/BloodCell`)
@@ -262,19 +303,28 @@ export BLOOD_NO_VERDICT_CACHE=1
 # 1. Toolchain & repository baseline
 blood --version          # blood 0.0.25 (store vintage #e480e909)
 rustc --version          # rustc 1.100.0 (0ef1bc386 2026-11-09)
-git log -n 6 --oneline   # cad54b3 .. dbd4625
+git -C "${DNACALC_ROOT:-../DnaCalc}" rev-parse HEAD  # 487f6c21b10b0bd94f058cc0533047cc2b9bef87
 
-# 2. Exact lint breakdown (0 errors, 0 warnings, 163 advice)
+# 2. Exact post-D3 lint breakdown (0 errors, 0 warnings, 8 API-constrained advice)
 blood lint 2>&1 | grep -oE '(error|warning|advice) lint\[[^]]+\]' | sort | uniq -c | sort -rn
 
-# 3. Inspect --emit-header findings (F4/F5)
-rg -n 'calc_ffi_DnaValue|blood_cfn_t|dna_from_utf8|dna_define' target/blood/dnacalc_blood.h
+# 3. Verify 6/6 @budget(max_heap_allocs: 0) probes & blood bench comparison
+blood test pkg/calc_engine -k "budget:" --release --timeout 240
+blood bench pkg/calc_engine --compare pre_d3
 
-# 4. Full uncached Campaign 1 gate (23/23 PASS)
+# 4. Idle-VM head-to-head profile (ck=verified, no --no-checksum)
+for w in b1 b2 b3; do
+  blood profile --bin target/blood/parity_driver \
+    --against "target/rust-oracle/release/parity-driver-rust bench-engine --workload $w" \
+    --runs 6 --warmup 1 -- bench-engine --workload "$w"
+done
+
+# 5. Inspect --emit-header findings (F4/F5) & full uncached parity gate
+rg -n 'calc_ffi_DnaValue|blood_cfn_t|dna_from_utf8|dna_define' target/blood/dnacalc_blood.h
 ./tools/parity-gate --milestone chunk5
 ```
 
 ### Scope Caveats
 
-1. **Host Architecture:** All live executions ran on `x86_64` Linux (Ubuntu 24.04, `Intel Xeon Platinum 8581C`, KVM without PMU hardware counters). Windows (`_WIN32` `SwitchToThread()`, `--emit cdylib`) and `aarch64` (`calc_soft87`, non-x86 `fpu_guard.c` no-op) portability constraints (`L7`, `F7`, `F9`) were verified via compiler target rules (`targets.blood:336-354`) and source inspection rather than native execution on those hosts.
-2. **Living Document:** Deliverable 1 captures the complete Campaign 1 baseline synced to Rust `DnaCalc` @ `77ec2d12ff`. Deliverable 3 will append a dated addendum recording Deliverable 2 Rust-resync workflow findings (`77ec2d12` → latest `origin/master`) and post-optimization idle-VM B1–B3 `blood profile --against` / `blood bench --compare` deltas.
+1. **Host Architecture:** All live executions ran on `x86_64` Linux (Ubuntu 24.04, `Intel Xeon Platinum 8581C`, KVM without PMU hardware counters). Windows (`_WIN32` `SwitchToThread()`, `--emit cdylib`) and `aarch64` (`calc_soft87`, Apple Silicon `DNA_PROCESSOR_INTEL` default, non-x86 `fpu_guard.c` no-op) portability constraints (`L7`, `F7`, `F9`, `F10`) were verified via compiler target rules (`targets.blood:336-354`) and source inspection rather than native execution on those hosts.
+2. **Document History:** Sections 1–4 preserve the verified Campaign 1 baseline synced to Rust `DnaCalc` @ `77ec2d12ff` intact. Section 5 records the completed post-Campaign-1 Deliverables 2 & 2b (`+936`-commit resync to `487f6c21`) and Deliverable 3 optimization & hygiene pass (detailed verbatim in [`docs/benchmarks/post-campaign1-opt-profile.md`](benchmarks/post-campaign1-opt-profile.md)).

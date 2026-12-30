@@ -1,0 +1,567 @@
+namespace calc_fml
+
+// ---------------------------------------------------------------------------
+// P8 Direct Ordinary-Numbers Evaluation Fast Path
+// Ported faithfully from $DNACALC_ROOT/crates/calc-fml/src/eval/numbers.rs
+// Preserves:
+//   - P8 Subnormal Guardrail (numbers.rs:166): IF rejects subnormal conditions
+//   - P8 Addendum (7b845bb04): is_over_numbers requires name_bindings.is_empty()
+//   - Zero heap allocations: fixed [f64; 8] + [Option<CellKey>; 8] stack slots
+// ---------------------------------------------------------------------------
+
+/// Maximum operand stack depth handled by the direct ordinary-numbers path.
+priv const NUM_OPERANDS: u64 = 8u64
+
+/// Catalogue `FunctionId.raw` of `IF` (`family = 5, member = 1`).
+priv const NUM_IF_ID: u32 = 327681u32
+
+/// Stack-allocated operand slots: each is an immediate number or a deferred single cell to read
+/// on demand in exact evaluation order.
+priv struct NumOperands {
+    pub held: [f64; 8]
+    pub cells: [Option<calc_value.CellKey>; 8]
+    pub count: u64
+}
+
+priv fn NumOperands.new() -> NumOperands {
+    NumOperands {
+        held: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        cells: [.None, .None, .None, .None, .None, .None, .None, .None],
+        count: 0u64,
+    }
+}
+
+priv fn NumOperands.push(mut ops: NumOperands, number: f64, cell: Option<calc_value.CellKey>) {
+    ops.held[ops.count] = number
+    ops.cells[ops.count] = cell
+    ops.count = ops.count + 1u64
+}
+
+priv fn NumOperands.replace(mut ops: NumOperands, drop_count: u64, number: f64) {
+    ops.count = ops.count - drop_count
+    ops.push(number, .None)
+}
+
+/// Resolves any deferred cell reads in the top `n` operands in exact left-to-right order.
+/// Returns `false` if any referenced cell does not supply an ordinary number.
+priv fn num_operands_materialize(
+    mut ops: NumOperands,
+    n: u64,
+    number: calc_value.CellKey -> Option<f64>,
+) -> bool {
+    if ops.count < n {
+        return false
+    }
+    let start: u64 = ops.count - n
+    let i: u64 = start
+    while i < ops.count {
+        match ops.cells[i] {
+            .Some(cell) => {
+                ops.cells[i] = .None
+                match number(cell) {
+                    .Some(v) => ops.held[i] = v
+                    .None => return false
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether `block`, begun with `held_in` operands on the stack, needs only ordinary numbers and
+/// yields one (or, when `truth` is true, a comparison's boolean answer as its last step).
+priv fn plan_block_over_numbers(
+    p: CompiledPlan,
+    block_idx: u64,
+    held_in: u64,
+    truth: bool,
+) -> bool {
+    if block_idx >= p.blocks.len() {
+        return false
+    }
+    let block: [Instruction] = p.blocks[block_idx].view_of()
+    let len: u64 = block.len()
+    let held: u64 = held_in
+    let at: u64 = 0u64
+    while at < len {
+        let insn: view Instruction = block[at]
+        at = at + 1u64
+        match insn {
+            .Reference { .. } | .Literal { value: .Number { .. } } => {
+                held = held + 1u64
+            }
+            .Literal { value: .Logical { .. } } => {
+                let next_ok: bool = if at < len {
+                    match block[at] {
+                        .Call { target, argc: 2u64, .. } => target.ends_with_a_logical()
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if !next_ok {
+                    return false
+                }
+                held = held + 1u64
+            }
+            .Call { target, argc, retain, .. } => {
+                if target.takes_ordinary_numbers(argc) {
+                    held = held + 1u64
+                    if !retain {
+                        if held < argc {
+                            return false
+                        }
+                        held = held - argc
+                    }
+                } else if argc == 2u64 && !retain && target.is_comparison() && truth && at == len {
+                    if held < 1u64 {
+                        return false
+                    }
+                    held = held - 1u64
+                } else {
+                    return false
+                }
+            }
+            .LazyCall { target, first_block, argc: 3u64, .. } => {
+                if target.id().raw != NUM_IF_ID {
+                    return false
+                }
+                if !plan_block_over_numbers(p, first_block, held, true)
+                    || !plan_block_over_numbers(p, first_block + 1u64, held, false)
+                    || !plan_block_over_numbers(p, first_block + 2u64, held, false)
+                {
+                    return false
+                }
+                held = held + 1u64
+            }
+            .NearZeroGuard { skip } => {
+                if held < 2u64 {
+                    return false
+                }
+                held = held - 2u64
+                at = at + skip
+            }
+            _ => return false
+        }
+        if held > NUM_OPERANDS {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes whether `p` qualifies for `FormulaInstance.over_ordinary_numbers`.
+/// Single-literal formulas are excluded (their value is held as written), and formulas with
+/// any defined-name binding are excluded (`p.name_bindings.is_empty()` per P8 addendum `7b845bb04`)
+/// so `=MAX(Region)` never skips name-lookup reporting.
+pub fn CompiledPlan.is_over_numbers(p: CompiledPlan) -> bool {
+    if !p.name_bindings.is_empty() || p.blocks.is_empty() {
+        return false
+    }
+    let root: [Instruction] = p.blocks[0u64].view_of()
+    if root.len() == 1u64 {
+        if root[0u64] is .Literal { .. } {
+            return false
+        }
+    }
+    plan_block_over_numbers(p, 0u64, 0u64, true)
+}
+
+/// Whether `FormulaInstance.over_ordinary_numbers` can answer for this compiled plan.
+pub fn CompiledPlan.over_numbers(p: CompiledPlan) -> bool {
+    p.over_numbers
+}
+
+/// Executes bytecode block `block_idx` directly over `ops`, leaving one additional operand
+/// (a number, or `1.0`/`0.0` for a trailing comparison). Returns `false` to fall back to the VM.
+priv fn instance_block_of_numbers(
+    inst: FormulaInstance,
+    block_idx: u64,
+    mode: calc_value.NumericMode,
+    mut ops: NumOperands,
+    number: calc_value.CellKey -> Option<f64>,
+) -> bool needs { calc_soft87.Fpu } {
+    let block: [Instruction] = inst.plan.blocks[block_idx].view_of()
+    let len: u64 = block.len()
+    let at: u64 = 0u64
+    while at < len {
+        let insn: view Instruction = block[at]
+        at = at + 1u64
+        match insn {
+            .Reference { index } => {
+                match inst.areas[index] {
+                    .Ok(area) => {
+                        if area.first() != area.last() {
+                            return false
+                        }
+                        ops.push(0.0, .Some(area.first()))
+                    }
+                    .Err(_) => return false
+                }
+            }
+            .Literal { value: .Number { bits } } => {
+                ops.push(std.f64.from_bits(bits), .None)
+            }
+            .Literal { value: .Logical { value: truth } } => {
+                ops.push(if truth { 1.0 } else { 0.0 }, .None)
+            }
+            .Call { target, argc, retain, .. } => {
+                if !num_operands_materialize(mut ops, argc, number) {
+                    return false
+                }
+                let start: u64 = ops.count - argc
+                let given: [f64] = ops.held[start..ops.count]
+                let answer: f64 = match target.of_ordinary_numbers(given, mode) {
+                    .Some(v) => v
+                    .None => {
+                        if argc == 2u64 && target.is_comparison() {
+                            match target.compares_ordinary_numbers(given[0u64], given[1u64], mode) {
+                                .Some(b) => if b { 1.0 } else { 0.0 }
+                                .None => return false
+                            }
+                        } else {
+                            match target.kernel_of_ordinary_numbers(given, mode) {
+                                .Some(v) => v
+                                .None => return false
+                            }
+                        }
+                    }
+                }
+                ops.replace(if retain { 0u64 } else { argc }, answer)
+            }
+            // IF: evaluate condition, reject subnormals (numbers.rs:166), then evaluate taken branch.
+            .LazyCall { first_block, .. } => {
+                if !instance_block_of_numbers(inst, first_block, mode, mut ops, number) {
+                    return false
+                }
+                if !num_operands_materialize(mut ops, 1u64, number) {
+                    return false
+                }
+                let condition: f64 = ops.held[ops.count - 1u64]
+                // P8 Subnormal Guardrail (numbers.rs:166): subnormals below 2^-1026 count as 0 in IF.
+                if calc_soft87.f64_is_subnormal(condition) {
+                    return false
+                }
+                let taken: u64 = if condition != 0.0 { 1u64 } else { 2u64 }
+                ops.count = ops.count - 1u64
+                if !instance_block_of_numbers(inst, first_block + taken, mode, mut ops, number) {
+                    return false
+                }
+            }
+            // Final-sum near-zero guard: [left, right, sum] are on top of the stack.
+            .NearZeroGuard { skip } => {
+                if !num_operands_materialize(mut ops, 3u64, number) {
+                    return false
+                }
+                let left: f64 = ops.held[ops.count - 3u64]
+                let sum: f64 = ops.held[ops.count - 1u64]
+                ops.replace(3u64, calc_soft87.adjust_final_sum(left, sum))
+                at = at + skip
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Evaluates `inst` directly over single cells holding ordinary numbers with zero heap allocations.
+/// Calls `number(cell)` in exact VM evaluation order; returns `.None` whenever the formula or any
+/// cell/intermediate requires the general VM (`evaluate`).
+pub fn FormulaInstance.over_ordinary_numbers(
+    inst: FormulaInstance,
+    mode: calc_value.NumericMode,
+    number: calc_value.CellKey -> Option<f64>,
+) -> Option<calc_value.CalcValue> needs { calc_soft87.Fpu } {
+    if !inst.plan.over_numbers {
+        return .None
+    }
+    let ops: NumOperands = NumOperands.new()
+    if !instance_block_of_numbers(inst, 0u64, mode, mut ops, number) {
+        return .None
+    }
+    if !num_operands_materialize(mut ops, 1u64, number) {
+        return .None
+    }
+    let answer: f64 = ops.held[ops.count - 1u64]
+    let root: [Instruction] = inst.plan.blocks[0u64].view_of()
+    let compared: bool = if !root.is_empty() {
+        match root[root.len() - 1u64] {
+            .Call { target, .. } => target.is_comparison()
+            _ => false
+        }
+    } else {
+        false
+    }
+    if compared {
+        .Some(calc_value.CalcValue.logical(answer != 0.0))
+    } else {
+        .Some(calc_value.CalcValue.number(answer))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential & Zero-Allocation Unit Tests (P8 + P8 Addendum + Subnormal Guard)
+// ---------------------------------------------------------------------------
+
+priv struct NumTestSheet {
+    pub sheet: calc_value.SheetId
+    pub a1: calc_value.CalcValue
+    pub b1: calc_value.CalcValue
+    pub c1: calc_value.CalcValue
+}
+
+priv fn num_test_cell_at(s: NumTestSheet, key: calc_value.CellKey) -> calc_value.CalcValue {
+    if key.sheet() == s.sheet && key.row() == 1u32 {
+        if key.column() == 1u32 { return s.a1.clone() }
+        if key.column() == 2u32 { return s.b1.clone() }
+        if key.column() == 3u32 { return s.c1.clone() }
+    }
+    calc_value.CalcValue.empty()
+}
+
+priv fn num_test_plain_f64(s: NumTestSheet, key: calc_value.CellKey) -> Option<f64> {
+    let v: calc_value.CalcValue = num_test_cell_at(s, key)
+    if v.is_plain() { v.as_number() } else { .None }
+}
+
+priv layer NumTestReader(s: view NumTestSheet): SheetRead {
+    fn read_cell(_req: ReadRequest, cell: calc_value.CellKey) -> CellReadOutcome fails { EvalWait } {
+        let v: calc_value.CalcValue = num_test_cell_at(s, cell)
+        if v.is_empty() { .Blank } else { .Value { value: move v } }
+    }
+    fn read_area(_req: ReadRequest, area: calc_value.GridArea) -> AreaReadOutcome fails { EvalWait } {
+        let entries: Vec<calc_func.CellEntry> = []
+        let r: u32 = area.first().row()
+        while r <= area.last().row() {
+            let c: u32 = area.first().column()
+            while c <= area.last().column() {
+                let k: calc_value.CellKey = try {
+                    calc_value.CellKey.new(area.sheet(), r, c)?
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => area.first()
+                }
+                let v: calc_value.CalcValue = num_test_cell_at(s, k)
+                if !v.is_empty() {
+                    entries.push(calc_func.CellEntry { key: k, value: move v })
+                }
+                c = c + 1u32
+            }
+            r = r + 1u32
+        }
+        .Entries { entries: move entries }
+    }
+    fn read_area_lazily(_req: ReadRequest, area: calc_value.GridArea) -> LazyAreaReadOutcome {
+        .Contract { error: ReadContractError { area, covered: 0u64 } }
+    }
+    fn read_fact(_fact: FactRead) {}
+    fn spill_extent(_anchor: calc_value.CellKey) -> SpillExtent fails { EvalWait } { .NotModelled }
+    fn is_dynamic_array(_anchor: calc_value.CellKey) -> Option<bool> { .None }
+    fn subtotal_exclusions(_area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> { .None }
+    fn search_line(_req: ReadRequest, _a: calc_value.GridArea, _k: calc_func.ExactLookupKey, _f: bool) -> Option<LineSearch> { .None }
+    fn shared_sum(_req: ReadRequest, _a: calc_value.GridArea) -> Option<AreaSum> { .None }
+    fn keep_sum(_a: calc_value.GridArea, _s: AreaSum) {}
+    fn rows_hold_a_cell(_sh: calc_value.SheetId, _f: u32, _l: u32) -> Option<bool> { .None }
+    fn can_reuse_reads() -> bool { true }
+    fn pending_producer(_at: calc_value.CellKey) -> bool { false }
+    fn provisional_argument_pending(_r: calc_value.ReferenceLike) -> bool { false }
+    fn provisional_observation_pending(_r: calc_value.ReferenceLike) -> bool { false }
+}
+
+priv fn num_test_val_bits_eq(a: calc_value.CalcValue, b: calc_value.CalcValue) -> bool {
+    match (a.as_number(), b.as_number()) {
+        (.Some(na), .Some(nb)) => {
+            a.is_plain() == b.is_plain() && std.f64.to_bits(na) == std.f64.to_bits(nb)
+        }
+        _ => a == b
+    }
+}
+
+priv layer NumTestRegionCatalog(sheet: calc_value.SheetId): ReferenceCatalog {
+    fn is_present() -> bool { true }
+    fn sheet_named(name: str) -> Option<calc_value.SheetId> {
+        if name == "S" { .Some(sheet) } else { .None }
+    }
+    fn defined_name(name: str, _scope: NameScope) -> NameDefinition {
+        if name == "Region" {
+            .Formula { text: "=A1" }
+        } else {
+            .Unknown
+        }
+    }
+    fn name_binding(
+        name: str,
+        _scope: NameScope,
+        parent: Option<calc_value.NameId>,
+    ) -> Option<NameBindingProof> {
+        if name == "Region" {
+            let bn: BoundName = BoundName {
+                id: calc_value.NameId.from_parts(1u32, 0u32),
+                version: 1u64,
+                scope: .Workbook,
+            }
+            .Some(NameBindingProof {
+                resolved: .Some(bn),
+                probes: [],
+                parent,
+            })
+        } else {
+            .None
+        }
+    }
+    fn table(_name: str) -> TableLookup { .Unknown }
+    fn table_containing(_cell: calc_value.CellKey) -> TableLookup { .Unknown }
+    fn sheet_span(_first: calc_value.SheetId, _last: calc_value.SheetId) -> Option<Vec<calc_value.SheetId>> { .None }
+    fn unknown_calls_are_names() -> bool { false }
+    fn workbook_name() -> Option<str> { .None }
+    fn external_sheet(_book: ExternalBookRef, _sheet: str) -> Option<calc_value.SheetId> { .None }
+    fn external_function_target(_book: ExternalBookRef) -> Option<str> { .None }
+    fn external_name(_book: ExternalBookRef, _sheet: Option<str>, _name: str) -> Option<str> { .None }
+    fn cell_formula(_cell: calc_value.CellKey) -> Option<CellFormula> { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn num_budget_eval_probe(inst: FormulaInstance, a: f64, b: f64, sheet: calc_value.SheetId) -> Option<calc_value.CalcValue> needs { calc_soft87.Fpu } {
+    inst.over_ordinary_numbers(.Fast, { key =>
+        if key.sheet() == sheet && key.row() == 1u32 {
+            if key.column() == 1u32 { .Some(a) }
+            else if key.column() == 2u32 { .Some(b) }
+            else { .None }
+        } else {
+            .None
+        }
+    })
+}
+
+test "over_ordinary_numbers_differential_bit_exact_and_guardrails" {
+    let sheet: calc_value.SheetId = calc_value.SheetId.from_parts(1u32, 0u32)
+    let anchor: FormulaAnchor = FormulaAnchor.new(sheet, 1u32, 5u32)
+    // 26 formulas matching Rust plain_numbers.rs (over A1, B1, C1).
+    let formulas: [str; 26] = [
+        "=A1+B1", "=A1-B1", "=A1*B1", "=A1/B1", "=-A1", "=A1%", "=A1+B1*C1",
+        "=(A1-B1)-C1", "=A1-B1-C1+A1", "=MAX(0,A1-B1)", "=MIN(A1,B1,C1)", "=A1",
+        "=A1>B1", "=A1=B1", "=IF(A1>B1,A1-B1,0)", "=IF(A1,B1,C1)",
+        "=IF(A1>=B1,IF(B1<>C1,1,A1),C1)*2", "=ROUND(A1*1.15,2)", "=ROUND(A1,B1)",
+        "=ROUNDDOWN(A1/7,1)", "=INT(A1)+ROUNDUP(B1,0)", "=EXP(A1/1000)*B1",
+        "=LN(A1)+SQRT(B1)", "=A1^2+B1^-1", "=_xlfn.NORM.S.DIST(A1/100,TRUE)",
+        "=MOD(A1,B1)+ABS(C1)",
+    ]
+    let cases: [(calc_value.CalcValue, calc_value.CalcValue, calc_value.CalcValue); 12] = [
+        (calc_value.CalcValue.number(10.5), calc_value.CalcValue.number(3.25), calc_value.CalcValue.number(2.0)),
+        (calc_value.CalcValue.number(0.0), calc_value.CalcValue.number(-0.0), calc_value.CalcValue.number(1.0)),
+        (calc_value.CalcValue.number(1.0), calc_value.CalcValue.number(1.0 + 1e-15), calc_value.CalcValue.number(0.5)),
+        (calc_value.CalcValue.number(0.1), calc_value.CalcValue.number(0.2), calc_value.CalcValue.number(0.3)),
+        (calc_value.CalcValue.number(1e308), calc_value.CalcValue.number(-1e308), calc_value.CalcValue.number(2.0)),
+        // Subnormals: below 2^-1026 (5e-324) and above 2^-1026 (2e-308).
+        (calc_value.CalcValue.number(5e-324), calc_value.CalcValue.number(7.0), calc_value.CalcValue.number(9.0)),
+        (calc_value.CalcValue.number(std.f64.from_bits(0x0001_0000_0000_0000u64)), calc_value.CalcValue.number(7.0), calc_value.CalcValue.number(9.0)),
+        (calc_value.CalcValue.number(9_007_199_254_740_993.0), calc_value.CalcValue.number(0.5), calc_value.CalcValue.number(-4.25)),
+        // Non-numeric fallbacks: blank, text, logical, error.
+        (calc_value.CalcValue.empty(), calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(3.0)),
+        (calc_value.CalcValue.text(calc_value.ExcelText.from_interop_assignment("7")), calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(3.0)),
+        (calc_value.CalcValue.logical(true), calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(3.0)),
+        (calc_value.CalcValue.error(.NA), calc_value.CalcValue.number(2.0), calc_value.CalcValue.number(3.0)),
+    ]
+
+    provide { calc_soft87.SoftAmdFpu, DefaultEvalServices } {
+        let direct_hits: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < 26u64 {
+            let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(formulas[fi])
+            let plan: CompiledPlan = match compile(tree, anchor, .Dynamic) {
+                .Ok(p) => p
+                .Err(_) => { assert false; return }
+            }
+            assert plan.over_numbers()
+            let inst: FormulaInstance = instantiate(plan, anchor)
+            let ci: u64 = 0u64
+            while ci < 12u64 {
+                let s: NumTestSheet = NumTestSheet {
+                    sheet,
+                    a1: cases[ci].0.clone(),
+                    b1: cases[ci].1.clone(),
+                    c1: cases[ci].2.clone(),
+                }
+                let direct_opt: Option<calc_value.CalcValue> = inst.over_ordinary_numbers(.Fast, { k =>
+                    num_test_plain_f64(s, k)
+                })
+                match direct_opt {
+                    .Some(direct_val) => {
+                        direct_hits = direct_hits + 1u64
+                        let scratch: EvalScratch = EvalScratch.new()
+                        let ctx: FormulaEvaluationContext = FormulaEvaluationContext.new(.Fast, .None, READ_REQUEST_DEPENDENCY)
+                        let vm_val: calc_value.CalcValue = provide {
+                            NumTestReader(s),
+                        } {
+                            match try { evaluate(inst, mut scratch, ctx)? } catch { EvalWait { .. } => .Err(not_modelled("wait")) } {
+                                .Ok(v) => v
+                                .Err(_) => { assert false; calc_value.CalcValue.empty() }
+                            }
+                        }
+                        if !num_test_val_bits_eq(direct_val, vm_val) {
+                            dbg("MISMATCH ${formulas[fi]} case=${ci} direct=${direct_val} vm=${vm_val}")
+                            assert false
+                        }
+                    }
+                    .None => {}
+                }
+                ci = ci + 1u64
+            }
+            fi = fi + 1u64
+        }
+        assert direct_hits > 100u64
+
+        // P8 Subnormal Guardrail: IF(A1, B1, C1) with subnormal A1 MUST return .None!
+        let if_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=IF(A1,B1,C1)"), anchor, .Dynamic) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert if_plan.over_numbers()
+        let if_inst: FormulaInstance = instantiate(if_plan, anchor)
+        let sub_lo: f64 = 5e-324
+        let sub_hi: f64 = std.f64.from_bits(0x0001_0000_0000_0000u64)
+        assert if_inst.over_ordinary_numbers(.Fast, { k =>
+            if k.column() == 1u32 { .Some(sub_lo) } else { .Some(1.0) }
+        }) is .None
+        assert if_inst.over_ordinary_numbers(.Fast, { k =>
+            if k.column() == 1u32 { .Some(sub_hi) } else { .Some(1.0) }
+        }) is .None
+
+        // Single-literal formula exclusion (=42 -> over_numbers == false).
+        let lit_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=42"), anchor, .Dynamic) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert !lit_plan.over_numbers()
+
+        // NumericMode.Exact returns .None on arithmetic.
+        let add_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=A1+B1"), anchor, .Dynamic) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        let add_inst: FormulaInstance = instantiate(add_plan, anchor)
+        let exact_target: calc_value.NumericTargetId = match calc_value.NumericTargetId.new("excel", "16", "x86_64", "win") {
+            .Some(t) => t
+            .None => { assert false; return }
+        }
+        assert add_inst.over_ordinary_numbers(.Exact { target: move exact_target }, { _k => .Some(1.0) }) is .None
+
+        // Zero-allocation budget proof on warmed over_ordinary_numbers!
+        let probe_res: Option<calc_value.CalcValue> = num_budget_eval_probe(add_inst, 12.5, 7.5, sheet)
+        assert probe_res == .Some(calc_value.CalcValue.number(20.0))
+    }
+
+    // P8 Addendum (7b845bb04): =MAX(Region) has name_bindings => is_over_numbers() MUST be false!
+    provide { calc_soft87.SoftAmdFpu, NumTestRegionCatalog(sheet) } {
+        let reg_plan: CompiledPlan = match compile(calc_syntax.parse_formula("=MAX(Region)"), anchor, .Dynamic) {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert !reg_plan.name_bindings.is_empty()
+        assert !reg_plan.is_over_numbers()
+        assert !reg_plan.over_numbers()
+    }
+}

@@ -633,6 +633,31 @@ pub fn SheetCells.for_each_in<E>(
     }
 }
 
+/// Visits every occupied cell in `area` in exact row-major order by read-borrow with zero
+/// `CellInput` cloning and zero intermediate `Vec` allocation. Stops immediately if `f` returns
+/// `false`.
+pub fn SheetCells.for_each_view_in(
+    s: SheetCells,
+    area: calc_value.GridArea,
+    f: (calc_value.CellKey, CellInput) -> bool,
+) -> bool {
+    try {
+        s.cells.for_each_range(
+            .Included { value: area.first() },
+            .Included { value: area.last() },
+        ) { at, input =>
+            if area.contains(at) {
+                if !f(at, input) {
+                    fail CellFound {}
+                }
+            }
+        }
+        true
+    } catch {
+        CellFound {} => false
+    }
+}
+
 /// Returns every occupied cell in `area` in exact row-major order.
 pub fn SheetCells.cells_in(
     s: SheetCells,
@@ -1468,10 +1493,58 @@ priv fn mix_edition(parent: u64, salt: u64) -> u64 {
     if z == parent || z == 0u64 { parent + 1u64 } else { z }
 }
 
+priv fn hash_mix_u64(h: u64, x: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ x, 0x9E37_79B9_7F4A_7C15u64)
+}
+
 priv fn hash_op_batch(batch: OpBatch) -> u64 {
-    let s: str = ""
-    std.Show.show(batch, mut s)
-    std.Hash.hash(s)
+    let h: u64 = hash_mix_u64(0xCBF2_9CE4_8422_2325u64, batch.base.get())
+    h = hash_mix_u64(h, batch.operations.len())
+    let i: u64 = 0u64
+    while i < batch.operations.len() {
+        let op: view WorkbookOp = batch.operations[i]
+        match op {
+            .SetCell { at, input } => {
+                h = hash_mix_u64(h, 1u64)
+                h = hash_mix_u64(h, std.Hash.hash(at))
+                match input {
+                    .Number { value } => {
+                        h = hash_mix_u64(h, 11u64)
+                        h = hash_mix_u64(h, value.to_bits())
+                    }
+                    .Logical { value } => {
+                        h = hash_mix_u64(h, 12u64)
+                        h = hash_mix_u64(h, if value { 1u64 } else { 0u64 })
+                    }
+                    .Error { code } => {
+                        h = hash_mix_u64(h, 13u64)
+                        h = hash_mix_u64(h, std.Hash.hash(code))
+                    }
+                    .Text { value } => {
+                        h = hash_mix_u64(h, 14u64)
+                        h = hash_mix_u64(h, std.Hash.hash(value.text()))
+                    }
+                    .Formula { value } => {
+                        h = hash_mix_u64(h, 15u64)
+                        h = hash_mix_u64(h, std.Hash.hash(value.text()))
+                        h = hash_mix_u64(h, std.Hash.hash(value.form))
+                        h = hash_mix_u64(h, if value.explicit_form { 1u64 } else { 0u64 })
+                    }
+                }
+            }
+            .Clear { area } => {
+                h = hash_mix_u64(h, 2u64)
+                h = hash_mix_u64(h, std.Hash.hash(area))
+            }
+            _ => {
+                let s: str = ""
+                std.Show.show(op, mut s)
+                h = hash_mix_u64(h, std.Hash.hash(s))
+            }
+        }
+        i = i + 1u64
+    }
+    h
 }
 
 /// Restores `earlier` as the next revision in the same lineage (undo for structural edits).
@@ -1797,6 +1870,390 @@ pub fn ModelRoot.apply(r: ModelRoot, batch: OpBatch) -> ModelRoot fails { ApplyE
     next.revision = next_rev
     next.edition = mix_edition(r.edition, hash_op_batch(batch))
     next
+}
+
+/// Atomically applies a non-structural `OpBatch` to `mut r` in place without cloning the
+/// entire workbook (`SheetCells` BTreeMaps / `FormulaText`s). Validates every fallible
+/// operation before mutating `r`, guaranteeing `r` is completely unchanged on `ApplyError`.
+/// Keeps `ModelRoot.apply(r, batch)` intact for immutable snapshot callers.
+pub fn ModelRoot.apply_in_place(mut r: ModelRoot, batch: OpBatch) fails { ApplyError } {
+    if batch.base != r.revision {
+        fail .StaleBase { batch: batch.base, root: r.revision }
+    }
+    let .Some(next_rev) = r.revision.checked_next() else {
+        fail .RevisionExhausted
+    }
+
+    let n_ops: u64 = batch.operations.len()
+    // Ultra-fast zero-allocation path: all operations are `.SetCell` and no array/data-table/
+    // hidden-default/unloaded metadata needs updating.
+    let simple_set_only: bool = r.definitions.arrays_is_empty()
+        && r.definitions.data_tables_view().is_empty()
+        && !r.definitions.has_rows_hidden_by_default()
+        && r.definitions.unloaded_is_empty()
+    if simple_set_only {
+        let vi: u64 = 0u64
+        while vi < n_ops {
+            match batch.operations[vi] {
+                .SetCell { at, .. } => {
+                    let _sidx: u64 = r.require_sheet_op(vi, at.sheet())?
+                }
+                _ => {
+                    simple_set_only = false
+                    break
+                }
+            }
+            vi = vi + 1u64
+        }
+        if simple_set_only {
+            let edition_hash: u64 = hash_op_batch(batch)
+            let mi: u64 = 0u64
+            while mi < n_ops {
+                match batch.operations[mi] {
+                    .SetCell { at, input } => {
+                        let sidx: u64 = r.require_sheet_op(mi, at.sheet())?
+                        r.sheet_cells[sidx].set(at, input.clone())
+                    }
+                    _ => {}
+                }
+                mi = mi + 1u64
+            }
+            r.revision = next_rev
+            r.edition = mix_edition(r.edition, edition_hash)
+            return
+        }
+    }
+
+    // Phase 1: Pure validation (zero mutation of `r` on any `ApplyError`).
+    let has_name_ops: bool = false
+    let scan_i: u64 = 0u64
+    while scan_i < n_ops {
+        match batch.operations[scan_i] {
+            .SetNameFormula { .. } | .RemoveName { .. } | .RestoreNames { .. } => {
+                has_name_ops = true
+                break
+            }
+            _ => {}
+        }
+        scan_i = scan_i + 1u64
+    }
+    let sim_names: Option<NameTable> = if has_name_ops {
+        .Some(r.definitions.names.clone())
+    } else {
+        .None
+    }
+
+    let op_v: u64 = 0u64
+    while op_v < n_ops {
+        let op: view WorkbookOp = batch.operations[op_v]
+        match op {
+            .EditAxis { .. } => fail .AxisEdit { operation: op_v }
+            .EditSheet { .. } => fail .SheetEdit { operation: op_v }
+            .SetCell { at, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, at.sheet())?
+            }
+            .Clear { area } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, area.sheet())?
+            }
+            .SetArray { array, input } => {
+                if !input.is_formula() {
+                    fail .ArrayInput { operation: op_v }
+                }
+                let entered: ArrayFormula = r.array_entered(array)
+                let area: calc_value.GridArea = entered.area()
+                let _sidx: u64 = r.require_sheet_op(op_v, area.sheet())?
+                let existing_meeting: Vec<ArrayFormula> = r.definitions.arrays_meeting(area)
+                let ei: u64 = 0u64
+                while ei < existing_meeting.len() {
+                    let existing: ArrayFormula = existing_meeting[ei]
+                    if existing.kind() == .Legacy && !area.contains(existing.anchor()) {
+                        fail .ArrayOverlap { operation: op_v, anchor: existing.anchor() }
+                    }
+                    ei = ei + 1u64
+                }
+            }
+            .ClearArray { anchor } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, anchor.sheet())?
+            }
+            .SetDataTable { table } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, table.area().sheet())?
+            }
+            .ClearDataTable { area } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, area.sheet())?
+            }
+            .SetNameFormula { name, scope, formula } => {
+                match scope {
+                    .Sheet { sheet } => {
+                        let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+                    }
+                    .Workbook => {}
+                }
+                match std.mem.take<Option<NameTable>>(mut sim_names) {
+                    .Some(sn) => {
+                        if formula is .None {
+                            if sn.lookup(scope, name) is .None {
+                                fail .UnknownName { operation: op_v }
+                            }
+                        }
+                        let _ch: bool = sn.set_formula(scope, name, formula)
+                        sim_names = .Some(move sn)
+                    }
+                    .None => {}
+                }
+            }
+            .RemoveName { name, scope } => {
+                match scope {
+                    .Sheet { sheet } => {
+                        let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+                    }
+                    .Workbook => {}
+                }
+                match std.mem.take<Option<NameTable>>(mut sim_names) {
+                    .Some(sn) => {
+                        if sn.lookup(scope, name) is .None {
+                            fail .UnknownName { operation: op_v }
+                        }
+                        let _ch: bool = sn.remove_name(scope, name)
+                        sim_names = .Some(move sn)
+                    }
+                    .None => {}
+                }
+            }
+            .RestoreNames { snapshots } => {
+                validate_name_restorations(r, op_v, snapshots.view_of())?
+                match std.mem.take<Option<NameTable>>(mut sim_names) {
+                    .Some(sn) => {
+                        let _ch: bool = sn.restore_records(snapshots.view_of())
+                        sim_names = .Some(move sn)
+                    }
+                    .None => {}
+                }
+            }
+            .SetTables { tables } => {
+                let ti: u64 = 0u64
+                while ti < tables.len() {
+                    let _sidx: u64 = r.require_sheet_op(op_v, tables[ti].sheet)?
+                    ti = ti + 1u64
+                }
+            }
+            .SetAutoFilter { sheet, filter } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+                match filter {
+                    .Some(f) => {
+                        if f.area.sheet() != sheet {
+                            fail .AxisEdit { operation: op_v }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .SetIteration { .. } => {}
+            .SetMerges { sheet, areas } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+                let ai: u64 = 0u64
+                while ai < areas.len() {
+                    if areas[ai].sheet() != sheet {
+                        fail .AxisEdit { operation: op_v }
+                    }
+                    ai = ai + 1u64
+                }
+            }
+            .SetHiddenRows { rows } => {
+                let hi: u64 = 0u64
+                while hi < rows.len() {
+                    let _sidx: u64 = r.require_sheet_op(op_v, rows[hi].0)?
+                    hi = hi + 1u64
+                }
+            }
+            .SetRowsHiddenByDefault { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetListedRows { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetExternalBooks { .. } => {}
+            .SetUnloadedCells { cells } => {
+                let ui: u64 = 0u64
+                while ui < cells.len() {
+                    let _sidx: u64 = r.require_sheet_op(op_v, cells[ui].0.sheet())?
+                    ui = ui + 1u64
+                }
+            }
+            .SetConditionalRules { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetValidations { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetCollapsedPivots { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetLotusEvaluation { sheet, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, sheet)?
+            }
+            .SetFormat { at, .. } => {
+                let _sidx: u64 = r.require_sheet_op(op_v, at.sheet())?
+            }
+        }
+        op_v = op_v + 1u64
+    }
+
+    // Phase 2: In-place mutation (all fallible checks already succeeded).
+    let edition_hash: u64 = hash_op_batch(batch)
+    let edited: Vec<calc_value.GridArea> = []
+    let added: Vec<(u64, ArrayFormula)> = []
+    let made_tables: Vec<DataTable> = []
+    let cleared_arrays: Vec<calc_value.CellKey> = []
+    let cleared_data_tables: Vec<calc_value.GridArea> = []
+    let filled_rows: Vec<(calc_value.SheetId, u32, u32)> = []
+
+    match move sim_names {
+        .Some(final_names) => r.definitions.names = move final_names
+        .None => {}
+    }
+
+    let op_idx: u64 = 0u64
+    while op_idx < n_ops {
+        let op: view WorkbookOp = batch.operations[op_idx]
+        match op {
+            .EditAxis { .. } | .EditSheet { .. } => {}
+            .SetCell { at, input } => {
+                let sidx: u64 = r.require_sheet_op(op_idx, at.sheet())?
+                edited.push(calc_value.GridArea.cell(at))
+                added.retain { pair => pair.1.anchor() != at }
+                made_tables.retain { t => !t.area().contains(at) }
+                filled_rows.push((at.sheet(), at.row(), at.row()))
+                r.sheet_cells[sidx].set(at, input.clone())
+            }
+            .Clear { area } => {
+                let sidx: u64 = r.require_sheet_op(op_idx, area.sheet())?
+                edited.push(area)
+                added.retain { pair => !area.contains(pair.1.anchor()) }
+                made_tables.retain { t => !model_areas_meet(t.area(), area) }
+                r.sheet_cells[sidx].clear_area(area)
+            }
+            .SetArray { array, input } => {
+                let entered: ArrayFormula = r.array_entered(array)
+                let area: calc_value.GridArea = entered.area()
+                let sidx: u64 = r.require_sheet_op(op_idx, area.sheet())?
+                edited.push(area)
+                added.retain { pair => !model_areas_meet(pair.1.area(), area) }
+                made_tables.retain { t => !model_areas_meet(t.area(), area) }
+                filled_rows.push((area.sheet(), area.first().row(), area.last().row()))
+                r.sheet_cells[sidx].clear_area(area)
+                r.sheet_cells[sidx].set(entered.anchor(), input.clone())
+                added.push((op_idx, entered))
+            }
+            .ClearArray { anchor } => {
+                added.retain { pair => pair.1.anchor() != anchor }
+                cleared_arrays.push(anchor)
+            }
+            .SetDataTable { table } => {
+                let area: calc_value.GridArea = table.area()
+                let sidx: u64 = r.require_sheet_op(op_idx, area.sheet())?
+                edited.push(area)
+                added.retain { pair => !area.contains(pair.1.anchor()) }
+                made_tables.retain { t => !model_areas_meet(t.area(), area) }
+                r.sheet_cells[sidx].clear_area(area)
+                made_tables.push(table)
+            }
+            .ClearDataTable { area } => {
+                made_tables.retain { t => !model_areas_meet(t.area(), area) }
+                cleared_data_tables.push(area)
+            }
+            .SetNameFormula { .. } | .RemoveName { .. } | .RestoreNames { .. } => {}
+            .SetTables { tables } => {
+                r.definitions.tables = tables.clone()
+            }
+            .SetAutoFilter { sheet, filter } => {
+                match filter {
+                    .Some(f) => r.definitions.set_auto_filter(sheet, .Some(f.clone()))
+                    .None => r.definitions.set_auto_filter(sheet, .None)
+                }
+            }
+            .SetIteration { settings } => {
+                r.definitions.iteration = settings
+            }
+            .SetMerges { sheet, areas } => {
+                r.definitions.set_merges(sheet, areas.clone())
+            }
+            .SetHiddenRows { rows } => {
+                r.definitions = r.definitions.with_hidden_rows(rows.view_of())
+            }
+            .SetRowsHiddenByDefault { sheet, hidden } => {
+                r.definitions.set_rows_hidden_by_default(sheet, hidden)
+            }
+            .SetListedRows { sheet, rows } => {
+                r.definitions.set_listed_rows(sheet, rows.view_of())
+            }
+            .SetExternalBooks { books } => {
+                r.definitions.external_books = books.clone()
+            }
+            .SetUnloadedCells { cells } => {
+                let ui: u64 = 0u64
+                while ui < cells.len() {
+                    r.definitions.set_unloaded(cells[ui].0, cells[ui].1.clone())
+                    ui = ui + 1u64
+                }
+            }
+            .SetConditionalRules { sheet, rules } => {
+                r.definitions.set_conditional_rules(sheet, rules.clone())
+            }
+            .SetValidations { sheet, rules } => {
+                r.definitions.set_validations(sheet, rules.clone())
+            }
+            .SetCollapsedPivots { sheet, pivots } => {
+                r.definitions.set_collapsed_pivots(sheet, pivots.clone())
+            }
+            .SetLotusEvaluation { sheet, enabled } => {
+                let sidx: u64 = r.require_sheet_op(op_idx, sheet)?
+                let entry: SheetEntry = r.sheets[sidx].clone().with_lotus_evaluation(enabled)
+                r.sheets[sidx] = entry
+            }
+            .SetFormat { at, format } => {
+                r.definitions.set_cell_format(at, format)
+            }
+        }
+        op_idx = op_idx + 1u64
+    }
+
+    let ca: u64 = 0u64
+    while ca < cleared_arrays.len() {
+        let _old: Option<ArrayFormula> = r.definitions.remove_array(cleared_arrays[ca])
+        ca = ca + 1u64
+    }
+    if !cleared_data_tables.is_empty() {
+        r.definitions.data_tables.retain { t =>
+            !area_meets_any(t.area(), cleared_data_tables.view_of())
+        }
+    }
+
+    let added_only: Vec<ArrayFormula> = Vec.with_capacity(added.len())
+    let ai: u64 = 0u64
+    while ai < added.len() {
+        added_only.push(added[ai].1)
+        ai = ai + 1u64
+    }
+    match r.definitions.after_edits(edited.view_of(), added_only.view_of(), made_tables.view_of()) {
+        .Some(updated_defs) => r.definitions = updated_defs
+        .None => {}
+    }
+
+    let fi: u64 = 0u64
+    while fi < filled_rows.len() {
+        let f_entry: (calc_value.SheetId, u32, u32) = filled_rows[fi]
+        if r.definitions.rows_hidden_by_default(f_entry.0) {
+            let row: u32 = f_entry.1
+            while row <= f_entry.2 {
+                r.definitions.add_listed_row(f_entry.0, row)
+                row = row + 1u32
+            }
+        }
+        fi = fi + 1u64
+    }
+
+    r.revision = next_rev
+    r.edition = mix_edition(r.edition, edition_hash)
 }
 
 priv fn trim_leading_eq(s: str) -> str {

@@ -33,6 +33,7 @@ pub struct ParallelStampData {
 /// so the owner thread replays it in exact serial `work.order` sequence.
 pub enum LevelOutcome {
     Done { done: Done, entered: bool, stamp_data: Option<ParallelStampData> }
+    PlainDone { done: Done, anchor: calc_value.CellKey, eval_ord: u64, cells: CellReads }
     ReplaySerial { entered: bool }
 }
 
@@ -60,8 +61,8 @@ pub fn parallel_eligible(
 
 priv fn is_array_barrier(state: EngineState, node: calc_value.NodeId) -> bool {
     match state.bindings.get_view(node) {
-        .Some(.Placed { role: .LegacyFill { .. }, .. })
-        | .Some(.Placed { role: .Spill, .. }) => true
+        .Some(.Placed { role: .LegacyFill { .. }, .. }) => true
+        .Some(.Placed { instance, role: .Spill, .. }) => !instance.plan_view().over_numbers()
         _ => false
     }
 }
@@ -363,18 +364,24 @@ priv fn evaluate_worker_cell_inner(
     let .Some(.Placed { instance, role, .. }) = state.bindings.get_view(node) else {
         return .ReplaySerial { entered: false }
     }
-    if role != .Cell && role != .LegacyCell {
+    let plan: view calc_fml.CompiledPlan = instance.plan_view()
+    let scalar_spill_ok: bool = role == .Spill
+        && plan.over_numbers()
+        && state.spills.is_empty()
+        && state.blocked_spills.is_empty()
+        && spills.is_empty()
+        && inputs.definitions.arrays_is_empty()
+    if role != .Cell && role != .LegacyCell && !scalar_spill_ok {
         return .ReplaySerial { entered: false }
     }
-    let plan: view calc_fml.CompiledPlan = instance.plan_view()
     if plan.has_user_calls() {
         return .ReplaySerial { entered: false }
     }
-    if role == .Cell && is_manual_entry_ctx && state.entered.contains(node) {
+    if (role == .Cell || scalar_spill_ok) && is_manual_entry_ctx && state.entered.contains(node) {
         return .ReplaySerial { entered: false }
     }
     // If kept-result reuse might apply, let the owner handle it cleanly with SpanMemo!
-    if same_values_active && can_keep_results && role == .Cell && plan.follows_from_reads()
+    if same_values_active && can_keep_results && (role == .Cell || scalar_spill_ok) && plan.follows_from_reads()
         && !state.volatile.contains(node) && !state.entered.contains(node)
     {
         match work_req.get(node) {
@@ -388,6 +395,74 @@ priv fn evaluate_worker_cell_inner(
     }
 
     let anchor: calc_value.CellKey = live_anchor(state, node)
+    // P8/P9 direct ordinary-numbers fast path on parallel worker (zero Mutexes / EvalScratch!)
+    if (role == .Cell || scalar_spill_ok)
+        && plan.over_numbers()
+        && !(mode is .Exact { .. })
+        && state.pivot_results.cells.is_empty()
+        && state.pivot_results.issues.is_empty()
+        && state.linked_workbooks.entries.is_empty()
+        && !state.entered.contains(node)
+    {
+        let scope_val: CalcScope = match live_ctx.scope {
+            .Some(sc) => sc.clone()
+            .None => .Workbook
+        }
+        let empty_kept: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+        let reads: CellReads = CellReads.empty()
+        let reads_ok: bool = true
+        let direct_opt: Option<calc_value.CalcValue> = instance.over_ordinary_numbers(mode) { at =>
+            let kept_ref: view std.BTreeSet<calc_value.NodeId> = match live_ctx.kept_nodes {
+                .Some(ks) => ks
+                .None => empty_kept
+            }
+            match plain_number_lookup(state, inputs, progress, scope_val, kept_ref, at) {
+                .Some((num, found)) => {
+                    if !reads.add(state, progress, .Some(work_req), at, found) {
+                        reads_ok = false
+                        .None
+                    } else {
+                        .Some(num)
+                    }
+                }
+                .None => .None
+            }
+        }
+        if reads_ok {
+            match move direct_opt {
+                .Some(raw_val) => {
+                    let checked: Result<calc_value.CalcValue, NotModeled> =
+                        match publishable_cell_value(move raw_val) {
+                            .Ok(v) => round_cell_result(state, uses_prec, anchor, move v)
+                            .Err(bad) => .Err(.Result { value: move bad })
+                        }
+                    match move checked {
+                        .Ok(pub_val) => {
+                            let calc_out: Calculation = base_calc.clone_calc()
+                            calc_out.evaluation = eval_ord
+                            calc_out.volatile = false
+                            calc_out.rounded_display = uses_prec
+                            return .PlainDone {
+                                done: Done {
+                                    result: .Calculated { value: move pub_val, calculation: move calc_out },
+                                    spill: .None,
+                                    blocked: .None,
+                                    dynamic: [],
+                                    udf_volatile: .None,
+                                },
+                                anchor,
+                                eval_ord,
+                                cells: move reads,
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
     let is_lotus: bool = match inputs.sheet_by_id(anchor.sheet()) {
         .Some(sh) => sh.lotus_evaluation
         .None => false
@@ -437,6 +512,7 @@ priv fn evaluate_worker_cell_inner(
         calc_fml.SheetRead.TraceWith(trace_mtx),
         SheetAreaStream.Live(state, inputs, progress, spills, live_ctx, eff_mtx, trace_mtx),
         SheetReadyRead.Live(state, inputs, progress, spills, live_ctx, eff_mtx, trace_mtx),
+        CellSumDirect.Live(state, inputs, progress, spills, live_ctx, eff_mtx, trace_mtx),
         calc_fml.ReadTraceControl.Null,
         calc_fml.SpillCheck.None,
         calc_fml.EvalObserver.Null,
@@ -453,10 +529,9 @@ priv fn evaluate_worker_cell_inner(
         calc_func.ConditionalObserver.Null,
         calc_func.CubeProvider.Null,
     } {
-        try {
-            eval_res = .Some(calc_fml.evaluate_streaming_ready(instance, mut scratch, eval_ctx)?)
-        } catch {
-            calc_fml.EvalWait { .. } => saw_wait = true
+        match calc_fml.evaluate_streaming_direct_or_suspend(instance, mut scratch, eval_ctx) {
+            .Ok(outcome) => eval_res = .Some(move outcome)
+            .Err(_cont) => saw_wait = true
         }
     }
 
@@ -847,6 +922,7 @@ priv fn run_level_parallel(
             while ei < outcomes.len() {
                 let ent: bool = match outcomes[ei] {
                     .Done { entered, .. } => entered
+                    .PlainDone { .. } => true
                     .ReplaySerial { entered } => entered
                 }
                 if ent {
@@ -877,6 +953,33 @@ priv fn run_level_parallel(
             continue
         }
         match move outcome {
+            .PlainDone { done, anchor, eval_ord, cells } => {
+                work.spill_work.cell_reads = work.spill_work.cell_reads + cells.len()
+                if !work.iterating() {
+                    let val_since: CalcPassId = match same_value_since(state, work, node, done) {
+                        .Some(prev_pass) => prev_pass
+                        .None => work.pass
+                    }
+                    let stamp: ResultStamp = build_plain_cell_stamp(
+                        state,
+                        work.pass,
+                        work.admission.command,
+                        work.revision,
+                        work.calculation.tick(),
+                        work.calculation.mode().to_owned(),
+                        work.volatile_input_version,
+                        work.requirements,
+                        node,
+                        anchor,
+                        eval_ord,
+                        work.reevaluation_reason,
+                        move cells,
+                        val_since,
+                    )
+                    done.result.set_stamp(move stamp)
+                }
+                stage_result(state, inputs, mut work, node, move done)
+            }
             .Done { done, stamp_data, .. } => {
                 match move stamp_data {
                     .Some(sd) => {
@@ -929,19 +1032,7 @@ priv fn run_level_parallel(
                                 val_since,
                                 sd.completion,
                             )
-                            match done.result {
-                                .Calculated { value, calculation } => {
-                                    let c2: Calculation = calculation.clone_calc()
-                                    c2.set_stamp(move stamp)
-                                    done.result = .Calculated { value: value.clone(), calculation: move c2 }
-                                }
-                                .NotModeled { refusal, calculation } => {
-                                    let c2: Calculation = calculation.clone_calc()
-                                    c2.set_stamp(move stamp)
-                                    done.result = .NotModeled { refusal: refusal.clone(), calculation: move c2 }
-                                }
-                                _ => {}
-                            }
+                            done.result.set_stamp(move stamp)
                         }
                     }
                     .None => {}
