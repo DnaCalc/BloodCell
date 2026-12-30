@@ -4,9 +4,9 @@
 **From:** DNA Calc — BloodCell Edition (`DnaCalc/BloodCell`, MIT)  
 **Toolchain Evaluated:** `blood 0.0.25 (store vintage #e480e909)` on `x86_64` Linux (Ubuntu 24.04, `Intel Xeon Platinum 8581C @ 2.10GHz`, 4 vCPUs, KVM)  
 **Comparison Oracle:** Rust `DnaCalc` (`rustc 1.100.0 (0ef1bc386 2026-11-09)`, Campaign 1 baseline `77ec2d12ff`, resynced in Deliverables 2 & 2b to `487f6c21b10b0bd94f058cc0533047cc2b9bef87`, strictly read-only, `DNACALC_DIRTY=0`)  
-**Campaign Scope:** Campaign 1 Complete (Chunks 0–5: `cad54b3` → `dbd4625`) + Deliverables 2 & 2b (`+936`-commit resync to `487f6c21`) + Deliverable 3 (Post-Parity Performance & Hygiene Optimization Pass)  
-**Report Date:** 2026-12-29 (Updated 2026-12-30 with Deliverables 2, 2b & 3 Addendum)  
-**Report Status:** Final Campaign 1 Report + Post-Campaign-1 Resync & Optimization Addendum (see §5 and [`docs/benchmarks/post-campaign1-opt-profile.md`](benchmarks/post-campaign1-opt-profile.md))
+**Campaign Scope:** Campaign 1 Complete (Chunks 0–5: `cad54b3` → `dbd4625`) + Deliverables 2 & 2b (`+936`-commit resync to `487f6c21`) + Deliverable 3 (`04b485a`, Post-Parity Performance & Hygiene Optimization Pass) — **Independent Victory Audit: `VICTORY CONFIRMED`**  
+**Report Date:** 2026-12-29 (Finalized 2026-12-30 post-Victory Audit)  
+**Report Status:** Final Campaign 1 Report + Post-Campaign-1 Resync, Optimization, LOC & Campaign 2–5 Readiness Addendum (see §5 and [`docs/benchmarks/post-campaign1-opt-profile.md`](benchmarks/post-campaign1-opt-profile.md))
 
 ---
 
@@ -289,6 +289,41 @@ Targeting the exact bottlenecks identified in §2.2 (**R1**) and §4 (`ModelRoot
 - **`@budget(max_heap_allocs: 0)` Probes (`6/6 PASS`):** Doubled steady-state zero-allocation probes from `3/3` to **`6/6 PASS`** (`BLOOD_NO_VERDICT_CACHE=1 blood test pkg/calc_engine -k "budget:" --release`), statically enforcing `0` heap allocations on `over_ordinary_numbers_eval`, `ModelRoot.apply_in_place` existing numeric cell updates, and `NodeMeta.SoA` scans via `state.meta.get_view(i)`.
 - **`blood lint` Hygiene (`165 → 8` Advice, `95.2%` Reduction):** Resolved **100% of actionable advice** across all 9 packages (`0` errors, `0` warnings): `needless_clone` (`103 → 0`), `unused_needs` (`27 → 0`), `unmarked_copy` (`10 → 0`), `large_copy_struct` (`7 → 0`), `unused_fails` (`2 → 0`), `while_push_grow` (`1 → 0`), `lex_make_constructor` (`1 → 0`), and `bool_param_flag` (`12 → 6`). Only `8` Rust-mirrored public API items remain (`6` `bool_param_flag`, `1` `swappable_str_params`, `1` `lex_of_prefix`).
 - **New Bench Tooling Note (`T8` — `blood bench --compare` `ips` Auto-Scaling vs. `CHECKSUM_MISMATCH`):** When a benchmark accelerates `2–3×` and `blood bench` auto-doubles `ips` (`8 → 16` on `leaf_edit`, `16 → 32 → 64` on `a1000`), benchmarks that accumulate `acc` over `b.step()` emit `CHECKSUM_MISMATCH` against the slower baseline despite identical per-step results (confirmed `ck=verified` in `blood profile --against`). Pinning `ips` to the baseline's `ips` during `--compare` (or hashing a single step) would eliminate false checksum warnings on major speedups.
+
+### 5.3 Independent Victory Audit (`04b485a`), Final Blood-vs-Rust LOC & Campaign 2–5 Toolchain Priorities
+
+After Deliverable 3 landed on `origin/main` (`04b485ad813b8d5ded1184d2ce93c4e0b66cc523`), a zero-shared-context **Independent Victory Auditor** re-verified the entire Campaign 1 + Post-Chunk-5 stack from scratch and returned **`VERDICT: VICTORY CONFIRMED`**:
+
+- **Independent Gate & Integrity Verification (`PASS`):**
+  - `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone chunk5`: **`23 / 23 PASS`** (`751.53s`, `exit 0`), **`818 / 818` tests** (`813` native `--release` + `5` `--engine vm`, `0` failed, `0` skipped), `0` diffs across all 5 Excel/Rust oracle corpora (`252/252` x87, `252/252` x87-hw, `224/224` arm-batch, `558/558` intel AMD, `558/558` intel silicon, `41,030` witnesses, `87,819` func captures, `323` fml captures, `1,719` engine captures, `1,000/1,000` DAG fuzz / `24,154` probes `serial == parallel == Rust`), `20/20` planted faults caught, `51/51 dna_* + 5/5 dnacalc_rt_*` (`0` leaked symbols on `.so` and `.a`), `10/10` C11 tests incl. verbatim `mortgage.c`/`explain.c`/`loan_in_memory.c`/`unload.c`.
+  - `--self-test` **`12 / 12 PASS`** (`76.33s`), clean-env `parity-stop-hook.sh` `EXIT=0`, `blood check` PASS, `blood lint` `0` errors / `0` warnings / `8` API-constrained advice, `@budget(max_heap_allocs: 0)` **`6 / 6 PASS`**, and novel-input C11 `.so`/`.a` & `eval-fml` probes matching Rust `487f6c21` bit-for-bit (`DNACALC_DIRTY=0`).
+  - Independent `6× ABBA` idle-VM `blood profile --against` (`ck=verified`, `load 0.23–0.29/4`): **B1 `229.90 ms`** (`0.41x` Rust, `423.1K` allocs), **B2 `57.56 ms`** (`0.47x` Rust, `180.3K` allocs), **B3 `113.31 ms`** (`0.60x` Rust, `96.1K` allocs).
+
+#### Final BloodCell (`04b485a`) vs. Rust `DnaCalc` (`487f6c21`) LOC Comparison
+
+Across the 8 core calculation packages (excluding JSON/TSV fixture data), BloodCell finished **`~11.5%` smaller in production code** (`209,381` vs. `~236,554` LOC) and **`~20%` smaller overall** (`264,045` vs. `~329,721` LOC, noting Rust `src/` includes inline `#[cfg(test)]` modules while Blood isolates tests into `*_tests.blood`):
+
+| Subsystem | BloodCell Packages | Blood Prod | Blood Tests | Blood Total | Rust Equivalent Crates | Rust `src/` | Rust `tests/` | Rust Total |
+|---|---|---:|---:|---:|---|---:|---:|---:|
+| **Values** | `calc_value` | 2,967 | 1,565 | **4,532** | `calc-value` | 3,948 | 0 | **3,948** |
+| **Functions + x87/Soft87** | `calc_func` + `calc_soft87` + `calc_x87_hw` *(+712 C)* | 111,041 | 6,576 | **118,329** | `calc-func` *(incl. soft87/x87)* | 143,769 | 66,276 | **210,045** |
+| **Syntax + Formula Eval** | `calc_syntax` + `calc_fml` | 39,322 | 18,661 | **57,983** | `calc-syntax` + `calc-fml` | 37,095 | 13,904 | **50,999** |
+| **Incremental Engine** | `calc_engine` | 45,992 | 20,954 | **66,946** | `calc-engine` | 43,584 | 12,371 | **55,955** |
+| **Layered C ABI + CLI** | `calc_ffi` *(+2,455 C/H)* | 10,059 | 3,741 | **16,255** | `calc-ffi-{functions,formulas}` + `calc-hosting-ffi` + `calc-formula-kernel` + FFI subset of `calc-formula-host` | ~8,158 | ~308+ | **~8,466** |
+| **Total Core Packages** | **8 packages** | **209,381** | **51,497** | **264,045** | **Campaign 1 crates** | **~236,554** | **~92,859+** | **~329,721** |
+| *(Differential Harness)* | `tools/parity_driver` | *22,914* | — | ***283,792 Blood repo-wide*** | `tools/parity-driver-rust` *(BloodCell harness)* | *7,705* | — | — |
+
+- **`calc_func`** was `~23%` leaner in production Blood even with pure-Blood PCRE2 + UCD 16.0.0 + XML/XPath 1.0, helped by flat package namespaces and shared external witness/capture oracles.
+- **`calc_fml` & `calc_engine`** were `+6%` to `+20%` larger in Blood primarily due to Blood-side formal verification (`pkg/verify` 833-state `conform` model, `verify.breaks` mutants, `@budget` harnesses, `Tasks.Deterministic` VM tests) plus `L3`/`L5` boilerplate (`Shared<Mutex<Option<T>>>` move-out guards and manual `SlotMap`+`SoA` lockstep).
+
+#### Additional Final-Audit Tooling Findings (`T9`–`T10`) & Campaign 2–5 Priorities
+
+- **`T9` — No Compile-Time Build/Env Metadata Injection (`option_env!` / `build.rs` equivalent):** Flagged during the Victory Audit: `pkg/calc_ffi/branding.blood:17` had to retain a static `BUILD_COMMIT` string because Blood `0.0.25` has no compile-time `@env("...")` or build-metadata constant injection for `--version`/`--about` stamps. *(Recommendation **`P2-4`**: add opt-in compile-time build metadata / `@env` constants declared in `package.blood`.)*
+- **`T10` — Runtime `fmod@GLIBC_2.38` Import in `libdnacalc.so`:** Dynamic symbol inspection (`nm -D -u target/blood/libdnacalc.so`) shows `0` transcendental `libm` imports, with only `fmod@GLIBC_2.38` pulled in by Blood's standard runtime (despite `0` `fmod` calls in BloodCell production sources). Documented so hermetic numeric library authors can distinguish runtime symbols from user imports.
+- **Highest-Leverage Blood Toolchain Priorities for Campaigns 2–5 (`calc_doc` → `calc_host` → Skin/Apps → VBA/Forms/Add-ins):**
+  1. **Compile-Time & Full-Suite Scaling (`P2-1`, `P2-2`):** At `284k` Blood LOC, an uncached `--milestone chunk5` run takes **`~12.5 min`**, dominated by LLVM `--release` codegen/linking and two-pass native+VM testing. Campaign 2 (`calc_doc`, `~172k` Rust LOC) and Campaign 3 (`calc_host`, `~300k` Rust LOC) will roughly triple workspace LOC — faster incremental LLVM caching, parallel-safe `.blood-cache` locking, and single-command `blood test --with-vm` will be the single biggest productivity multiplier.
+  2. **First-Party `pkg/zip` & `pkg/xml` Security Bounds for Campaign 2 (`calc_doc`):** OOXML `.xlsx`/`.xlsm` ingestion requires output-bounded DEFLATE decompression (zip-bomb defense) and DTD-rejecting streaming XML parsing; first-class support in Blood's `pkg/zip` and `pkg/xml` avoids custom C shims.
+  3. **Temporary Rust Static-Archive Bridges for `CalcVBA` / `CalcForms` (`F7`, `F10`):** Our Campaigns 2–5 plan isolates upstream Rust `CalcVBA` (`calcvba-ovba`, `calcvba-office`) and `CalcForms` (`calcforms-designer`, `calcforms-formfile`) behind narrow Blood `service`/`layer` C-ABI boundaries until Campaign 5 swaps them for native Blood implementations. Supporting optional static-archive linking (or `cdylib`-only external `libs`/`ld_flags`) without breaking dual `cdylib`+`staticlib` packages will make incremental hybrid migrations much cleaner.
 
 ---
 
