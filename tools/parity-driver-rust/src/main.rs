@@ -5,6 +5,11 @@
 
 mod batch;
 mod bench_engine;
+mod c2_common;
+mod c2_doc;
+mod c2_doc_model;
+mod c2_ovba;
+mod c2_xml;
 mod captures;
 mod eval_dag;
 mod eval_fml;
@@ -69,6 +74,18 @@ SUBCOMMANDS:
                   --workload <b1|b2|b3|all>    (benchmark workload; default: all)
                   --threads <N>                (optional engine worker thread count)
                   --timing                     (emit per-phase wall timings on stderr only)
+  ovba-check    Exercise calcvba-ovba (write_project, compress/decompress, CFB, hostile-CFB, live fixtures)
+                  --out <PATH>                 (output canonical JSONL path; default: stdout)
+  xml-dump      Run calc_xml XmlReader & RibbonDocument over calc-doc XML/rels/office_ui fixtures + probes
+                  --out <PATH>                 (output canonical JSONL path; default: stdout)
+  doc-model-batch Decode/encode 4 golden batch JSONs + number-formats-by-number.tsv + dup-key probes
+                  --out <PATH>                 (output canonical JSONL path; default: stdout)
+  doc-open      Open & load all 120 workbook fixtures + encrypted password/negative probes
+                  --formats <CSV>              (default: xlsx,xlsm,xlsb,xls,xlam)
+                  --out <PATH>                 (output canonical JSONL path; default: stdout)
+  doc-roundtrip Open -> prepare_save -> write -> re-open & re-load round-trippable fixtures
+                  --formats <CSV>              (default: xlsx,xlsm,xlsb)
+                  --out <PATH>                 (output canonical JSONL path; default: stdout)
 
 COMMON OPTIONS:
   --dnacalc-root <PATH>   Path to read-only DnaCalc repo (default: $DNACALC_ROOT or ../DnaCalc)
@@ -158,6 +175,7 @@ fn run_cli() -> Result<bool, String> {
     let mut workload: Option<BenchWorkload> = None;
     let mut threads: Option<usize> = None;
     let mut timing = false;
+    let mut formats: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -236,6 +254,9 @@ fn run_cli() -> Result<bool, String> {
             }
             "--timing" => {
                 timing = true;
+            }
+            "--formats" => {
+                formats = Some(take_arg(&args, &mut i, "--formats")?);
             }
             other => {
                 return Err(format!("unknown argument {other:?} (try --help)"));
@@ -370,6 +391,36 @@ fn run_cli() -> Result<bool, String> {
         "bench-engine" => {
             let wl = workload.unwrap_or(BenchWorkload::All);
             run_on_deep_stack(move || bench_engine::run(wl, threads, timing))
+        }
+        "ovba-check" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            c2_ovba::run(&dnacalc_root, effective_out, summary_json.as_deref())
+        }
+        "xml-dump" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            c2_xml::run(&dnacalc_root, effective_out, summary_json.as_deref())
+        }
+        "doc-model-batch" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            c2_doc_model::run(&dnacalc_root, effective_out, summary_json.as_deref())
+        }
+        "doc-open" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            c2_doc::run_open(
+                &dnacalc_root,
+                formats.as_deref(),
+                effective_out,
+                summary_json.as_deref(),
+            )
+        }
+        "doc-roundtrip" => {
+            let effective_out = out_path.as_deref().or(emit_jsonl.as_deref());
+            c2_doc::run_roundtrip(
+                &dnacalc_root,
+                formats.as_deref(),
+                effective_out,
+                summary_json.as_deref(),
+            )
         }
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
     }

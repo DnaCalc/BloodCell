@@ -1,0 +1,965 @@
+namespace calc_vba_bridge
+
+priv const PROBE_SOURCE: str = "Function Probe(x) As Variant\n    Probe = x * 2\nEnd Function\n"
+
+priv const CFB_END: u32 = 0xFFFF_FFFEu32
+priv const CFB_FREE: u32 = 0xFFFF_FFFFu32
+priv const CFB_FAT_MARK: u32 = 0xFFFF_FFFDu32
+priv const CFB_DIFAT_MARK: u32 = 0xFFFF_FFFCu32
+
+priv fn make_prefixed_str(prefix_byte: u8, rest: str) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + rest.len())
+    b.push_byte(prefix_byte)
+    b.push_str(rest)
+    b.into_str()?
+}
+
+priv fn make_nul_str(left: str, right: str) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(left.len() + 1u64 + right.len())
+    b.push_str(left)
+    b.push_byte(0u8)
+    b.push_str(right)
+    b.into_str()?
+}
+
+priv fn resolve_dnacalc_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let probe: str = "crates/calc-doc/tests/fixtures/encrypted/agile.xlsx"
+    match std.sys.Env.var("DNACALC_ROOT") {
+        .Some(v) => v
+        .None => {
+            if (std.sys.Fs.exists(std.path.join("../DnaCalc", probe)) ?? false) {
+                "../DnaCalc"
+            } else {
+                "../../DnaCalc"
+            }
+        }
+    }
+}
+
+priv fn put_u16_le(mut buf: Vec<u8>, at: u64, val: u16) {
+    let _ = try buf.set(at, (val & 0xFFu16).to_u8())
+    let _ = try buf.set(at + 1u64, ((val >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn put_u32_le(mut buf: Vec<u8>, at: u64, val: u32) {
+    let _ = try buf.set(at, (val & 0xFFu32).to_u8())
+    let _ = try buf.set(at + 1u64, ((val >> 8u32) & 0xFFu32).to_u8())
+    let _ = try buf.set(at + 2u64, ((val >> 16u32) & 0xFFu32).to_u8())
+    let _ = try buf.set(at + 3u64, ((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn put_u64_le(mut buf: Vec<u8>, at: u64, val: u64) {
+    put_u32_le(mut buf, at, (val & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut buf, at + 4u64, (val >> 32u64).to_u32())
+}
+
+priv fn read_u32_le_vec(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(buf, at)
+}
+
+priv fn make_cfb_v3_header(total_len: u64) -> Vec<u8> {
+    let data: Vec<u8> = std.bytes.Bytes.zeroed(total_len).into_vec()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let _ = try data.set(i, calc_ovba_api.CFB_SIGNATURE[i])
+        i = i + 1u64
+    }
+    put_u16_le(mut data, 0x1Au64, 3u16)
+    put_u16_le(mut data, 0x1Cu64, 0xFFFEu16)
+    put_u16_le(mut data, 0x1Eu64, 9u16)
+    put_u16_le(mut data, 0x20u64, 6u16)
+    put_u32_le(mut data, 0x38u64, 4096u32)
+    put_u32_le(mut data, 0x3Cu64, CFB_END)
+    put_u32_le(mut data, 0x44u64, CFB_END)
+    let k: u64 = 0u64
+    while k < 109u64 {
+        put_u32_le(mut data, 0x4Cu64 + 4u64 * k, CFB_FREE)
+        k = k + 1u64
+    }
+    data
+}
+
+@overflow(wrap)
+priv fn lcg_random_bytes(mut state: u32, length: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    let i: u64 = 0u64
+    while i < length {
+        state = state * 1_664_525u32 + 1_013_904_223u32
+        let ch: u8 = 97u8 + ((state >> 24u32).to_u8() % 26u8)
+        b.push_byte(ch)
+        i = i + 1u64
+    }
+    b.into_vec()
+}
+
+priv fn has_entry(entries: [calc_ovba_api.CfbEntry], path: str, kind: calc_ovba_api.CfbEntryKind) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: calc_ovba_api.CfbEntry = entries[i]
+        if e.path == path && e.kind == kind {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn entry_offset_v3(cfb: [u8], entry_index: u64) -> u64 {
+    let dir_sector: u64 = read_u32_le_vec(cfb, 0x30u64).to_u64()
+    (dir_sector + 1u64) * 512u64 + entry_index * 128u64
+}
+
+// ============================================================================
+// 1. write_project round-trip, determinism, module kinds, and error mapping
+// ============================================================================
+
+test "write_project round-trips all 4 module kinds deterministically and enforces validation errors" {
+    provide { CalcvbaRaw, Live } {
+        // Empty module list produces deterministic valid CFB.
+        let empty_mods: Vec<calc_ovba_api.OvbaSourceModule> = Vec.new()
+        let empty_blob: Vec<u8> = calc_ovba_api.OvbaBridge.write_project(empty_mods.view_of())?
+        assert(calc_ovba_api.is_compound(empty_blob.view_of()))
+
+        // Standard + Class (with Win-1252 '€' and 500-line padding) + Workbook + Worksheet.
+        let pad_builder: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+        pad_builder.push_str("' €\n")
+        let p: u64 = 0u64
+        while p < 500u64 {
+            pad_builder.push_str("' padding\n")
+            p = p + 1u64
+        }
+        pad_builder.push_str("Public Value As Long\nAttribute Value.VB_UserMemId = 0\n")
+        let class_src: str = pad_builder.into_str()?
+
+        let mods: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "Module1", kind: .Standard, source: PROBE_SOURCE },
+            calc_ovba_api.OvbaSourceModule { name: "Counter", kind: .Class, source: class_src },
+            calc_ovba_api.OvbaSourceModule { name: "ThisWorkbook", kind: .Workbook, source: "" },
+            calc_ovba_api.OvbaSourceModule { name: "Sheet1", kind: .Worksheet, source: "Sub Ping()\nEnd Sub\n" },
+        ]
+        let blob1: Vec<u8> = calc_ovba_api.OvbaBridge.write_project(mods.view_of())?
+        let blob2: Vec<u8> = calc_ovba_api.OvbaBridge.write_project(mods.view_of())?
+        assert(calc_ovba_api.is_compound(blob1.view_of()))
+        assert(std.bytes.eq(blob1.view_of(), blob2.view_of()))
+
+        let entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(blob1.view_of())?
+        assert(has_entry(entries.view_of(), "PROJECT", .Stream))
+        assert(has_entry(entries.view_of(), "PROJECTwm", .Stream))
+        assert(has_entry(entries.view_of(), "VBA", .Storage))
+        assert(has_entry(entries.view_of(), "VBA/_VBA_PROJECT", .Stream))
+        assert(has_entry(entries.view_of(), "VBA/dir", .Stream))
+        assert(has_entry(entries.view_of(), "VBA/Module1", .Stream))
+        assert(has_entry(entries.view_of(), "VBA/Counter", .Stream))
+        assert(has_entry(entries.view_of(), "VBA/ThisWorkbook", .Stream))
+        assert(has_entry(entries.view_of(), "VBA/Sheet1", .Stream))
+
+        // Decompress VBA/Module1 and verify Attribute VB_Name header and CRLF normalization.
+        let mod1_packed: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_read_stream(blob1.view_of(), "VBA/Module1")? {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        let mod1_raw: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(mod1_packed.view_of(), 65536u64)?
+        let mod1_text: str = std.text.from_utf8(mod1_raw)?
+        assert(std.text.starts_with(mod1_text, "Attribute VB_Name = \"Module1\"\r\n"))
+        assert(std.text.contains(mod1_text, "Probe = x * 2\r\n"))
+
+        // Error mapping: ModuleName (case-insensitive duplicate + reserved + invalid syntax + >31 chars).
+        let dup_mods: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "Module1", kind: .Standard, source: PROBE_SOURCE },
+            calc_ovba_api.OvbaSourceModule { name: "module1", kind: .Standard, source: PROBE_SOURCE },
+        ]
+        let dup_res: Result<Vec<u8>, calc_ovba_api.OvbaWriteError> = try calc_ovba_api.OvbaBridge.write_project(dup_mods.view_of())
+        assert(dup_res == .Err(calc_ovba_api.OvbaWriteError.ModuleName { name: "module1" }))
+
+        let bad_names: Vec<str> = [
+            "dir",
+            "_VBA_PROJECT",
+            "A/B",
+            "1Module",
+            "a very long name that cannot fit in CFB",
+        ]
+        let bi: u64 = 0u64
+        while bi < bad_names.len() {
+            let bn: str = bad_names[bi].clone()
+            let one: Vec<calc_ovba_api.OvbaSourceModule> = [
+                calc_ovba_api.OvbaSourceModule { name: bn.clone(), kind: .Standard, source: PROBE_SOURCE },
+            ]
+            let r: Result<Vec<u8>, calc_ovba_api.OvbaWriteError> = try calc_ovba_api.OvbaBridge.write_project(one.view_of())
+            assert(r == .Err(calc_ovba_api.OvbaWriteError.ModuleName { name: bn }))
+            bi = bi + 1u64
+        }
+
+        // Error mapping: Source (non-Win-1252 '雪', embedded NUL, forbidden Attribute).
+        let non_w1252: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "Module1", kind: .Standard, source: "' 雪" },
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.write_project(non_w1252.view_of()))
+                == .Err(calc_ovba_api.OvbaWriteError.Source { name: "Module1" })
+        )
+
+        let nul_src: str = make_nul_str("' before", "after")?
+        let with_nul: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule { name: "NulMod", kind: .Standard, source: nul_src },
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.write_project(with_nul.view_of()))
+                == .Err(calc_ovba_api.OvbaWriteError.Source { name: "NulMod" })
+        )
+
+        let bad_attr: Vec<calc_ovba_api.OvbaSourceModule> = [
+            calc_ovba_api.OvbaSourceModule {
+                name: "AttrMod"
+                kind: .Standard
+                source: "  attribute VB_Name = \"Other\""
+            },
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.write_project(bad_attr.view_of()))
+                == .Err(calc_ovba_api.OvbaWriteError.Source { name: "AttrMod" })
+        )
+
+        // Error mapping: Limit ("module count" on 1025 modules).
+        let many: Vec<calc_ovba_api.OvbaSourceModule> = Vec.with_capacity(1025u64)
+        let mi: u64 = 0u64
+        while mi < 1025u64 {
+            let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+            nb.push_str("M")
+            nb.push_u64(mi)
+            let mname: str = nb.into_str()?
+            many.push(calc_ovba_api.OvbaSourceModule { name: mname, kind: .Standard, source: "" })
+            mi = mi + 1u64
+        }
+        assert(
+            (try calc_ovba_api.OvbaBridge.write_project(many.view_of()))
+                == .Err(calc_ovba_api.OvbaWriteError.Limit { what: "module count" })
+        )
+    }
+}
+
+// ============================================================================
+// 2. compress / decompress / compress_vba_stream edge lengths & all 8 Invalid labels
+// ============================================================================
+
+test "compress and decompress match all 18 rw14 edge lengths and all 8 DecompressError labels" {
+    provide { CalcvbaRaw, Live } {
+        // Empty input compresses to [0x01].
+        let empty: Vec<u8> = Vec.new()
+        let empty_packed: Vec<u8> = calc_ovba_api.OvbaBridge.compress(empty.view_of())
+        assert(empty_packed.len() == 1u64 && empty_packed[0u64] == 1u8)
+        let empty_back: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(empty_packed.view_of(), 0u64)?
+        assert(empty_back.len() == 0u64)
+
+        // Sweep all 18 vba_writer.rs edge lengths across 3 patterns (random, repeated 'x', half-repeat).
+        let lengths: [u64; 18] = [
+            0u64, 1u64, 7u64, 8u64, 9u64, 3600u64, 3641u64, 3642u64, 3700u64,
+            3900u64, 4000u64, 4050u64, 4095u64, 4096u64, 4097u64, 8192u64, 8200u64, 12000u64,
+        ]
+        let rng: u32 = 0x2545_F491u32
+        let saw_incompressible_short: bool = false
+        let li: u64 = 0u64
+        while li < 18u64 {
+            let length: u64 = lengths[li]
+            let p_rand: Vec<u8> = lcg_random_bytes(mut rng, length)
+            let p_rep: Vec<u8> = std.Vec.filled(length, 120u8)
+            let half: Vec<u8> = lcg_random_bytes(mut rng, length / 2u64)
+            let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(half.len() * 2u64)
+            hb.push_bytes(half.view_of())
+            hb.push_bytes(half.view_of())
+            let p_half: Vec<u8> = hb.into_vec()
+
+            let patterns: Vec<Vec<u8>> = [p_rand, p_rep, p_half]
+            let pi: u64 = 0u64
+            while pi < patterns.len() {
+                match patterns.get_view(pi) {
+                    .Some(pat) => {
+                        match calc_ovba_api.compress_vba_stream(pat.view_of()) {
+                            .Some(packed) => {
+                                let back: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(packed.view_of(), pat.len())?
+                                assert(std.bytes.eq(back.view_of(), pat.view_of()))
+                            }
+                            .None => {
+                                // rw14 finding 6: only incompressible final chunks < 4096 (and > 3600) may return None.
+                                assert(pat.len() % 4096u64 != 0u64 && length > 3600u64)
+                                saw_incompressible_short = true
+                                // Raw compress still succeeds and decompresses to 4096-padded final chunk.
+                                let raw_packed: Vec<u8> = calc_ovba_api.OvbaBridge.compress(pat.view_of())
+                                let padded: Vec<u8> = calc_ovba_api.OvbaBridge.decompress(raw_packed.view_of(), pat.len() + 4096u64)?
+                                assert(padded.len() > pat.len())
+                                assert(std.bytes.eq(padded.view_of()[0u64..pat.len()], pat.view_of()))
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                pi = pi + 1u64
+            }
+            li = li + 1u64
+        }
+        assert(saw_incompressible_short)
+
+        // Verify all 8 exact DecompressError.Invalid(what) strings + Limit.
+        // 1. "signature"
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(empty.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "signature" })
+        )
+        let bad_sig: Vec<u8> = [0x02u8]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(bad_sig.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "signature" })
+        )
+        // 2. "chunk header"
+        let short_hdr: Vec<u8> = [0x01u8, 0x00u8]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(short_hdr.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "chunk header" })
+        )
+        // 3. "chunk signature" (header & 0x7000 != 0x3000)
+        let bad_csig: Vec<u8> = [0x01u8, 0x00u8, 0x40u8]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(bad_csig.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "chunk signature" })
+        )
+        // 4. "chunk size" (claims more bytes than input holds)
+        let bad_csize: Vec<u8> = [0x01u8, 0x05u8, 0xB0u8, 0x00u8]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(bad_csize.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "chunk size" })
+        )
+        // 5. "raw chunk size" (raw flag clear, chunk len != 4096)
+        let bad_raw: Vec<u8> = [0x01u8, 0x00u8, 0x30u8, 0x41u8]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(bad_raw.view_of(), 8192u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "raw chunk size" })
+        )
+        // 6. "expanded chunk size" (copy 4096 bytes then 1 more literal inside same chunk)
+        // Compressed chunk: flags=0 (lit 'A'), copy 4095 bytes (dist=1), then literal 'B'.
+        // Construct: first emit 1 literal + 1 copy token expanding to 4096 bytes, then 1 extra literal.
+        // Simpler: 512 groups of 8 literals = 4096 bytes -> chunk payload = 512*9 = 4608 > 4096, won't fit.
+        // Use 1 literal 'A' + copy tokens of max length 4098? At size=1, offset_bits(1)=4, length_mask=0x0FFF,
+        // so token 0x0FFC => length = 4092 + 3 = 4095, distance = 1 -> size becomes 4096!
+        // Next flag bit=0 (literal) => output.len() - start == 4096 => Invalid("expanded chunk size")!
+        let exp_chunk: Vec<u8> = [
+            0x01u8,
+            0x04u8, 0xB0u8, // compressed chunk, payload_len = 5 (end - at = 5)
+            0x02u8,         // flags: bit0=literal, bit1=copy, bit2=literal
+            0x41u8,         // literal 'A' -> size=1
+            0xFCu8, 0x0Fu8, // copy token: dist=1, len=4095 -> size=4096
+            0x42u8,         // literal 'B' -> hits size == 4096!
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(exp_chunk.view_of(), 8192u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "expanded chunk size" })
+        )
+        // 7. "copy token" (flag bit=1 with only 1 byte left in chunk)
+        let trunc_tok: Vec<u8> = [
+            0x01u8,
+            0x01u8, 0xB0u8, // compressed chunk, payload_len = 2
+            0x01u8,         // flags: bit0=copy
+            0x00u8,         // only 1 byte left -> Invalid("copy token")
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(trunc_tok.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "copy token" })
+        )
+        // 8. "copy distance or expanded chunk size" (copy at size=0, distance=1 > 0)
+        let bad_dist: Vec<u8> = [
+            0x01u8,
+            0x02u8, 0xB0u8, // compressed chunk, payload_len = 3
+            0x01u8,         // flags: bit0=copy
+            0x00u8, 0x00u8, // dist=1 > size=0
+        ]
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(bad_dist.view_of(), 16u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Invalid { what: "copy distance or expanded chunk size" })
+        )
+        // Limit error
+        let sample: Vec<u8> = [65u8, 66u8, 67u8, 68u8, 69u8]
+        let sample_packed: Vec<u8> = calc_ovba_api.OvbaBridge.compress(sample.view_of())
+        assert(
+            (try calc_ovba_api.OvbaBridge.decompress(sample_packed.view_of(), 4u64))
+                == .Err(calc_ovba_api.OvbaDecompressError.Limit)
+        )
+    }
+}
+
+// ============================================================================
+// 3. cfb_write / cfb_entries / cfb_read_stream(s) / cfb_extract_storage / DIFAT
+// ============================================================================
+
+test "cfb_write and read round-trip control chars, non-ASCII case folding, mini vs regular, extract metadata, and DIFAT" {
+    provide { CalcvbaRaw, Live } {
+        let sum_name: str = make_prefixed_str(0x05u8, "SummaryInformation")?
+        let ds_name: str = make_prefixed_str(0x06u8, "DataSpaces")?
+        let prim_name: str = make_prefixed_str(0x06u8, "Primary")?
+
+        let big_stream: Vec<u8> = std.Vec.filled(5000u64, 0x5Au8)
+        let mini_stream: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+        let empty_stream: Vec<u8> = Vec.new()
+
+        let tree: Vec<calc_ovba_api.CfbNode> = [
+            calc_ovba_api.CfbNode.Stream { name: sum_name.clone(), data: mini_stream.clone() },
+            calc_ovba_api.CfbNode.Stream { name: "Regular", data: big_stream.clone() },
+            calc_ovba_api.CfbNode.Stream { name: "Empty", data: empty_stream },
+            calc_ovba_api.CfbNode.Storage {
+                name: ds_name.clone()
+                children: [
+                    calc_ovba_api.CfbNode.Stream { name: "Version", data: [1u8, 0u8] },
+                    calc_ovba_api.CfbNode.Storage {
+                        name: "TransformInfo"
+                        children: [
+                            calc_ovba_api.CfbNode.Stream { name: prim_name.clone(), data: [9u8, 8u8, 7u8] },
+                        ]
+                    },
+                ]
+            },
+            calc_ovba_api.CfbNode.Storage {
+                name: "Project"
+                children: [
+                    calc_ovba_api.CfbNode.Stream { name: "Dáta", data: [42u8] },
+                ]
+            },
+        ]
+
+        let cfb: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(tree.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        assert(calc_ovba_api.is_compound(cfb.view_of()))
+
+        // Case-insensitive ASCII + control-char + non-ASCII UTF-16 lookup.
+        let ds_prim_path: str = "${ds_name}/transforminfo/${prim_name}"
+        let sum_read: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cfb.view_of(), sum_name)?
+        assert(sum_read == .Some(mini_stream))
+
+        let reg_read: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cfb.view_of(), "REGULAR")?
+        assert(reg_read == .Some(big_stream))
+
+        let emp_read: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cfb.view_of(), "empty")?
+        assert(emp_read == .Some(Vec.new()))
+
+        let prim_read: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cfb.view_of(), ds_prim_path)?
+        assert(prim_read == .Some([9u8, 8u8, 7u8]))
+
+        let non_ascii_read: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cfb.view_of(), "PROJECT/DÁTA")?
+        assert(non_ascii_read == .Some([42u8]))
+
+        // Batch read with mixed found/missing.
+        let batch_paths: Vec<str> = [sum_name, "NO/SUCH", "Project/DÁTA", "Empty"]
+        let batch: Vec<calc_ovba_api.CfbStreamResult> = calc_ovba_api.OvbaBridge.cfb_read_streams(cfb.view_of(), batch_paths.view_of())?
+        assert(batch.len() == 4u64)
+        assert(batch.get_cloned(0u64) is .Some(.Data { .. }))
+        assert(batch.get_cloned(1u64) == .Some(calc_ovba_api.CfbStreamResult.Missing))
+        assert(batch.get_cloned(2u64) == .Some(calc_ovba_api.CfbStreamResult.Data { bytes: [42u8] }))
+        assert(batch.get_cloned(3u64) == .Some(calc_ovba_api.CfbStreamResult.Data { bytes: Vec.new() }))
+
+        // extract_storage: empty path -> None, absent -> None, CLSID/state bits preserved & root timestamps zeroed.
+        assert(calc_ovba_api.OvbaBridge.cfb_extract_storage(cfb.view_of(), "")? is .None)
+        assert(calc_ovba_api.OvbaBridge.cfb_extract_storage(cfb.view_of(), "NoSuchStorage")? is .None)
+
+        let meta_tree: Vec<calc_ovba_api.CfbNode> = [
+            calc_ovba_api.CfbNode.Storage {
+                name: "Project"
+                children: [calc_ovba_api.CfbNode.Stream { name: "Dáta", data: [42u8] }]
+            },
+        ]
+        let meta_cfb: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(meta_tree.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        let stor_off: u64 = entry_offset_v3(meta_cfb.view_of(), 1u64)
+        let ci: u64 = 0u64
+        while ci < 16u64 {
+            let _ = try meta_cfb.set(stor_off + 0x50u64 + ci, 0x23u8)
+            ci = ci + 1u64
+        }
+        put_u32_le(mut meta_cfb, stor_off + 0x60u64, 0x1020u32)
+        // Put non-zero timestamps at [0x64..0x74] to prove root promotion zeroes bytes[20..36].
+        let ti: u64 = 0u64
+        while ti < 16u64 {
+            let _ = try meta_cfb.set(stor_off + 0x64u64 + ti, 0x77u8)
+            ti = ti + 1u64
+        }
+        let extracted: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_extract_storage(meta_cfb.view_of(), "Project")? {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        let root_off: u64 = entry_offset_v3(extracted.view_of(), 0u64)
+        let vi: u64 = 0u64
+        while vi < 16u64 {
+            assert(extracted[root_off + 0x50u64 + vi] == 0x23u8)
+            assert(extracted[root_off + 0x64u64 + vi] == 0x00u8)
+            vi = vi + 1u64
+        }
+        assert(read_u32_le_vec(extracted.view_of(), root_off + 0x60u64) == 0x1020u32)
+        assert(calc_ovba_api.OvbaBridge.cfb_read_stream(extracted.view_of(), "DÁTA")? == .Some([42u8]))
+
+        // Invalid names in cfb_write return .None.
+        let nul_name: str = make_nul_str("a", "b")?
+        let invalid_names: Vec<str> = [
+            "",
+            "12345678901234567890123456789012", // 32 UTF-16 code units
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a!b",
+            nul_name,
+        ]
+        let ii: u64 = 0u64
+        while ii < invalid_names.len() {
+            let bad_tree: Vec<calc_ovba_api.CfbNode> = [
+                calc_ovba_api.CfbNode.Stream { name: invalid_names[ii].clone(), data: [1u8] },
+            ]
+            assert(calc_ovba_api.OvbaBridge.cfb_write(bad_tree.view_of()) is .None)
+            ii = ii + 1u64
+        }
+        // Duplicate sibling names (case-insensitive) return .None.
+        let dup_tree: Vec<calc_ovba_api.CfbNode> = [
+            calc_ovba_api.CfbNode.Stream { name: "Alpha", data: [1u8] },
+            calc_ovba_api.CfbNode.Stream { name: "ALPHA", data: [2u8] },
+        ]
+        assert(calc_ovba_api.OvbaBridge.cfb_write(dup_tree.view_of()) is .None)
+
+        // Large stream (> 109 * 128 * 512 ~= 7.14 MiB) exercises DIFAT chaining past 109 FAT sectors.
+        let difat_len: u64 = 7_500_000u64
+        let difat_payload: Vec<u8> = std.Vec.filled(difat_len, 0xA5u8)
+        let _ = try difat_payload.set(0u64, 0x11u8)
+        let _ = try difat_payload.set(difat_len - 1u64, 0x99u8)
+        let difat_tree: Vec<calc_ovba_api.CfbNode> = [
+            calc_ovba_api.CfbNode.Stream { name: "Big", data: difat_payload },
+            calc_ovba_api.CfbNode.Stream { name: "Small", data: [7u8, 8u8] },
+        ]
+        let difat_cfb: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(difat_tree.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        let big_back: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_read_stream(difat_cfb.view_of(), "Big")? {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        assert(big_back.len() == difat_len)
+        assert(big_back[0u64] == 0x11u8)
+        assert(big_back[difat_len - 1u64] == 0x99u8)
+        assert(calc_ovba_api.OvbaBridge.cfb_read_stream(difat_cfb.view_of(), "Small")? == .Some([7u8, 8u8]))
+    }
+}
+
+// ============================================================================
+// 4. Hostile-CFB suite (incl. dc-a7niy DIFAT loop, FAT loop, mini-FAT loop,
+//    depth > 64, aliased extraction overflow, and dc-pun36 lazy stream read)
+// ============================================================================
+
+test "hostile CFB suite refuses malformed headers, loops, deep nesting, aliased bombs, and isolates dc-pun36" {
+    provide { CalcvbaRaw, Live } {
+        // 4a. Truncated header & bad signature
+        let tiny: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8]
+        assert((try calc_ovba_api.OvbaBridge.cfb_entries(tiny.view_of())) is .Err(_))
+
+        let bad_sig: Vec<u8> = std.bytes.Bytes.zeroed(1024u64).into_vec()
+        assert((try calc_ovba_api.OvbaBridge.cfb_entries(bad_sig.view_of())) is .Err(_))
+
+        // 4b. Unsupported major version / sector shift / mini sector shift
+        let bad_ver: Vec<u8> = make_cfb_v3_header(1024u64)
+        put_u16_le(mut bad_ver, 0x1Au64, 5u16)
+        match try calc_ovba_api.OvbaBridge.cfb_entries(bad_ver.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "version"))
+            .Ok(_) => assert(false)
+        }
+
+        let bad_shift: Vec<u8> = make_cfb_v3_header(1024u64)
+        put_u16_le(mut bad_shift, 0x1Eu64, 10u16)
+        match try calc_ovba_api.OvbaBridge.cfb_entries(bad_shift.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "sector shift"))
+            .Ok(_) => assert(false)
+        }
+
+        let bad_mshift: Vec<u8> = make_cfb_v3_header(1024u64)
+        put_u16_le(mut bad_mshift, 0x20u64, 5u16)
+        match try calc_ovba_api.OvbaBridge.cfb_entries(bad_mshift.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "mini sector shift"))
+            .Ok(_) => assert(false)
+        }
+
+        // 4c. Looping DIFAT (dc-a7niy / review_cfb_bugs.rs:7-41)
+        let loop_difat: Vec<u8> = make_cfb_v3_header(1_048_576u64)
+        put_u32_le(mut loop_difat, 0x30u64, 1u32)    // directory start
+        put_u32_le(mut loop_difat, 0x44u64, 0u32)    // DIFAT start = 0 (points at itself)
+        put_u32_le(mut loop_difat, 0x48u64, 2048u32) // DIFAT count
+        match try calc_ovba_api.OvbaBridge.cfb_entries(loop_difat.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "DIFAT"))
+            .Ok(_) => assert(false)
+        }
+
+        // 4d. Looping FAT / directory chain (hostile.rs:85-126)
+        let loop_fat: Vec<u8> = make_cfb_v3_header(1_048_576u64)
+        put_u32_le(mut loop_fat, 0x4Cu64, 0u32)  // FAT sector 0
+        put_u32_le(mut loop_fat, 0x30u64, 1u32)  // directory start = sector 1
+        let fat_at: u64 = 512u64
+        let fk: u64 = 0u64
+        while fk < 128u64 {
+            put_u32_le(mut loop_fat, fat_at + 4u64 * fk, CFB_FREE)
+            fk = fk + 1u64
+        }
+        put_u32_le(mut loop_fat, fat_at, CFB_FAT_MARK)
+        put_u32_le(mut loop_fat, fat_at + 4u64, 2u32) // sector 1 -> 2
+        put_u32_le(mut loop_fat, fat_at + 8u64, 1u32) // sector 2 -> 1 (loop!)
+        match try calc_ovba_api.OvbaBridge.cfb_entries(loop_fat.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "loops"))
+            .Ok(_) => assert(false)
+        }
+
+        // 4e. Looping mini-FAT chain (valid CFB with a mini-stream whose mini-FAT loops past mini_stream count)
+        let mini_tree: Vec<calc_ovba_api.CfbNode> = [
+            calc_ovba_api.CfbNode.Stream { name: "Tiny", data: std.Vec.filled(128u64, 0x42u8) },
+        ]
+        let loop_mini: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(mini_tree.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        let mini_fat_sec: u64 = read_u32_le_vec(loop_mini.view_of(), 0x3Cu64).to_u64()
+        let mini_fat_off: u64 = (mini_fat_sec + 1u64) * 512u64
+        // Mini sector 0 -> 1, mini sector 1 -> 0 (loop!) and declare Tiny size = 512 (< 4096 cutoff, > 128 mini_stream)
+        put_u32_le(mut loop_mini, mini_fat_off, 1u32)
+        put_u32_le(mut loop_mini, mini_fat_off + 4u64, 0u32)
+        let tiny_dir_off: u64 = entry_offset_v3(loop_mini.view_of(), 1u64)
+        put_u64_le(mut loop_mini, tiny_dir_off + 0x78u64, 512u64)
+        // Lazy open still succeeds (never reads Tiny); reading Tiny refuses the loop!
+        let _ = calc_ovba_api.OvbaBridge.cfb_entries(loop_mini.view_of())?
+        match try calc_ovba_api.OvbaBridge.cfb_read_stream(loop_mini.view_of(), "Tiny") {
+            .Err(e) => assert(std.text.contains(e.detail, "loops"))
+            .Ok(_) => assert(false)
+        }
+
+        // 4f. Storage nesting depth > 64 (built via cfb_write at depth 66, refused by cfb_entries)
+        let nested: calc_ovba_api.CfbNode = calc_ovba_api.CfbNode.Stream { name: "leaf", data: [1u8] }
+        let d: u64 = 0u64
+        while d < 66u64 {
+            let children: Vec<calc_ovba_api.CfbNode> = [nested]
+            nested = calc_ovba_api.CfbNode.Storage { name: "s", children }
+            d = d + 1u64
+        }
+        let deep_root: Vec<calc_ovba_api.CfbNode> = [nested]
+        let deep_cfb: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(deep_root.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        match try calc_ovba_api.OvbaBridge.cfb_entries(deep_cfb.view_of()) {
+            .Err(e) => assert(std.text.contains(e.detail, "nest"))
+            .Ok(_) => assert(false)
+        }
+
+        // Wire depth > 128 returns .None cleanly from cfb_write (no abort/panic).
+        let too_deep: calc_ovba_api.CfbNode = calc_ovba_api.CfbNode.Stream { name: "x", data: [1u8] }
+        let td: u64 = 0u64
+        while td < 130u64 {
+            let children: Vec<calc_ovba_api.CfbNode> = [too_deep]
+            too_deep = calc_ovba_api.CfbNode.Storage { name: "d", children }
+            td = td + 1u64
+        }
+        let too_deep_root: Vec<calc_ovba_api.CfbNode> = [too_deep]
+        assert(calc_ovba_api.OvbaBridge.cfb_write(too_deep_root.view_of()) is .None)
+
+        // 4g. Aliased-chain extraction overflow (many streams sharing one regular chain > file size)
+        // Build 64 streams under storage "a", all pointing at the same 10-sector (5120B) chain => 327,680B > file size!
+        let n_entries: u64 = 66u64 // 0=root, 1=storage "a", 2..66=64 streams
+        let dir_secs: u64 = (n_entries + 3u64) / 4u64 // 17
+        let data_secs: u64 = 10u64
+        let fat_secs: u64 = 1u64 // 1 + 17 + 10 = 28 <= 128
+        let aliased: Vec<u8> = make_cfb_v3_header(512u64 * (1u64 + fat_secs + dir_secs + data_secs))
+        put_u32_le(mut aliased, 0x2Cu64, fat_secs.to_u32())
+        put_u32_le(mut aliased, 0x30u64, fat_secs.to_u32()) // dir_start = 1
+        put_u32_le(mut aliased, 0x4Cu64, 0u32)              // FAT sector 0
+        // Fill FAT sector 0
+        let ak: u64 = 0u64
+        while ak < 128u64 {
+            let val: u32 = if ak < fat_secs {
+                CFB_FAT_MARK
+            } else if ak < fat_secs + dir_secs {
+                if ak + 1u64 == fat_secs + dir_secs { CFB_END } else { (ak + 1u64).to_u32() }
+            } else if ak < fat_secs + dir_secs + data_secs {
+                if ak + 1u64 == fat_secs + dir_secs + data_secs { CFB_END } else { (ak + 1u64).to_u32() }
+            } else {
+                CFB_FREE
+            }
+            put_u32_le(mut aliased, 512u64 + 4u64 * ak, val)
+            ak = ak + 1u64
+        }
+        let dir_base: u64 = 512u64 * (1u64 + fat_secs)
+        let first_data_sec: u32 = (fat_secs + dir_secs).to_u32()
+        let ek: u64 = 0u64
+        while ek < dir_secs * 4u64 {
+            let off: u64 = dir_base + 128u64 * ek
+            put_u32_le(mut aliased, off + 0x44u64, CFB_FREE)
+            put_u32_le(mut aliased, off + 0x48u64, CFB_FREE)
+            put_u32_le(mut aliased, off + 0x4Cu64, CFB_FREE)
+            if ek < n_entries {
+                if ek == 0u64 {
+                    let _ = try aliased.set(off, 82u8) // 'R'
+                    put_u16_le(mut aliased, off + 0x40u64, 4u16)
+                    let _ = try aliased.set(off + 0x42u64, 5u8) // Root
+                    put_u32_le(mut aliased, off + 0x4Cu64, 1u32) // child = 1
+                    put_u32_le(mut aliased, off + 0x74u64, CFB_END)
+                } else if ek == 1u64 {
+                    let _ = try aliased.set(off, 97u8) // 'a'
+                    put_u16_le(mut aliased, off + 0x40u64, 4u16)
+                    let _ = try aliased.set(off + 0x42u64, 1u8) // Storage
+                    put_u32_le(mut aliased, off + 0x4Cu64, 2u32) // child = 2
+                    put_u32_le(mut aliased, off + 0x74u64, CFB_END)
+                } else {
+                    // Unique stream name "s<ek>" in UTF-16LE
+                    let idx: u64 = ek - 2u64
+                    let _ = try aliased.set(off, 115u8) // 's'
+                    let _ = try aliased.set(off + 2u64, 48u8 + (idx / 10u64).to_u8())
+                    let _ = try aliased.set(off + 4u64, 48u8 + (idx % 10u64).to_u8())
+                    put_u16_le(mut aliased, off + 0x40u64, 8u16) // 3 chars + NUL = 8 bytes
+                    let _ = try aliased.set(off + 0x42u64, 2u8)  // Stream
+                    if ek + 1u64 < n_entries {
+                        put_u32_le(mut aliased, off + 0x48u64, (ek + 1u64).to_u32()) // right sibling
+                    }
+                    put_u32_le(mut aliased, off + 0x74u64, first_data_sec)
+                    put_u64_le(mut aliased, off + 0x78u64, 5120u64)
+                }
+            }
+            ek = ek + 1u64
+        }
+        let _ = calc_ovba_api.OvbaBridge.cfb_entries(aliased.view_of())?
+        match try calc_ovba_api.OvbaBridge.cfb_extract_storage(aliased.view_of(), "a") {
+            .Err(e) => assert(std.text.contains(e.detail, "more bytes than the file"))
+            .Ok(_) => assert(false)
+        }
+
+        // 4h. dc-pun36: corrupted __SRP_0 mini-FAT start sector (1078 past mini-FAT)
+        let proj: Vec<u8> = calc_ovba_api.OvbaBridge.write_project([
+            calc_ovba_api.OvbaSourceModule { name: "Module1", kind: .Standard, source: PROBE_SOURCE },
+        ])?
+        let proj_entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(proj.view_of())?
+        let vba_children: Vec<calc_ovba_api.CfbNode> = Vec.new()
+        let top_nodes: Vec<calc_ovba_api.CfbNode> = Vec.new()
+        let pei: u64 = 0u64
+        while pei < proj_entries.len() {
+            let pe: calc_ovba_api.CfbEntry = proj_entries[pei]
+            if pe.kind == .Stream {
+                let sdata: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_read_stream(proj.view_of(), pe.path)? {
+                    .Some(b) => b
+                    .None => Vec.new()
+                }
+                if std.text.starts_with(pe.path, "VBA/") {
+                    let pb: [u8] = pe.path
+                    let leaf: str = std.text.from_utf8_slice(pb[4u64..pb.len()])?
+                    vba_children.push(calc_ovba_api.CfbNode.Stream { name: leaf, data: sdata })
+                } else {
+                    top_nodes.push(calc_ovba_api.CfbNode.Stream { name: pe.path.clone(), data: sdata })
+                }
+            }
+            pei = pei + 1u64
+        }
+        vba_children.push(calc_ovba_api.CfbNode.Stream {
+            name: "__SRP_0"
+            data: std.Vec.filled(1000u64, 7u8)
+        })
+        top_nodes.push(calc_ovba_api.CfbNode.Storage { name: "VBA", children: vba_children })
+        let cached: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_write(top_nodes.view_of()) {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        // Locate directory entry starting with UTF-16LE "__SRP_0" and patch start sector at +116 to 1078.
+        let srp_utf16: [u8; 14] = [
+            95u8, 0u8, 95u8, 0u8, 83u8, 0u8, 82u8, 0u8, 80u8, 0u8, 95u8, 0u8, 48u8, 0u8,
+        ]
+        let found_at: u64 = 0u64
+        let scan: u64 = 512u64
+        while scan + 128u64 <= cached.len() {
+            let match_ok: bool = true
+            let k: u64 = 0u64
+            while k < 14u64 {
+                if cached[scan + k] != srp_utf16[k] {
+                    match_ok = false
+                    break
+                }
+                k = k + 1u64
+            }
+            if match_ok {
+                found_at = scan
+                break
+            }
+            scan = scan + 128u64
+        }
+        assert(found_at >= 512u64)
+        put_u32_le(mut cached, found_at + 116u64, 1078u32)
+
+        // Lazy open & intact stream read MUST succeed; __SRP_0 MUST fail with "mini sector chain".
+        let pun_entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(cached.view_of())?
+        assert(has_entry(pun_entries.view_of(), "VBA/__SRP_0", .Stream))
+        assert(has_entry(pun_entries.view_of(), "VBA/Module1", .Stream))
+
+        let intact: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(cached.view_of(), "VBA/Module1")?
+        assert(intact is .Some(_))
+
+        match try calc_ovba_api.OvbaBridge.cfb_read_stream(cached.view_of(), "VBA/__SRP_0") {
+            .Err(e) => assert(std.text.contains(e.detail, "mini sector chain"))
+            .Ok(_) => assert(false)
+        }
+
+        let pun_batch: Vec<calc_ovba_api.CfbStreamResult> = calc_ovba_api.OvbaBridge.cfb_read_streams(
+            cached.view_of(),
+            ["VBA/Module1", "VBA/__SRP_0", "NO_SUCH"],
+        )?
+        assert(pun_batch.len() == 3u64)
+        assert(pun_batch.get_cloned(0u64) is .Some(.Data { .. }))
+        match pun_batch.get_cloned(1u64) {
+            .Some(.Err { error }) => assert(std.text.contains(error.detail, "mini sector chain"))
+            _ => assert(false)
+        }
+        assert(pun_batch.get_cloned(2u64) == .Some(calc_ovba_api.CfbStreamResult.Missing))
+    }
+}
+
+// ============================================================================
+// 5. Live read-only $DNACALC_ROOT fixtures (agile.xlsx & FormsWorkbook.xls)
+// ============================================================================
+
+test "live read-only DNACALC_ROOT fixtures agile.xlsx and FormsWorkbook.xls open and extract cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, CalcvbaRaw, Live } {
+        let root: str = resolve_dnacalc_root()
+
+        // 5a. encrypted/agile.xlsx
+        let agile_path: str = std.path.join(root, "crates/calc-doc/tests/fixtures/encrypted/agile.xlsx")
+        let agile_bytes: Vec<u8> = std.sys.Fs.read(agile_path)?
+        assert(calc_ovba_api.is_compound(agile_bytes.view_of()))
+
+        let agile_entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(agile_bytes.view_of())?
+        let ds_name: str = make_prefixed_str(0x06u8, "DataSpaces")?
+        assert(has_entry(agile_entries.view_of(), "EncryptionInfo", .Stream))
+        assert(has_entry(agile_entries.view_of(), "EncryptedPackage", .Stream))
+        assert(has_entry(agile_entries.view_of(), ds_name, .Storage))
+
+        let agile_streams: Vec<calc_ovba_api.CfbStreamResult> = calc_ovba_api.OvbaBridge.cfb_read_streams(
+            agile_bytes.view_of(),
+            ["EncryptionInfo", "EncryptedPackage", "DoesNotExist"],
+        )?
+        assert(agile_streams.len() == 3u64)
+        match agile_streams.get_cloned(0u64) {
+            .Some(.Data { bytes }) => assert(bytes.len() > 0u64)
+            _ => assert(false)
+        }
+        match agile_streams.get_cloned(1u64) {
+            .Some(.Data { bytes }) => assert(bytes.len() > 0u64)
+            _ => assert(false)
+        }
+        assert(agile_streams.get_cloned(2u64) == .Some(calc_ovba_api.CfbStreamResult.Missing))
+
+        // 5b. dc_4j0e/FormsWorkbook.xls
+        let xls_path: str = std.path.join(root, "crates/calc-doc/tests/fixtures/dc_4j0e/FormsWorkbook.xls")
+        let xls_bytes: Vec<u8> = std.sys.Fs.read(xls_path)?
+        assert(calc_ovba_api.is_compound(xls_bytes.view_of()))
+
+        let xls_entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(xls_bytes.view_of())?
+        assert(has_entry(xls_entries.view_of(), "Workbook", .Stream))
+        assert(has_entry(xls_entries.view_of(), "_VBA_PROJECT_CUR", .Storage))
+
+        let sum_name: str = make_prefixed_str(0x05u8, "SummaryInformation")?
+        let wb_stream: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(xls_bytes.view_of(), "Workbook")?
+        match wb_stream {
+            .Some(b) => assert(b.len() > 0u64)
+            .None => assert(false)
+        }
+        let sum_stream: Option<Vec<u8>> = calc_ovba_api.OvbaBridge.cfb_read_stream(xls_bytes.view_of(), sum_name)?
+        match sum_stream {
+            .Some(b) => assert(b.len() > 0u64)
+            .None => assert(false)
+        }
+
+        let extracted_vba: Vec<u8> = match calc_ovba_api.OvbaBridge.cfb_extract_storage(xls_bytes.view_of(), "_VBA_PROJECT_CUR")? {
+            .Some(b) => b
+            .None => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        assert(calc_ovba_api.is_compound(extracted_vba.view_of()))
+        let vba_entries: Vec<calc_ovba_api.CfbEntry> = calc_ovba_api.OvbaBridge.cfb_entries(extracted_vba.view_of())?
+        assert(has_entry(vba_entries.view_of(), "PROJECT", .Stream))
+        assert(has_entry(vba_entries.view_of(), "VBA/dir", .Stream))
+        assert(has_entry(vba_entries.view_of(), "VBA/_VBA_PROJECT", .Stream))
+    }
+}
+
+test "wire encoders and decoders reject truncated frames, trailing bytes, invalid tags, invalid UTF-8, and depth > 128" {
+    // Truncated entries frame
+    let short: Vec<u8> = [1u8, 0u8]
+    assert((try decode_entries(short.view_of())) is .Err(_))
+
+    // Valid empty entries frame vs trailing byte
+    let empty_ok: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    assert(decode_entries(empty_ok.view_of())?.len() == 0u64)
+    let trailing: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0xFFu8]
+    assert((try decode_entries(trailing.view_of())) is .Err(_))
+
+    // Invalid entry kind tag (tag = 9)
+    let bad_kind: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8,
+        9u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        65u8,
+    ]
+    assert((try decode_entries(bad_kind.view_of())) is .Err(_))
+
+    // Invalid UTF-8 in entry path
+    let bad_utf8: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8,
+        2u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        2u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xFEu8,
+    ]
+    assert((try decode_entries(bad_utf8.view_of())) is .Err(_))
+
+    // Stream results: invalid tag, non-zero length on Missing, trailing bytes
+    assert(decode_stream_results(empty_ok.view_of())?.len() == 0u64)
+    assert((try decode_stream_results(trailing.view_of())) is .Err(_))
+    let bad_missing: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0xAAu8]
+    assert((try decode_stream_results(bad_missing.view_of())) is .Err(_))
+    let bad_sr_tag: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8]
+    assert((try decode_stream_results(bad_sr_tag.view_of())) is .Err(_))
+
+    // encode_cfb_nodes enforces MAX_WIRE_DEPTH = 128
+    let deep: calc_ovba_api.CfbNode = calc_ovba_api.CfbNode.Stream { name: "x", data: [1u8] }
+    let i: u64 = 0u64
+    while i < 129u64 {
+        deep = calc_ovba_api.CfbNode.Storage { name: "s", children: [deep] }
+        i = i + 1u64
+    }
+    assert((try encode_cfb_nodes([deep])) is .Err(_))
+}
+

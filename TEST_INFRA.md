@@ -1,7 +1,7 @@
 # DNA Calc — BloodCell Edition: Differential E2E Test Infrastructure (`TEST_INFRA.md`)
 
 This document specifies the opaque-box, fail-closed end-to-end differential parity
-harness used to verify **DNA Calc — BloodCell Edition** (`Blood 0.0.25`) bit-for-bit
+harness used to verify **DNA Calc — BloodCell Edition** (`Blood 0.0.27`) bit-for-bit
 against **Excel for Windows** and the compiled **Rust `DnaCalc`** reference oracle.
 
 ---
@@ -19,7 +19,7 @@ against **Excel for Windows** and the compiled **Rust `DnaCalc`** reference orac
      `<repo_root>/../DnaCalc` (cross-platform; zero hardcoded home paths).
    - **Zero-write guarantee:** Neither `./tools/parity-gate` nor
      `parity-driver-rust` ever writes to or runs `cargo` inside `$DNACALC_ROOT`.
-3. **BloodCell Edition (System Under Test):** Compiled Blood `0.0.25` packages
+3. **BloodCell Edition (System Under Test):** Compiled Blood `0.0.27` packages
    and differential driver (`target/blood/parity_driver`), always executed with
    `BLOOD_NO_VERDICT_CACHE=1`.
 4. **Conflict Rule:** Where Excel and Rust agree, BloodCell MUST match both
@@ -168,19 +168,20 @@ present), `/opt/cargo/bin` (if present), and `~/.cargo/bin` (if present) to
 only when sources/manifests are newer than the compiled binaries.
 
 ```bash
-# Full Chunk 0 self-test (Blood workspace + all 5 corpora + export-model + planted faults)
+# Full self-test (Blood workspace + Campaign 1 5 corpora + export-model + Campaign 2 OVBA/baseline/faults)
 ./tools/parity-gate --self-test
 
-# Record verified Rust-vs-Excel baseline SHA, date, and verbatim counts into docs/RUST_SYNC.md
+# Re-record verified Rust-vs-Excel baseline into docs/RUST_SYNC.md
 ./tools/parity-gate --record-baseline
 
 # Fast (<10s, hard limit <25s) milestone status check used by the Stop hook
 ./tools/parity-gate --quick-status --milestone current
-./tools/parity-gate --quick-status --milestone chunk0
+./tools/parity-gate --quick-status --milestone chunk5
+./tools/parity-gate --quick-status --milestone c2-0
 
 # Run a full milestone gate or individual oracle suite uncached
-./tools/parity-gate --milestone chunk0
-./tools/parity-gate --suite <x87|arm|intel|witnesses|func-captures|fml-captures|engine-captures|ffi|all>
+./tools/parity-gate --milestone <chunk0..chunk5|c2-0..c2-4|all|current>
+./tools/parity-gate --suite <x87|x87-hw|arm|intel|syntax|sweep|witnesses|func-captures|fml-captures|fml-diff|engine-captures|engine-s1-s8|engine-dag-fuzz|ffi|ovba|xml|doc-model|doc-open|doc-save|doc-binary|c2-all|all>
 
 # Override DnaCalc checkout path or force driver rebuild
 ./tools/parity-gate --dnacalc-root /path/to/DnaCalc --rebuild --self-test
@@ -188,26 +189,45 @@ only when sources/manifests are newer than the compiled binaries.
 
 ### Direct Driver CLIs
 - **Rust Oracle (`target/rust-oracle/release/parity-driver-rust`):**
-  `x87`, `arm-batch`, `intel-batch [--processor amd|intel|both]`,
-  `witnesses [--file NAME] [--limit N]`,
-  `captures --crate func|fml|engine|all [--filter SUBSTR]`,
-  `export-model --capture PATH [--out PATH] | --crate ... [--out-dir DIR]`.
-  Common flags: `--dnacalc-root PATH`, `--emit-jsonl PATH|-`, `--summary-json PATH`.
+  - Campaign 1: `x87`, `arm-batch`, `intel-batch [--processor amd|intel|both]`,
+    `witnesses [--file NAME] [--limit N]`,
+    `captures --crate func|fml|engine|all [--filter SUBSTR]`,
+    `export-model --capture PATH [--out PATH] | --crate ... [--out-dir DIR]`,
+    `parse`, `parse-captures`, `eval-fml`, `eval-dag`, `bench-engine`.
+  - Campaign 2 (links `calc-xml`, `calc-doc-model`, `calc-doc`, and pinned `calcvba-ovba@7b168006`):
+    - `ovba-check --dnacalc-root <P> --out <JSONL>`: exercises `calcvba_ovba` (`write_project`, `compress`/`decompress`, `cfb_write`/`Compound` read & `extract_storage`, hostile-CFB incl. `dc-pun36`, live `encrypted/agile.xlsx` & `dc_4j0e/FormsWorkbook.xls` — 41 rows).
+    - `xml-dump --dnacalc-root <P> --out <JSONL>`: runs `calc_xml::{XmlReader, RibbonDocument}` over all `78` `.xml` + `29` `.rels` + `5` `office_ui/*.{officeUI,exportedUI}` fixtures + `6` hostile DTD/entity/limit/RibbonX probes (`118` rows).
+    - `doc-model-batch --dnacalc-root <P> --out <JSONL>`: round-trips all `4` golden batch JSON fixtures (`{cells,axes,sheets,skin_layout}_v1.json`), verifies all `55` rows of `number-formats-by-number.tsv`, and runs `3` duplicate-key/version refusal probes (`8` rows).
+    - `doc-open --dnacalc-root <P> [--formats xlsx,xlsm,xlsb,xls,xlam] --out <JSONL>`: opens & loads all `120` workbook fixtures under `$DNACALC_ROOT/crates/calc-doc/tests/fixtures/` + `6` encrypted password negative probes (`None` -> `PasswordRequired`, `"wrong"` -> `WrongPassword`, total `126` rows).
+    - `doc-roundtrip --dnacalc-root <P> [--formats xlsx,xlsm,xlsb] --out <JSONL>`: runs open → `prepare_save` → `write` → re-open & re-load over round-trippable fixtures (`117` rows).
+  - Common flags: `--dnacalc-root PATH`, `--emit-jsonl PATH|-`, `--out PATH|-`, `--summary-json PATH`.
 - **BloodCell Driver (`target/blood/parity_driver`):**
-  `version`, `compare --expected P --actual P [--max-diffs N] [--allow-fault-match]`,
-  `compare-paired P [--allow-pinned] [--allow-fault-match] [--max-diffs N]`,
-  `verify-fault-detection --baseline P`, `validate-model P`.
-  (Chunk 1–4 evaluation subcommands `x87`, `arm-batch`, `intel-batch`,
-  `witnesses`, `captures` exit `2` in Chunk 0 until those packages land.)
+  - Campaign 1: `version`, `compare`, `compare-paired`, `verify-fault-detection`, `validate-model`, `x87`, `arm-batch`, `intel-batch`, `parse`, `x87-hw-check`, `sweep-check`, `witnesses`, `eval-captures`, `eval-fml-captures`, `eval-fml`, `eval-engine-captures`, `eval-s1-s8`, `eval-dag`, `bench-engine`.
+  - Campaign 2:
+    - `ovba-check --dnacalc-root <P> --out <JSONL>`: live C2-0 differential driver wired at root via `provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live }` matching Rust `ovba-check` bit-for-bit (`41/41`, `0` diffs).
+    - `compare-doc --expected <P> --actual <P> [--max-diffs N]`: strict fail-closed JSONL comparator rejecting malformed JSON, duplicate object keys, non-64-hex `sha256`, duplicate/missing/extra IDs, empty streams, and field mismatches across `Standard` (`status`/`count`/`sha256`/`detail`) and `DocOpen` (`open_status`/`load_status`/`sheet_count`/`cell_count`/`sha256`/`detail`) schemas.
+    - `verify-doc-fault-detection --baseline <P>`: runs 4 planted-fault negative checks (1-hex-char `sha256` flip, `status`/`open_status` `"ok"` → `"err:planted"` swap, `count`/`sheet_count` off-by-1, dropped fixture row) and exits `0` ONLY if 4/4 caught.
+    - Explicit exit-`2` stubs until their chunks land: `xml-dump` (C2-1), `doc-model-batch` (C2-1), `doc-open` (C2-2/C2-4), `doc-roundtrip` (C2-3).
+
+---
+
+## 7. Campaign 2 Isolated `calcvba-ovba` Bridge & Package-Scoped Milestones
+
+- **Isolated Rust Bridge (`tools/bridges/calcvba-bridge/`):**
+  - Pinned to `https://github.com/DnaCalc/CalcVBA.git` rev `7b168006edfd7f666313d02928dfe567da9fc30f` (`staticlib`, `panic = "abort"`, built strictly into `target/rust-bridges/`).
+  - `tools/parity-gate::ensure_calcvba_bridge()` incrementally builds `target/rust-bridges/release/libcalcvba_bridge.a` (offline, `sccache`-aware) and atomically copies (regular file, never symlink) into gitignored `pkg/calc_vba_bridge/vendor/lib/libcalcvba_bridge.a` ONLY when SHA-256 changes, keeping Blood's build cache hot.
+  - Pure `pkg/calc_ovba_api` (`caps: []`, zero `ffi`) defines `shareable service OvbaBridge` so `pkg/calc_xml`, `pkg/calc_doc_model`, and `pkg/calc_doc` remain 100% pure Blood (`caps: []`, zero `allow_ffi`) and Campaign 1's `libdnacalc.a` (`pkg/calc_ffi`) never reaches `pkg/calc_vba_bridge` (verified explicitly by `--milestone c2-0` `libdnacalc.a purity` check).
+- **Package-Scoped Milestones (`MILESTONE_PACKAGES`):**
+  - `c2-0`: `["calc_ovba_api", "calc_vba_bridge"]` (+ `tools/parity_driver`, pure VM tests on `calc_ovba_api`, Rust `cargo test` on `calcvba-bridge`, `ovba-diff`, `c2-rust-baseline`, `c2-planted-faults`, `libdnacalc.a purity`).
+  - `c2-1`: `["calc_ovba_api", "calc_vba_bridge", "calc_xml", "calc_doc_model"]`
+  - `c2-2`, `c2-3`: `["calc_ovba_api", "calc_vba_bridge", "calc_xml", "calc_doc_model", "calc_doc"]`
+  - `c2-4`: full Campaign 1 + Campaign 2 workspace (`--all-reaching --release` + paired `--engine vm`).
 
 ### Stop Hook Contract (`tools/parity-stop-hook.sh` & `.agents/hooks.json`)
 - Configured in `.agents/hooks.json` with a **25-second timeout**.
 - Sets `BLOOD_NO_VERDICT_CACHE=1` and runs
   `./tools/parity-gate --quick-status --milestone "${BLOODCELL_ACTIVE_MILESTONE:-current}"`.
-- `current` reads `.parity-milestone` at the repo root (default `chunk0`),
-  tracking the highest completed milestone so read-only Explorers/Critics on
-  Chunk N+1 are never blocked while any regression in completed milestones
-  blocks immediately.
+- `current` reads `.parity-milestone` at the repo root (tracks highest verified milestone; kept at `chunk5` until C2-0 verification wave completes).
 - On non-zero exit, the hook emits a JSON `{"decision":"block","reason":...}`
   containing the **last 1,500 characters** of `--quick-status` output; therefore
   `./tools/parity-gate --quick-status` keeps its entire summary table and
