@@ -2,7 +2,7 @@
 
 **DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed, long-term
 parallel implementation of the **DNA Calc** Excel-compatible spreadsheet stack
-in **[Blood](https://blood-lang.org) (`v0.0.23`)**, maintained alongside the
+in **[Blood](https://blood-lang.org) (`v0.0.27`)**, maintained alongside the
 Rust [`DnaCalc`](https://github.com/DnaCalc/DnaCalc) implementation and
 distributed together on `dnacalc.com`.
 
@@ -17,7 +17,7 @@ distributed together on `dnacalc.com`.
   crates, and tracks synced Rust commits in [`docs/RUST_SYNC.md`](docs/RUST_SYNC.md)
   so ongoing changes flow cleanly between both codebases.
 
-## Campaign 1 Roadmap (Core Calculation Stack)
+## Campaign 1 Roadmap (Core Calculation Stack — Complete & Victory-Audited)
 
 | Chunk | Scope | Exit Gate |
 |---|---|---|
@@ -28,10 +28,15 @@ distributed together on `dnacalc.com`.
 | **Chunk 4** | `calc_engine` (incremental + runtime-discovered DAG) | 100% match on 1,719 `calc-engine` captures + S1–S8 + `pkg/verify` finite-state conformance proof + 1,000-DAG fuzz |
 | **Chunk 5** | `calc_ffi` (Layer 1 + Layer 2 + Layer 3 C ABI) | 0 discrepancies across C ABI boundary + `blood profile --against` benchmark report |
 
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for Campaigns 2–5 (`calc_doc` → `calc_host` → Skin/Render/Apps → VBA/Forms/Add-ins).
+
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — Engineering, honesty, Complication Audit, Rust sync, and Blood `v0.0.23` standards
+- [AGENTS.md](AGENTS.md) — Engineering, honesty, Complication Audit, Rust sync, and Blood `v0.0.27` standards
+- [docs/PROCESS.md](docs/PROCESS.md) — Development, bounded verification, fast inner-loop vs. gate workflow, Blood/Rust tooling settings, and campaign sync rhythm
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Five-campaign master roadmap, Rust `CalcVBA`/`CalcForms` isolation strategy, and Campaign 2 dependency audit
 - [docs/RUST_SYNC.md](docs/RUST_SYNC.md) — Synced Rust `DnaCalc` baseline SHA, crate-to-package map, and bidirectional sync rules
+- [docs/BLOOD_LANGUAGE_TOOLING_REPORT.md](docs/BLOOD_LANGUAGE_TOOLING_REPORT.md) — Campaign 1 Blood language, runtime, and tooling field report
 - [docs/specs/ENGINE_INVARIANTS.md](docs/specs/ENGINE_INVARIANTS.md) — Required recalculation & dynamic dependency invariants (S1–S8, B1–B3)
 - [docs/specs/EDITION_BRANDING.md](docs/specs/EDITION_BRANDING.md) — `DNA Calc — BloodCell Edition` naming and Amber (`#FFB301`) visual identity spec
-- [docs/BLOOD_TOOLCHAIN_NOTES.md](docs/BLOOD_TOOLCHAIN_NOTES.md) — Blood `v0.0.23` CLI, syntax, and runtime gotchas
+- [docs/BLOOD_TOOLCHAIN_NOTES.md](docs/BLOOD_TOOLCHAIN_NOTES.md) — Blood CLI, syntax, and runtime notes

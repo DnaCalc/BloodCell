@@ -8,30 +8,39 @@ linking `$DNACALC_ROOT` strictly read-only) and the compiled BloodCell different
 Truth hierarchy:
   1. Excel for Windows (0-ULP IEEE-754 f64::to_bits(), -0.0, errors, arrays, recalc)
   2. Compiled Rust DnaCalc ($DNACALC_ROOT, strictly read-only)
-  3. BloodCell Edition (Blood 0.0.25)
+  3. BloodCell Edition (Blood 0.0.27)
 
 Non-negotiables:
   - Always exports BLOOD_NO_VERDICT_CACHE=1.
   - Never writes inside $DNACALC_ROOT (Cargo wrapper + target dir stay in BloodCell/target/).
   - Fail-closed denominator accounting over ALL rows; planted faults MUST exit non-zero.
+  - Serializes `blood build`/`blood test` with `flock` and cleans up child process groups on interrupt.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_DRIVER_SRC = REPO_ROOT / "tools" / "parity-driver-rust"
@@ -147,7 +156,7 @@ class CheckResult:
 
 
 def build_env() -> dict[str, str]:
-    """Return environment with Blood & Cargo toolchains prepended and verdict cache disabled."""
+    """Return environment with Blood & Cargo toolchains prepended, verdict cache disabled, and fast Rust link/cache auto-detected."""
     env = os.environ.copy()
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
     os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -173,6 +182,31 @@ def build_env() -> dict[str, str]:
                 prepend.append(s)
     if prepend:
         env["PATH"] = os.pathsep.join(prepend + parts)
+
+    # Auto-enable sccache for Rust oracle & bridge builds when installed.
+    if (
+        not env.get("RUSTC_WRAPPER")
+        and env.get("BLOODCELL_NO_SCCACHE", "") != "1"
+        and shutil.which("sccache", path=env.get("PATH"))
+    ):
+        env["RUSTC_WRAPPER"] = "sccache"
+
+    # Auto-enable mold linker for x86_64 Linux Rust builds when mold + clang are installed.
+    if (
+        sys.platform == "linux"
+        and platform.machine() == "x86_64"
+        and env.get("BLOODCELL_NO_MOLD", "") != "1"
+        and not env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER")
+        and shutil.which("mold", path=env.get("PATH"))
+        and shutil.which("clang", path=env.get("PATH"))
+    ):
+        env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"] = "clang"
+        prev_flags = env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "").strip()
+        if "-fuse-ld=" not in prev_flags:
+            env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = (
+                f"{prev_flags} -C link-arg=-fuse-ld=mold".strip()
+            )
+
     return env
 
 
@@ -198,19 +232,94 @@ def resolve_dnacalc_root(cli_root: str | None) -> Path:
     return root
 
 
+@contextlib.contextmanager
+def _blood_build_lock(cmd: list[str]) -> Iterator[None]:
+    """Serialize `blood build` / `blood test` across concurrent processes via flock."""
+    needs_lock = (
+        fcntl is not None
+        and len(cmd) >= 2
+        and os.path.basename(cmd[0]) == "blood"
+        and cmd[1] in ("build", "test")
+    )
+    if not needs_lock:
+        yield
+        return
+    lock_path = os.environ.get("BLOODCELL_BUILD_LOCK", "/tmp/bloodcell-build.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _make_blood_preexec():
+    """Create a new session AND ask Linux kernel to SIGTERM child if parent dies (even on SIGKILL)."""
+    def _preexec() -> None:
+        os.setsid()
+        if sys.platform == "linux":
+            try:
+                import ctypes
+                libc = ctypes.CDLL("libc.so.6")
+                PR_SET_PDEATHSIG = 1
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+            except Exception:
+                pass
+    return _preexec
+
+
 def run_cmd(
     cmd: list[str],
     env: dict[str, str],
     cwd: Path = REPO_ROOT,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    effective_cmd = list(cmd)
+    if (
+        len(effective_cmd) >= 2
+        and os.path.basename(effective_cmd[0]) == "blood"
+        and effective_cmd[1] == "build"
+        and env.get("BLOODCELL_LTO", "") == "thin"
+        and "--lto" not in effective_cmd
+        and shutil.which("ld.lld", path=env.get("PATH"))
+    ):
+        effective_cmd.extend(["--lto", "thin"])
+
+    with _blood_build_lock(effective_cmd):
+        use_pgrp = os.name == "posix" and len(effective_cmd) >= 2 and os.path.basename(effective_cmd[0]) == "blood"
+        if not use_pgrp:
+            return subprocess.run(
+                effective_cmd,
+                cwd=str(cwd),
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        proc = subprocess.Popen(
+            effective_cmd,
+            cwd=str(cwd),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=_make_blood_preexec(),
+        )
+        try:
+            stdout, stderr = proc.communicate()
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            raise
+        return subprocess.CompletedProcess(effective_cmd, proc.returncode, stdout, stderr)
 
 
 def newest_mtime(paths: list[Path]) -> float:
@@ -503,7 +612,7 @@ def _parse_blood_test_refusals(text: str) -> tuple[set[str], list[str]]:
             continue
         m = _VM_REFUSED_RE.match(line)
         if m:
-            vm_refused.add(m.group(1))
+            vm_refused.add(m.group(1).split()[0])
         else:
             unexpected.append(line)
     return vm_refused, unexpected

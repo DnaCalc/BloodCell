@@ -1,12 +1,14 @@
 # Working on BloodCell (DNA Calc — BloodCell Edition)
 
 **DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed, long-term
-parallel implementation of **DNA Calc** written in **Blood (`v0.0.23`)**,
+parallel implementation of **DNA Calc** written in **Blood (`v0.0.27`)**,
 maintained alongside the Rust `DnaCalc` codebase.
 All user-facing UI, CLI (`--version`/`--about`), splash, About, and installer
 surfaces must follow [`docs/specs/EDITION_BRANDING.md`](docs/specs/EDITION_BRANDING.md)
 (one-word `BloodCell Edition`, Strand palette with Amber `#FFB301` highlight/bleed,
 never red).
+All development, verification, caching/locking, and Rust-sync workflows must
+follow [`docs/PROCESS.md`](docs/PROCESS.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## 1. Truth Hierarchy & Ongoing Rust Synchronization (Non-Negotiable)
 
@@ -69,17 +71,18 @@ current Rust crate into:
    corner case depends on it, and record the mapping in `<pkg>-map.md` so future
    Rust commits remain straightforward to translate.
 
-## 4. Idiomatic Blood `v0.0.23` Architecture & Verification
+## 4. Idiomatic Blood `v0.0.27` Architecture & Verification
 
 Read Blood's own `skills/blood/SKILL.md`, `docs/guide/{effects,testing,perf}.md`,
-and [`docs/BLOOD_TOOLCHAIN_NOTES.md`](docs/BLOOD_TOOLCHAIN_NOTES.md) before
-coding.
+[`docs/BLOOD_TOOLCHAIN_NOTES.md`](docs/BLOOD_TOOLCHAIN_NOTES.md), and
+[`docs/PROCESS.md`](docs/PROCESS.md) before coding.
 
 - **Compile-time Services & Effects (`service`, `layer`, `needs`, `provide`, `fails`):**
   - Model cell storage, runtime read-footprint interception (`TraceReads` wrapping
-    layer), optional `RecalcTrace` (`Null` vs. `Capture`), and deterministic
-    `Clock`/`Random` as services — zero vtable overhead, no `RefCell`/trait
-    plumbing.
+    layer), optional `RecalcTrace` (`Null` vs. `Capture`), deterministic
+    `Clock`/`Random`, and isolated external Rust bridges (`OvbaBridge`,
+    `VbaOfficeBridge`, `FormsBridge`) as services — zero vtable overhead, no
+    `RefCell`/trait plumbing.
   - Use typed `fails { EvalWait }` to park cold `INDIRECT`/`OFFSET` evaluations
     cleanly across arbitrary call depth without wrapping all functions in custom
     result enums.
@@ -87,7 +90,7 @@ coding.
   - Use `provide { std.mem.Arena }` for per-cell/per-wave evaluation scratch.
   - Use `std.SlotMap`, `@derive(std.SoA)`, `std.Worklist`, and leveled spatial
     block indices for `calc_engine`. Zero `unsafe` in `.blood` (keep C/FFI shims
-    minimal and isolated to hardware x87, PCRE2, or external runtimes).
+    minimal and isolated to hardware x87 or external Rust bridges via `Ffi.archives`).
 - **Cross-Platform Portability (Linux / macOS / Windows):**
   - Resolve `$DNACALC_ROOT` and fixture paths via env/CLI (never hard-code Linux
     home paths).
@@ -108,9 +111,11 @@ coding.
   - Run `blood profile --against "<rust-cmd>"` (interleaved, stdout-checksummed)
     and `blood bench --save` so speedups are proven on bit-exact workloads.
 
-## 5. Chunked Execution & Clean Checkpointing
+## 5. Chunked Execution, Bounded Verification & Clean Checkpointing
 
 - Work in well-bounded milestone chunks with clean commits and pushed
-  checkpoints at every passing exit gate.
+  checkpoints at every passing exit gate, following the bounded verification,
+  fast inner-loop vs. strict gate loop, and campaign sync rhythm defined in
+  [`docs/PROCESS.md`](docs/PROCESS.md).
 - Report verbatim `./tools/parity-gate` totals at every checkpoint. Never rush
   or cut corners to beat a clock.
