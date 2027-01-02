@@ -1,0 +1,387 @@
+/// Pure-Blood Branch-and-Bound MILP engine built on top of `simplex.blood`.
+///
+/// Pre-tightens integer bounds, branches on the most-fractional integer variable,
+/// warm-starts children with Dual Simplex, prunes on incumbent bound, and enforces
+/// `options.branches`, `options.time`, and `TURN = 100ms` `model.goes_on()`.
+namespace calc_solver
+
+priv const INT_FEAS_TOL: f64 = 1e-7
+priv const PRUNE_REL_TOL: f64 = 1e-9
+
+priv struct BbNode {
+    lb: f64
+    /// Bound tightenings applied relative to root unscaled integer-tightened bounds:
+    /// `(var_idx, is_lower, unscaled_bound)`.
+    edits: Vec<(u64, bool, f64)>
+    warm: Option<SimplexState>
+}
+
+priv fn rows_feasible_unscaled(rows: [SolverRow], x: [f64], tol: f64) -> bool {
+    let i: u64 = 0u64
+    while i < rows.len {
+        let lhs = 0.0
+        let k: u64 = 0u64
+        while k < rows[i].terms.len() {
+            let idx = rows[i].terms[k].0
+            lhs += rows[i].terms[k].1 * x[idx]
+            k += 1u64
+        }
+        let rhs = rows[i].rhs
+        let scale = std.f64.max(std.f64.abs(rhs), 1.0)
+        let allowed = tol * scale
+        let ok = match rows[i].rel {
+            .AtMost => lhs <= rhs + allowed,
+            .Equal => std.f64.abs(lhs - rhs) <= allowed,
+            .AtLeast => lhs >= rhs - allowed,
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eval_raw_min_obj(raw_min_cost: [f64], x: [f64]) -> f64 {
+    let s = 0.0
+    let j: u64 = 0u64
+    while j < raw_min_cost.len {
+        s += raw_min_cost[j] * x[j]
+        j += 1u64
+    }
+    s
+}
+
+/// Solves a continuous LP or MILP (`whole: true` on any variable).
+pub fn solve_lp_or_mip<M: SolverModel>(
+    vars: [(f64, f64, bool)],
+    sense: Sense,
+    objective: [f64],
+    rows: [SolverRow],
+    scale_mode: ScaleMode,
+    options: Options,
+    mut model: M,
+) -> Result<(Option<Vec<f64>>, End), End> needs { std.sys.Clock } {
+    let n = vars.len
+    let any_whole = false
+    let root_vars: Vec<(f64, f64, bool)> = []
+    let j: u64 = 0u64
+    while j < n {
+        let lo = vars[j].0
+        let hi = vars[j].1
+        let is_whole = vars[j].2
+        if is_whole {
+            any_whole = true
+            if std.f64.is_finite(lo) {
+                lo = std.f64.ceil(lo - 1e-9)
+            }
+            if std.f64.is_finite(hi) {
+                hi = std.f64.floor(hi + 1e-9)
+            }
+            if lo > hi {
+                return .Err(End.Infeasible)
+            }
+        }
+        root_vars.push((lo, hi, is_whole))
+        j += 1u64
+    }
+
+    let prob = build_simplex_problem(root_vars.view_of(), sense, objective, rows, scale_mode)
+    let ctrl = SearchCtrl.start(options)
+
+    // Solve root LP relaxation.
+    let root_res = solve_lp_primal<M>(
+        prob,
+        prob.lower.view_of(),
+        prob.upper.view_of(),
+        .None,
+        mut ctrl,
+        mut model,
+    )
+
+    if !any_whole {
+        return match root_res {
+            .Optimal { x_unscaled, .. } => .Ok((.Some(x_unscaled), End.Solved)),
+            .Infeasible => .Err(End.Infeasible),
+            .Unbounded => .Err(End.Unbounded),
+            .Interrupted { end } => .Ok((.None, end)),
+            .Failed { detail } => .Err(End.Failed { detail: detail }),
+        }
+    }
+
+    // MILP Branch-and-Bound starting from root relaxation.
+    let incumbent_x: Option<Vec<f64>> = .None
+    let incumbent_obj = std.f64.INFINITY
+    let stack: Vec<BbNode> = []
+
+    match root_res {
+        .Infeasible => return .Err(End.Infeasible),
+        .Unbounded => return .Err(End.Unbounded),
+        .Interrupted { end } => return .Ok((.None, end)),
+        .Failed { detail } => return .Err(End.Failed { detail: detail }),
+        .Optimal { x_unscaled, obj_unscaled, state } => {
+            // Check if root solution is already integer feasible.
+            let branch_var: Option<u64> = .None
+            let best_dist = 0.0
+            j = 0u64
+            while j < n {
+                if root_vars[j].2 {
+                    let xv = x_unscaled[j]
+                    let frac = std.f64.abs(xv - std.f64.round(xv))
+                    if frac > INT_FEAS_TOL && frac > best_dist {
+                        best_dist = frac
+                        branch_var = .Some(j)
+                    }
+                }
+                j += 1u64
+            }
+            if branch_var.is_none() {
+                // Verify rounded point satisfies unscaled rows within tolerance.
+                let rounded: Vec<f64> = []
+                j = 0u64
+                while j < n {
+                    let v = if root_vars[j].2 {
+                        std.f64.clamp(std.f64.round(x_unscaled[j]), root_vars[j].0, root_vars[j].1)
+                    } else {
+                        x_unscaled[j]
+                    }
+                    rounded.push(v)
+                    j += 1u64
+                }
+                if rows_feasible_unscaled(rows, rounded.view_of(), std.f64.max(options.tolerance, 1e-7)) {
+                    return .Ok((.Some(rounded), End.Solved))
+                }
+                // Find largest non-zero fractionality to branch on.
+                j = 0u64
+                while j < n {
+                    if root_vars[j].2 {
+                        let xv = x_unscaled[j]
+                        let frac = std.f64.abs(xv - std.f64.round(xv))
+                        if frac > 0.0 && frac > best_dist {
+                            best_dist = frac
+                            branch_var = .Some(j)
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            match branch_var {
+                .None => return .Ok((.Some(x_unscaled), End.Solved)),
+                .Some(bv) => {
+                    let xv = x_unscaled[bv]
+                    let flo = std.f64.floor(xv)
+                    let cei = std.f64.ceil(xv)
+                    let go_up_first = (xv - flo) > 0.5
+                    let lo_ok = flo >= root_vars[bv].0
+                    let hi_ok = cei <= root_vars[bv].1
+                    if go_up_first {
+                        if lo_ok {
+                            stack.push(BbNode { lb: obj_unscaled, edits: [(bv, false, flo)], warm: .Some(state.clone()) })
+                        }
+                        if hi_ok {
+                            stack.push(BbNode { lb: obj_unscaled, edits: [(bv, true, cei)], warm: .Some(state) })
+                        }
+                    } else {
+                        if hi_ok {
+                            stack.push(BbNode { lb: obj_unscaled, edits: [(bv, true, cei)], warm: .Some(state.clone()) })
+                        }
+                        if lo_ok {
+                            stack.push(BbNode { lb: obj_unscaled, edits: [(bv, false, flo)], warm: .Some(state) })
+                        }
+                    }
+                },
+            }
+        },
+    }
+
+    let total = prob.num_vars + prob.num_rows
+    let node_lo: Vec<f64> = []
+    let node_hi: Vec<f64> = []
+    let col: u64 = 0u64
+    while col < total {
+        node_lo.push(prob.lower[col])
+        node_hi.push(prob.upper[col])
+        col += 1u64
+    }
+
+    let check_counter: u64 = 0u64
+    while !stack.is_empty() {
+        match ctrl.branch_limit {
+            .Some(max_b) => {
+                if ctrl.nodes_solved >= max_b {
+                    return .Ok((incumbent_x, End.Limit))
+                }
+            },
+            .None => {},
+        }
+        check_counter += 1u64
+        if (check_counter & 15u64) == 0u64 {
+            match ctrl.check_time_and_turn<M>(mut model) {
+                .Some(end_reason) => return .Ok((incumbent_x, end_reason)),
+                .None => {},
+            }
+        }
+
+        let node = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+
+        // Bound pruning before solving child LP.
+        if incumbent_x.is_some() {
+            let prune_tol = PRUNE_REL_TOL * std.f64.max(std.f64.abs(incumbent_obj), 1.0)
+            if node.lb >= incumbent_obj - prune_tol {
+                continue
+            }
+        }
+
+        // Reconstruct scaled bounds for this node from root + node.edits.
+        j = 0u64
+        while j < n {
+            node_lo[j] = prob.lower[j]
+            node_hi[j] = prob.upper[j]
+            j += 1u64
+        }
+        let bounds_ok = true
+        let ei: u64 = 0u64
+        while ei < node.edits.len() {
+            let v_idx = node.edits[ei].0
+            let is_lo = node.edits[ei].1
+            let b_val = node.edits[ei].2 * prob.col_scale[v_idx]
+            if is_lo {
+                if b_val > node_lo[v_idx] { node_lo[v_idx] = b_val }
+            } else {
+                if b_val < node_hi[v_idx] { node_hi[v_idx] = b_val }
+            }
+            if node_lo[v_idx] > node_hi[v_idx] {
+                if node_lo[v_idx] - node_hi[v_idx] <= PRIMAL_TOL * std.f64.max(std.f64.abs(node_hi[v_idx]), 1.0) {
+                    node_lo[v_idx] = node_hi[v_idx]
+                } else {
+                    bounds_ok = false
+                    break
+                }
+            }
+            ei += 1u64
+        }
+        if !bounds_ok {
+            continue
+        }
+
+        ctrl.nodes_solved += 1u64
+
+        let lp_res = match move node.warm {
+            .Some(w) => solve_lp_dual_warm<M>(prob, node_lo.view_of(), node_hi.view_of(), move w, mut ctrl, mut model),
+            .None => solve_lp_primal<M>(prob, node_lo.view_of(), node_hi.view_of(), .None, mut ctrl, mut model),
+        }
+
+        match lp_res {
+            .Infeasible => continue,
+            .Unbounded => return .Err(End.Unbounded),
+            .Interrupted { end } => return .Ok((incumbent_x, end)),
+            .Failed { .. } => continue,
+            .Optimal { x_unscaled, obj_unscaled, state } => {
+                if incumbent_x.is_some() {
+                    let prune_tol = PRUNE_REL_TOL * std.f64.max(std.f64.abs(incumbent_obj), 1.0)
+                    if obj_unscaled >= incumbent_obj - prune_tol {
+                        continue
+                    }
+                }
+                // Pick most-fractional integer variable (closest to 0.5).
+                let branch_var: Option<u64> = .None
+                let best_frac = 0.0
+                j = 0u64
+                while j < n {
+                    if root_vars[j].2 {
+                        let xv = x_unscaled[j]
+                        let frac = std.f64.abs(xv - std.f64.round(xv))
+                        if frac > INT_FEAS_TOL && frac > best_frac {
+                            best_frac = frac
+                            branch_var = .Some(j)
+                        }
+                    }
+                    j += 1u64
+                }
+                if branch_var.is_none() {
+                    let rounded: Vec<f64> = []
+                    j = 0u64
+                    while j < n {
+                        let lo_u = node_lo[j] / prob.col_scale[j]
+                        let hi_u = node_hi[j] / prob.col_scale[j]
+                        let eff_lo = if lo_u > hi_u { hi_u } else { lo_u }
+                        let v = if root_vars[j].2 {
+                            let r = std.f64.round(x_unscaled[j])
+                            std.f64.clamp(r, eff_lo, hi_u)
+                        } else {
+                            x_unscaled[j]
+                        }
+                        rounded.push(v)
+                        j += 1u64
+                    }
+                    if rows_feasible_unscaled(rows, rounded.view_of(), std.f64.max(options.tolerance, 1e-7)) {
+                        let r_obj = eval_raw_min_obj(prob.raw_min_cost.view_of(), rounded.view_of())
+                        if incumbent_x.is_none() || r_obj < incumbent_obj {
+                            incumbent_obj = r_obj
+                            incumbent_x = .Some(rounded)
+                        }
+                        continue
+                    }
+                    // Rounded solution missed a constraint due to large coefficients: branch on largest non-zero frac.
+                    j = 0u64
+                    while j < n {
+                        if root_vars[j].2 {
+                            let xv = x_unscaled[j]
+                            let frac = std.f64.abs(xv - std.f64.round(xv))
+                            if frac > 0.0 && frac > best_frac {
+                                best_frac = frac
+                                branch_var = .Some(j)
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                match branch_var {
+                    .None => {},
+                    .Some(bv) => {
+                        let xv = x_unscaled[bv]
+                        let flo = std.f64.floor(xv)
+                        let cei = std.f64.ceil(xv)
+                        let cur_lo = node_lo[bv] / prob.col_scale[bv]
+                        let cur_hi = node_hi[bv] / prob.col_scale[bv]
+                        let lo_ok = flo >= cur_lo - 1e-9 && flo < cur_hi - 1e-9
+                        let hi_ok = cei <= cur_hi + 1e-9 && cei > cur_lo + 1e-9
+                        let go_up_first = (xv - flo) > 0.5
+                        if go_up_first {
+                            if lo_ok {
+                                let e1 = node.edits.clone()
+                                e1.push((bv, false, flo))
+                                stack.push(BbNode { lb: obj_unscaled, edits: e1, warm: .Some(state.clone()) })
+                            }
+                            if hi_ok {
+                                let e2 = node.edits
+                                e2.push((bv, true, cei))
+                                stack.push(BbNode { lb: obj_unscaled, edits: e2, warm: .Some(state) })
+                            }
+                        } else {
+                            if hi_ok {
+                                let e1 = node.edits.clone()
+                                e1.push((bv, true, cei))
+                                stack.push(BbNode { lb: obj_unscaled, edits: e1, warm: .Some(state.clone()) })
+                            }
+                            if lo_ok {
+                                let e2 = node.edits
+                                e2.push((bv, false, flo))
+                                stack.push(BbNode { lb: obj_unscaled, edits: e2, warm: .Some(state) })
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    match incumbent_x {
+        .Some(sol) => .Ok((.Some(sol), End.Solved)),
+        .None => .Err(End.Infeasible),
+    }
+}
