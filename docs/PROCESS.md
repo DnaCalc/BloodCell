@@ -86,9 +86,21 @@ Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-3 proved that unbounded advers
   - Install **`lld`** (`ld.lld`) on Linux hosts so `--lto thin` is available for release binaries (`parity_driver`, `libdnacalc.so`, `dnacalc`) and benchmarks.
   - Prefer `BLOOD_TEST_CC=libllvm` when faster on the host (verified empirically via `BLOOD_TEST_PROFILE=1` and `--slowest 10`).
   - Read-only inspectors/reviewers pass `--read-only-store` when running `blood check`/`blood lint`/`blood map` so they run safely in parallel with the single Wave C1 Gate Reviewer without contending on `.blood-cache`.
-- **Cache Lock Serialization & Orphan Prevention:**
-  - Never run two `blood build` / `blood test` processes concurrently on the same workspace (`.blood-cache` contention). Parallel workers perform source-only edits while the designated warm barrier holder runs the wave's check/barrier; in Phase C Wave C1, only the Gate Reviewer runs `blood test`.
-  - [`tools/parity-gate`](../tools/parity-gate) serializes Blood build/test phases with `flock` (`BLOODCELL_BUILD_LOCK`, default `/tmp/bloodcell-build.lock`) and executes long test suites inside a clean process group with Linux `PR_SET_PDEATHSIG` + `EXIT`/`INT`/`TERM` trap cleanup so timed-out runs never leave orphan `cohort.bin` zombies behind.
+- **Cache Lock Serialization & Orphan Prevention (`flock -o` Standard Across All Worktrees):**
+  - **Unlocked parallel work:** Source-file authoring, Pre-Code Audits, Critic reviews, scoped `blood check pkg/<active> --all-errors`, `blood lint pkg/<active>`, and read-only `--read-only-store` inspections run concurrently across worktrees (each worktree owns an isolated `.blood-cache/` and `target/`). Never run two `blood build` / `blood test` processes concurrently on the same workspace (parallel workers perform source-only edits while the designated warm barrier holder runs the wave's check/barrier; in Phase C Wave C1, only the Gate Reviewer runs `blood test`).
+  - **Mandatory `flock -o` serialization for ALL heavy builds, tests, and wrapped gates across ALL worktrees:** Every heavy `blood build --release`, `blood test`, `cargo build --release`, `cargo test`, and wrapped `./tools/parity-gate` invocation in any worktree MUST hold `/tmp/bloodcell-build.lock` using **`flock -o`** (`--close`, which closes the lock FD before exec'ing the child):
+    ```bash
+    # Heavy Blood or Cargo build/test in any worktree:
+    flock -o /tmp/bloodcell-build.lock bash -c 'export PATH="/home/antigravity/.blood/bin:$PATH" && blood test pkg/<active> --release'
+    flock -o /tmp/bloodcell-build.lock bash -c 'RUSTC_WRAPPER=sccache cargo build --release'
+
+    # Wrapped ./tools/parity-gate (export BLOODCELL_BUILD_LOCK_HELD=1 to prevent nested flock deadlock):
+    flock -o /tmp/bloodcell-build.lock bash -c 'export PATH="/home/antigravity/.blood/bin:$PATH" BLOOD_NO_VERDICT_CACHE=1 BLOODCELL_BUILD_LOCK_HELD=1 && ./tools/parity-gate --milestone <ms>'
+    ```
+  - **Why `-o` + `FD_CLOEXEC` + `BLOODCELL_BUILD_LOCK_HELD=1` are mandatory:**
+    1. Plain `flock /tmp/bloodcell-build.lock ...` (without `-o`) leaves the lock FD open across `exec()`, allowing background child daemons such as `sccache` to inherit `/tmp/bloodcell-build.lock` and hold the global build lock indefinitely after the command exits. Always pass **`flock -o`**.
+    2. [`tools/parity-gate`](../tools/parity-gate) opens `BLOODCELL_BUILD_LOCK` (default `/tmp/bloodcell-build.lock`) with `O_CLOEXEC` + `fcntl.FD_CLOEXEC` inside `_blood_build_lock()` so child processes and background daemons spawned by `parity-gate` never inherit the lock FD, and executes long test suites inside a clean process group with Linux `PR_SET_PDEATHSIG` + `EXIT`/`INT`/`TERM` trap cleanup so timed-out runs never leave orphan `cohort.bin` zombies behind.
+    3. When `./tools/parity-gate` is invoked unwrapped (default), `_blood_build_lock()` acquires `fcntl.flock(fd, LOCK_EX)` unconditionally around `blood build`/`blood test`. When wrapped inside an outer `flock -o /tmp/bloodcell-build.lock`, callers MUST export **`BLOODCELL_BUILD_LOCK_HELD=1`** so `_blood_build_lock()` yields cleanly instead of self-deadlocking on a re-entrant `flock(LOCK_EX)` against its own parent `flock`.
 
 ### Rust Oracle & Bridge Crates (`tools/parity-driver-rust`, `tools/bridges/*`)
 - **Fast Linking & Shared Caching (Auto-Detected in `tools/parity-gate`):**
@@ -97,5 +109,20 @@ Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-3 proved that unbounded advers
 - **Lean Oracle Release Profile:** `tools/parity-driver-rust/Cargo.toml` sets `[profile.release]` with `debug = 0` and `codegen-units = 16` for fast oracle rebuilds with zero behavioral impact.
 
 ### Pre-Code Isolation Rule for External Rust Bridges (`CalcVBA`, `CalcForms`)
-- Until Campaign 5 implements native Blood replacements, `DnaCalc/CalcVBA` (`calcvba-ovba`, `calcvba-office`) and `DnaCalc/CalcForms` (`calcforms-designer`, `calcforms-formfile`) live strictly behind narrow Blood `service` traits (`OvbaBridge`, `VbaOfficeBridge`, `FormsBridge`) in pure `caps: []` API packages (`pkg/calc_ovba_api`, etc.).
-- Bridge crates (`tools/bridges/*`) compile to per-target native static archives linked inside dedicated bridge packages (`pkg/calc_vba_bridge`, `pkg/calc_forms_bridge`), keeping `pkg/calc_doc` and `pkg/calc_host` 100% pure Blood (`caps: []`, zero `ffi`).
+- Until pure-Blood replacements integrate cleanly (starting with `DnaCalc/BloodBasic`'s `pkg/vba_ovba` replacing `calcvba-ovba` in Campaign 2, and `vba_manifest`/`vba_office`/`vba_automation` + native `CalcForms` in Campaign 5), external Rust bridges (`calcvba-ovba`, `calcvba-office`, `calcforms-designer`, `calcforms-formfile`) live strictly behind narrow Blood `service` traits (`OvbaBridge`, `VbaOfficeBridge`, `FormsBridge`) in pure `caps: []` API packages (`pkg/calc_ovba_api`, `pkg/calc_vba_office_api`, `pkg/calc_forms_api`).
+- Bridge crates (`tools/bridges/*`) compile to per-target native static archives linked inside dedicated bridge packages (`pkg/calc_vba_bridge`, `pkg/calc_vba_office_bridge`, `pkg/calc_forms_bridge`), keeping `pkg/calc_doc` and `pkg/calc_host` 100% pure Blood (`caps: []`, zero `ffi`).
+
+---
+
+## 6. Introspection Round #1 Findings (Run 6 + WA1b + 3-Worktree Merge Cascade)
+
+Completed `2027-01-02` following Work Area 1b (Full-Stack Rust Resync `df269046 → a9b172f4`) and the 3-worktree serialized merge cascade on `main` (`Blood v0.0.30`):
+
+1. **Disjoint 3-Worktree Package Ownership Achieved `0` Code Glue Edits:**
+   - Merging WA1b (`f91fd46`, `51/51` uncached checks PASS in `633.48s`: `23/23` `chunk5` + `13/13` `c2-3` + `15/15` `--self-test`, `0` diffs) + Track B Campaign 3 Phase B1 (`c89ce61`, `84/84` uncached `--release` PASS, 9 packages + 2 symbol-localized Rust bridges) + Track C Campaign 4 Phase C1 (`4fa6057`, `123/123` uncached `--release` PASS, 5 pure packages) across **28 Blood `v0.0.30` workspace packages** required **`0` code glue edits** (only a trivial additive `workspace.blood` merge resolution).
+2. **Unlocked Parallel Authoring + Scoped Check/Lint + Serialized `flock -o` Heavy Builds Prevented OOM & Cache Thrash:**
+   - Running concurrent source-only authoring and fast scoped `blood check` / `blood lint` across all 3 worktrees while serializing heavy `blood build --release` / `blood test` / `cargo build --release` / `./tools/parity-gate` jobs behind `/tmp/bloodcell-build.lock` kept the 4-vCPU / 15 GiB RAM host completely free of OOM kills and `.blood-cache` lock thrash.
+3. **Permanent Lock Hygiene Fix (`flock -o` + `FD_CLOEXEC` + `BLOODCELL_BUILD_LOCK_HELD=1`):**
+   - Run 6 Track B caught that plain `flock /tmp/bloodcell-build.lock ...` allowed the background `sccache` daemon to inherit the lock FD and hold `/tmp/bloodcell-build.lock` indefinitely; `reviewer_wa1_gate_r7` subsequently caught a deterministic self-deadlock when wrapping `./tools/parity-gate` in `flock -o /tmp/bloodcell-build.lock` because `_blood_build_lock()` re-opened and re-locked the same path.
+   - Standardizing `flock -o /tmp/bloodcell-build.lock bash -c '...'` everywhere, setting `O_CLOEXEC` + `fcntl.FD_CLOEXEC` inside `tools/parity-gate` `_blood_build_lock()`, and adding the explicit `BLOODCELL_BUILD_LOCK_HELD=1` outer-lock re-entrancy guard (while leaving default unwrapped locking unconditional) permanently eliminates both `sccache` lock leaks and nested-`flock` self-deadlocks.
+
