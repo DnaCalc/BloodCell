@@ -1,14 +1,14 @@
 # `calc_vba_bridge` (`pkg/calc_ovba_api` + `pkg/calc_vba_bridge` + `tools/bridges/calcvba-bridge` + C2 Harness) — Pre-Code Complication Audit
 
-- **Status:** Revised — Ready for Critic Re-Review (Chunk C2-0)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, pinned for Chunks C2-0..C2-4; never modified)
-- **Pinned External Rust Crate (`CalcVBA`):** `https://github.com/DnaCalc/CalcVBA.git` @ `7b168006edfd7f666313d02928dfe567da9fc30f` (`calcvba-ovba` `0.1.2`, cached locally in `/opt/cargo/git/checkouts/calcvba-348068a480d10b0f/7b16800`)
-- **Blood Toolchain:** `v0.0.27` (`#b574eb11`, store vintage `#b6a0044a`; verified against `/home/antigravity/.blood/toolchains/v0.0.27/share/guide/ffi.md`, `share/skill/std.sig`, and compiler binary strings)
-- **BloodCell Deliverables Scoped by This Audit (Chunk C2-0):**
-  1. **`tools/bridges/calcvba-bridge/`:** Isolated Rust `staticlib` (`libcalcvba_bridge.a`, `panic = "abort"`, Cargo target dir `target/rust-bridges/`) wrapping `calcvba-ovba` behind 10 flat-buffer C-ABI symbols (`bc_ovba_*`, `bc_cfb_*`).
-  2. **`pkg/calc_ovba_api/`:** Pure Blood package (`caps: []`, `test_caps: []`, zero `ffi`, zero deps) defining `CFB_SIGNATURE`, `is_compound`, all POD types/errors, stateless `pub shareable service OvbaBridge`, and pure `Null` & `Mock` layers.
-  3. **`pkg/calc_vba_bridge/`:** Isolated FFI adapter package (`caps: []`, `test_caps: [.Env, .Fs]`, `deps: [calc_ovba_api]`, `ffi: Ffi { symbols: ["bc_ovba_*", "bc_cfb_*"], common: Link { lib_dirs: ["vendor/lib"], libs: ["calcvba_bridge"] } }`) exporting `pub shareable extern service CalcvbaRaw` and `pub layer Live: calc_ovba_api.OvbaBridge needs { CalcvbaRaw }` (**zero `unsafe` keyword and zero `std.Unsafe` in `.blood`**).
-  4. **Campaign 2 Differential Parity Harness:** Extensions to `tools/parity-driver-rust`, `tools/parity_driver`, and `tools/parity-gate` (`ensure_calcvba_bridge`, `--milestone c2-0..c2-4`, `--suite ovba|xml|doc-*`, fail-closed `compare-doc` + planted-fault negative checks, `libdnacalc.a` purity check).
+- **Status:** Swapped to Pure-Blood `DnaCalc/BloodBasic` `pkg/vba_ovba` (`430d04ec23ff8ab17f77b4fa347167ad4b6ff247`) — Rust `tools/bridges/calcvba-bridge` RETIRED (`2027-01-02`, Blood `v0.0.30`)
+- **Synced Rust Oracle (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `calcvba-ovba` `0.1.2` @ `8f658e99` retained in `tools/parity-driver-rust` as live differential oracle)
+- **Pure-Blood Companion (`DnaCalc/BloodBasic`):** `https://github.com/DnaCalc/BloodBasic.git` @ `430d04ec23ff8ab17f77b4fa347167ad4b6ff247` (`pkg/vba_ovba`, `caps: []`, `test_caps: []`, `deps: []`, zero FFI, zero `std.Unsafe`, `wasm32`-clean)
+- **Blood Toolchain:** `v0.0.30`
+- **Current BloodCell Deliverables (Post-Swap):**
+  1. **`pkg/calc_ovba_api/`:** Unchanged pure Blood service contract (`caps: []`, `test_caps: []`, zero `ffi`, zero deps) defining `CFB_SIGNATURE`, `is_compound`, all POD types/errors, stateless `pub shareable service OvbaBridge`, and pure `Null` & `Mock` layers.
+  2. **`pkg/calc_vba_bridge/`:** 100% pure-Blood adapter package (`caps: []`, `test_caps: [.Env, .Fs]`, `deps: [calc_ovba_api, vba_ovba (.Git @ 430d04ec)]`, **zero `ffi`**, **zero `unsafe`**, **zero `std.Unsafe`**) exporting stateless `pub layer Live: calc_ovba_api.OvbaBridge` (no `needs` clause!).
+  3. **Retired Artifacts:** Deleted `tools/bridges/calcvba-bridge/`, `pkg/calc_vba_bridge/raw_ffi.blood`, `pkg/calc_vba_bridge/wire.blood`, and `pkg/calc_vba_bridge/vendor/`. Removed `allow_ffi: true` from `tools/parity_driver/package.blood`'s `calc_vba_bridge` dependency.
+  4. **Campaign 2 Differential Parity Harness:** `tools/parity-gate` verifies `pkg/calc_vba_bridge` in the Blood VM (`calc_vba_bridge (VM)`), checks `ovba-diff` (`41/41`, `0d` vs Rust `calcvba-ovba@8f658e99`), `doc-open-diff` (`115/115`, `0d`), `doc-roundtrip-diff` (`108/108`, `0d`), and `libdnacalc.a purity` (asserting `pkg/calc_vba_bridge` has no `ffi:` block, no `vendor/`, no `tools/bridges/calcvba-bridge/`, and `0` `bc_ovba_|bc_cfb_|calcvba` symbols in `libdnacalc.a` and `parity_driver`).
 
 ---
 
@@ -435,3 +435,16 @@ pub shareable service OvbaBridge {
 4. **Zero `unsafe` keyword AND zero `std.Unsafe` in `.blood`; zero `ffi` in `pkg/calc_ovba_api`:** `pkg/calc_vba_bridge` copies Rust-allocated output/error buffers strictly via `CalcvbaRaw.buf_copy` (`bc_ovba_buf_copy`) into safe Blood `mut dst: [u8]` slices (no `std.Unsafe` anywhere in Campaign 2); `pkg/calc_ovba_api` must have `caps: []`, `test_caps: []`, `deps: []`, and zero `ffi` block.
 5. **Preserve Campaign 1 `tools/parity_driver` & `tools/parity-gate` behavior:** Do not break any existing `--milestone chunk0..chunk5` or `--self-test` checks; keep `ensure_calcvba_bridge()` running before any Blood compile/test step once `pkg/calc_vba_bridge` is added to `workspace.blood`.
 6. **Check `RUSTFLAGS` on staticlib builds:** Do not fail if `mold` flags are passed or skipped on `staticlib` (Rust archives don't invoke a linker; unset `-C link-arg=-fuse-ld=mold` for `calcvba-bridge` if `rustc` emits any warning, while keeping `RUSTC_WRAPPER=sccache`).
+
+---
+
+## 7. Pure-Blood `DnaCalc/BloodBasic` `pkg/vba_ovba` Swap Addendum (`2027-01-02`)
+
+Sections 1–6 above preserve the historical Chunk C2-0 C-ABI bridge audit. On `2027-01-02`, the temporary Rust `calcvba-ovba` bridge (`tools/bridges/calcvba-bridge/`, `libcalcvba_bridge.a`, `raw_ffi.blood`, `wire.blood`) was completely retired and replaced in-place by a 100% pure-Blood adapter inside `pkg/calc_vba_bridge/live.blood` backed by pinned `DnaCalc/BloodBasic` `pkg/vba_ovba` (`rev: "430d04ec23ff8ab17f77b4fa347167ad4b6ff247"`, locked via `package.lock` with BLAKE3 hash):
+
+- **Zero Ripple Confirmed:** `pkg/calc_ovba_api` (`0` edits) and `pkg/calc_doc` (`0` edits) remained untouched — proving the original Bucket 2 (`B2-1`/`B2-7`) service isolation design paid off cleanly.
+- **Zero FFI & `wasm32`-Clean:** `pkg/calc_vba_bridge/package.blood` has `caps: []` and no `ffi:` block; `tools/parity_driver/package.blood` dropped `allow_ffi: true` on `calc_vba_bridge`; `pub layer Live: calc_ovba_api.OvbaBridge` has no `needs` clause and executes natively, in `--engine vm`, and on `--target wasm32-wasip1`.
+- **Preserved Bucket 1 Invariants:**
+  - All 8 `OvbaBridge` methods map 1-to-1 to `vba_ovba.*`, including `WriteError.Directory { error }` → `OvbaWriteError.Codec { detail: vba_ovba.dir_error_display(error) }` (**B1-1** / **B3-2**), exact 8 `DecompressError.Invalid { what }` labels (**B1-2**), `dc-pun36` lazy open & per-path isolation in `cfb_read_streams` (**B1-4**), and `extract_storage` metadata + aliased-chain cap (**B1-7**).
+  - `convert_cfb_nodes` in `live.blood` enforces `MAX_CFB_WRITE_DEPTH = 128u64` (returning `.None` when `depth > 128u64`), preserving `bridge_tests.blood`'s depth-130 refusal test and guarding `wasm32`'s 1 MiB shadow stack (**B1-8** / **B1-10**).
+

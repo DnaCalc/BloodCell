@@ -1,8 +1,8 @@
-# `calc_vba_bridge` (`pkg/calc_ovba_api` + `pkg/calc_vba_bridge` + `tools/bridges/calcvba-bridge` + C2 Harness) — Rust ↔ BloodCell Sync Map
+# `calc_vba_bridge` (`pkg/calc_ovba_api` + Pure-Blood `pkg/calc_vba_bridge` over `DnaCalc/BloodBasic` `pkg/vba_ovba`) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Implemented (C2-0) & Verified Synced at `a9b172f4` (`CalcVBA@8f658e99`, Work Area 1b **B1**)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, synced from `df269046`)
-- **Pinned External Rust Crate (`CalcVBA`):** `https://github.com/DnaCalc/CalcVBA.git` @ `8f658e997e963073a7bb6821623e1382539bc5af` (`calcvba-ovba` `0.1.2`, bumped from `7b168006`; `0` deltas in `crates/calcvba-ovba` verified via `git diff --stat`)
+- **Status:** Swapped to 100% Pure-Blood `DnaCalc/BloodBasic` `pkg/vba_ovba` (`430d04ec`) — Rust `tools/bridges/calcvba-bridge` RETIRED (`2027-01-02`)
+- **Synced Rust Oracle (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `CalcVBA` @ `8f658e997e963073a7bb6821623e1382539bc5af` kept in `tools/parity-driver-rust` as live differential oracle)
+- **Pinned Pure-Blood Dependency (`DnaCalc/BloodBasic`):** `https://github.com/DnaCalc/BloodBasic.git` @ `430d04ec23ff8ab17f77b4fa347167ad4b6ff247` (`path: "pkg/vba_ovba"`, locked in `package.lock`, `caps: []`, zero FFI, zero `std.Unsafe`, `wasm32`-clean)
 - **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **Companion Pre-Code Audit:** [`docs/design/calc_vba_bridge-audit.md`](calc_vba_bridge-audit.md)
@@ -44,54 +44,39 @@
 | 6 | `crates/calcvba-ovba/src/directory.rs` | 604 | Indirect (via `write_project`) | `directory::write` invoked inside `calcvba_ovba::write_project`; `directory::Error` formatted into `OvbaWriteError.Codec { detail }` (**B3-2**). |
 | 7 | `crates/calcvba-ovba/src/project.rs` | 523 | **No (Campaign 3+)** | `read_project` / `Project` is consumed by `calc-vba` / `calcvba-office`, never by `calc-doc` (**B3-4**). |
 
-### 1.3 New BloodCell Package & Bridge Layout (Chunk C2-0)
+### 1.3 Pure-Blood Package Layout (Post-`vba_ovba` Swap)
 
 | File Path | Role & Capabilities |
 |---|---|
-| `tools/bridges/calcvba-bridge/Cargo.toml` | Rust `staticlib` (`calcvba_bridge`, `edition = "2024"`, `panic = "abort"`, `lto = "thin"`, `codegen-units = 1`, `calcvba-ovba` pinned @ `7b168006`, target dir `target/rust-bridges/`). |
-| `tools/bridges/calcvba-bridge/src/lib.rs` | 10 `#[unsafe(no_mangle)] pub unsafe extern "C" fn` symbols (`bc_ovba_buf_free`, `bc_ovba_buf_copy`, + 8 ops), fixed-width `u64` `BcOvbaBuf` (`ptr`, `len`, `cap`) with explicit `usize::try_from`/`u64::try_from` conversions, `u32::try_from` wire-length checks, safe `(ptr, len)` & wire framing decoders with depth/allocation guards, plus Rust unit tests covering NULL/0-len/corrupt-wire/hostile inputs. |
-| `pkg/calc_ovba_api/package.blood` | `caps: []`, `test_caps: []`, `deps: []`, **zero `ffi`**. |
+| `pkg/calc_ovba_api/package.blood` | `caps: []`, `test_caps: []`, `deps: []`, **zero `ffi`** (unchanged). |
 | `pkg/calc_ovba_api/types.blood` | `CFB_SIGNATURE`, `is_compound`, `OvbaModuleKind`, `OvbaSourceModule`, `OvbaWriteError`, `OvbaDecompressError`, `CfbEntryKind`, `CfbEntry`, `CfbNode`, `CfbError`, `CfbStreamResult`. |
-| `pkg/calc_ovba_api/service.blood` | `pub shareable service OvbaBridge`, pure `compress_vba_stream`, `pub layer Null: OvbaBridge`, `pub layer Mock(...): OvbaBridge` *(retained `Mock` state must be `Shareable` — e.g. owned immutable `Vec`/`Map`/`str` or `std.sync.Mutex<...>` — because `OvbaBridge` is `shareable`)*. |
-| `pkg/calc_ovba_api/ovba_api_tests.blood` | Pure unit tests (`caps: []`) for `CFB_SIGNATURE`, `is_compound`, `Null` layer, `Mock` layer, and `compress_vba_stream` logic. |
-| `pkg/calc_vba_bridge/package.blood` | `caps: []`, `test_caps: [.Env, .Fs]`, `deps: [calc_ovba_api]`, `ffi: Ffi { symbols: ["bc_ovba_*", "bc_cfb_*"], common: Link { lib_dirs: ["vendor/lib"], libs: ["calcvba_bridge"] } }`. |
-| `pkg/calc_vba_bridge/raw_ffi.blood` | `@repr(C) @derive(Copy) struct BcOvbaBuf { ptr: u64, len: u64, cap: u64 }` (`FlatClass.BitExact`), `pub shareable extern service CalcvbaRaw` (all 10 symbols including `buf_copy` and `u64` `buf_free`), `free_buf`, zero-`std.Unsafe` `copy_buf_to_vec(buf: BcOvbaBuf) -> Option<Vec<u8>> needs { CalcvbaRaw }` (zero `unsafe` keyword AND zero `std.Unsafe`). |
-| `pkg/calc_vba_bridge/wire.blood` | Pure Blood little-endian binary wire encoders/decoders (`encode_modules`, `decode_entries`, `encode_paths`, `decode_stream_results`, `encode_cfb_nodes` with `MAX_WIRE_DEPTH = 128` and explicit `<= 0xFFFF_FFFFu64` wire-length checks). |
-| `pkg/calc_vba_bridge/live.blood` | `pub layer Live: calc_ovba_api.OvbaBridge needs { CalcvbaRaw }` with post-call `defer free_buf(...)` on every C-allocated buffer and complete status / `STATUS_BAD_INPUT = 5` / `buf_copy != 0` / wire-error → Blood error mapping. |
-| `pkg/calc_vba_bridge/bridge_tests.blood` | Comprehensive round-trip, edge-length compression (`rw14`), hostile-CFB (`dc-pun36`, looping DIFAT/FAT/mini-FAT, `depth > 64`, aliased-chain bomb), large DIFAT write, and live `$DNACALC_ROOT` fixture (`agile.xlsx`, `FormsWorkbook.xls`) tests. |
-| `pkg/calc_vba_bridge/vendor/lib/` *(gitignored)* | Staging directory for atomically copied `libcalcvba_bridge.a` (regular file, never symlink; excluded in `.gitignore`). |
+| `pkg/calc_ovba_api/service.blood` | `pub shareable service OvbaBridge`, pure `compress_vba_stream`, `pub layer Null: OvbaBridge`, `pub layer Mock(...): OvbaBridge`. |
+| `pkg/calc_ovba_api/ovba_api_tests.blood` | Pure unit tests (`caps: []`) for `CFB_SIGNATURE`, `is_compound`, `Null` layer, `Mock` layer, and `compress_vba_stream`. |
+| `pkg/calc_vba_bridge/package.blood` | `caps: []`, `test_caps: [.Env, .Fs]`, `deps: [calc_ovba_api, vba_ovba (.Git @ 430d04ec, path: "pkg/vba_ovba", caps: [])]`, **zero `ffi`**. |
+| `pkg/calc_vba_bridge/live.blood` | ~140-line 100% pure-Blood adapter exposing stateless `pub layer Live: calc_ovba_api.OvbaBridge` (NO `needs` clause!) over `vba_ovba.*` with `MAX_CFB_WRITE_DEPTH = 128u64` in recursive `convert_cfb_nodes` (zero `ffi`, zero `unsafe`, zero `std.Unsafe`, `wasm32`-clean). |
+| `pkg/calc_vba_bridge/bridge_tests.blood` | Comprehensive round-trip, edge-length compression (`rw14`), hostile-CFB (`dc-pun36`, looping DIFAT/FAT/mini-FAT, `depth > 64`, depth `> 128` `cfb_write` refusal, aliased-chain bomb), large DIFAT write, live `$DNACALC_ROOT` fixture (`agile.xlsx`, `FormsWorkbook.xls`), and fast VM-pure 8-method smoke test (`pure vba_ovba smoke covers all 8 OvbaBridge methods`). |
+| *(Retired & Deleted)* | `tools/bridges/calcvba-bridge/`, `pkg/calc_vba_bridge/raw_ffi.blood`, `pkg/calc_vba_bridge/wire.blood`, `pkg/calc_vba_bridge/vendor/` (`libcalcvba_bridge.a`). |
 
 ---
 
-## 2. Complete Type, Enum, Error & Function Mapping Table
+## 2. Complete Type, Enum, Error & 8-Method Pure-Blood Mapping Table
 
-| Rust (`calcvba-ovba` / `calc-doc`) | BloodCell (`pkg/calc_ovba_api` / `pkg/calc_vba_bridge`) | C-ABI Symbol & Notes |
+| Rust Oracle (`calcvba-ovba@8f658e99`) | BloodCell API (`pkg/calc_ovba_api`) | Pure-Blood Adapter (`pkg/calc_vba_bridge/live.blood` → `vba_ovba@430d04ec`) |
 |---|---|---|
-| `calcvba_ovba::SourceModuleKind::{Standard, Class, Workbook, Worksheet}` | `calc_ovba_api.OvbaModuleKind.{Standard, Class, Workbook, Worksheet}` | Wire `u8`: `0=Standard, 1=Class, 2=Workbook, 3=Worksheet` |
-| `calcvba_ovba::SourceModule<'a> { name, kind, source }` | `calc_ovba_api.OvbaSourceModule { name: str, kind: OvbaModuleKind, source: str }` | Length-prefixed UTF-8 frame in `bc_ovba_write_project` |
-| `calcvba_ovba::WriteError::ModuleName(String)` | `calc_ovba_api.OvbaWriteError.ModuleName { name: str }` | Status `1`, `err` = UTF-8 module name |
-| `calcvba_ovba::WriteError::Source(String)` | `calc_ovba_api.OvbaWriteError.Source { name: str }` | Status `2`, `err` = UTF-8 module name |
-| `calcvba_ovba::WriteError::Limit(&'static str)` | `calc_ovba_api.OvbaWriteError.Limit { what: str }` | Status `3`, `err` = `"module count"` / `"module bytes"` / `"project bytes"` |
-| `calcvba_ovba::WriteError::Directory(directory::Error)` | `calc_ovba_api.OvbaWriteError.Codec { detail: str }` | Status `4`, `err` = `error.to_string()` (also maps `STATUS_BAD_INPUT = 5`, `buf_copy != 0`, and wire errors) |
-| `calcvba_ovba::write_project(&[SourceModule]) -> Result<Vec<u8>, WriteError>` | `OvbaBridge.write_project(modules: [OvbaSourceModule]) -> Vec<u8> fails { OvbaWriteError }` | `bc_ovba_write_project` |
-| `calcvba_ovba::compress::DecompressError::Invalid(&'static str)` | `calc_ovba_api.OvbaDecompressError.Invalid { what: str }` | Status `1`, `err` = exact 8 `what` strings (`"signature"`, ...); also maps `STATUS_BAD_INPUT = 5` / `buf_copy != 0` |
-| `calcvba_ovba::compress::DecompressError::Limit` | `calc_ovba_api.OvbaDecompressError.Limit` | Status `2` |
-| `calcvba_ovba::compress::compress(&[u8]) -> Vec<u8>` | `OvbaBridge.compress(input: [u8]) -> Vec<u8>` | `bc_ovba_compress` (no `err` buffer; returns `Vec.new()` on unreachable `5`/`buf_copy != 0`) |
-| `calcvba_ovba::compress::decompress(&[u8], usize) -> Result<Vec<u8>, DecompressError>` | `OvbaBridge.decompress(input: [u8], limit: u64) -> Vec<u8> fails { OvbaDecompressError }` | `bc_ovba_decompress` (`usize::try_from(limit).unwrap_or(usize::MAX)`) |
-| `calc_doc::vba_write::compress_vba_stream(&[u8]) -> Option<Vec<u8>>` | `calc_ovba_api.compress_vba_stream(input: [u8]) -> Option<Vec<u8>> needs { OvbaBridge }` | Pure Blood composition (`compress` + `decompress(packed, input.len)`) |
-| `calcvba_ovba::cfb::SIGNATURE` (`[u8; 8]`) | `calc_ovba_api.CFB_SIGNATURE` (`[u8; 8]`) | Pure constant `[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]` |
-| `calcvba_ovba::cfb::is_compound(&[u8]) -> bool` | `calc_ovba_api.is_compound(bytes: [u8]) -> bool` | Pure Blood 8-byte prefix check (zero FFI) |
-| `calcvba_ovba::cfb::CfbError(pub String)` | `calc_ovba_api.CfbError { detail: str }` | Exact inner `e.0` UTF-8 string (also maps `STATUS_BAD_INPUT = 5`, `buf_copy != 0`, and wire errors) |
-| `calcvba_ovba::cfb::EntryKind::{Storage, Stream, Root}` | `calc_ovba_api.CfbEntryKind.{Storage, Stream, Root}` | Wire `u8`: `1=Storage, 2=Stream, 3=Root` |
-| `calcvba_ovba::cfb::Entry { path, kind, start, size }` | `calc_ovba_api.CfbEntry { path: str, kind: CfbEntryKind, start: u32, size: u64 }` | Framed in `bc_cfb_entries` |
-| `Compound::open(data)?.entries()` | `OvbaBridge.cfb_entries(data: [u8]) -> Vec<CfbEntry> fails { CfbError }` | `bc_cfb_entries` (lazy — never reads stream payloads!) |
-| `Compound::open(data)?.read(path)` (covers `find` + `read_entry`) | `OvbaBridge.cfb_read_stream(data: [u8], path: str) -> Option<Vec<u8>> fails { CfbError }` | `bc_cfb_read_stream` (`0`=Some, `1`=None, `2`=CfbError) |
-| *(Batch multi-stream read on single `Compound::open`)* | `OvbaBridge.cfb_read_streams(data: [u8], paths: [str]) -> Vec<CfbStreamResult> fails { CfbError }` | `bc_cfb_read_streams` (`CfbStreamResult.{Missing, Data, Err}`) |
-| `Compound::open(data)?.extract_storage(path)` | `OvbaBridge.cfb_extract_storage(data: [u8], path: str) -> Option<Vec<u8>> fails { CfbError }` | `bc_cfb_extract_storage` (`0`=Some, `1`=None, `2`=CfbError) |
-| `calcvba_ovba::cfb_write::Node::{Storage(Vec<(String, Node)>), Stream(Vec<u8>)}` | `calc_ovba_api.CfbNode.{Storage { name: str, children: Vec<CfbNode> }, Stream { name: str, data: Vec<u8> }}` | Recursive LE wire tree in `bc_cfb_write` (`1`=Storage, `2`=Stream) |
-| `calcvba_ovba::cfb_write::write(Vec<(String, Node)>) -> Option<Vec<u8>>` | `OvbaBridge.cfb_write(root: [CfbNode]) -> Option<Vec<u8>>` | `bc_cfb_write` (`0`=Some, `1`=None; also `.None` on depth `> 128`, length overflow, `5`, or `buf_copy != 0`) |
-| *(Rust `Vec<u8>` buffer copy into Blood slice)* | `CalcvbaRaw.buf_copy(ptr, len, cap, mut dst)` via `copy_buf_to_vec` | `bc_ovba_buf_copy` (`0`=Ok, `5`=BadInput; zero `std.Unsafe`) |
-| *(Rust `Vec<u8>` buffer deallocation)* | `CalcvbaRaw.buf_free(ptr, len, cap)` via post-call `defer free_buf(...)` | `bc_ovba_buf_free` (no-op on `ptr == 0` or `cap == 0`; `defer` MUST follow FFI call) |
+| `calcvba_ovba::SourceModuleKind::{Standard, Class, Workbook, Worksheet}` | `calc_ovba_api.OvbaModuleKind.{Standard, Class, Workbook, Worksheet}` | `convert_module_kind` → `vba_ovba.SourceModuleKind.{Standard, Class, Workbook, Worksheet}` |
+| `calcvba_ovba::SourceModule<'a> { name, kind, source }` | `calc_ovba_api.OvbaSourceModule { name, kind, source }` | Mapped to `vba_ovba.SourceModule` |
+| `calcvba_ovba::WriteError::{ModuleName, Source, Limit, Directory}` | `calc_ovba_api.OvbaWriteError.{ModuleName, Source, Limit, Codec}` | `vba_ovba.WriteError.Directory { error }` → `OvbaWriteError.Codec { detail: vba_ovba.dir_error_display(error) }` |
+| `calcvba_ovba::write_project` | `OvbaBridge.write_project(modules)` | `vba_ovba.write_project(conv.view_of())` |
+| `calcvba_ovba::compress::compress` | `OvbaBridge.compress(input)` | Direct passthrough `vba_ovba.compress(input)` |
+| `calcvba_ovba::compress::decompress` | `OvbaBridge.decompress(input, limit)` | `vba_ovba.decompress(input, limit)` (`DecompressError.{Invalid { what }, Limit}` mapped 1-to-1) |
+| `calc_doc::vba_write::compress_vba_stream` | `calc_ovba_api.compress_vba_stream(input)` | Pure composition (`compress` + `decompress(packed, input.len)`) |
+| `calcvba_ovba::cfb::{SIGNATURE, is_compound}` | `calc_ovba_api.{CFB_SIGNATURE, is_compound}` | Pure Blood 8-byte prefix check |
+| `calcvba_ovba::cfb::{CfbError, EntryKind, Entry}` | `calc_ovba_api.{CfbError, CfbEntryKind, CfbEntry}` | 1-to-1 mapping over `vba_ovba.{CfbError, EntryKind, Entry}` |
+| `Compound::open(data)?.entries()` | `OvbaBridge.cfb_entries(data)` | `vba_ovba.compound_open(data)` → `vba_ovba.compound_entries(c)` (lazy; never reads streams) |
+| `Compound::open(data)?.read(path)` | `OvbaBridge.cfb_read_stream(data, path)` | `vba_ovba.compound_open(data)` → `vba_ovba.compound_read(c, path)` |
+| *(Batch multi-stream read on single `Compound::open`)* | `OvbaBridge.cfb_read_streams(data, paths)` | Single `vba_ovba.compound_open(data)` → loop `try vba_ovba.compound_read(c, paths[i])` (`dc-pun36` per-path isolation) |
+| `Compound::open(data)?.extract_storage(path)` | `OvbaBridge.cfb_extract_storage(data, path)` | `vba_ovba.compound_open(data)` → `vba_ovba.compound_extract_storage(c, path)` |
+| `calcvba_ovba::cfb_write::{Node, write}` | `OvbaBridge.cfb_write(root)` | Recursive `convert_cfb_nodes(root, 0u64)` enforcing `MAX_CFB_WRITE_DEPTH = 128u64` (`.None` if `depth > 128u64`) → `vba_ovba.cfb_write(move conv)` |
 
 ---
 
@@ -129,34 +114,22 @@
 
 | Upstream Rust Pattern | BloodCell Equivalent | Rationale & Future Diff Translation Rule |
 |---|---|---|
-| Direct `calcvba-ovba` dep inside `crates/calc-doc/Cargo.toml` | Two-package split: pure `pkg/calc_ovba_api` (`caps: []`, zero `ffi`) + isolated `pkg/calc_vba_bridge` (`ffi: Link`) | Keeps `pkg/calc_doc` 100% pure Blood (`caps: []`, zero `allow_ffi: true`) and keeps `pkg/calc_ffi` (`libdnacalc.a`) free of external library flags. Any new `calcvba-ovba` call site added in `calc-doc` first gets an abstract method on `calc_ovba_api.OvbaBridge`, then a C-ABI symbol in `tools/bridges/calcvba-bridge` + `pkg/calc_vba_bridge`. |
-| Lifetime-bound `Compound<'a>` handle | Stateless `shareable service OvbaBridge` (`cfb_entries`, `cfb_read_stream`, `cfb_read_streams`, `cfb_extract_storage`) | Avoids self-referential C handles and leaks; preserves `dc-pun36` lazy stream reads; batches multi-stream `.xls` reads via `cfb_read_streams`. |
-| `WriteError::Directory(directory::Error)` | Flattened `OvbaWriteError.Codec { detail: str }` | Matches `calc-doc/src/vba_write.rs:62` (`other => VbaWriteError::Codec(other.to_string())`) verbatim with zero loss of diagnostic text. |
-| `Ffi.archives` (`docs/PROCESS.md` aspirational note) | `Ffi.common: Link { lib_dirs: ["vendor/lib"], libs: ["calcvba_bridge"] }` + atomic file copy | Blood `v0.0.27`'s `Ffi.archives` strictly requires remote `https://` `.tar.gz`/`.zip` URLs and fails offline; `Link` + atomic staging works 100% offline. If a future Blood version adds local-path `Ffi.archives`, only `pkg/calc_vba_bridge/package.blood` and `ensure_calcvba_bridge()` need updating. |
+| Direct `calcvba-ovba` dep inside `crates/calc-doc/Cargo.toml` | Two-package pure-Blood split: `pkg/calc_ovba_api` (`caps: []`, zero deps) + `pkg/calc_vba_bridge` (`caps: []`, zero `ffi`, `.Git` dep on `DnaCalc/BloodBasic` `pkg/vba_ovba@430d04ec`) | Keeps `pkg/calc_doc` decoupled for `Null`/`Mock` testing while delivering a 100% pure-Blood, `wasm32`-clean live `OvbaBridge` with zero FFI and zero `allow_ffi: true`. |
+| Lifetime-bound `Compound<'a>` handle | Stateless `shareable service OvbaBridge` (`cfb_entries`, `cfb_read_stream`, `cfb_read_streams`, `cfb_extract_storage`) | Preserves `dc-pun36` lazy stream reads; `cfb_read_streams` opens `vba_ovba.Compound` once and reads N streams with per-path error isolation. |
+| `WriteError::Directory(directory::Error)` | Flattened `OvbaWriteError.Codec { detail: str }` via `vba_ovba.dir_error_display(error)` | Matches `calc-doc/src/vba_write.rs:62` (`other => VbaWriteError::Codec(other.to_string())`) verbatim. |
+| Unbounded recursive `cfb_write::write` | `convert_cfb_nodes` enforces `MAX_CFB_WRITE_DEPTH = 128u64` (`.None` if `depth > 128u64`) | Protects `wasm32`'s 1 MiB shadow stack while allowing depth `65..128` hostile-CFB reader tests (`CFB_MAX_DEPTH = 64`). |
 
 ---
 
-## 6. Future Sync & Campaign 5 Retirement Procedure
+## 6. Future Sync & Completed Rust Bridge Retirement
 
-### 6.1 Ongoing Rust Resync (`df269046` → Future `DnaCalc` Commits)
-1. Run the diff command in the header:
-   ```bash
-   git -C "$DNACALC_ROOT" log df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- \
-     crates/calc-doc/src/vba_write.rs \
-     crates/calc-doc/src/xls/cfb.rs \
-     crates/calc-doc/src/xls/cfb_write.rs \
-     crates/calc-doc/Cargo.toml \
-     crates/calc-doc/tests/vba_writer.rs
-   ```
-2. Check whether `crates/calc-doc/Cargo.toml` or `Cargo.lock` bumped the `DnaCalc/CalcVBA.git` revision from `7b168006edfd7f666313d02928dfe567da9fc30f`.
-3. If bumped:
-   - Update `rev` in `tools/bridges/calcvba-bridge/Cargo.toml` to the exact new revision.
-   - Audit any new `calcvba-ovba` methods or error variants called by `calc-doc`, updating `pkg/calc_ovba_api`, `tools/bridges/calcvba-bridge/src/lib.rs`, `pkg/calc_vba_bridge`, and this map.
-   - Rebuild and re-run `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone c2-0` (or active milestone) to verify `0` diffs on `ovba-diff`.
+### 6.1 Ongoing Upstream Sync (`a9b172f4` / `BloodBasic@430d04ec` → Future Commits)
+1. Check upstream `DnaCalc/DnaCalc` diffs on `crates/calc-doc/src/{vba_write.rs,xls/cfb*.rs}` and `Cargo.lock` for any `CalcVBA` `calcvba-ovba` bump, and check `DnaCalc/BloodBasic` `pkg/vba_ovba` for matching updates.
+2. When advancing `DnaCalc/BloodBasic` `pkg/vba_ovba`, update `rev` in `pkg/calc_vba_bridge/package.blood`, run `blood pkg lock`, and verify `ovba-diff`, `doc-open-diff`, `doc-roundtrip-diff`, and `calc_vba_bridge (VM)` return `0` diffs against `tools/parity-driver-rust`.
 
-### 6.2 Campaign 5 Zero-Ripple Bridge Retirement (`CalcVBA` → Native Blood)
-When Campaign 5 implements MS-OVBA and MS-CFB natively in pure Blood (`pkg/calc_vba`, `caps: []`, zero `ffi`):
-1. Implement `pub layer Native: calc_ovba_api.OvbaBridge` inside pure `pkg/calc_vba`.
-2. Run a differential equivalence test comparing `provide { calc_vba.Native }` against `provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live }` across `ovba-check`, all `120` `calc-doc` fixtures, all `rw14` compression edge lengths, and all hostile-CFB (`dc-pun36`, `dc-a7niy`, `MAX_DEPTH=64`, aliased chains) cases — asserting **0 diffs**.
-3. Swap `provide { calc_vba_bridge.CalcvbaRaw, calc_vba_bridge.Live }` → `provide { calc_vba.Native }` at binary/test roots (`tools/parity_driver`, integration tests, host CLI) — **zero edits required in `pkg/calc_doc`**.
-4. Remove `pkg/calc_vba_bridge` from `workspace.blood`, delete `pkg/calc_vba_bridge/` and `tools/bridges/calcvba-bridge/`, remove `ensure_calcvba_bridge()` from `tools/parity-gate`, and keep `pkg/calc_ovba_api` (or fold its service into `pkg/calc_vba`).
+### 6.2 Rust `calcvba-bridge` Retirement (COMPLETED `2027-01-02`)
+The temporary Rust `calcvba-ovba` staticlib bridge has been completely retired:
+- Deleted `tools/bridges/calcvba-bridge/`, `pkg/calc_vba_bridge/{raw_ffi.blood,wire.blood}`, and `pkg/calc_vba_bridge/vendor/`.
+- Removed `ffi:` from `pkg/calc_vba_bridge/package.blood`, removed `allow_ffi: true` from `tools/parity_driver/package.blood`, removed `CalcvbaRaw` from all `provide` blocks, and replaced `ensure_calcvba_bridge()`/`run_c2_bridge_cargo_tests()` in `tools/parity-gate` with `run_c2_vba_bridge_vm_tests()` and pure-Blood / `parity_driver` symbol purity checks.
+- Zero edits were required in `pkg/calc_ovba_api` or `pkg/calc_doc`; `calc_doc` + `calc_vba_bridge.Live` now compiles cleanly to `--target wasm32-wasip1`.
+
