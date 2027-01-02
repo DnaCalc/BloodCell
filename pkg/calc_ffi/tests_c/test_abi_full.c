@@ -1,7 +1,7 @@
 /* Chunk 5 Gate G5: Comprehensive End-to-End C11 ABI Test Suite
  *
  * Includes ONLY the official $DNACALC_ROOT headers + dnacalc_rt_last_trap_code
- * (Guardrail #3) and exercises ALL 51 portable native dna_* C ABI symbols across
+ * (Guardrail #3) and exercises ALL 52 portable native dna_* C ABI symbols across
  * Layers 1, 2, and 3 against BOTH libdnacalc.so and libdnacalc.a.
  *
  * Compile with:
@@ -177,7 +177,7 @@ static void test_layer1_settings_processor_version(void) {
 
     /* Null engine out-pointer */
     CHECK(dna_engine_new(NULL, NULL) == DNA_BAD_ARGUMENT, "dna_engine_new NULL out");
-    dna_engine_free(NULL); /* safe no-op */
+    CHECK(dna_engine_free(NULL) == DNA_OK, "dna_engine_free(NULL) == DNA_OK");
 
     /* 3. Processor selection: INTEL vs AMD 1-ULP LN + THIS + DEFAULT */
     CHECK(dna_processor(NULL) == 0u, "dna_processor(NULL) == 0");
@@ -574,6 +574,8 @@ typedef struct ForeignThreadArgs {
     int32_t st_call;
     int32_t st_fml;
     int32_t st_get;
+    int32_t st_close;
+    int32_t st_free;
     size_t err_len;
     int err_matches;
     uint32_t trap_code;
@@ -590,10 +592,10 @@ static void *foreign_thread_worker(void *raw) {
     a->err_len = dna_length(why);
     a->err_matches = utf16_cstr_eq_ascii(why, "the engine belongs to other thread");
 
-    /* Foreign free/close calls MUST be silent safe no-ops. */
+    /* Foreign free/close calls MUST return DNA_WRONG_THREAD without freeing. */
     dna_formula_free(a->fml);
-    dna_workbook_close(a->book);
-    dna_engine_free(a->eng);
+    a->st_close = dna_workbook_close(a->book);
+    a->st_free = dna_engine_free(a->eng);
 
     a->trap_code = dnacalc_rt_last_trap_code();
     return NULL;
@@ -624,6 +626,8 @@ static void test_pthread_wrong_thread(void) {
     CHECK(args.st_call == DNA_WRONG_THREAD, "foreign thread dna_call == DNA_WRONG_THREAD (4)");
     CHECK(args.st_fml == DNA_WRONG_THREAD, "foreign thread dna_formula_value == DNA_WRONG_THREAD (4)");
     CHECK(args.st_get == DNA_WRONG_THREAD, "foreign thread dna_get == DNA_WRONG_THREAD (4)");
+    CHECK(args.st_close == DNA_WRONG_THREAD, "foreign thread dna_workbook_close == DNA_WRONG_THREAD (4)");
+    CHECK(args.st_free == DNA_WRONG_THREAD, "foreign thread dna_engine_free == DNA_WRONG_THREAD (4)");
     CHECK(args.err_len == 34u && args.err_matches,
           "foreign thread dna_last_error == 'the engine belongs to other thread' (len 34)");
     CHECK(args.trap_code == 0u, "foreign thread trap_code == 0");
@@ -638,12 +642,12 @@ static void test_pthread_wrong_thread(void) {
           "creator thread workbook intact after foreign thread no-op close");
     dna_free(t);
 
-    dna_engine_free(eng);
+    CHECK(dna_engine_free(eng) == DNA_OK, "creator thread dna_engine_free == DNA_OK");
     CHECK_TRAP_ZERO("after pthread wrong_thread test");
 }
 
 /* =========================================================================
- * LAYER 2 TESTS (17 symbols)
+ * LAYER 2 TESTS (18 symbols)
  * ========================================================================= */
 
 typedef struct L2UdfState {
@@ -693,11 +697,12 @@ static void DNA_API cb_l2_reentry(void *user, dna_call_context *call, const dna_
         (st_good == DNA_BAD_ARGUMENT) &&
         utf16_cstr_eq_ascii(dna_last_error(st->eng), "the engine is calculating");
 
-    /* Illegal re-entrancy: free active formula & free engine MUST NOT free. */
+    /* Illegal re-entrancy: free active formula & free engine MUST NOT free and return BAD_ARGUMENT. */
     dna_formula_free(st->active_f);
     int f_err = utf16_cstr_eq_ascii(dna_last_error(st->eng), "the formula is calculating");
-    dna_engine_free(st->eng);
-    int e_err = utf16_cstr_eq_ascii(dna_last_error(st->eng), "the engine is calculating");
+    int32_t st_efree = dna_engine_free(st->eng);
+    int e_err = (st_efree == DNA_BAD_ARGUMENT) &&
+                utf16_cstr_eq_ascii(dna_last_error(st->eng), "the engine is calculating");
     st->illegal_free_ok = (f_err && e_err);
 
     int32_t st_txt = dna_formula_text(st->active_f, u"=1");
@@ -949,15 +954,17 @@ static void DNA_API cb_close_it(void *user, dna_call_context *call, const dna_va
     ctx->called++;
 
     /* Illegal re-entrancy on calculating workbook & engine */
-    dna_engine_free(ctx->eng);
-    ctx->engine_free_err_ok = utf16_cstr_eq_ascii(dna_last_error(ctx->eng), "the engine is calculating");
+    int32_t st_efree = dna_engine_free(ctx->eng);
+    ctx->engine_free_err_ok = (st_efree == DNA_BAD_ARGUMENT) &&
+                              utf16_cstr_eq_ascii(dna_last_error(ctx->eng), "the engine is calculating");
 
     ctx->enter_refused = (dna_enter(ctx->book1, u"A1", u"A1") == DNA_BAD_ARGUMENT);
     dna_value one = dna_number(1.0);
     ctx->set_refused = (dna_set(ctx->book1, u"A2", &one, 1) == DNA_BAD_ARGUMENT);
 
-    dna_workbook_close(ctx->book1);
-    ctx->close_err_ok = utf16_cstr_eq_ascii(dna_last_error(ctx->eng), "the workbook is calculating");
+    int32_t st_bclose = dna_workbook_close(ctx->book1);
+    ctx->close_err_ok = (st_bclose == DNA_BAD_ARGUMENT) &&
+                        utf16_cstr_eq_ascii(dna_last_error(ctx->eng), "the workbook is calculating");
 
     /* Legal re-entrancy on sibling book2 and dna_call */
     const dna_table *t = NULL;
@@ -1161,9 +1168,9 @@ static void test_layer3_workbooks_policy_deferred(void) {
     dna_release(NULL, 0);
     dna_release(book, 1);
 
-    dna_workbook_close(book);
-    dna_workbook_close(NULL);
-    dna_engine_free(eng);
+    CHECK(dna_workbook_close(book) == DNA_OK, "dna_workbook_close(book) == DNA_OK");
+    CHECK(dna_workbook_close(NULL) == DNA_OK, "dna_workbook_close(NULL) == DNA_OK");
+    CHECK(dna_engine_free(eng) == DNA_OK, "dna_engine_free(eng) == DNA_OK");
 
     /* Guardrail #4: AMD vs Intel 1-ULP LN in dna_get, dna_workbook_steps, AND dna_workbook_part */
     uint32_t procs[2] = { DNA_PROCESSOR_INTEL, DNA_PROCESSOR_AMD };
@@ -1449,13 +1456,17 @@ static void *hammer_foreign_worker(void *raw) {
                 break;
             }
             case 4:
-                dna_engine_free(s->eng);
+                if (dna_engine_free(s->eng) != DNA_WRONG_THREAD) {
+                    atomic_fetch_add_explicit(&s->foreign_bad, 1, memory_order_relaxed);
+                }
                 break;
             case 5:
                 dna_formula_free(s->fml);
                 break;
             default:
-                dna_workbook_close(s->book);
+                if (dna_workbook_close(s->book) != DNA_WRONG_THREAD) {
+                    atomic_fetch_add_explicit(&s->foreign_bad, 1, memory_order_relaxed);
+                }
                 break;
         }
     }
@@ -1598,6 +1609,256 @@ static void test_pthread_contention_and_free_under_load(void) {
     CHECK_TRAP_ZERO("after pthread contention & owner free-under-load tests");
 }
 
+/* =========================================================================
+ * WORK AREA 1 SYNC (a9b172f4) FFI1-FFI13 END-TO-END REGRESSION SUITE
+ * ========================================================================= */
+
+typedef struct ConvertProbe {
+    int num_ok;
+    int text_ok;
+    int date_ok;
+    int bool_ok;
+    int empty_ok;
+    int err_refused;
+    int arr_refused;
+    int bad_kind;
+    int null_bad;
+} ConvertProbe;
+
+static void DNA_API cb_convert_probe(void *user, dna_call_context *call,
+                                     const dna_value *args, uint32_t count) {
+    ConvertProbe *p = (ConvertProbe *)user;
+    if (count < 5u) return;
+    dna_value out;
+
+    /* 1. Text "1.200,50" in de-DE -> DNA_NUMBER 1200.5 */
+    memset(&out, 0, sizeof(out));
+    if (dna_convert(call, &args[0], DNA_NUMBER, &out) == DNA_OK &&
+        out.kind == DNA_NUMBER && out.as.number == 1200.5) {
+        p->num_ok = 1;
+    }
+
+    /* 2. Number 42.5 -> DNA_TEXT "42,5" (de-DE) / "42.5" (en-US); kept alive until return */
+    memset(&out, 0, sizeof(out));
+    if (dna_convert(call, &args[1], DNA_TEXT, &out) == DNA_OK &&
+        out.kind == DNA_TEXT && out.as.text != NULL && out.length >= 3u) {
+        p->text_ok = 1;
+    }
+
+    /* 3. Serial number -> DNA_DATE (applies 1904 or 1900 leap-year adjustment) */
+    memset(&out, 0, sizeof(out));
+    if (dna_convert(call, &args[2], DNA_DATE, &out) == DNA_OK &&
+        out.kind == DNA_DATE && out.as.number == 46060.5) {
+        p->date_ok = 1;
+    }
+
+    /* 4. Text "TRUE" -> DNA_BOOL 1 */
+    memset(&out, 0, sizeof(out));
+    if (dna_convert(call, &args[3], DNA_BOOL, &out) == DNA_OK &&
+        out.kind == DNA_BOOL && out.as.integer == 1) {
+        p->bool_ok = 1;
+    }
+
+    /* 5. Empty -> 0.0 for NUMBER and "" for TEXT */
+    dna_value empty_v = dna_empty();
+    dna_value out_n, out_t;
+    memset(&out_n, 0, sizeof(out_n));
+    memset(&out_t, 0, sizeof(out_t));
+    if (dna_convert(call, &empty_v, DNA_NUMBER, &out_n) == DNA_OK &&
+        out_n.kind == DNA_NUMBER && out_n.as.number == 0.0 &&
+        dna_convert(call, &empty_v, DNA_TEXT, &out_t) == DNA_OK &&
+        out_t.kind == DNA_TEXT && out_t.length == 0u) {
+        p->empty_ok = 1;
+    }
+
+    /* 6. Error -> DNA_REFUSED; Array -> DNA_REFUSED; invalid kind -> DNA_BAD_ARGUMENT; NULL -> DNA_BAD_ARGUMENT */
+    dna_value err_v = dna_empty();
+    err_v.kind = DNA_ERROR;
+    err_v.as.integer = 2015;
+    p->err_refused = (dna_convert(call, &err_v, DNA_NUMBER, &out) == DNA_REFUSED) &&
+                     (dna_convert(call, &err_v, DNA_TEXT, &out) == DNA_REFUSED);
+    p->arr_refused = (dna_convert(call, &args[4], DNA_NUMBER, &out) == DNA_REFUSED) &&
+                     (dna_convert(call, &args[4], DNA_TEXT, &out) == DNA_REFUSED);
+    p->bad_kind = (dna_convert(call, &args[1], 99u, &out) == DNA_BAD_ARGUMENT);
+    p->null_bad = (dna_convert(NULL, &args[1], DNA_NUMBER, &out) == DNA_BAD_ARGUMENT) &&
+                  (dna_convert(call, NULL, DNA_NUMBER, &out) == DNA_BAD_ARGUMENT) &&
+                  (dna_convert(call, &args[1], DNA_NUMBER, NULL) == DNA_BAD_ARGUMENT);
+
+    /* Answer with DNA_DATE(46060.5) to test dna_answer date_1904 conversion too! */
+    dna_value ans_date = dna_empty();
+    ans_date.kind = DNA_DATE;
+    ans_date.as.number = 46060.5;
+    dna_answer(call, &ans_date);
+}
+
+static void test_sync_a9b172f4_ffi_suite(void) {
+    /* 1. dna_convert + DNA_DATE (1904 calendar) + de-DE locale */
+    {
+        dna_settings s;
+        memset(&s, 0, sizeof(s));
+        s.size = sizeof(s);
+        s.date_1904 = 1u;
+        s.locale = u"de-DE";
+        dna_engine *eng = NULL;
+        CHECK(dna_engine_new(&s, &eng) == DNA_OK && eng != NULL, "sync1904 de-DE engine_new");
+
+        /* dna_define rejects Excel built-in function name with DNA_BAD_ARGUMENT */
+        CHECK(dna_define(eng, u"SUM", cb_silent, NULL) == DNA_BAD_ARGUMENT,
+              "dna_define rejects built-in SUM");
+        CHECK(dna_define(eng, u"sum", cb_silent, NULL) == DNA_BAD_ARGUMENT,
+              "dna_define rejects lowercase built-in sum");
+
+        ConvertProbe probe;
+        memset(&probe, 0, sizeof(probe));
+        CHECK(dna_define(eng, u"CONV_PROBE", cb_convert_probe, &probe) == DNA_OK,
+              "dna_define CONV_PROBE");
+
+        /* In 1904 calendar, 46060.5 (2026-02-07 noon) has serial 46060.5 - 1462 = 44598.5 */
+        dna_formula *f = NULL;
+        CHECK(dna_formula_new(eng, u"=CONV_PROBE(\"1.200,50\", 42.5, 44598.5, \"TRUE\", {1,2})", &f) == DNA_OK,
+              "formula_new CONV_PROBE");
+        const dna_table *t = NULL;
+        CHECK(dna_formula_value(f, &t) == DNA_OK && t != NULL, "formula_value CONV_PROBE");
+        if (t != NULL) {
+            CHECK(t->cells[0].kind == DNA_NUMBER && t->cells[0].as.number == 44598.5,
+                  "dna_answer converts DNA_DATE(46060.5) under 1904 calendar -> 44598.5");
+            dna_free(t);
+        }
+        CHECK(probe.num_ok, "dna_convert de-DE '1.200,50' -> 1200.5");
+        CHECK(probe.text_ok, "dna_convert number -> DNA_TEXT");
+        CHECK(probe.date_ok, "dna_convert 1904 serial 44598.5 -> DNA_DATE 46060.5");
+        CHECK(probe.bool_ok, "dna_convert 'TRUE' -> DNA_BOOL 1");
+        CHECK(probe.empty_ok, "dna_convert empty -> 0.0 / ''");
+        CHECK(probe.err_refused, "dna_convert error -> DNA_REFUSED");
+        CHECK(probe.arr_refused, "dna_convert array -> DNA_REFUSED");
+        CHECK(probe.bad_kind, "dna_convert invalid kind -> DNA_BAD_ARGUMENT");
+        CHECK(probe.null_bad, "dna_convert NULL ptrs -> DNA_BAD_ARGUMENT");
+
+        /* DNA_DATE in dna_call (scalar, range, array) and dna_formula_set under 1904 */
+        dna_value d_val = dna_empty();
+        d_val.kind = DNA_DATE;
+        d_val.as.number = 46060.5;
+        dna_table d_tbl = { 1u, 1u, &d_val };
+        dna_value d_rng = dna_empty(); d_rng.kind = DNA_RANGE; d_rng.as.array = &d_tbl;
+        dna_value d_arr = dna_array(&d_tbl);
+        dna_value d_cases[3] = { d_val, d_rng, d_arr };
+        for (int i = 0; i < 3; i++) {
+            t = NULL;
+            CHECK(dna_call(eng, u"YEAR", &d_cases[i], 1u, &t) == DNA_OK && t != NULL &&
+                  t->cells[0].kind == DNA_NUMBER && t->cells[0].as.number == 2026.0,
+                  "1904 dna_call YEAR(DNA_DATE) == 2026");
+            dna_free(t);
+        }
+        CHECK(dna_formula_set(f, u"A1", &d_val, 1u) == DNA_OK, "1904 dna_formula_set DNA_DATE");
+        CHECK(dna_formula_text(f, u"=YEAR(A1)") == DNA_OK, "formula_text =YEAR(A1)");
+        t = NULL;
+        CHECK(dna_formula_value(f, &t) == DNA_OK && t != NULL &&
+              t->cells[0].kind == DNA_NUMBER && t->cells[0].as.number == 2026.0,
+              "1904 dna_formula_value =YEAR(A1) == 2026");
+        dna_free(t);
+
+        /* Pre-1904 date rejected under 1904 calendar */
+        dna_value d_early = dna_empty();
+        d_early.kind = DNA_DATE;
+        d_early.as.number = 1461.0;
+        CHECK(dna_formula_set(f, u"A2", &d_early, 1u) == DNA_BAD_ARGUMENT,
+              "1904 dna_formula_set rejects pre-1904 date 1461");
+
+        /* dna_formula_name rejects cell address Q1 */
+        CHECK(dna_formula_name(f, u"Q1", u"=10") == DNA_BAD_ARGUMENT,
+              "dna_formula_name rejects cell address Q1");
+
+        /* Formula.last caching: dna_formula_value -> dna_formula_steps returns identical RAND() */
+        CHECK(dna_formula_text(f, u"=RAND()") == DNA_OK, "formula_text =RAND()");
+        t = NULL;
+        CHECK(dna_formula_value(f, &t) == DNA_OK && t != NULL, "RAND value");
+        double rand_val = (t != NULL) ? t->cells[0].as.number : -1.0;
+        dna_free(t);
+        t = NULL;
+        CHECK(dna_formula_steps(f, &t) == DNA_OK && t != NULL && t->rows == 1u &&
+              f64_to_bits(t->cells[3].as.number) == f64_to_bits(rand_val),
+              "Formula.last: dna_formula_steps matches last dna_formula_value RAND() bit-exact");
+        dna_free(t);
+
+        /* Single DNA_ARRAY in dna_formula_set (matching & mismatched shape) */
+        dna_value grid[2] = { dna_number(11.0), dna_number(22.0) };
+        dna_table gtbl = { 1u, 2u, grid };
+        dna_value garr = dna_array(&gtbl);
+        CHECK(dna_formula_set(f, u"C1:D1", &garr, 1u) == DNA_OK,
+              "dna_formula_set accepts single matching DNA_ARRAY");
+        CHECK(dna_formula_set(f, u"C1:C2", &garr, 1u) == DNA_BAD_ARGUMENT,
+              "dna_formula_set rejects mismatched DNA_ARRAY shape");
+
+        CHECK(dna_engine_free(eng) == DNA_OK, "sync1904 engine_free == DNA_OK");
+    }
+
+    /* 2. L3: DNA_UNSUPPORTED rejection, dna_set array, multi-cell Ctrl+Enter dna_enter, D1#, dna_why text */
+    {
+        dna_engine *eng = NULL;
+        dna_workbook *book = NULL;
+        CHECK(dna_engine_new(NULL, &eng) == DNA_OK && eng != NULL, "sync L3 engine_new");
+        CHECK(dna_workbook_new(eng, &book) == DNA_OK && book != NULL, "sync L3 workbook_new");
+
+        /* DNA_EMPTY with state == DNA_UNSUPPORTED rejected by dna_set & dna_call */
+        dna_value unsup = dna_empty();
+        unsup.state = DNA_UNSUPPORTED;
+        CHECK(dna_set(book, u"A1", &unsup, 1u) == DNA_BAD_ARGUMENT,
+              "dna_set rejects (DNA_EMPTY, DNA_UNSUPPORTED)");
+        const dna_table *t = NULL;
+        CHECK(dna_call(eng, u"ABS", &unsup, 1u, &t) == DNA_BAD_ARGUMENT,
+              "dna_call rejects (DNA_EMPTY, DNA_UNSUPPORTED)");
+
+        /* DNA_MISSING inside DNA_ARRAY promoted via has_blanks & decoded as empty */
+        dna_value m_cells[2] = { dna_number(10.0), dna_missing() };
+        dna_table m_tbl = { 1u, 2u, m_cells };
+        dna_value m_arr = dna_array(&m_tbl);
+        t = NULL;
+        CHECK(dna_call(eng, u"COUNT", &m_arr, 1u, &t) == DNA_OK && t != NULL &&
+              t->cells[0].as.number == 1.0,
+              "COUNT({10, DNA_MISSING}) == 1");
+        dna_free(t);
+
+        /* Single DNA_ARRAY in dna_set */
+        dna_value s_cells[3] = { dna_number(2.0), dna_number(3.0), dna_number(4.0) };
+        dna_table s_tbl = { 3u, 1u, s_cells };
+        dna_value s_arr = dna_array(&s_tbl);
+        CHECK(dna_set(book, u"A1:A3", &s_arr, 1u) == DNA_OK, "dna_set accepts single 3x1 DNA_ARRAY");
+        CHECK(dna_set(book, u"A1:C1", &s_arr, 1u) == DNA_BAD_ARGUMENT, "dna_set rejects mismatched DNA_ARRAY shape");
+
+        /* Multi-cell Ctrl+Enter dna_enter relocating relative references */
+        CHECK(dna_enter(book, u"B1:B3", u"=A1*10") == DNA_OK, "multi-cell Ctrl+Enter dna_enter B1:B3 =A1*10");
+        t = NULL;
+        CHECK(dna_get(book, u"B1:B3", &t) == DNA_OK && t != NULL && t->rows == 3u && t->columns == 1u &&
+              t->cells[0].as.number == 20.0 && t->cells[1].as.number == 30.0 && t->cells[2].as.number == 40.0,
+              "Ctrl+Enter relocated formulas give [20, 30, 40]");
+        dna_free(t);
+
+        /* Spill suffix D1# in dna_get */
+        CHECK(dna_enter(book, u"D1", u"=SEQUENCE(3,2)") == DNA_OK, "enter D1 =SEQUENCE(3,2)");
+        t = NULL;
+        CHECK(dna_get(book, u"D1#", &t) == DNA_OK && t != NULL && t->rows == 3u && t->columns == 2u &&
+              t->cells[0].as.number == 1.0 && t->cells[5].as.number == 6.0,
+              "dna_get('D1#') resolves full 3x2 spill");
+        dna_free(t);
+        t = NULL;
+        CHECK(dna_get(book, u"A1#", &t) == DNA_BAD_ARGUMENT,
+              "dna_get('A1#') on non-spilling cell -> DNA_BAD_ARGUMENT");
+
+        /* Human-readable dna_why sentence (calc_host::calculation_reason) */
+        CHECK(dna_enter(book, u"F1", u"=CELL(\"filename\", A1)") == DNA_OK, "enter F1 =CELL(filename)");
+        t = NULL;
+        CHECK(dna_why(book, u"F1", &t) == DNA_OK && t != NULL && t->cells[0].kind == DNA_TEXT &&
+              utf16_eq_ascii(t->cells[0].as.text, t->cells[0].length,
+                             "DNA Calc cannot calculate CELL with these arguments yet."),
+              "dna_why returns exact calc_host::calculation_reason sentence");
+        dna_free(t);
+
+        CHECK(dna_workbook_close(book) == DNA_OK, "sync L3 workbook_close == DNA_OK");
+        CHECK(dna_engine_free(eng) == DNA_OK, "sync L3 engine_free == DNA_OK");
+    }
+    CHECK_TRAP_ZERO("after sync a9b172f4 FFI suite");
+}
+
 int main(void) {
     test_layer1_settings_processor_version();
     test_layer1_utf16_utf8_copy_values_errors();
@@ -1610,6 +1871,7 @@ int main(void) {
     test_non_ascii_error_strings_no_trap();
     test_layer3_multi_area_udf();
     test_pthread_contention_and_free_under_load();
+    test_sync_a9b172f4_ffi_suite();
 
     CHECK_TRAP_ZERO("final global dnacalc_rt_last_trap_code() == 0");
 

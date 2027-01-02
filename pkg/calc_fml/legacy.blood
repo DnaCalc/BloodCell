@@ -61,6 +61,11 @@ pub fn Place.argument(
             } else {
                 .Aggregate
             }
+            // At the root too an array, and what fills from a cell, goes through them whole and the result is
+            // intersected: `=@IF(B2#>0,1,0)`, `=@IFERROR(B2#,99)`, `=@IF({TRUE,FALSE},1,2)`, while a range is
+            // intersected where it stands, `=IFERROR(@B2:B4,99)` (Excel 16.0.20729, engine cases shown-spill and
+            // ms-typehash-fallback).
+            .Value => .Aggregate
             other => other
         }
     }
@@ -106,7 +111,9 @@ pub fn Place.argument(
             }
             if is_array_at_root {
                 return match p {
-                    .Value | .Aggregate => .Array
+                    // `=ROWS(VSTACK(IFERROR(SEQUENCE(A1),0)))` counts all rows (Excel 16.0.20729, engine cases
+                    // ms-numtxt-consumers and -select).
+                    .Value | .Aggregate | .Array => .Array
                     _ => .Unknown
                 }
             }
@@ -162,8 +169,7 @@ pub fn place_for_argument(
 pub fn place_for_lazy(place: Place) -> Place {
     match place {
         .Unknown | .Lambda => place
-        .ArrayAggregate => .Value
-        .Array => .Aggregate
+        .ArrayAggregate | .Array | .Value => .Aggregate
         other => other
     }
 }
@@ -252,15 +258,17 @@ priv fn spelled_reference_is_range(
         }
         .RangeExpr => {
             let kids: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, cur)
-            if kids.len() != 2u64 {
-                return .None
-            }
-            if spelled_reference_is_range(tree, kids[0u64]) == .Some(false)
+            if kids.len() == 2u64
+                && spelled_reference_is_range(tree, kids[0u64]) == .Some(false)
                 && spelled_reference_is_range(tree, kids[1u64]) == .Some(false)
             {
                 .Some(true)
             } else {
-                .None
+                // Whole columns or rows: `=TYPE(@A:A)`, and `=INDEX(B:B,MATCH("k3",A:A,0))/7` without one.
+                match address_axes(tree.node_text(cur)) {
+                    .Some(_) => .Some(true)
+                    .None => .None
+                }
             }
         }
         _ => .None
@@ -269,11 +277,103 @@ priv fn spelled_reference_is_range(
 
 priv struct ReadbackState {
     indirect: bool
-    variables: Vec<(str, ReadbackShape)>
+    /// The LET variables in scope, the innermost last, what each holds, and whether that is sure to select
+    /// one row or column of INDEX.
+    variables: Vec<(str, ReadbackShape, bool)>
     intersections: Vec<u64>
+    /// Whether the formula is entered, so that its LAMBDA bodies get an `@` where they take one value, and where those are.
+    entered: bool
+    in_bodies: Vec<u64>
+    /// How many parts were looked at.
+    visits: u64
 }
 
+priv fn readback_of(
+    text: str,
+    name_is_range: str -> Option<bool>,
+    entered: bool,
+) -> Option<ReadbackState> {
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    if !tree.diagnostics.is_empty() {
+        return .None
+    }
+    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
+        .Some(id) => id
+        .None => return .None
+    }
+    let st: ReadbackState = ReadbackState {
+        indirect: false,
+        variables: [],
+        intersections: [],
+        entered,
+        in_bodies: [],
+        visits: 0u64,
+    }
+    let ok: bool = provide { calc_soft87.SoftAmdFpu } {
+        readback_visit(
+            mut st,
+            tree,
+            expr_id,
+            .Value,
+            .IntersectAll,
+            0u64,
+            name_is_range,
+        ) is .Some(_)
+    }
+    if !ok {
+        return .None
+    }
+    .Some(move st)
+}
+
+/// The shape of what `nid` gives at its place, with the `@` of the parts below it noted.
+/// A part whose shape isn't known here shows none itself and takes none from the rest of the formula.
 priv fn readback_visit(
+    mut st: ReadbackState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    place: Place,
+    admission: Admission,
+    depth: u64,
+    name_is_range: str -> Option<bool>,
+) -> Option<ReadbackShape> needs { calc_soft87.Fpu } {
+    if depth > 128u64 {
+        return .None
+    }
+    st.visits += 1u64
+    let before: u64 = st.visits
+    match readback_known(mut st, tree, nid, place, admission, depth, name_is_range) {
+        .Some(shape) => return .Some(shape)
+        .None => {}
+    }
+    if st.indirect {
+        return .None
+    }
+    // The parts of a call are seen before its own shape is asked; those of any other part aren't yet.
+    if st.visits == before {
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        let parts_nid: calc_syntax.SyntaxNodeId = if node.kind == .CallExpr && node.children.len() == 2u64 {
+            match (node.children[0u64], node.children[1u64]) {
+                (.Token(_), .Node(args_nid)) => args_nid
+                _ => nid
+            }
+        } else {
+            nid
+        }
+        let parts: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, parts_nid)
+        let pi: u64 = 0u64
+        while pi < parts.len() {
+            match readback_visit(mut st, tree, parts[pi], place, .Lift, depth + 1u64, name_is_range) {
+                .Some(_) => {}
+                .None => return .None
+            }
+            pi += 1u64
+        }
+    }
+    .Some(.Untold)
+}
+
+priv fn readback_known(
     mut st: ReadbackState,
     tree: calc_syntax.SyntaxTree,
     nid: calc_syntax.SyntaxNodeId,
@@ -323,7 +423,29 @@ priv fn readback_visit(
                     }
                 }
             }
-            .RangeExpr | .QualifiedReferenceExpr => match spelled_reference_is_range(tree, nid) {
+            .RangeExpr => {
+                match spelled_reference_is_range(tree, nid) {
+                    .Some(r) => shape_reference(r)
+                    .None => {
+                        if !st.indirect {
+                            // What a function gives as an end, `A1:INDEX(A1:A3,3)`, is a range too.
+                            let ends: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, nid)
+                            let ei: u64 = 0u64
+                            while ei < ends.len() {
+                                match readback_visit(mut st, tree, ends[ei], place, .Lift, depth + 1u64, name_is_range) {
+                                    .Some(_) => {}
+                                    .None => return .None
+                                }
+                                ei += 1u64
+                            }
+                            .Range
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+            }
+            .QualifiedReferenceExpr => match spelled_reference_is_range(tree, nid) {
                 .Some(r) => shape_reference(r)
                 .None => return .None
             }
@@ -335,7 +457,9 @@ priv fn readback_visit(
                         .None => return .None
                     }
                     match spelled_reference_is_range(tree, inner) {
-                        .Some(_) => .Range
+                        // Taken whole, without `@`: `=SUM(B2#*D2#)`, `=TYPE(B2#)`, `=SUM(TRANSPOSE(B2#))`.
+                        // At the root it is a range, `=@B2#`.
+                        .Some(_) => if admission == .IntersectReferences { .Array } else { .Range }
                         .None => return .None
                     }
                 } else {
@@ -355,8 +479,10 @@ priv fn readback_visit(
                             .Some(v) => v
                             .None => return .None
                         }
-                        if s != .Scalar {
-                            acc = .Array
+                        match s {
+                            .Scalar => {}
+                            .Untold => if acc == .Scalar { acc = .Untold }
+                            .Range | .Array => acc = .Array
                         }
                         ki += 1u64
                     }
@@ -400,6 +526,15 @@ priv fn readback_visit(
                 .Some(v) => v
                 .None => return .None
             }
+            .InvokeExpr => {
+                if st.indirect {
+                    return .None
+                }
+                match readback_invoked(mut st, tree, nid, place, depth, name_is_range) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+            }
             .PrefixExpr => {
                 let is_at: bool = if !node.children.is_empty() {
                     match node.children[0u64] {
@@ -435,8 +570,10 @@ priv fn readback_visit(
                             .Some(v) => v
                             .None => return .None
                         }
-                        if s != .Scalar {
-                            acc = .Array
+                        match s {
+                            .Scalar => {}
+                            .Untold => if acc == .Scalar { acc = .Untold }
+                            .Range | .Array => acc = .Array
                         }
                         ki += 1u64
                     }
@@ -460,8 +597,10 @@ priv fn readback_visit(
                         .Some(v) => v
                         .None => return .None
                     }
-                    if s != .Scalar {
-                        acc = .Array
+                    match s {
+                        .Scalar => {}
+                        .Untold => if acc == .Scalar { acc = .Untold }
+                        .Range | .Array => acc = .Array
                     }
                     ki += 1u64
                 }
@@ -510,10 +649,152 @@ priv fn readback_let(
             .None => return .None
         }
         let vname: str = std.text.trim(tree.node_text(args[i]))
-        st.variables.push((move vname, held))
+        let one: bool = readback_selects_one(st, tree, args[i + 1u64])
+        st.variables.push((move vname, held, one))
         i += 2u64
     }
     readback_visit(mut st, tree, args[pair_end], place, .Lift, depth + 1u64, name_is_range)
+}
+
+/// What a LAMBDA called where it is written gives: several values for all that is known, `=@LAMBDA(x,@x+1)(B2#)`.
+/// Its body is read with each parameter a range.
+priv fn readback_invoked(
+    mut st: ReadbackState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    place: Place,
+    depth: u64,
+    name_is_range: str -> Option<bool>,
+) -> Option<ReadbackShape> needs { calc_soft87.Fpu } {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.children.len() != 2u64 {
+        return .None
+    }
+    let (callee_nid, args_nid): (calc_syntax.SyntaxNodeId, calc_syntax.SyntaxNodeId) =
+        match (node.children[0u64], node.children[1u64]) {
+            (.Node(c), .Node(a)) => (c, a)
+            _ => return .None
+        }
+    let was_lambda: bool = match readback_lambda_body(mut st, tree, callee_nid, depth, name_is_range) {
+        .Some(b) => b
+        .None => return .None
+    }
+    if !was_lambda {
+        match readback_visit(mut st, tree, callee_nid, .Unknown, .Lift, depth + 1u64, name_is_range) {
+            .Some(_) => {}
+            .None => return .None
+        }
+    }
+    let args: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, args_nid)
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        match readback_visit(mut st, tree, args[ai], place, .Lift, depth + 1u64, name_is_range) {
+            .Some(_) => {}
+            .None => return .None
+        }
+        ai += 1u64
+    }
+    .Some(.Range)
+}
+
+/// Read the body of the LAMBDA `nid` as a formula of its own, whatever takes what it gives; false when `nid` is no
+/// LAMBDA.
+priv fn readback_lambda_body(
+    mut st: ReadbackState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+    depth: u64,
+    name_is_range: str -> Option<bool>,
+) -> Option<bool> needs { calc_soft87.Fpu } {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.kind != .CallExpr || node.children.len() != 2u64 {
+        return .Some(false)
+    }
+    let (name_tid, args_nid): (calc_syntax.TokenId, calc_syntax.SyntaxNodeId) =
+        match (node.children[0u64], node.children[1u64]) {
+            (.Token(nt), .Node(an)) => (nt, an)
+            _ => return .Some(false)
+        }
+    if !std.text.eq_ignore_ascii_case(tree.token_view(name_tid).text, "LAMBDA") {
+        return .Some(false)
+    }
+    let args: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, args_nid)
+    if args.is_empty() {
+        return .None
+    }
+    let body_nid: calc_syntax.SyntaxNodeId = args[args.len() - 1u64]
+    let param_count: u64 = args.len() - 1u64
+    let before: u64 = st.intersections.len()
+    let scope: u64 = st.variables.len()
+    let pi: u64 = 0u64
+    while pi < param_count {
+        let pname: str = std.text.trim(tree.node_text(args[pi]))
+        while std.text.starts_with(pname, "[") {
+            pname = pname[1u64..].clone()
+        }
+        while std.text.ends_with(pname, "]") {
+            pname = pname[..pname.len() - 1u64].clone()
+        }
+        // In a formula that is held, the `@` of a parameter is in its text, and that of a range is not.
+        st.variables.push((move pname, if st.entered { .Range } else { .Scalar }, false))
+        pi += 1u64
+    }
+    let read: Option<ReadbackShape> = readback_visit(mut st, tree, body_nid, .Value, .Lift, depth + 1u64, name_is_range)
+    st.variables.truncate(scope)
+    let ii: u64 = before
+    while ii < st.intersections.len() {
+        st.in_bodies.push(st.intersections[ii])
+        ii += 1u64
+    }
+    match read {
+        .Some(_) => .Some(true)
+        .None => .None
+    }
+}
+
+/// Whether the one value `nid` gives is sure to be a row or column of its own for INDEX: a number of at least 1,
+/// what MATCH gives, or a LET variable that holds one of these.
+priv fn readback_selects_one(
+    st: ReadbackState,
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> bool needs { calc_soft87.Fpu } {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .GroupingExpr => match tree.first_child_node(nid) {
+            .Some(inner) => readback_selects_one(st, tree, inner)
+            .None => false
+        }
+        .NumberLiteralExpr => match calc_func.number_literal(std.text.trim(tree.node_text(nid))) {
+            .Some(num) => num >= 1.0
+            .None => false
+        }
+        .IdentifierExpr => {
+            let name: str = tree.node_text(nid)
+            let vi: u64 = st.variables.len()
+            while vi > 0u64 {
+                vi -= 1u64
+                if std.text.eq_ignore_ascii_case(st.variables[vi].0, name) {
+                    return st.variables[vi].2
+                }
+            }
+            false
+        }
+        .CallExpr => {
+            if node.children.len() == 2u64 {
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(_)) => {
+                        let up: str = std.text.ascii_upper_str(tree.token_view(nt).text)
+                        calc_func.file_shape_rule(up) == .GivesPosition
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
 }
 
 priv fn readback_own_function(
@@ -593,6 +874,17 @@ priv fn readback_call(
             }
             shapes.push(s)
         } else {
+            // What a function hands to a LAMBDA is a parameter there: `=@REDUCE(0,A1:A3,LAMBDA(a,b,@a+@b))`,
+            // `=CONCAT(MAP({1,2,3},LAMBDA(x,@x*2)))`, `=SUM(BYROW(B2:D4,LAMBDA(r,SUM(@r*2))))`.
+            let was_lambda: bool = match readback_lambda_body(mut st, tree, args[pos], depth + 1u64, name_is_range) {
+                .Some(b) => b
+                .None => return .None
+            }
+            if was_lambda {
+                shapes.push(.Scalar)
+                pos += 1u64
+                continue
+            }
             let class: Option<calc_func.ParameterClass> = entry.parameter_class_raw(pos)
             let under: Place = place.argument(upper, pos, class, lazy)
             let legacy_lp: calc_func.LegacyPlace =
@@ -604,8 +896,15 @@ priv fn readback_call(
                 .Odd => (pos % 2u64) == 1u64
                 .EvenAfterSelector => pos >= 2u64 && ((pos % 2u64) == 0u64 || pos + 1u64 == args.len())
             }
+            let arg_is_xlookup: bool = is_xlookup(tree, args[pos])
             let arg_admission: Admission = if chosen && (place == .Aggregate || place == .Array) {
                 .Lift
+            } else if arg_is_xlookup && class != .Some(.Value) {
+                // `=TYPE(XLOOKUP(A2,A1:A3,B1:C3))` is 64 and `=SUM(TRANSPOSE(XLOOKUP(A2,A1:A3,B1:C3)))` adds both.
+                .Lift
+            } else if legacy_lp == .IntersectReference && place == .Value && fills_from_cell(tree, args[pos]) {
+                // `=COUNTIF(B2#,@B2#)`, `=SUM(COUNTIF(B2#,B2#))`.
+                .IntersectAll
             } else if !lazy && legacy_lp.intersects_reference(place == .Array) {
                 .IntersectReferences
             } else if class == .Some(.Value) {
@@ -615,12 +914,15 @@ priv fn readback_call(
             }
             let refused: bool = class == .Some(.Value)
                 && calc_func.parameter_lifting(entry, pos, .Dynamic, .Range) == .Some(.Rejected)
+            let one_choice: bool = arg_admission == .IntersectReferences
+                && calc_func.takes_one_choice(entry.spelling(), pos)
+                && gives_a_choice(tree, args[pos])
             let s: ReadbackShape = match readback_visit(
                 mut st,
                 tree,
                 args[pos],
                 under,
-                if refused { .Lift } else { arg_admission },
+                if refused || one_choice { .Lift } else { arg_admission },
                 depth + 1u64,
                 name_is_range,
             ) {
@@ -628,7 +930,18 @@ priv fn readback_call(
                 .None => return .None
             }
             let final_shape: ReadbackShape = match s {
-                .Range => if refused { .Scalar } else { .Range }
+                .Range => {
+                    if refused {
+                        .Scalar
+                    } else if arg_is_xlookup {
+                        .Array
+                    } else if one_choice {
+                        st.intersections.push(tree.node_view(args[pos]).span.start)
+                        .Scalar
+                    } else {
+                        .Range
+                    }
+                }
                 .Array => {
                     if refused && gives_reference(tree, args[pos]) {
                         .Scalar
@@ -638,15 +951,32 @@ priv fn readback_call(
                                 st.intersections.push(tree.node_view(args[pos]).span.start)
                                 .Scalar
                             }
-                            .Some(false) => .Array
+                            .Some(false) => {
+                                if one_choice {
+                                    st.intersections.push(tree.node_view(args[pos]).span.start)
+                                    .Scalar
+                                } else {
+                                    .Array
+                                }
+                            }
                             .None => return .None
                         }
+                    } else if one_choice {
+                        st.intersections.push(tree.node_view(args[pos]).span.start)
+                        .Scalar
                     } else {
                         .Array
                     }
                 }
+                .Untold => {
+                    if one_choice {
+                        st.intersections.push(tree.node_view(args[pos]).span.start)
+                        .Scalar
+                    } else {
+                        .Untold
+                    }
+                }
                 .Scalar => .Scalar
-                .Untold => .Untold
             }
             shapes.push(final_shape)
         }
@@ -704,34 +1034,55 @@ priv fn readback_call(
             && !shapes.is_empty()
             && shapes[0u64] == .Array
             && tree.node_view(args[0u64]).kind != .ArrayLiteralExpr
-            && !std.text.contains(std.text.ascii_upper_str(tree.node_text(args[0u64])), "TRIMRANGE(")
+            && !gives_trimmed_range(tree, args[0u64])
         {
             return .Some(.Array)
         }
         if args.is_empty() {
             return .None
         }
-        let has_zero: bool = false
+        if st.indirect {
+            let si: u64 = 1u64
+            while si < args.len() {
+                let num_opt: Option<f64> = try {
+                    .Some(std.num.parse_f64(tree.node_text(args[si]))?)
+                } catch {
+                    std.Malformed => .None
+                }
+                match num_opt {
+                    .Some(n) => if n < 1.0 { return .None }
+                    .None => return .None
+                }
+                si += 1u64
+            }
+            return .Some(.Scalar)
+        }
+        // Only a number of at least 1 and MATCH are sure to select one row or column, as for the form a file
+        // stores (see `array_form`).
+        let sel_end: u64 = if args.len() < 3u64 { args.len() } else { 3u64 }
+        let all_one: bool = true
+        let any_array: bool = false
         let si: u64 = 1u64
-        while si < args.len() {
-            let num_opt: Option<f64> = try {
-                .Some(std.num.parse_f64(tree.node_text(args[si]))?)
-            } catch {
-                std.Malformed => .None
+        while si < sel_end {
+            if !(shapes[si] == .Scalar && readback_selects_one(st, tree, args[si])) {
+                all_one = false
             }
-            let num: f64 = match num_opt {
-                .Some(n) => n
-                .None => if st.indirect { return .None } else { return .Some(.Untold) }
-            }
-            if st.indirect && num < 1.0 {
-                return .None
-            }
-            if num == 0.0 {
-                has_zero = true
+            if shapes[si] == .Array {
+                any_array = true
             }
             si += 1u64
         }
-        return .Some(shape_reference(has_zero))
+        if all_one {
+            return .Some(.Scalar)
+        }
+        if any_array {
+            return .Some(.Untold)
+        }
+        let areas: bool = match tree.node_view(args[0u64]).kind {
+            .UnionExpr | .IntersectionExpr | .GroupingExpr => true
+            _ => false
+        }
+        return .Some(if shapes[0u64] == .Untold && areas { .Range } else { shapes[0u64] })
     }
     if st.indirect {
         let base_val: bool = match ff.base(args.len()) {
@@ -762,7 +1113,13 @@ priv fn readback_call(
         }
         si += 1u64
     }
-    if upper == "IF" && !shapes.is_empty() && shapes[0u64] == .Scalar && has_range && !has_array {
+    // IF gives the range of its branch: `=@IF(TRUE,Block)`, and CHOOSE that of its choice.
+    if (upper == "IF" || upper == "CHOOSE")
+        && !shapes.is_empty()
+        && shapes[0u64] == .Scalar
+        && has_range
+        && !has_array
+    {
         return .Some(.Range)
     }
     if entry.traits().intersect_legacy_result && has_range {
@@ -772,21 +1129,112 @@ priv fn readback_call(
         }
         return .Some(.Array)
     }
-    let base_val: bool = match ff.base(args.len()) {
+    // A trimmed range is a range. What TAKE and DROP give is taken whole.
+    if upper == "TRIMRANGE" && !shapes.is_empty() && shapes[0u64] == .Range {
+        let rest_scalar: bool = true
+        let ti: u64 = 1u64
+        while ti < shapes.len() {
+            if shapes[ti] != .Scalar {
+                rest_scalar = false
+                break
+            }
+            ti += 1u64
+        }
+        if rest_scalar {
+            return .Some(.Range)
+        }
+    }
+    let several: bool = match ff.base(args.len()) {
         .Some(b) => b
         .None => return .None
     }
-    if base_val {
+    // OFFSET and INDIRECT give cells: `=TYPE(@OFFSET(A101,0,0,3,1))`,
+    // `=SUM(TRANSPOSE(@OFFSET(A101,0,0,3,1)))`. An array of rows or of texts gives an array.
+    if gives_reference(tree, nid) {
+        let is_offset: bool = calc_func.file_shape_rule(upper) == .OffsetSize
+        let block: bool = if is_offset {
+            let one3: bool = if 3u64 < args.len() {
+                written_number(tree, args[3u64]) == .Some(1.0)
+            } else {
+                !shapes.is_empty() && shapes[0u64] == .Scalar
+            }
+            let one4: bool = if 4u64 < args.len() {
+                written_number(tree, args[4u64]) == .Some(1.0)
+            } else {
+                !shapes.is_empty() && shapes[0u64] == .Scalar
+            }
+            !(one3 && one4)
+        } else {
+            several
+        }
+        let start_idx: u64 = if is_offset { 1u64 } else { 0u64 }
+        let all_scalar: bool = true
+        let ri: u64 = start_idx
+        while ri < shapes.len() {
+            if shapes[ri] != .Scalar {
+                all_scalar = false
+                break
+            }
+            ri += 1u64
+        }
+        if all_scalar {
+            return .Some(shape_reference(block))
+        }
+    }
+    if several {
         return .Some(.Array)
     }
     let pi: u64 = 0u64
     while pi < shapes.len() {
-        if shapes[pi] != .Scalar && calc_func.file_form_lifts_range(entry, ff, pi) {
-            // XLOOKUP gives one cell or a row of its return array as its two arrays lie, which isn't asked here.
+        let lifts_this: bool = shapes[pi] != .Scalar
+            && calc_func.file_form_lifts_range(entry, ff, pi)
+            // TYPE intersects a range there and takes a computed array whole, for one answer.
+            && !(shapes[pi] == .Array
+                && calc_func.LegacyPlace.for_grouped_position(params.view_of(), groups, pi).intersects_reference(false)
+                && calc_func.parameter_lifting(entry, pi, .Dynamic, .Array) == .Some(.Whole)
+                && (is_xlookup(tree, args[pi]) || !may_give_reference(tree, args[pi])))
+        if lifts_this {
+            // XLOOKUP over a line of keys gives one cell of a line, whichever way the two lie, and a line of a block.
             if pi > 0u64 && calc_func.file_shape_rule(upper) == .LookupRange {
-                return .Some(.Untold)
+                let tail_has_ra: bool = false
+                let tail_has_untold: bool = false
+                let ti: u64 = 3u64
+                while ti < shapes.len() {
+                    if shapes[ti] == .Range || shapes[ti] == .Array {
+                        tail_has_ra = true
+                    } else if shapes[ti] == .Untold {
+                        tail_has_untold = true
+                    }
+                    ti += 1u64
+                }
+                if tail_has_ra {
+                    return .Some(.Array)
+                }
+                if tail_has_untold {
+                    return .Some(.Untold)
+                }
+                let ax1: Option<(bool, bool)> = if 1u64 < args.len() && shapes[1u64] == .Range {
+                    address_axes(tree.node_text(args[1u64]))
+                } else {
+                    .None
+                }
+                let ax2: Option<(bool, bool)> = if 2u64 < args.len() && shapes[2u64] == .Range {
+                    address_axes(tree.node_text(args[2u64]))
+                } else {
+                    .None
+                }
+                return .Some(match (ax1, ax2) {
+                    (.Some((rows, columns)), .Some((down, across))) => {
+                        if rows != columns {
+                            shape_reference(down && across)
+                        } else {
+                            .Untold
+                        }
+                    }
+                    _ => .Untold
+                })
             }
-            return .Some(if shapes[pi] == .Untold || lazy { .Untold } else { .Array })
+            return .Some(if shapes[pi] == .Untold || (lazy && shapes[pi] != .Array) { .Untold } else { .Array })
         }
         pi += 1u64
     }
@@ -804,6 +1252,144 @@ priv fn readback_call(
     .Some(if lazy && has_untold { .Untold } else { .Scalar })
 }
 
+/// The number `nid` is written as, in parentheses or not.
+priv fn written_number(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> Option<f64> needs { calc_soft87.Fpu } {
+    match tree.node_view(nid).kind {
+        .GroupingExpr => match tree.first_child_node(nid) {
+            .Some(inner) => written_number(tree, inner)
+            .None => .None
+        }
+        .NumberLiteralExpr => calc_func.number_literal(std.text.trim(tree.node_text(nid)))
+        _ => .None
+    }
+}
+
+/// Whether `nid`, which has more than one value, may be a reference and not a computed array.
+priv fn may_give_reference(
+    tree: calc_syntax.SyntaxTree,
+    nid: calc_syntax.SyntaxNodeId,
+) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .GroupingExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, nid)
+            let i: u64 = 0u64
+            while i < kids.len() {
+                if may_give_reference(tree, kids[i]) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .BinaryExpr | .PrefixExpr | .PostfixExpr | .ArrayLiteralExpr => false
+        .CallExpr => {
+            if node.children.len() == 2u64 {
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(_)) => match calc_func.named(tree.token_view(nt).text) {
+                        .Some(entry) => entry.result().may_be_reference_or_callable()
+                        .None => true
+                    }
+                    _ => true
+                }
+            } else {
+                true
+            }
+        }
+        _ => true
+    }
+}
+
+/// Whether `nid` is a LAMBDA that an ordinary formula gives to a function.
+priv fn is_lambda(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.kind != .CallExpr || node.children.len() != 2u64 {
+        return false
+    }
+    match (node.children[0u64], node.children[1u64]) {
+        (.Token(nt), .Node(_)) => {
+            let up: str = std.text.ascii_upper_str(tree.token_view(nt).text)
+            while std.text.starts_with(up, "_XLFN.") {
+                up = up[6u64..].clone()
+            }
+            up == "LAMBDA"
+        }
+        _ => false
+    }
+}
+
+/// Whether `nid` is the spill of a cell, `B2#`.
+priv fn fills_from_cell(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .GroupingExpr => match tree.first_child_node(nid) {
+            .Some(inner) => fills_from_cell(tree, inner)
+            .None => false
+        }
+        .PostfixExpr => std.text.ends_with(tree.node_text(nid), "#")
+        .CallExpr => {
+            if node.children.len() == 2u64 {
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(_)) => {
+                        std.text.ends_with(std.text.ascii_upper_str(tree.token_view(nt).text), "ANCHORARRAY")
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether `nid` is a call of XLOOKUP. Its range is taken as an array is where another function intersects references.
+priv fn is_xlookup(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    if node.kind != .CallExpr || node.children.len() != 2u64 {
+        return false
+    }
+    match (node.children[0u64], node.children[1u64]) {
+        (.Token(nt), .Node(_)) => {
+            let raw: str = tree.token_view(nt).text
+            let unpref: str = match without_prefix(raw, calc_func.FUTURE_FUNCTION_PREFIX) {
+                .Some(rest) => rest
+                .None => raw
+            }
+            std.text.eq_ignore_ascii_case(unpref, "XLOOKUP")
+        }
+        _ => false
+    }
+}
+
+/// Whether `nid` is a call of IF or CHOOSE.
+priv fn gives_a_choice(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .GroupingExpr => match tree.first_child_node(nid) {
+            .Some(inner) => gives_a_choice(tree, inner)
+            .None => false
+        }
+        .CallExpr => {
+            if node.children.len() == 2u64 {
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(_)) => {
+                        let nm: str = tree.token_view(nt).text
+                        std.text.eq_ignore_ascii_case(nm, "IF") || std.text.eq_ignore_ascii_case(nm, "CHOOSE")
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
 /// Whether `nid` is a call of `OFFSET` or `INDIRECT`, whose result is a reference.
 priv fn gives_reference(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
     let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
@@ -814,6 +1400,58 @@ priv fn gives_reference(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNod
         (.Token(nt), .Node(_)) => {
             let nm: str = tree.token_view(nt).text
             std.text.eq_ignore_ascii_case(nm, "OFFSET") || std.text.eq_ignore_ascii_case(nm, "INDIRECT")
+        }
+        _ => false
+    }
+}
+
+/// Whether what `nid` gives is a range that TRIMRANGE trimmed, also as the choice of a function that hands on a range.
+priv fn gives_trimmed_range(tree: calc_syntax.SyntaxTree, nid: calc_syntax.SyntaxNodeId) -> bool {
+    let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+    match node.kind {
+        .GroupingExpr => {
+            let kids: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, nid)
+            let i: u64 = 0u64
+            while i < kids.len() {
+                if gives_trimmed_range(tree, kids[i]) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .CallExpr => {
+            if node.children.len() == 2u64 {
+                match (node.children[0u64], node.children[1u64]) {
+                    (.Token(nt), .Node(args_nid)) => {
+                        let nm: str = tree.token_view(nt).text
+                        if std.text.eq_ignore_ascii_case(nm, "TRIMRANGE") {
+                            return true
+                        }
+                        if std.text.eq_ignore_ascii_case(nm, "IF")
+                            || std.text.eq_ignore_ascii_case(nm, "IFS")
+                            || std.text.eq_ignore_ascii_case(nm, "IFERROR")
+                            || std.text.eq_ignore_ascii_case(nm, "IFNA")
+                            || std.text.eq_ignore_ascii_case(nm, "CHOOSE")
+                            || std.text.eq_ignore_ascii_case(nm, "SWITCH")
+                            || std.text.eq_ignore_ascii_case(nm, "LET")
+                        {
+                            let args: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, args_nid)
+                            let ai: u64 = 0u64
+                            while ai < args.len() {
+                                if gives_trimmed_range(tree, args[ai]) {
+                                    return true
+                                }
+                                ai += 1u64
+                            }
+                        }
+                        false
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
         }
         _ => false
     }
@@ -858,39 +1496,81 @@ pub fn explicit_legacy_intersections_with(
     text: str,
     name_shows: str -> Option<bool>,
 ) -> Option<str> {
-    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
-    if !tree.diagnostics.is_empty() {
-        return .None
-    }
-    let expr_id: calc_syntax.SyntaxNodeId = match tree.expression_id() {
-        .Some(id) => id
+    let read: ReadbackState = match readback_of(text, name_shows, false) {
+        .Some(r) => r
         .None => return .None
     }
-    let st: ReadbackState = ReadbackState {
-        indirect: false,
-        variables: [],
-        intersections: [],
-    }
-    let ok: bool = provide { calc_soft87.SoftAmdFpu } {
-        readback_visit(
-            mut st,
-            tree,
-            expr_id,
-            .Value,
-            .IntersectAll,
-            0u64,
-            name_shows,
-        ) is .Some(_)
-    }
-    if !ok {
-        return .None
-    }
-    let edits: Vec<(u64, u64, str)> = Vec.with_capacity<(u64, u64, str)>(st.intersections.len())
+    let edits: Vec<(u64, u64, str)> = Vec.with_capacity<(u64, u64, str)>(read.intersections.len())
     let i: u64 = 0u64
-    while i < st.intersections.len() {
-        let at: u64 = st.intersections[i]
+    while i < read.intersections.len() {
+        let at: u64 = read.intersections[i]
         edits.push((at, at, "@"))
         i += 1u64
+    }
+    apply_readback_edits(text, move edits)
+}
+
+/// The ordinary formula `text`, as it is entered, with the `@` of its LAMBDA bodies. Excel keeps these in the formula
+/// and writes them to the file, so that a body without them in a file takes all values:
+/// `=SUM(BYROW(B2:D4,LAMBDA(r,SUM(r*2))))` is entered as `=SUM(BYROW(B2:D4,LAMBDA(r,SUM(@r*2))))`.
+/// `.None` when it has none.
+pub fn with_lambda_intersections(text: str, name_shows: str -> Option<bool>) -> Option<str> {
+    if !contains_ascii_ci(text, "LAMBDA") {
+        return .None
+    }
+    let read: ReadbackState = match readback_of(text, name_shows, true) {
+        .Some(r) => r
+        .None => return .None
+    }
+    if read.in_bodies.is_empty() {
+        return .None
+    }
+    read.in_bodies.sort_u64()
+    let edits: Vec<(u64, u64, str)> = Vec.with_capacity<(u64, u64, str)>(read.in_bodies.len())
+    let i: u64 = 0u64
+    while i < read.in_bodies.len() {
+        let at: u64 = read.in_bodies[i]
+        if i == 0u64 || at != read.in_bodies[i - 1u64] {
+            edits.push((at, at, "@"))
+        }
+        i += 1u64
+    }
+    apply_readback_edits(text, move edits)
+}
+
+/// The ordinary formula `text` without the `@` of its LAMBDA bodies, as `Range.Formula` gives it.
+pub fn without_lambda_intersections(text: str) -> Option<str> {
+    if !std.text.contains(text, "@") || !contains_ascii_ci(text, "LAMBDA") {
+        return .None
+    }
+    let tree: calc_syntax.SyntaxTree = calc_syntax.parse_formula(text)
+    let todo: Vec<(calc_syntax.SyntaxNodeId, bool)> = [(tree.root_id(), false)]
+    let edits: Vec<(u64, u64, str)> = []
+    while !todo.is_empty() {
+        let (nid, inside): (calc_syntax.SyntaxNodeId, bool) = try {
+            todo.pop()?
+        } catch {
+            NotFound { .. } => break
+        }
+        let node: view calc_syntax.SyntaxNodeData = tree.node_view(nid)
+        if inside && node.kind == .PrefixExpr && node.children.len() == 2u64 {
+            match (node.children[0u64], node.children[1u64]) {
+                (.Token(op_tid), .Node(_)) => {
+                    let op_tok: view calc_syntax.Token = tree.token_view(op_tid)
+                    if op_tok.text == "@" {
+                        edits.push((op_tok.span.start, op_tok.span.end(), ""))
+                    }
+                }
+                _ => {}
+            }
+        }
+        let next_inside: bool = inside || is_lambda(tree, nid)
+        let kids: Vec<calc_syntax.SyntaxNodeId> = legacy_child_nodes(tree, nid)
+        let ki: u64 = 0u64
+        while ki < kids.len() {
+            todo.push((kids[ki], next_inside))
+            ki += 1u64
+        }
     }
     apply_readback_edits(text, move edits)
 }
@@ -920,6 +1600,9 @@ pub fn indirect_spill_anchor_node(
         indirect: true,
         variables: [],
         intersections: [],
+        entered: false,
+        in_bodies: [],
+        visits: 0u64,
     }
     let shape_opt: Option<ReadbackShape> = provide { calc_soft87.SoftAmdFpu } {
         readback_visit(mut st, tree, expr_id, .Array, .Lift, 0u64, { _ => .None })

@@ -677,6 +677,21 @@ pub fn DetachedFormula.compile_dynamic_with_bindings(
     DetachedFormula.compile_in(inputs, text, origin, .Dynamic, .Some(functions.clone()))
 }
 
+/// Compiles `text` in legacy form with registered callable bindings (conditional format formula, E16).
+pub fn DetachedFormula.compile_with_bindings(
+    inputs: calc_doc_model.ModelRoot,
+    text: str,
+    origin: calc_value.CellKey,
+    functions: calc_fml.CallableBindings,
+) -> Result<DetachedFormula, NotModeled> needs { calc_soft87.Fpu } {
+    DetachedFormula.compile_in(inputs, text, origin, .Legacy, .Some(functions.clone()))
+}
+
+/// Whether the formula calls a user function of an add-in, VBA, or the host (E16).
+pub fn DetachedFormula.has_user_calls(f: DetachedFormula) -> bool {
+    f.plan.has_user_calls()
+}
+
 priv fn DetachedFormula.compile_in(
     inputs: calc_doc_model.ModelRoot,
     text: str,
@@ -908,6 +923,113 @@ pub fn DetachedFormula.evaluate_in(
         calc_fml.UserEffectsSink.Null,
     } {
         f.evaluate_with_services(context, state, inputs, at, false, false)
+    }
+}
+
+/// Evaluates `f` with the workbook's user functions because a person or macro asked for it (E16).
+pub fn DetachedFormula.evaluate_asked(
+    f: DetachedFormula,
+    context: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+    at: calc_value.CellKey,
+    functions: calc_fml.CallableTable,
+) -> Result<calc_value.CalcValue, NotModeled> needs { calc_soft87.Fpu, calc_func.Collation } {
+    f.evaluate_asked_with_purpose(context, state, inputs, at, functions, .Calculation, false, false)
+}
+
+priv fn DetachedFormula.evaluate_asked_with_purpose(
+    f: DetachedFormula,
+    context: DetachedEvaluationContext,
+    state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+    at: calc_value.CellKey,
+    functions: calc_fml.CallableTable,
+    purpose: calc_func.CallPurpose,
+    placed: bool,
+    lotus: bool,
+) -> Result<calc_value.CalcValue, NotModeled> needs { calc_soft87.Fpu, calc_func.Collation } {
+    match f.validate_context(context, state, inputs, at) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(move e)
+    }
+    let instance: calc_fml.FormulaInstance =
+        calc_fml.instantiate(f.plan, calc_fml.FormulaAnchor.from_cell(at))
+    let lctx: LiveReadContext = detached_make_live_ctx(context.displayed)
+    let eff: ReadEffects = ReadEffects.new(.None)
+    eff.caller_lotus = lotus
+    let eff_mtx: std.sync.Mutex<ReadEffects> = std.sync.Mutex.new(move eff)
+    let asked_mtx: std.sync.Mutex<calc_fml.UserFunctionEffects> =
+        std.sync.Mutex.new(calc_fml.UserFunctionEffects.asked(purpose))
+    let lines: Lines = Lines.new()
+    let eval_ctx: calc_fml.FormulaEvaluationContext = calc_fml.FormulaEvaluationContext.new(
+        context.numeric,
+        state.environment(),
+        calc_fml.ReadRequest.diagnostic(),
+    )
+    if placed {
+        eval_ctx = eval_ctx.placed_in_cell()
+    }
+    if lotus {
+        eval_ctx = eval_ctx.with_lotus_evaluation()
+    }
+    if f.reference_result {
+        eval_ctx = eval_ctx.with_reference_result()
+    }
+    let frame: calc_fml.UserInvocationFrame =
+        calc_fml.UserInvocationFrame.new(.None).with_single_threaded(true)
+    eval_ctx = eval_ctx.with_invocation(frame)
+    let scratch: calc_fml.EvalScratch = calc_fml.EvalScratch.new()
+    let waited: bool = false
+    let outcome: Result<calc_value.CalcValue, calc_fml.EvalFault> = provide {
+        SnapshotCatalog(inputs),
+        SheetRead.Live(state, inputs, context.progress, context.spills, lctx, eff_mtx, lines),
+        calc_fml.ReadTraceControl.Null,
+        calc_fml.SpillCheck.None,
+        calc_fml.EvalObserver.Null,
+        calc_fml.RtdCut.Null,
+        calc_fml.RtdConnector.Null,
+        calc_fml.UserFunctionHost.Null,
+        calc_fml.UserFunctions.FromTable(functions),
+        calc_fml.UserEffectsSink.WithEffects(asked_mtx),
+        calc_fml.ReferenceHandlesService.Null,
+        calc_fml.CachedSheetRead.None,
+        EngineHostFacts(state, inputs),
+        calc_func.RandomSource.Null,
+        calc_func.WeekState.Null,
+        calc_func.ConditionalObserver.Null,
+        calc_func.CubeProvider.Null,
+    } {
+        try {
+            calc_fml.evaluate(instance, mut scratch, eval_ctx)?
+        } catch {
+            calc_fml.EvalWait { .. } => {
+                waited = true
+                .Err(.NotModelled {
+                    construct: "a detached formula that reads a formula cell with no published value",
+                    owner: "dc-hsa5",
+                })
+            }
+        }
+    }
+    lines.release()
+    let _asked_done: calc_fml.UserFunctionEffects = std.sync.Mutex.into_inner(move asked_mtx)
+    let eff_done: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
+    if waited || (eff_done.uncomputed is .Some(_)) {
+        return .Err(detached_refused(
+            "a detached formula that reads a formula cell with no published value",
+            "dc-hsa5",
+        ))
+    }
+    if context.policy == .CurrentValues && eff_done.external {
+        return .Err(detached_refused(
+            "a detached current-value evaluation that consumes unresolved external-link cache values",
+            "dc-hsa5.6",
+        ))
+    }
+    match outcome {
+        .Ok(v) => .Ok(move v)
+        .Err(fault) => .Err(.Evaluation { fault })
     }
 }
 
@@ -1366,6 +1488,68 @@ pub fn DetachedFormula.scalar_reference_sites(
     deduped
 }
 
+/// Areas of other workbooks' sheets written by the authored formula at `at` (E16).
+pub fn DetachedFormula.written_link_areas(
+    inputs: calc_doc_model.ModelRoot,
+    at: calc_value.CellKey,
+) -> Vec<calc_value.GridArea> needs { calc_soft87.Fpu } {
+    let units: Vec<u16> = match inputs.cell(at) {
+        .Some(.Formula { value }) => std.slice.to_vec<u16>(value.rendered().utf16_code_units())
+        _ => return []
+    }
+    let .Some(text) = detached_decode_utf16_strict(units.view_of()) else { return [] }
+    DetachedFormula.link_areas_of(inputs, text, at, .None)
+}
+
+/// Areas of other workbooks' sheets written by formula `text` at `at` (E16).
+pub fn DetachedFormula.link_areas_of(
+    inputs: calc_doc_model.ModelRoot,
+    text: str,
+    at: calc_value.CellKey,
+    functions: Option<calc_fml.CallableBindings>,
+) -> Vec<calc_value.GridArea> needs { calc_soft87.Fpu } {
+    let trimmed: str = if std.text.starts_with(text, "=") {
+        text[1u64..text.len()]
+    } else {
+        text
+    }
+    let compiled: Result<DetachedFormula, NotModeled> = match functions {
+        .Some(fns) => DetachedFormula.compile_dynamic_with_bindings(inputs, trimmed, at, fns)
+        .None => DetachedFormula.compile_dynamic(inputs, trimmed, at)
+    }
+    let .Ok(formula) = compiled else { return [] }
+    let anchor: calc_fml.FormulaAnchor = calc_fml.FormulaAnchor.from_cell(at)
+    let ext_refs: [calc_fml.ExternalOperand] = formula.plan.external_references()
+    let out: Vec<calc_value.GridArea> = []
+    let i: u64 = 0u64
+    while i < ext_refs.len() {
+        let written: view calc_fml.ExternalOperand = ext_refs[i]
+        let sheet_opt: Option<calc_value.SheetId> = provide { SnapshotCatalog(inputs) } {
+            calc_fml.ReferenceCatalog.external_sheet(written.book.clone(), written.sheet)
+        }
+        match sheet_opt {
+            .Some(sheet_id) => {
+                let placed: calc_fml.ReferenceOperand = calc_fml.ReferenceOperand {
+                    sheet: .Sheet { id: sheet_id },
+                    shape: written.shape,
+                }
+                let area_res: Result<calc_value.GridArea, calc_fml.PlacementError> = if written.wrapped {
+                    placed.instantiate_wrapped(anchor)
+                } else {
+                    placed.instantiate(anchor)
+                }
+                match area_res {
+                    .Ok(area) => out.push(area)
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 /// A bare single-cell worksheet reference whose value is the formula result of cell `at`.
 pub fn DetachedFormula.direct_reference(
     inputs: calc_doc_model.ModelRoot,
@@ -1784,6 +1968,7 @@ pub struct FormulaInspection {
     context: DetachedEvaluationContext
     functions: calc_fml.CallableBindings
     at: calc_value.CellKey
+    calls: Option<calc_func.CallPurpose>
 }
 
 /// Opens `at` for formula-bar inspection using `DetachedReadPolicy.DisplayedValues`.
@@ -1805,7 +1990,25 @@ pub fn FormulaInspection.new(
         context: move context,
         functions: functions.clone(),
         at,
+        calls: .None,
     })
+}
+
+/// Enables user function calls for interactive formula-bar entry (`CallPurpose.Entry`, E16).
+pub fn FormulaInspection.with_calls(move insp: FormulaInspection) -> FormulaInspection {
+    insp.calls = .Some(.Entry)
+    insp
+}
+
+/// Enables user function calls for programmatic evaluation (`CallPurpose.Calculation`, E16).
+pub fn FormulaInspection.with_calls_for_program(move insp: FormulaInspection) -> FormulaInspection {
+    insp.calls = .Some(.Calculation)
+    insp
+}
+
+/// Configured user-function call purpose, if any (E16).
+pub fn FormulaInspection.call_purpose(insp: FormulaInspection) -> Option<calc_func.CallPurpose> {
+    insp.calls
 }
 
 /// The cell's result as the sheet holds it, including the whole array of a spilled formula.
@@ -2069,6 +2272,8 @@ pub struct NameCalculationResult {
     pub external_inputs: Vec<calc_func.RtdRead>
     /// What the user functions the evaluation ran asked of volatility.
     pub udf_volatility: calc_fml.UdfVolatility
+    /// Whether the evaluation read a cell past the end of a reference (`read_unfiled`, E8).
+    pub read_past: bool = false
 }
 
 /// State of an owned selected-name calculation.
@@ -2102,6 +2307,7 @@ pub struct NameCalculationWork {
     value_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
     observation_reads: Vec<(calc_fml.ReadRequest, calc_value.GridArea)>
     facts: Vec<calc_fml.FactRead>
+    read_past: bool
     result: Option<NameCalculationResult>
 }
 
@@ -2188,6 +2394,7 @@ pub fn DetachedFormula.begin_name_calculation(
         value_reads: [],
         observation_reads: [],
         facts: [],
+        read_past: false,
         result: .None,
     })
 }
@@ -2316,6 +2523,7 @@ priv fn NameCalculationWork.complete(
         facts: move facts,
         external_inputs: move ext_inputs,
         udf_volatility: w.effects.volatility_state(),
+        read_past: w.read_past,
     })
 }
 
@@ -2668,6 +2876,9 @@ pub fn NameCalculationWork.advance(
     w.observation_reads = std.sync.Mutex.into_inner(move obs_reads_mtx)
     let eff_done: ReadEffects = std.sync.Mutex.into_inner(move eff_mtx)
     let obs_eff_done: ReadEffects = std.sync.Mutex.into_inner(move obs_eff_mtx)
+    if eff_done.read_past || obs_eff_done.read_past {
+        w.read_past = true
+    }
 
     let external_cache: bool = eff_done.external || obs_eff_done.external
     let uncomputed: bool = (eff_done.uncomputed is .Some(_))

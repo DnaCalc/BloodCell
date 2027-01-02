@@ -1,19 +1,20 @@
 # `calc_numeric` (`calc_soft87` & `calc_x87_hw`) — Rust ↔ BloodCell Sync Map
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
-- **Blood Toolchain:** `v0.0.25`
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; read-only, never vendored)
-- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `a9b172f4` (Work Area 1b Wave S1a **N1–N2**).
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-func/src/ported/excel_numeric \
     crates/calc-func/src/float_status.rs \
+    crates/calc-func/src/ported/real_policy.rs \
     tools/arm-batch/questions.tsv \
     tools/intel-batch/questions.tsv
   ```
 
-This map keeps a strict 1:1 module, symbol, and test correspondence between Rust `DnaCalc` and BloodCell `pkg/calc_soft87` + `pkg/calc_x87_hw` so future `git -C "$DNACALC_ROOT" log 487f6c21..HEAD` diffs translate directly.
+This map keeps a strict 1:1 module, symbol, and test correspondence between Rust `DnaCalc` and BloodCell `pkg/calc_soft87` + `pkg/calc_x87_hw` so future `git -C "$DNACALC_ROOT" log a9b172f4..HEAD` diffs translate directly.
 
 ---
 
@@ -112,3 +113,8 @@ This map keeps a strict 1:1 module, symbol, and test correspondence between Rust
 - **`pkg/calc_soft87/vendor_intel.blood` (X1, `be30e6a92`/`fae4a82e7`):** Full Intel x87 `F2XM1`/`FYL2X`/`FPATAN`/`FPTAN` + NaN payload + exponent-limit rounding upgrade (`558 / 558` vs Intel silicon, `0` diffs).
 - **`pkg/calc_soft87/vendor_amd.blood` (X2, `a53090905`):** Updated `F2XM1_AMD_P[3].m` (`0xca971a0ec1c941403`).
 - **`pkg/calc_x87_hw/c/x87_hw.c` (X4, `206251557`/`9d905dc16`):** Cached 64-bit significand check in `calc_x87_is_available()` for Windows-on-ARM x64 emulation fallback.
+
+## 5. Work Area 1b Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+- **`pkg/calc_soft87/float_status.blood` (N1, `bf82343e9`):** Added `"MULTINOMIAL"` in `FORMULA_PASSES` (`234 → 235`) and `"NA"` in `FORMULA_CLEARS` (`156 → 157`).
+- **`pkg/calc_soft87/excel_policy.blood` (N2, `2f8b6e29b`):** Added `excel_last_sum(sum, last)` (`excel_x87_add` returning `0.0` on finite-input overflow to non-finite, consumed by `pkg/calc_func` bond kernels **C23**).

@@ -14,7 +14,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Temporarily rename ONLY the 51 lowercase dna_* function identifiers while
+/* Temporarily rename ONLY the 52 lowercase dna_* function identifiers while
  * including Blood's generated header so its calc_ffi_Dna* struct prototypes do
  * not collide with the official dna_* prototypes using opaque dna_engine* etc.
  * Struct tags, union fields, dnacalc_rt_* hooks, and ANY DNA_* macros remain
@@ -26,6 +26,7 @@
 #define dna_call_at               blood_hdr_dna_call_at
 #define dna_class                 blood_hdr_dna_class
 #define dna_complete              blood_hdr_dna_complete
+#define dna_convert               blood_hdr_dna_convert
 #define dna_copy                  blood_hdr_dna_copy
 #define dna_define                blood_hdr_dna_define
 #define dna_engine_free           blood_hdr_dna_engine_free
@@ -80,6 +81,7 @@
 #undef dna_call_at
 #undef dna_class
 #undef dna_complete
+#undef dna_convert
 #undef dna_copy
 #undef dna_define
 #undef dna_engine_free

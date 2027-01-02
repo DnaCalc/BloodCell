@@ -1,4 +1,4 @@
-//! Isolated C-ABI staticlib bridge wrapping `calcvba-ovba` (`DnaCalc/CalcVBA.git` @ `7b168006`)
+//! Isolated C-ABI staticlib bridge wrapping `calcvba-ovba` (`DnaCalc/CalcVBA.git` @ `8f658e99`)
 //! for BloodCell's `pkg/calc_vba_bridge`.
 //!
 //! All 10 symbols follow the exact flat-buffer little-endian wire protocol in

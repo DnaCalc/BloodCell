@@ -4,12 +4,12 @@
 - **Synced Rust crate(s):**
   - `$DNACALC_ROOT/crates/calc-value/` (complete crate)
   - `$DNACALC_ROOT/crates/calc-func/src/processor.rs` (`Processor`, `ProcessorUnavailable`)
-- **Synced Rust commit:** `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`)
-- **Blood toolchain:** `v0.0.25`
-- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
+- **Synced Rust commit:** `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`)
+- **Blood toolchain:** `v0.0.30`
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `a9b172f4` (Work Area 1b Wave S1a **V1**).
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-value crates/calc-func/src/processor.rs
   ```
 
@@ -25,7 +25,8 @@
 | `crates/calc-value/src/grid.rs` | `grid.blood` | `MAX_ROWS`, `MAX_COLUMNS`, `GridError`, `CellKey`, `GridArea` (incl. `joined`/`join_all` per `3ea7122ac`), `Selection`. |
 | `crates/calc-value/src/numeric.rs` + `crates/calc-func/src/processor.rs` | `numeric.blood` | `NumericTargetId`, `ProcessorModel`, `NumericMode`, `BackendKind`, `Processor` (Apple Silicon `Default -> Intel` via `default_mode` per `7a73098d0`), `ProcessorUnavailable`. Canonical owner imported by `calc_soft87`, `calc_x87_hw`, `calc_func`, `calc_engine`, `calc_ffi`, and `parity_driver`. |
 | `crates/calc-value/src/same_bits.rs` *(new in `f5bf73c9c`)* | `same_bits.blood` | Deterministic cross-arch `f64_larger`, `f64_smaller`, `f64_whole_power` (first-operand tie-break on `-0.0`/`+0.0`, non-NaN preference, `i32::MIN` safe repeated squaring). |
-| `crates/calc-value/src/value.rs` | `value.blood` | `EXCEL_TEXT_MAX_UTF16_CODE_UNITS`, `WorksheetErrorCode`, `ExcelText`, `ArrayShape`, `CalcArray`, `ReferenceError`, `ReferenceLike`, `CallableArityShape`, `CallableHandle`, `CallableValue`, `UnreadWorkId`, `ImageFormat`, `ImageValue`, `CubeValue`, `CoreValue`, `CalcValue` (incl. `is_plain` per `950f33958`). |
+| `crates/calc-value/src/value.rs` | `value.blood` | `EXCEL_TEXT_MAX_UTF16_CODE_UNITS`, `WorksheetErrorCode`, `ExcelText`, `ArrayShape`, `CalcArray`, `ReferenceError`, `ReferenceLike`, `CallableArityShape`, `CallableHandle`, `CallableValue`, `UnreadWorkId`, `ImageFormat`, `ImageValue`, `CubeValue`, `CoreValue`, `CalcValue` (incl. `is_plain`, and **V1** `ValueMetadata.ErrorWithReason`, `CalcValue.{error_with_reason, is_error_with_reason}` transparent in `Eq` and distinct in `representation_eq`). |
+| `crates/calc-value/src/address.rs` | `address.blood` | `column_letters`, `parse_address`, `quoted_sheet` (added in C2-1). |
 | `crates/calc-value/src/case_folding.rs` | `case_folding.blood` | Unicode 15.0.0 `C`+`S` simple fold (202 runs / 1,454 rows) & `C`+`F` full fold (104 rows), `unicode_simple_case_fold`, `push_full_fold`. |
 | `crates/calc-value/src/combining_marks.rs` | `combining_marks.blood` | Unicode 15.0.0 `Mn`+`Mc` (313 ranges), Unicode 15.1.0 `Mn` (346 ranges), Unicode 15.1.0 `Pc` (6 ranges), `is_combining_mark`, `is_nonspacing_mark`, `is_connector_punctuation`. |
 | `crates/calc-value/src/name_case.rs` | `name_case.blood` | `fold_workbook_name`, `workbook_names_equal`, `fold_defined_name`, `defined_names_equal`, `fold_parameter_name`, `parameter_names_equal`. |
@@ -144,3 +145,4 @@
 4. **Unicode version bump in `case_folding.rs` / `combining_marks.rs`:** Regenerate the parallel `const` primitive arrays in `case_folding.blood` / `combining_marks.blood` directly from the Rust source tables and update the table-length assertions in `calc_value_tests.blood`.
 5. **Changes to `crates/calc-func/src/processor.rs`:** Reflect enum/variant/mapping changes in `numeric.blood` (`Processor`, `BackendKind`, `default_mode`, `numeric_mode_for`, `in_use_for`) and update `pkg/calc_ffi/engine.blood`.
 6. **Wave R1 Sync (`77ec2d12` → `278a68fb`):** Landed **X3** (`default_mode` Apple Silicon Intel default in `numeric.blood`), **X5** (`same_bits.blood`), **X6** (`409.5` row height in `lib.blood`), and **X10** (`GridArea.joined`/`join_all` in `grid.blood`, `CalcValue.is_plain` in `value.blood`).
+7. **Work Area 1b Sync (`df269046` → `a9b172f4`):** Landed **V1** (`bf82343e9`, `758249538`) — `ValueMetadata.ErrorWithReason`, `CalcValue.error_with_reason`, `CalcValue.is_error_with_reason`, `Show` `", with_reason: true"`, transparent `Eq`, strict `representation_eq`, `is_plain() == false`.

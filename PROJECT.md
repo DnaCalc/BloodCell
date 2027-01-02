@@ -286,3 +286,27 @@ calc_vba_bridge (ffi: Link vendor/lib/libcalcvba_bridge.a → layer Live) ──
 - Strict fail-closed JSONL comparator (`compare-doc`) + 4 planted-fault negative checks (`verify-doc-fault-detection`).
 - `--quick-status --milestone c2-*`: completes in `< 25s` (target `< 10s`), concise summary in trailing `1,500` chars.
 
+
+---
+
+# Active Campaign Continuation (`2027-01-02`, Blood `v0.0.30`, Oracle `a9b172f4`)
+
+**Blood Toolchain:** `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)` at `/home/antigravity/.blood/bin/blood` (`origin/main` upgraded at `68322b5`).
+**Pinned Read-Only Rust Oracle (`$DNACALC_ROOT` through Work Area 1 & Work Area 2 C2-4):** `a9b172f498785559a47d425cad347145cf8f7a57` (`+1,042` commits from `df269046`; `DNACALC_DIRTY=0`).
+**External Bridge Pin:** `DnaCalc/CalcVBA.git` @ `8f658e997e963073a7bb6821623e1382539bc5af` (`0` deltas in `crates/calcvba-ovba/`, cached in `/opt/cargo/git/db/`).
+
+## Work Area 1–3+ Master Milestones
+
+| # | Name | Scope | Dependencies | Status | Sub-Orch / Conv ID |
+|---|---|---|---|---|---|
+| WA1-S | Work Area 1a — Full-Stack Resync Survey (`df269046` → `a9b172f4`) | 3 parallel Explorers (`calc_core`, `engine_ffi`, `doc_bridge`): `145` production `.rs` files mapped (`V1`, `N1–N2`, `S1`, `C1–C29`, `F1–F16`, `M1–M11`, `E1–E22`, `FFI1–FFI13` incl. 52nd C ABI symbol `dna_convert` & `int32_t` free/close, `D1–D15`, `B1`, `H1–H3`); Deviations `#1–#6` verified live; `0` dataset/fixture churn; `0` forward cross-wave edges with `calc_doc_model` in Wave S1 | `68322b5` (done) | DONE | `orchestrator_6` |
+| WA1 | Work Area 1b — Full-Stack Rust Resync (`df269046` → `a9b172f4`) | Critic-approved `docs/design/rust-sync-df269046-to-a9b172f4.md` → Bulk-Edit-First Waves S1a/S1b/S2 → Consolidated Test & Fix on `v0.0.30` → Single parallel Phase C verification (`BLOOD_NO_VERDICT_CACHE=1` `--milestone chunk5` + `--milestone c2-3`) + Forensic Auditor → update `docs/RUST_SYNC.md`, `docs/deviations/EXCEL_VS_RUST.md`, `docs/design/*-map.md` → commit & push | WA1-S (done) | IN_PROGRESS | `sub_orch_wa1_resync` (`a158559670a7c58bd6e0da5579183153`) |
+| WA1-I | Introspection & Process/Performance Tweaking Round #1 | Data-backed analysis of WA1 timings, bottlenecks, redundant executions, `v0.0.30`/Rust tooling tweaks → update `docs/PROCESS.md` → commit & push | WA1 | PLANNED | — |
+| WA2-C2-4 | Work Area 2a — Campaign 2 Chunk C2-4 (`xlsb/` BIFF12 & `xls/` BIFF5/7/8) | Pinned at `a9b172f4`: Critic-approved C2-4 audit/map addendum (`48` files + `D16` + pure-Blood WHATWG CJK tables, `caps: []`, OLE2 CFB via `service OvbaBridge`) → Bulk-Edit-First waves → `126`-row `doc-open` & `117`-row `doc-roundtrip` + ported C2-4 suites → Phase C + Forensic Auditor → commit & push `c2-4` | WA1-I | PLANNED | — |
+| WA2-R | Work Area 2b — End-of-Campaign-2 Resync | Fast-forward `$DNACALC_ROOT` if advanced past `a9b172f4`, sync any new Campaign 1+2 deltas, full uncached workspace gate, commit & push | WA2-C2-4 | PLANNED | — |
+| WA2-VA | Work Area 2c — One-Shot Independent Victory Audit (Campaign 2) | Notify Sentinel to dispatch `teamwork_preview_victory_auditor` once (NO auto-remediation loop) | WA2-R | PLANNED | — |
+| WA2-I | Introspection & Process/Performance Tweaking Round #2 | Analyze WA2 timings/bottlenecks, apply tweaks, update `docs/PROCESS.md` → commit & push | WA2-VA | PLANNED | — |
+| WT2-B1 | Track B (`BloodCell-wt-c3`, `campaign3/host-core`) — Campaign 3 Phase B1 | Disjoint bridges (`calcvba-office-bridge`, `calcforms-bridge` + pure `*_api`/`*_bridge` pkgs) & pure leaf crates (`calc_clock`, `calc_uncertain`, `calc_solver`, `calc_xll_values`, `calc_object_model`) → Critic Audit → Bulk-Edit-First → Phase C + Forensic Auditor → commit on `campaign3/host-core` → serialized merge to `main` | `68322b5` (done) | BRANCH_READY (`77d3b6a9`, 78f/+41,880L, `89/89` uncached rel+bridge + `34/34` VM, `0` lint, live 3-way co-link PASS, Auditor `CLEAN`; queued for serialized merge to `main` after WA1 pushes) | `sub_orch_wt2_c3` (retired) |
+| WT3-C1 | Track C (`BloodCell-wt-c4`, `campaign4/skin-render`) — Campaign 4 Phase C1 (Unblocks C3 & C4!) | Disjoint pure crates (`calc_session_types`, `calc_skin`, `calc_formula_kernel`, `calc_glyphs`, `calc_grid_draw`) → Critic Audit → Bulk-Edit-First → Phase C + Forensic Auditor → commit on `campaign4/skin-render` → serialized merge to `main` (unblocks Track B `calc_host`!) | `68322b5` (done) | BRANCH_READY (`ffa9d968`, 102f/+60,593L, `123/123` uncached `--release` + `117/117` VM, `0` lint, Auditor `PASS`; queued for serialized merge to `main` after WA1 pushes) | `sub_orch_wt3_c4` (retired) |
+| WT3-C2a | Track C (`BloodCell-wt-c4`, `campaign4/skin-render`) — Campaign 4 Phase C2a (Zero-`calc_host` Track) | 5 pure-Blood pkgs (`calc_identity`, `dna_strand`, `dna_skin_runtime`, `dna_terminal`, `calc_media_render`, ~30.9k LOC) on top of `ffa9d968` → Critic Audit → Bulk-Edit-First → Phase C + Forensic Auditor → commit on `campaign4/skin-render` | WT3-C1 (`ffa9d968`) | IN_PROGRESS | `sub_orch_wt3_c4_2a` |
+| WA3+ | Work Area 3 & 4 — Campaign 3 Phase B2 (`C3-0`..`C3-11`: `calc_host`, `calc_formula_host`, full L3 `calc_hosting_ffi`) + Campaign 4 Phase C2b–C2d (`calc_chart_render`, `calc_skin_host`, `calc_page_export`, branded `apps/dnacalc`) — **HARD HOLD BEFORE CAMPAIGN 5** | Rebase worktrees onto `main` after WA1 + WT2-B1 + WT3-C1 merge; build C3 differential harness (`C3-0`) & launch parallel `calc_host` + `calc_chart_render`/`calc_skin_host`/apps waves; STOP before Campaign 5 for mandatory Victory Audit | WA1, WT2-B1, WT3-C1 | PLANNED | — |

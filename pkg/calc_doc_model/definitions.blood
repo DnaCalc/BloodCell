@@ -112,6 +112,25 @@ pub struct ExternalName {
     pub refers_to: Option<str>
 }
 
+/// What SUBTOTAL and AGGREGATE leave out of a sheet of another open workbook.
+@derive(Default, Eq, Show)
+pub struct LeftOutOfSubtotals {
+    /// The cells whose formula calls one of the two, and those that it fills, by row and column.
+    pub subtotals: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    /// The rows hidden by hand.
+    pub hidden: std.BTreeSet<u32> = std.BTreeSet.new()
+    /// The rows that a filter hides.
+    pub filtered: std.BTreeSet<u32> = std.BTreeSet.new()
+}
+
+pub fn LeftOutOfSubtotals.empty() -> LeftOutOfSubtotals {
+    LeftOutOfSubtotals {
+        subtotals: std.BTreeSet.new(),
+        hidden: std.BTreeSet.new(),
+        filtered: std.BTreeSet.new(),
+    }
+}
+
 /// One sheet of an `ExternalBook`: its name and the values its link caches.
 @derive(Eq, Show)
 pub struct ExternalSheet {
@@ -121,6 +140,10 @@ pub struct ExternalSheet {
     pub refresh_error: bool
     pub cells: std.BTreeMap<(u32, u32), CachedValue>
     pub blanks: std.BTreeSet<(u32, u32)>
+    /// The cells whose formula DNA Calc cannot calculate in the open workbook the link reads.
+    pub unsupported: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    /// What SUBTOTAL and AGGREGATE leave out of the sheet while its workbook is open.
+    pub left_out: LeftOutOfSubtotals = LeftOutOfSubtotals.empty()
 }
 
 pub fn ExternalSheet.new(name: str, id: Option<calc_value.SheetId>) -> ExternalSheet {
@@ -131,6 +154,8 @@ pub fn ExternalSheet.new(name: str, id: Option<calc_value.SheetId>) -> ExternalS
         refresh_error: false,
         cells: std.BTreeMap.new(),
         blanks: std.BTreeSet.new(),
+        unsupported: std.BTreeSet.new(),
+        left_out: LeftOutOfSubtotals.empty(),
     }
 }
 
@@ -339,6 +364,9 @@ pub fn TableStyle.medium_accent_theme(s: TableStyle) -> Option<u32> {
     }
 }
 
+/// High-bit tag for table columns that lack a file-assigned column id.
+pub const UNNUMBERED: u32 = 1u32 << 31u32
+
 /// A table (ListObject) of a sheet, as its table part declares it.
 @derive(Eq, Show)
 pub struct Table {
@@ -349,7 +377,7 @@ pub struct Table {
     pub totals_functions: Vec<Option<str>>
     pub totals_labels: Vec<Option<str>>
     pub totals_formulas: Vec<Option<str>>
-    pub sorted: Vec<(u32, bool)>
+    pub sorted: Vec<SortedKey>
     pub insert_row: bool
     pub opaque: bool
     pub axis_opaque: bool
@@ -400,6 +428,31 @@ pub fn Table.simple(
         totals_rows: 0u32,
         columns,
     }
+}
+
+/// What tells the column at `index` from the others while columns come, go and are renamed.
+pub fn Table.column_key(t: Table, index: u32) -> u32 {
+    let idx: u64 = index.to_u64()
+    if idx < t.column_ids.len() {
+        let id: u32 = t.column_ids[idx]
+        if id != 0u32 && id < UNNUMBERED {
+            return id
+        }
+    }
+    UNNUMBERED | index
+}
+
+/// Where the column with that `Table.column_key` is now.
+pub fn Table.column_place(t: Table, key: u32) -> Option<u32> {
+    let n: u32 = t.columns.len().to_u32()
+    let index: u32 = 0u32
+    while index < n {
+        if t.column_key(index) == key {
+            return .Some(index)
+        }
+        index += 1u32
+    }
+    .None
 }
 
 /// The id of a new column, strictly greater than every existing id and `last_column_id`.
@@ -496,6 +549,27 @@ pub fn DataTable.new(area: calc_value.GridArea, inputs: DataTableInputs) -> Opti
 pub fn DataTable.area(t: DataTable) -> calc_value.GridArea { t.area }
 pub fn DataTable.inputs(t: DataTable) -> DataTableInputs { t.inputs }
 pub fn DataTable.deleted(t: DataTable) -> [bool; 2] { t.deleted }
+
+/// Its input cells, without deleted ones.
+pub fn DataTable.input_cells(t: DataTable) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = []
+    match t.inputs {
+        .Row { input } | .Column { input } => {
+            if !t.deleted[0u64] {
+                out.push(input)
+            }
+        }
+        .Both { row, column } => {
+            if !t.deleted[0u64] {
+                out.push(row)
+            }
+            if !t.deleted[1u64] {
+                out.push(column)
+            }
+        }
+    }
+    out
+}
 
 pub fn DataTable.has_deleted_input(t: DataTable) -> bool { t.deleted[0u64] || t.deleted[1u64] }
 
@@ -1527,6 +1601,15 @@ pub fn Definitions.with_conditional_rules(
     sheet: calc_value.SheetId,
     move rules: Vec<ConditionalRuleSource>,
 ) -> Definitions {
+    // A rule that an edit split, or copied, is one more rule from now on.
+    let held: std.BTreeSet<u32> = std.BTreeSet.new()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        if !held.insert(rules[i].serial.get()) {
+            rules[i].serial = Serial.new()
+        }
+        i += 1u64
+    }
     let map: std.BTreeMap<calc_value.SheetId, Vec<ConditionalRuleSource>> = match d.conditional {
         .Some(b) => b.get()
         .None => std.BTreeMap.new()
@@ -1754,25 +1837,57 @@ pub fn Definitions.band_hidden(
     axis: Axis,
     index: u32,
 ) -> bool {
-    let fmt: AxisFormat = d.axis_layouts.get(sheet, axis, index)
-    if fmt.hidden() {
-        return true
+    d.bands_hidden(sheet, axis, index, index)[0u64]
+}
+
+/// `Definitions.band_hidden` of each row or column from `first` to `last`.
+/// Collapsed outline groups are looked up at most once lazily.
+pub fn Definitions.bands_hidden(
+    d: Definitions,
+    sheet: calc_value.SheetId,
+    axis: Axis,
+    first: u32,
+    last: u32,
+) -> Vec<bool> {
+    if first > last {
+        return []
     }
-    if axis == .Rows && d.hidden_rows.get_cloned((sheet, index)) == .Some(.Filtered) {
-        return true
-    }
-    if fmt.outline_level() > 0u8 {
-        let groups: Vec<OutlineGroup> = d.axis_layouts.outline_groups(sheet, axis)
-        let i: u64 = 0u64
-        while i < groups.len() {
-            let g: OutlineGroup = groups[i]
-            if g.collapsed && index >= g.first && index <= g.last {
-                return true
+    let count: u64 = (last - first).to_u64() + 1u64
+    let out: Vec<bool> = Vec.with_capacity(count)
+    let collapsed_loaded: bool = false
+    let collapsed: Vec<OutlineGroup> = []
+    let index: u32 = first
+    loop {
+        let fmt: AxisFormat = d.axis_layouts.get(sheet, axis, index)
+        let is_hidden: bool = fmt.hidden()
+            || (axis == .Rows && d.hidden_rows.get_cloned((sheet, index)) == .Some(.Filtered))
+        if !is_hidden && fmt.outline_level() > 0u8 {
+            if !collapsed_loaded {
+                let groups: Vec<OutlineGroup> = d.axis_layouts.outline_groups(sheet, axis)
+                let gi: u64 = 0u64
+                while gi < groups.len() {
+                    if groups[gi].collapsed {
+                        collapsed.push(groups[gi])
+                    }
+                    gi += 1u64
+                }
+                collapsed_loaded = true
             }
-            i += 1u64
+            let gi: u64 = 0u64
+            while gi < collapsed.len() {
+                let g: OutlineGroup = collapsed[gi]
+                if index >= g.first && index <= g.last {
+                    is_hidden = true
+                    break
+                }
+                gi += 1u64
+            }
         }
+        out.push(is_hidden)
+        if index == last { break }
+        index += 1u32
     }
-    false
+    out
 }
 
 pub fn Definitions.visible_axis_layouts_for(
@@ -1988,13 +2103,50 @@ pub fn Definitions.has_unread_external_books(d: Definitions) -> bool {
     false
 }
 
+priv fn external_book_target_folder(book: ExternalBook) -> str {
+    let target: str = match book.target {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let path: str = if target.starts_with("file:///") {
+        let rest: view str = target[8u64..]
+        let rbs: [u8] = rest
+        if rbs.len() >= 2u64 && rbs[1u64] == ':' {
+            rest.to_owned()
+        } else {
+            target[7u64..].clone()
+        }
+    } else if target.starts_with("file://") {
+        target[7u64..].clone()
+    } else {
+        target
+    }
+    let pbs: [u8] = path
+    let last_sep: Option<u64> = .None
+    let pi: u64 = 0u64
+    while pi < pbs.len() {
+        if pbs[pi] == '/' || pbs[pi] == '\\' {
+            last_sep = .Some(pi)
+        }
+        pi += 1u64
+    }
+    match last_sep {
+        .Some(at) => path[..(at + 1u64)].clone()
+        .None => ""
+    }
+}
+
 pub fn Definitions.external_file_names(d: Definitions) -> Vec<(u32, str)> {
     let out: Vec<(u32, str)> = []
     let i: u64 = 0u64
     while i < d.external_books.len() {
         if d.external_books[i] is .Some(book) {
             if book.file_name is .Some(name) {
-                out.push(((i + 1u64).to_u32(), name.clone()))
+                let place: str = match book.folder {
+                    .Some(f) => f.clone()
+                    .None => external_book_target_folder(book)
+                }
+                out.push(((i + 1u64).to_u32(), "$place$name"))
             }
         }
         i += 1u64
@@ -2167,6 +2319,16 @@ pub fn Definitions.hidden_rows_count_as_filtered(
         i += 1u64
     }
     false
+}
+
+/// The names of `before` as an edit left them: each keeps the identity that a macro or a dependent holds it by.
+pub fn Definitions.with_names_of(
+    move d: Definitions,
+    before: Definitions,
+    move names: Vec<DefinedName>,
+) -> Definitions {
+    d.names = before.names.replaced(move names)
+    d
 }
 
 pub fn Definitions.with_names(move d: Definitions, move names: Vec<DefinedName>) -> Definitions {

@@ -1,19 +1,19 @@
 # `calc_func` (Worksheet Function Bank & Catalogue) — Rust ↔ BloodCell Sync Map
 
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
-- **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Package:** `pkg/calc_func` (`caps: []`, zero `unsafe`, zero FFI, WASM32-clean, `deps: [calc_value, calc_soft87, calc_syntax]`, `test_deps: [verify]`)
-- **Status:** Approved, Implemented (Chunk 2), & Synced to `487f6c21` (Deliverable 2b Wave 2b-1)
+- **Status:** Approved, Implemented (Chunk 2), & Synced to `a9b172f4` (Work Area 1b Wave S1a **C1–C29 + C-CP**)
 - **Diff command for future syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-catalogue \
     crates/calc-func \
     crates/calc-func/function-sweep.tsv
   ```
 
-This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log 487f6c21..HEAD` updates translate cleanly.
+This map establishes an exact, zero-overlap, maintenance-ready correspondence between Rust `DnaCalc` (`crates/calc-catalogue` + `crates/calc-func`) and BloodCell (`pkg/calc_func` + `tools/parity_driver`) so future `git log a9b172f4..HEAD` updates translate cleanly.
 
 ---
 
@@ -375,4 +375,17 @@ If a future `$DNACALC_ROOT` commit re-records `r1`/`r2` with an attested `invoca
 | `calc-func/src/catalogue/host_facts.rs:324-331` (`7b845bb04`) | `fam_host_facts.blood` | Multi-area cross-sheet `CELL("address", ref)` qualifies only the first area (**C2b-2**). |
 | `calc-func/src/format/cell_info.rs` (`7b845bb04`) | `cell_info.blood` | `CellInfoToken.Escaped { ch: u32 }`, trailing scaling comma rule in `ci_number_class`, 2-section color rule in `cell_info_classify` (**C2b-3**, **G2b-5**). |
 | Wave 2b-1 unit tests | `sync_r2_tests.blood` | 3 dedicated tests (`R2bHostFacts` + `C2b-1..3` incl. all 7 new `cell_info_classify` cases). |
+
+---
+
+## 8. Work Area 1b Wave S1a Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+| Items | BloodCell File(s) (`pkg/calc_func/`) | Summary |
+|---|---|---|
+| **C1–C4** | `catalogue_types.blood`, `catalogue_data.blood`, `catalogue_file_tables.blood` | `takes_one_choice`, `refuses_a_blank_value` (30-fn table), `TD_LAST_REF` on `ThreeD.at` (`IF`/`IFS`), `parameter_lifting` lazy selector / `BranchOnCondition`, `LegacyPlace` updates (`MUNIT`/`SEQUENCE`/`REGEXEXTRACT`/`RANDARRAY`/`TEXTSPLIT`/`TEXTBEFORE`/`TEXTAFTER`). |
+| **C5, C-CP** | `services.blood`, `udf.blood` | `CellReader.{read_unfiled, holds_a_cell(area)}`, `HostFacts.{calculated_each_time, rows_were_hidden}`, `CallPurpose` (`Calculation`, `Search`, `Exploring`, `Entry`; `is_exploratory`, `word`); Fast-Calc/Goal-Seek `BeyondArguments::HeldBack` / `exploring_function` / `RtdConnector::cells_moved` (**C30**) deferred to Campaign 3. |
+| **C6–C8** | `comparison_core.blood`, `value_text.blood`, `address.blood`, `format_code.blood` | `number_order`, `with_ascii_digits`, `after_leading_axis`, `compile_anew` `"a/p"` & section `system` inheritance. |
+| **C9–C19** | `fam_{aggregate,arrays,conditional,financial,grouping,lambda_helpers,lookup,subtotal,math,rounding,statistics}.blood`, `math_combinatorics.blood`, `stats_ets.blood` | `SUM` `Missing` → `#N/A`, `COUNTBLANK` 5-way `holds_a_cell`, `SORTBY` lazy later keys, `SUMIF`/`AVERAGEIF` `calculated_each_time`, `AMOR*`/`VDB`, 6 `GROUPBY`/`PIVOTBY` fixes, `SCAN` displayed accumulator, `MATCH`/`AGGREGATE`/`LOOKUP` `read_unfiled`, `MULTINOMIAL`/`GCD`/`LCM`, `MOD` subnormal, `PROB` `#DIV/0!`, 5 `FORECAST.ETS*` fixes. |
+| **C20–C29** | `fam_text_format.blood`, `xml_xpath.blood`, `fam_text_functions.blood`, `bond_{core,odd_disc}.blood`, `fin_{tvm_cashflow,depreciation}.blood`, `eng_convert.blood`, `stats_order_rank.blood`, `regex_{replace,vm}.blood` | 7 `text_format` fixes (`ErrorWithReason` on `REGEX*`, `VALUETOTEXT`/`ARRAYTOTEXT`/`TEXTSPLIT`), UTF-16 `FILTERXML` `substring()` + `fx_xml_timestamp`, `TEXTJOIN` missing `ignore_empty`, `coupon_per_period` + `excel_last_sum`, `XIRR` `w < tol`, `DB`/`VDB`/`DDB`, `EXPAND`/`TOCOL`, `CONVERT` `Rank`/`Reau`, `stat_chosen_place`, `Piece.Bad`/`\g<name>` + GB12/GB13 flag pairs. |
+
 

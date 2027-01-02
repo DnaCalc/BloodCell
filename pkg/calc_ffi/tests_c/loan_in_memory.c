@@ -29,6 +29,15 @@ static void must(int32_t status) {
     }
 }
 
+static double amount(const dna_value *cell) { /* DNA_OK says that the call worked; the cell can still have an error or a text */
+    if (cell->kind != DNA_NUMBER) {
+        if (cell->kind == DNA_ERROR) fprintf(stderr, "there is no amount: Excel's error %d\n", (int)cell->as.integer);
+        else fprintf(stderr, "there is no amount: the cell has a value of kind %d\n", cell->kind);
+        exit(1);
+    }
+    return cell->as.number;
+}
+
 static void expect_not_modelled(const char *label, int32_t status) {
     if (status != DNA_NOT_MODELLED) {
         fprintf(stderr, "FAIL (%s): expected DNA_NOT_MODELLED (%d), got %d\n",
@@ -68,13 +77,13 @@ int main(void) {
     must(dna_enter(book, u"A4", u"Payment"));
     must(dna_enter(book, u"B4", u"=PMT(RATE_FOR(B3)/12, B2, -B1)"));
     must(dna_get(book, u"B4", &t));
-    printf("payment at 712: %.2f\n", t->cells[0].as.number);
+    printf("payment at 712: %.2f\n", amount(t->cells));
     dna_free(t);
 
     dna_value score = dna_number(640);
     must(dna_set(book, u"B3", &score, 1));
     must(dna_get(book, u"B4", &t));
-    printf("payment at 640: %.2f\n", t->cells[0].as.number);
+    printf("payment at 640: %.2f\n", amount(t->cells));
     dna_free(t);
 
     /* How a cell's formula came to its value: start, length, depth and value of each part. */
@@ -84,7 +93,7 @@ int main(void) {
     for (const dna_value *step = t->cells; step < t->cells + 4 * t->rows; step += 4) {
         printf("  ");
         say(stdout, profit + (int)step[0].as.number, (size_t)step[1].as.number);
-        printf(" = %.2f\n", step[3].as.number);
+        printf(" = %.2f\n", amount(&step[3]));
     }
     dna_free(t);
 
@@ -94,7 +103,7 @@ int main(void) {
     expect_not_modelled("dna_member(Range)", dna_member(book, 0, u"Range", DNA_GET, &cells, 1, &t));
     expect_not_modelled("dna_workbook_save(loan.xlsx)", dna_workbook_save(book, u"loan.xlsx"));
 
-    dna_engine_free(engine);
+    must(dna_engine_free(engine));
 
     uint32_t trap = dnacalc_rt_last_trap_code();
     if (trap != 0u) {

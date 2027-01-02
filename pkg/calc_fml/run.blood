@@ -473,6 +473,10 @@ pub struct EvalRun {
     pub criterion: bool
     pub criterion_status: Option<calc_soft87.FloatStatus>
     pub whole: bool
+    /// The cells of a formula entered with Ctrl+Shift+Enter.
+    pub fixed: Option<calc_value.GridArea> = .None
+    /// The call at hand gives such a function its references (`Instruction.KeepReferences`).
+    pub keeps_references: bool = false
 }
 
 /// Owned resumable formula evaluation activation (retains stack, locals, cursor arena, and scratch).
@@ -1072,6 +1076,33 @@ priv fn evaluate_slice_inner(
     let owned_scratch: EvalScratch = std.mem.take<EvalScratch>(mut scratch)
     let owned_arena: CursorArena = std.mem.take<CursorArena>(mut arena)
     let initial_ew: ElementWeek = owned_scratch.element_week
+    let fixed_area: Option<calc_value.GridArea> = match fills {
+        .Some((f_rows, f_cols)) => {
+            let at_cell: calc_value.CellKey = anchor.cell()
+            let last_opt: Option<calc_value.CellKey> = try {
+                .Some(calc_value.CellKey.new(
+                    at_cell.sheet(),
+                    at_cell.row() + f_rows - 1u32,
+                    at_cell.column() + f_cols - 1u32,
+                )?)
+            } catch {
+                calc_value.GridError.RowOutOfRange { .. }
+                | calc_value.GridError.ColumnOutOfRange { .. }
+                | calc_value.GridError.SheetMismatch { .. } => .None
+            }
+            match last_opt {
+                .Some(last_cell) => try {
+                    .Some(calc_value.GridArea.new(at_cell, last_cell)?)
+                } catch {
+                    calc_value.GridError.RowOutOfRange { .. }
+                    | calc_value.GridError.ColumnOutOfRange { .. }
+                    | calc_value.GridError.SheetMismatch { .. } => .None
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
     let run: EvalRun = EvalRun {
         plan_id: instance.plan_id,
         anchor,
@@ -1097,6 +1128,8 @@ priv fn evaluate_slice_inner(
         criterion: false,
         criterion_status: .None,
         whole: false,
+        fixed: fixed_area,
+        keeps_references: false,
     }
     let at: calc_value.CellKey = anchor.cell()
     let remaining: u64 = quantum
@@ -1162,6 +1195,7 @@ priv fn EvalRun.evaluate_root(
     let anchor: FormulaAnchor = run.anchor
     let block_out: Result<Option<calc_value.CalcValue>, EvalFault> =
         run.block_slice(instance, 0u64, root, mut remaining)
+    run.note_each_time()
     let root_value: Result<calc_value.CalcValue, EvalFault> = match block_out {
         .Ok(.Some(v)) => .Ok(move v)
         // Excel's recursion budget #NUM! is uncatchable inside the formula; caught only here.
@@ -1374,8 +1408,16 @@ pub fn spill_blocked_over_itself(
                 .Ok(v) => v
                 .Err(f) => return .Err(f)
             }
+            // While a circle is iterated the formula reads what it filled itself, which blocks nothing.
             if !(val.is_empty() || val.is_missing()) {
-                return .Ok(true)
+                let own_spill: bool = match spill_extent_for(request, at)? {
+                    .Ok(.Area { area: own }) => own.contains(cell)
+                    .Ok(_) => false
+                    .Err(f) => return .Err(f.clone())
+                }
+                if !own_spill {
+                    return .Ok(true)
+                }
             }
             c = c + 1u32
         }
@@ -1427,17 +1469,6 @@ pub fn zero_array_blanks(move value: calc_value.CalcValue) -> calc_value.CalcVal
             }
         }
         .None => value
-    }
-}
-
-pub fn zero_if_array_blanks(
-    target: calc_func.FunctionCallTarget,
-    move value: calc_value.CalcValue,
-) -> calc_value.CalcValue {
-    if target.traits().zero_array_blanks {
-        zero_array_blanks(move value)
-    } else {
-        value
     }
 }
 
@@ -1915,6 +1946,32 @@ pub fn EvalRun.calling_lambda_clear_status(mut run: EvalRun) {
     run.set_active_float_status(s)
 }
 
+/// Whether `target` reads arrays whole here. A formula entered with Ctrl+Shift+Enter gives AGGREGATE the first
+/// cell of a block or row of ranks and MATCH that of a range of match types, wherever it stands.
+priv fn EvalRun.whole_for(run: EvalRun, target: calc_func.FunctionCallTarget) -> bool {
+    let sp: str = target.spelling()
+    run.whole || ((run.fixed is .Some(_)) && (sp == "AGGREGATE" || sp == "MATCH"))
+}
+
+/// `is_lifted`, and in an array formula over several cells every array of references where a reference is taken.
+priv fn EvalRun.is_lifted_arg(
+    run: EvalRun,
+    target: calc_func.FunctionCallTarget,
+    index: u64,
+    value: calc_value.CalcValue,
+) -> bool {
+    is_lifted(target, run.form, index, value)
+        || ((run.fixed is .Some(_)) && runs_for_each_reference(target, index) && reference_array(value))
+}
+
+/// Takes up what functions asked for (`HostFacts.calculated_each_time`): an event in the order of execution,
+/// like a user function's own request, so it is noted before one is called and at the end.
+priv fn EvalRun.note_each_time(_run: EvalRun) needs { FmlBridgeControl, UserEffectsSink } {
+    if FmlBridgeControl.take_each_time() && UserEffectsSink.is_active() {
+        UserEffectsSink.set_volatility(.Set { volatile: true }, true)
+    }
+}
+
 pub fn EvalRun.new_eval_env(run: EvalRun, status: calc_soft87.FloatStatus) -> calc_func.EvalEnv {
     let env: calc_func.EvalEnv = calc_func.EvalEnv.new(run.numeric)
     env = env.with_whole_arrays(run.whole)
@@ -1927,6 +1984,15 @@ pub fn EvalRun.new_eval_env(run: EvalRun, status: calc_soft87.FloatStatus) -> ca
         .None => {}
     }
     env
+}
+
+priv fn EvalRun.new_eval_env_for(
+    run: EvalRun,
+    target: calc_func.FunctionCallTarget,
+    status: calc_soft87.FloatStatus,
+) -> calc_func.EvalEnv {
+    let env: calc_func.EvalEnv = run.new_eval_env(status)
+    env.with_whole_arrays(run.whole_for(target))
 }
 
 pub fn EvalRun.workbook_available(run: EvalRun) -> Result<(), EvalFault> {
@@ -2125,7 +2191,9 @@ pub fn EvalRun.user_call_slice(
     UserFunctionHost,
     UserFunctions,
     UserEffectsSink,
+    FmlBridgeControl,
 } {
+    run.note_each_time()
     if run.request.policy == .DiagnosticSnapshot {
         return .Err(not_modelled_by(
             "a diagnostic snapshot calling a user function without an effect-free capability",
@@ -2524,9 +2592,14 @@ pub fn EvalRun.block_slice(
                                             .Err(f) => .Err(f)
                                         }
                                     } else {
-                                        let is_reference: bool = v.as_reference() is .Some(_)
-                                        run.arena.lazies[lid].range_fallback = is_reference
-                                        if is_reference && fallback_reference {
+                                        let ref_opt: Option<view calc_value.ReferenceLike> = v.as_reference()
+                                        run.arena.lazies[lid].range_fallback = ref_opt is .Some(_)
+                                        // A 3-D reference stays one for the function that is given the result.
+                                        let keep_ref: bool = match ref_opt {
+                                            .Some(r) => fallback_reference || r.spans_sheets()
+                                            .None => false
+                                        }
+                                        if keep_ref {
                                             .Ok(.Some(move v))
                                         } else {
                                             // The fallback keeps its rows where the call's place takes several
@@ -3241,31 +3314,98 @@ pub fn EvalRun.block_slice(
                                     }
                                 }
                                 .Call { target, argc, retain, synthetic, admission } => {
-                                    let q: u64 = if remaining > 1u64 { remaining } else { 1u64 }
-                                    let c_slot: Option<u64> = run.arena.cursors[cursor_id].pending
-                                    let c_res: Result<bool, EvalFault> = try {
-                                        let r: Result<bool, EvalFault> =
-                                            run.call_slice(instance, target, argc, retain, synthetic, admission, mut c_slot, q)?
-                                        run.arena.cursors[cursor_id].pending = c_slot
-                                        r
-                                    } catch {
-                                        EvalWait { target: wt } => {
-                                            run.arena.cursors[cursor_id].pending = c_slot
-                                            fail EvalWait { target: wt }
+                                    let sp_call: str = target.spelling()
+                                    // Without an argument ROW and COLUMN give the row and column of each cell of the array.
+                                    let own_area: Option<calc_value.GridArea> = if argc == 0u64
+                                        && (sp_call == "ROW" || sp_call == "COLUMN")
+                                    {
+                                        run.fixed
+                                    } else {
+                                        .None
+                                    }
+                                    match (own_area, run.arena.cursors[cursor_id].pending) {
+                                        (.Some(area), .None) => {
+                                            run.scratch.stack.push(calc_value.CalcValue.reference(
+                                                calc_value.ReferenceLike.area(area),
+                                            ))
+                                        }
+                                        _ => {}
+                                    }
+                                    // A list that fills from a cell of its own later key waits for itself, whether a
+                                    // comparison comes to that cell or not.
+                                    let sortby_err: Option<EvalFault> = .None
+                                    if (run.arena.cursors[cursor_id].pending is .None)
+                                        && run.arena.cursors[cursor_id].placed_result
+                                        && at == block_len
+                                        && (run.fixed is .None)
+                                        && sp_call == "SORTBY"
+                                    {
+                                        let anchor_cell: calc_value.CellKey = instance.anchor.cell()
+                                        let keys_base: u64 = run.scratch.stack.len() - argc
+                                        let touches_self: bool = false
+                                        let ki: u64 = 3u64
+                                        while ki < argc {
+                                            match run.scratch.stack[keys_base + ki].as_reference() {
+                                                .Some(rk) => {
+                                                    let areas: [calc_value.GridArea] = rk.areas()
+                                                    if areas.len() == 1u64 && areas[0u64].contains(anchor_cell) {
+                                                        touches_self = true
+                                                        break
+                                                    }
+                                                }
+                                                .None => {}
+                                            }
+                                            ki = ki + 2u64
+                                        }
+                                        if touches_self {
+                                            match value_of(run.request, calc_value.ReferenceLike.cell(anchor_cell))? {
+                                                .Ok(_) => {}
+                                                .Err(f) => sortby_err = .Some(f)
+                                            }
                                         }
                                     }
-                                    match c_res {
-                                        .Ok(false) => {
-                                            run.arena.cursors[cursor_id].at = at - 1u64
-                                            .Ok(false)
-                                        }
-                                        .Ok(true) => {
-                                            if target.is_resumable() && remaining != std.u64.MAX {
-                                                remaining = 0u64
+                                    match sortby_err {
+                                        .Some(f) => .Err(f)
+                                        .None => {
+                                            run.keeps_references = ((run.fixed is .Some(_)) || !run.name_blocks.is_empty())
+                                                && at >= 2u64
+                                                && (instance.plan.blocks[cur_index][at - 2u64] is .KeepReferences)
+                                            let call_argc: u64 = argc + (if own_area is .Some(_) { 1u64 } else { 0u64 })
+                                            let q: u64 = if remaining > 1u64 { remaining } else { 1u64 }
+                                            let c_slot: Option<u64> = run.arena.cursors[cursor_id].pending
+                                            let c_res: Result<bool, EvalFault> = try {
+                                                let r: Result<bool, EvalFault> = run.call_slice(
+                                                    instance,
+                                                    target,
+                                                    call_argc,
+                                                    retain,
+                                                    synthetic,
+                                                    admission,
+                                                    mut c_slot,
+                                                    q,
+                                                )?
+                                                run.arena.cursors[cursor_id].pending = c_slot
+                                                r
+                                            } catch {
+                                                EvalWait { target: wt } => {
+                                                    run.arena.cursors[cursor_id].pending = c_slot
+                                                    fail EvalWait { target: wt }
+                                                }
                                             }
-                                            .Ok(true)
+                                            match c_res {
+                                                .Ok(false) => {
+                                                    run.arena.cursors[cursor_id].at = at - 1u64
+                                                    .Ok(false)
+                                                }
+                                                .Ok(true) => {
+                                                    if target.is_resumable() && remaining != std.u64.MAX {
+                                                        remaining = 0u64
+                                                    }
+                                                    .Ok(true)
+                                                }
+                                                .Err(f) => .Err(f.clone())
+                                            }
                                         }
-                                        .Err(f) => .Err(f.clone())
                                     }
                                 }
                                 .Copy { depth: copy_depth } => {
@@ -3276,9 +3416,24 @@ pub fn EvalRun.block_slice(
                                 }
                                 .NearZeroGuard { skip } => {
                                     let top_s: u64 = run.scratch.stack.len() - 1u64
-                                    let is_nonzero: bool = match one_number(run.scratch.stack[top_s]) {
-                                        .Some(n) => n != 0.0
-                                        .None => false
+                                    let is_nonzero: bool = match several_array(run.scratch.stack[top_s]) {
+                                        .Some(arr) => {
+                                            let cs: [calc_value.CalcValue] = arr.cells_view()
+                                            let found: bool = false
+                                            let ci: u64 = 0u64
+                                            while ci < cs.len() {
+                                                match cs[ci].as_number() {
+                                                    .Some(n) => if may_be_left_over(n) { found = true; break }
+                                                    .None => {}
+                                                }
+                                                ci = ci + 1u64
+                                            }
+                                            found
+                                        }
+                                        .None => match one_number(run.scratch.stack[top_s]) {
+                                            .Some(n) => n != 0.0
+                                            .None => false
+                                        }
                                     }
                                     if !is_nonzero {
                                         let res_val: calc_value.CalcValue = try {
@@ -3369,6 +3524,26 @@ pub fn EvalRun.block_slice(
                                     run.scratch.stack.push(move out)
                                     .Ok(true)
                                 }
+                                .KeepReferences => .Ok(true)
+                                .WholeReference => {
+                                    let top_idx: u64 = run.scratch.stack.len() - 1u64
+                                    let cells_res: Result<Option<calc_value.CalcValue>, EvalFault> =
+                                        match run.scratch.stack[top_idx].as_reference() {
+                                            .Some(reference) => match values_of_lazily(run.request, reference)? {
+                                                .Ok(v) => .Ok(.Some(move v))
+                                                .Err(f) => .Err(f)
+                                            }
+                                            .None => .Ok(.None)
+                                        }
+                                    match cells_res {
+                                        .Ok(.Some(cells)) => {
+                                            run.scratch.stack[top_idx] = move cells
+                                            .Ok(true)
+                                        }
+                                        .Ok(.None) => .Ok(true)
+                                        .Err(f) => .Err(f)
+                                    }
+                                }
                                 .ImplicitName => {
                                     let v: calc_value.CalcValue = try {
                                         run.scratch.stack.pop()?
@@ -3377,6 +3552,19 @@ pub fn EvalRun.block_slice(
                                     }
                                     let is_plain_arr: bool = (v.as_array() is .Some(_)) && !v.is_callable()
                                     if is_plain_arr {
+                                        run.scratch.stack.push(ref_implicit(v, run.anchor.cell()))
+                                    } else {
+                                        run.scratch.stack.push(move v)
+                                    }
+                                    .Ok(true)
+                                }
+                                .ImplicitOffset => {
+                                    let v: calc_value.CalcValue = try {
+                                        run.scratch.stack.pop()?
+                                    } catch {
+                                        std.NotFound => calc_value.CalcValue.empty()
+                                    }
+                                    if v.as_reference() is .Some(_) {
                                         run.scratch.stack.push(ref_implicit(v, run.anchor.cell()))
                                     } else {
                                         run.scratch.stack.push(move v)
@@ -3871,7 +4059,60 @@ pub fn EvalRun.admit_arguments(
     let paired: calc_func.PairedResult = target.traits().paired_result
     let index: u64 = 0u64
     while index < argc {
+        let sel_opt: Option<calc_value.CalcValue> = if index < selectors.len() {
+            std.mem.take<Option<calc_value.CalcValue>>(mut selectors[index])
+        } else {
+            .None
+        }
+        match sel_opt {
+            .Some(read_val) => {
+                let admitted: calc_value.CalcValue = value_box_admitted(target, form, index, move read_val)
+                if run.is_lifted_arg(target, index, admitted) {
+                    lifted = true
+                }
+                arguments.push(move admitted)
+                index = index + 1u64
+                continue
+            }
+            .None => {}
+        }
         let val: calc_value.CalcValue = run.operand(target, start + index)
+        // A 3-D reference that a branch, a LET name or a LAMBDA gives is here what it is when written here.
+        let handled_3d: bool = match val.as_reference() {
+            .Some(reference) => {
+                if reference.area_count() > 1u64 && reference.spans_sheets() {
+                    match target.three_d_place(index, argc) {
+                        .Take => false
+                        .Spread => {
+                            let areas: [calc_value.GridArea] = reference.areas()
+                            let ai: u64 = 0u64
+                            while ai < areas.len() {
+                                arguments.push(calc_value.CalcValue.reference(
+                                    calc_value.ReferenceLike.area(areas[ai]),
+                                ))
+                                ai = ai + 1u64
+                            }
+                            true
+                        }
+                        .ReferenceError => {
+                            arguments.push(calc_value.CalcValue.error(.Ref))
+                            true
+                        }
+                        _ => {
+                            arguments.push(calc_value.CalcValue.error(.Value))
+                            true
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        if handled_3d {
+            index = index + 1u64
+            continue
+        }
         let is_paired_res: bool = match paired {
             .Odd => (index % 2u64) == 1u64
             .EvenAfterSelector => index >= 2u64 && (index % 2u64) == 0u64
@@ -3880,28 +4121,18 @@ pub fn EvalRun.admit_arguments(
         if is_paired_res && !val.is_callable() && val.is_empty() {
             computed_blank_results.push(index)
         }
-        let sel_opt: Option<calc_value.CalcValue> = if index < selectors.len() {
-            std.mem.take<Option<calc_value.CalcValue>>(mut selectors[index])
+        let admitted_raw: calc_value.CalcValue = if (index < read_from && (val.as_reference() is .Some(_)))
+            || index < dropped_before
+        {
+            calc_value.CalcValue.empty()
         } else {
-            .None
-        }
-        let admitted_raw: calc_value.CalcValue = match sel_opt {
-            .Some(read_val) => read_val
-            .None => {
-                if (index < read_from && (val.as_reference() is .Some(_)))
-                    || index < dropped_before
-                {
-                    calc_value.CalcValue.empty()
-                } else {
-                    match run.admit(target, index, move val, admission)? {
-                        .Ok(v) => v
-                        .Err(f) => return .Err(f)
-                    }
-                }
+            match run.admit(target, index, move val, admission)? {
+                .Ok(v) => v
+                .Err(f) => return .Err(f)
             }
         }
         let admitted: calc_value.CalcValue = value_box_admitted(target, form, index, move admitted_raw)
-        if is_lifted(target, form, index, admitted) {
+        if run.is_lifted_arg(target, index, admitted) {
             lifted = true
         }
         arguments.push(move admitted)
@@ -3943,6 +4174,7 @@ pub fn EvalRun.admit_arguments(
     while hi < arguments.len() {
         if reference_array(arguments[hi])
             && target.parameter_class(hi) != .Some(.Value)
+            && !((run.fixed is .Some(_)) && runs_for_each_reference(target, hi))
             && !(lifts_over_references(target, form) && hi >= lift_refs_from)
             && !take_ref_arr
         {
@@ -4023,6 +4255,46 @@ priv fn EvalRun.call_slice(
         .None => {}
     }
     let start: u64 = run.scratch.stack.len() - argc
+    let first_blank: Option<u64> = .None
+    let bi_b: u64 = 0u64
+    while bi_b < argc {
+        if run.scratch.stack[start + bi_b].is_empty() {
+            first_blank = .Some(bi_b)
+            break
+        }
+        bi_b = bi_b + 1u64
+    }
+    let refused_blank: Option<u64> = match first_blank {
+        .Some(blank) => {
+            let err_before: bool = false
+            let ei_b: u64 = 0u64
+            while ei_b < blank {
+                if run.scratch.stack[start + ei_b].as_error() is .Some(_) {
+                    err_before = true
+                    break
+                }
+                ei_b = ei_b + 1u64
+            }
+            if err_before {
+                .None
+            } else {
+                let found: Option<u64> = .None
+                let ri_b: u64 = blank
+                let sp_b: str = target.spelling()
+                while ri_b < argc {
+                    if run.scratch.stack[start + ri_b].is_empty()
+                        && calc_func.refuses_a_blank_value(sp_b, ri_b, argc)
+                    {
+                        found = .Some(ri_b)
+                        break
+                    }
+                    ri_b = ri_b + 1u64
+                }
+                found
+            }
+        }
+        .None => .None
+    }
     let arguments: Vec<calc_value.CalcValue> = std.mem.take<Vec<calc_value.CalcValue>>(mut run.scratch.arguments)
     arguments.clear()
     let admitted: Result<(bool, Vec<u64>), EvalFault> = try {
@@ -4041,6 +4313,34 @@ priv fn EvalRun.call_slice(
             run.scratch.arguments = move arguments
             return .Err(fault)
         }
+    }
+    match refused_blank {
+        .Some(blank) => {
+            let err_val: calc_value.CalcValue = calc_value.CalcValue.error(.Value)
+            if !lifted {
+                arguments.clear()
+                run.scratch.arguments = move arguments
+                run.show_call(target, synthetic)
+                let retained: Vec<calc_value.CalcValue> = if retain {
+                    let rv: Vec<calc_value.CalcValue> = Vec.with_capacity(argc)
+                    let ri: u64 = 0u64
+                    while ri < argc {
+                        rv.push(run.scratch.stack[start + ri].clone())
+                        ri = ri + 1u64
+                    }
+                    rv
+                } else {
+                    []
+                }
+                run.complete_call(start, retain, retained.view_of(), move err_val)
+                return .Ok(true)
+            }
+            // Another argument makes several calls of it, and each is #VALUE!.
+            if blank < arguments.len() {
+                arguments[blank] = move err_val
+            }
+        }
+        .None => {}
     }
     run.call_admitted(
         instance,
@@ -4360,13 +4660,81 @@ pub fn EvalRun.eager(
     fn_scratch.abandon()
     run.scratch.calls.push(move fn_scratch)
     match res {
-        .Ok(.Some(v)) => .Ok(move v)
+        .Ok(.Some(v)) => run.toolpak_error(target, arguments, move v)?
         .Ok(.None) => {
             run.scratch.stack.truncate(saved_stack)
             run.scratch.locals.truncate(saved_locals)
             .Err(abandoned_callback(run.arena, callback.child))
         }
         .Err(f) => .Err(f)
+    }
+}
+
+priv fn newer_toolpak_error(value: calc_value.CalcValue) -> Option<calc_value.WorksheetErrorCode> {
+    match value.core() {
+        .Error { code: .Spill } => .Some(.Spill)
+        .Error { code: .Calc } => .Some(.Calc)
+        _ => .None
+    }
+}
+
+/// What a function of the Analysis ToolPak shows for `value`, its result. They know only the older errors: #SPILL!
+/// and #CALC! in a range or an array are #VALUE!, and so are they as the holidays of WORKDAY and NETWORKDAYS and as
+/// any number of IMSUM and IMPRODUCT. Given as one value to another argument they stay. XIRR has it the other way
+/// round: they stay in its ranges only.
+priv fn EvalRun.toolpak_error(
+    run: EvalRun,
+    target: calc_func.FunctionCallTarget,
+    arguments: [calc_value.CalcValue],
+    move value: calc_value.CalcValue,
+) -> Result<calc_value.CalcValue, EvalFault> needs { SheetRead } fails { EvalWait } {
+    let name: str = target.spelling()
+    let code: calc_value.WorksheetErrorCode = match newer_toolpak_error(value) {
+        .Some(c) => if calc_func.is_toolpak(name) { c } else { return .Ok(move value) }
+        .None => return .Ok(move value)
+    }
+    let holidays: u64 = if name == "WORKDAY" || name == "NETWORKDAYS" {
+        2u64
+    } else if name == "WORKDAY.INTL" || name == "NETWORKDAYS.INTL" {
+        3u64
+    } else {
+        std.u64.MAX
+    }
+    let limit: u64 = if arguments.len() < holidays { arguments.len() } else { holidays }
+    let single: bool = false
+    let ai: u64 = 0u64
+    while ai < limit {
+        let matched: bool = match arguments[ai].as_reference() {
+            .Some(reference) => {
+                let areas: [calc_value.GridArea] = reference.areas()
+                if areas.len() == 1u64 && areas[0u64].cell_count() == 1u64 {
+                    let read_v: calc_value.CalcValue = match value_of(run.request, reference)? {
+                        .Ok(v) => v
+                        .Err(f) => return .Err(f)
+                    }
+                    newer_toolpak_error(read_v) == .Some(code)
+                } else {
+                    newer_toolpak_error(arguments[ai]) == .Some(code)
+                }
+            }
+            .None => newer_toolpak_error(arguments[ai]) == .Some(code)
+        }
+        if matched {
+            single = true
+        }
+        ai = ai + 1u64
+    }
+    let stays: bool = if name == "IMSUM" || name == "IMPRODUCT" {
+        false
+    } else if name == "XIRR" {
+        !single
+    } else {
+        single
+    }
+    if stays {
+        .Ok(move value)
+    } else {
+        .Ok(calc_value.CalcValue.error(.Value))
     }
 }
 
@@ -4707,7 +5075,7 @@ priv fn EvalRun.eager_given(
     let (prev_ref, prev_res, prev_rt): (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) =
         FmlBridgeControl.begin_call(ReferenceCatalog.is_present())
     let eval_args: EvaluatedArguments = EvaluatedArguments.from_slice(arguments)
-    let env: calc_func.EvalEnv = run.new_eval_env(run.active_float_status())
+    let env: calc_func.EvalEnv = run.new_eval_env_for(target, run.active_float_status())
     let raw_res: Result<Option<calc_value.CalcValue>, calc_func.FunctionFault> = provide {
         calc_func.CallableInvoker.Null,
     } {
@@ -4775,7 +5143,7 @@ priv fn EvalRun.eager_with_callables(
     calc_func.CubeProvider,
 } fails { EvalWait } {
     let initial_fs: calc_soft87.FloatStatus = run.active_float_status()
-    let env: calc_func.EvalEnv = run.new_eval_env(initial_fs)
+    let env: calc_func.EvalEnv = run.new_eval_env_for(target, initial_fs)
     let eval_args: EvaluatedArguments = EvaluatedArguments.from_slice(arguments)
     let (prev_ref, prev_res, prev_rt): (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) =
         FmlBridgeControl.begin_call(false)
@@ -5253,7 +5621,7 @@ priv fn EvalRun.lifted_elements(
     let ranges: Vec<RangeTurn> = []
     let i: u64 = 0u64
     while i < arguments_in.len() {
-        if is_lifted(target, form, i, arguments_in[i])
+        if run.is_lifted_arg(target, i, arguments_in[i])
             || (is_refused && is_lifted_when_refused(target, form, i, arguments_in[i]))
         {
             lifted.push(i)
@@ -5458,6 +5826,24 @@ priv fn EvalRun.lifted_elements(
             }
             match short {
                 .Some(s_idx) => {
+                    // ROUNDUP and ROUNDDOWN read a text number before they miss its digits.
+                    if s_idx == 1u64
+                        && (sp == "ROUNDUP" || sp == "ROUNDDOWN")
+                        && (element[0u64].as_text() is .Some(_))
+                    {
+                        element[1u64] = calc_value.CalcValue.number(0.0)
+                        match run.eager(instance, target, element.view_of(), synthetic)? {
+                            .Ok(read) => {
+                                if read.as_error() is .Some(_) {
+                                    cells.push(read.clone())
+                                    col = col + 1u64
+                                    continue
+                                }
+                            }
+                            .Err(.Function { fault: .NotImplemented { .. } }) => {}
+                            .Err(fault) => return .Err(fault.clone())
+                        }
+                    }
                     cells.push(padded(target, element.view_of(), s_idx))
                     col = col + 1u64
                     continue
@@ -5579,7 +5965,7 @@ priv fn EvalRun.element_result_flag(
                 } else {
                     calc_value.CalcValue.error(.Value)
                 }
-            } else if sp == "XLOOKUP" || (sp == "INDEX" && !first_is_ref_array) {
+            } else if !run.keeps_references && (sp == "XLOOKUP" || (sp == "INDEX" && !first_is_ref_array)) {
                 let cell: calc_value.CellKey = reference.areas()[0u64].first()
                 match value_of(run.request, calc_value.ReferenceLike.cell(cell))? {
                     .Ok(v) => v
@@ -5676,7 +6062,7 @@ priv fn EvalRun.lazy_once(
     let (prev_ref, prev_res, prev_rt): (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) =
         FmlBridgeControl.begin_call(false)
     let eval_args: EvaluatedArguments = EvaluatedArguments.from_slice(supplied_args.view_of())
-    let env: calc_func.EvalEnv = run.new_eval_env(run.active_float_status())
+    let env: calc_func.EvalEnv = run.new_eval_env_for(target, run.active_float_status())
     let raw_res: Result<calc_value.CalcValue, calc_func.FunctionFault> = provide {
         calc_func.CallableInvoker.Null,
     } {
@@ -5767,10 +6153,18 @@ priv fn EvalRun.lazy_finish(
         false
     }
     // A range that takes the place of one error keeps its blank cells: with B1 blank and 4 in B2,
-    // `=COUNT(IFNA(A1,B1:B2))` is 1 and its COUNTA 2 (Excel 16.0.20729, ms-emptybranch-count,
-    // -stats, -shapes and -matrix). Beside an array of values each is a 0. A reference that a
-    // LAMBDA gives stays one.
-    if run.arena.lazies[lid].range_fallback && !first_lifted {
+    // `=COUNT(IFNA(A1,B1:B2))` is 1 and its COUNTA 2. Beside an array of values each is a 0.
+    // An array that takes its place keeps them too: `=ARRAYTOTEXT(IFERROR(NA(),VSTACK(A1:A2)),1)`.
+    let array_fallback: bool = fallback
+        && run.arena.lazies[lid].values.len() > 1u64
+        && match run.arena.lazies[lid].values[1u64] {
+            .Some(v1) => !v1.is_callable() && match v1.as_array() {
+                .Some(arr) => !arr.is_boxed() && !arr.is_over_box() && !arr.is_value_boxed()
+                .None => false
+            }
+            .None => false
+        }
+    if (run.arena.lazies[lid].range_fallback || array_fallback) && !first_lifted {
         let fb_val: calc_value.CalcValue = match std.mem.take<Option<calc_value.CalcValue>>(
             mut run.arena.lazies[lid].values[1u64],
         ) {
@@ -5849,7 +6243,7 @@ priv fn EvalRun.lazy_finish(
     }
     let (prev_ref, prev_res, prev_rt): (Option<BridgeRefusal>, Vec<calc_value.GridArea>, bool) =
         FmlBridgeControl.begin_call(false)
-    let env: calc_func.EvalEnv = run.new_eval_env(run.active_float_status())
+    let env: calc_func.EvalEnv = run.new_eval_env_for(target, run.active_float_status())
     let raw_res: Result<calc_value.CalcValue, calc_func.FunctionFault> = provide {
         calc_func.CallableInvoker.Null,
     } {
@@ -5872,11 +6266,12 @@ priv fn EvalRun.lazy_finish(
             .Ok(v) => v
             .Err(f) => return .Err(f)
         }
-    let z_val: calc_value.CalcValue = zero_if_array_blanks(target, move raw_val)
+    // A whole array that IF gives keeps its blank cells, which a cell shows as 0 (w111typed-00016):
+    // `=ISBLANK(IF(TRUE,VSTACK(A1),0))` is TRUE and `=COUNT(..)` of it 0.
     let h_val: calc_value.CalcValue = if fallback {
-        fallback_handed_on(move z_val)
+        fallback_handed_on(move raw_val)
     } else {
-        handed_on(move z_val)
+        handed_on(move raw_val)
     }
     run.scratch.stack.push(h_val.worked_out())
     .Ok(.Pushed)
@@ -6872,10 +7267,101 @@ priv fn one_number(value: calc_value.CalcValue) -> Option<f64> {
     value.as_number()
 }
 
+/// The array of more than one element that `value` is.
+priv fn several_array(value: calc_value.CalcValue) -> Option<calc_value.CalcArray> {
+    if value.is_callable() {
+        return .None
+    }
+    match value.as_array() {
+        .Some(arr) => if !arr.is_boxed() && arr.cell_count() > 1u64 { .Some(arr.to_owned()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Whether `number` can be what near-zero adjustment takes away: at least 2^50 below an operand it was subtracted
+/// from, it is a small multiple of that operand's last bit, so it has no more than four significant bits.
+priv fn may_be_left_over(number: f64) -> bool {
+    number != 0.0 && (std.f64.to_bits(number) & ((1u64 << 49u64) - 1u64)) == 0u64
+}
+
+/// The array a final `+` or `-` gives, each element adjusted near zero beside its own left operand as a number would
+/// be. `left` is the left operand's negation. `.None` when no element changes.
+priv fn adjusted_array(
+    array: calc_value.CalcArray,
+    left: calc_value.CalcValue,
+) -> Option<calc_value.CalcArray> {
+    let columns: u64 = array.shape().cols
+    let left_arr: Option<calc_value.CalcArray> = if left.is_callable() {
+        .None
+    } else {
+        match left.as_array() {
+            .Some(a) => .Some(a.to_owned())
+            .None => .None
+        }
+    }
+    let left_num: Option<f64> = left.as_number()
+    let orig: [calc_value.CalcValue] = array.cells_view()
+    let changed: bool = false
+    let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(orig.len())
+    let at: u64 = 0u64
+    while at < orig.len() {
+        let cell_v: view calc_value.CalcValue = orig[at]
+        let adj_opt: Option<f64> = match cell_v.as_number() {
+            .Some(result) => {
+                if may_be_left_over(result) {
+                    let op_opt: Option<f64> = match left_arr {
+                        .Some(la) => {
+                            let sh: calc_value.ArrayShape = la.shape()
+                            let r: u64 = if sh.rows == 1u64 { 0u64 } else { at / columns }
+                            let c: u64 = if sh.cols == 1u64 { 0u64 } else { at % columns }
+                            match la.get(r, c) {
+                                .Some(lv) => lv.as_number()
+                                .None => .None
+                            }
+                        }
+                        .None => left_num
+                    }
+                    match op_opt {
+                        .Some(op_val) => {
+                            let adj: f64 = calc_soft87.adjust_final_sum(op_val, result)
+                            if adj != result { .Some(adj) } else { .None }
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        match adj_opt {
+            .Some(adj) => {
+                changed = true
+                cells.push(calc_value.CalcValue.number(adj))
+            }
+            .None => cells.push(cell_v.to_owned())
+        }
+        at = at + 1u64
+    }
+    if changed { array.with_cells(move cells) } else { .None }
+}
+
 /// Root-only final infix `+`/`-` near-zero check (`run.rs:4133-4160`).
 priv fn EvalRun.near_zero_check(mut run: EvalRun) -> Result<(), EvalFault> {
     let base: u64 = run.scratch.stack.len() - 5u64
     let val: calc_value.CalcValue = run.scratch.stack[base + 2u64].clone()
+    match several_array(val) {
+        .Some(arr) => {
+            let adjusted: calc_value.CalcValue = match adjusted_array(arr, run.scratch.stack[base + 3u64]) {
+                .Some(a) => calc_value.CalcValue.array(move a)
+                .None => move val
+            }
+            run.scratch.stack.truncate(base)
+            run.scratch.stack.push(move adjusted)
+            return .Ok(())
+        }
+        .None => {}
+    }
     let out: calc_value.CalcValue = match one_number(val) {
         .Some(result) => {
             if result == 0.0 {
@@ -6951,6 +7437,29 @@ priv layer TestSheetRead(state: view std.sync.Mutex<TestSheetState>): SheetRead 
         }
         if is_cold {
             fail EvalWait { target: at }
+        }
+        match val_opt {
+            .Some(v) => .Value { value: move v }
+            .None => .Blank
+        }
+    }
+
+    fn read_unfiled(request: ReadRequest, at: calc_value.CellKey) -> CellReadOutcome {
+        let _req: ReadRequest = request
+        let (is_cold, val_opt): (bool, Option<calc_value.CalcValue>) = std.sync.Mutex.with(state) { mut st =>
+            if st.cold.contains(at) {
+                (true, .None)
+            } else {
+                let got: Option<calc_value.CalcValue> = try {
+                    .Some(st.cells.get(at)?.clone())
+                } catch {
+                    std.NotFound => .None
+                }
+                (false, move got)
+            }
+        }
+        if is_cold {
+            return .Missing
         }
         match val_opt {
             .Some(v) => .Value { value: move v }
@@ -7087,7 +7596,7 @@ priv layer TestSheetRead(state: view std.sync.Mutex<TestSheetState>): SheetRead 
     fn search_line(_request: ReadRequest, _area: calc_value.GridArea, _key: calc_func.ExactLookupKey, _from_end: bool) -> Option<LineSearch> { .None }
     fn shared_sum(_request: ReadRequest, _area: calc_value.GridArea) -> Option<AreaSum> { .None }
     fn keep_sum(_area: calc_value.GridArea, _sum: AreaSum) {}
-    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> { .None }
+    fn holds_a_cell(_area: calc_value.GridArea) -> Option<bool> { .None }
     fn can_reuse_reads() -> bool { true }
     fn pending_producer(at: calc_value.CellKey) -> bool {
         std.sync.Mutex.with(state) { mut st => st.cold.contains(at) }

@@ -674,9 +674,9 @@ pub fn build_fn4_host(
 
     // Batch-enter dynamic formulas first; if batch fails due to an entry-rejected formula, fall back per cell.
     if !dynamic_entries.is_empty() {
-        let batch: Vec<(GridArea, String)> = dynamic_entries
+        let batch = dynamic_entries
             .iter()
-            .map(|(_, k, t)| (GridArea::cell(*k), t.clone()))
+            .map(|(_, k, t)| (GridArea::cell(*k), t.clone().into()))
             .collect();
         if session
             .dispatch(SkinIntent::EnterEntries {
@@ -689,7 +689,7 @@ pub fn build_fn4_host(
         {
             for (addr, key, text) in dynamic_entries {
                 let receipt = session.dispatch(SkinIntent::EnterEntries {
-                    entries: vec![(GridArea::cell(key), text)],
+                    entries: vec![(GridArea::cell(key), text.into())],
                     form: FormulaForm::Dynamic,
                     regional: false,
                 });
@@ -701,9 +701,9 @@ pub fn build_fn4_host(
     }
 
     if !legacy_entries.is_empty() {
-        let batch: Vec<(GridArea, String)> = legacy_entries
+        let batch = legacy_entries
             .iter()
-            .map(|(_, k, t)| (GridArea::cell(*k), t.clone()))
+            .map(|(_, k, t)| (GridArea::cell(*k), t.clone().into()))
             .collect();
         if session
             .dispatch(SkinIntent::EnterEntries {
@@ -716,7 +716,7 @@ pub fn build_fn4_host(
         {
             for (addr, key, text) in legacy_entries {
                 let receipt = session.dispatch(SkinIntent::EnterEntries {
-                    entries: vec![(GridArea::cell(key), text)],
+                    entries: vec![(GridArea::cell(key), text.into())],
                     form: FormulaForm::Legacy,
                     regional: false,
                 });

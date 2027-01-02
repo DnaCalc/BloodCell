@@ -1,13 +1,13 @@
 # `pkg/calc_doc_model` (+ `calc_engine` Rewire & `calc_catalogue` Alignment) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Implemented (C2-1) — Critic-Approved & Verified (Campaign 2, Chunk C2-1)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, pinned for Chunks C2-0..C2-4)
-- **Blood Toolchain:** `v0.0.27` (`#b574eb11`, store vintage `#b6a0044a`)
+- **Status:** Implemented (C2-1) & Verified Synced at `a9b172f4` (Work Area 1b Wave S1a **M1–M11**)
+- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, synced from `df269046`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **Companion Pre-Code Audit:** [`docs/design/calc_doc_model-audit.md`](calc_doc_model-audit.md)
 - **Diff Commands for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-doc-model/ \
     crates/calc-value/src/address.rs \
     crates/calc-doc/tests/acceptance.rs \
@@ -159,3 +159,12 @@ Mirrors `tools/parity-driver-rust/src/c2_doc_model.rs:1-235` bit-for-bit in `too
 | `&dyn FormulaRewriter` | Pure Blood `service FormulaRewriter default Unchanged` (`structural.blood`) + `ModelRoot.apply_structural(r, batch, issue_sheet: () -> SheetId) -> ModelRoot needs { FormulaRewriter } fails { ApplyError }` | Live engine provides `layer LiveFormulaRewriter: calc_doc_model.FormulaRewriter` in `pkg/calc_engine/structural.blood`. |
 | `ModelRoot::apply` only (CoW via `Arc`) + `BTreeMap` pages | Both immutable `ModelRoot.apply` AND zero-alloc `ModelRoot.apply_in_place` + arena-indexed `SheetPages` (`page_index: std.BTreeMap<u32, u32>` + `pages: Vec<CellPage>`) + `CellPage.set_existing_in_place` | Keep `apply` and `apply_in_place` behaviorally identical; never call `BTreeMap.remove`+`insert` on the in-place path so all 6 `@budget(max_heap_allocs: 0)` Campaign 1 probes remain green. |
 | `crates/calc-catalogue` separate crate | Retained in `pkg/calc_func` for Campaign 2 (`0` Campaign 1 churn) | Sync `calc-catalogue` changes into `pkg/calc_func/catalogue_*.blood` as documented in `docs/design/calc_func-map.md`. |
+
+---
+
+## 4. Work Area 1b Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+- **M1 (`serial.blood` [NEW]):** `Serial` (`Copy`, `Show`, `Default` via `std.sync.next_unique_id()`, custom transparent `Eq` → `true` & `Hash` → `0u64`); added `serial: Serial` to `ConditionalRuleSource`, `ReviewNote`, `WorksheetScenario` + `BTreeSet<u32>` deduplication in `Definitions.with_conditional_rules`.
+- **M2–M3 (`filter.blood`, `definitions.blood`, `structural.blood`):** Added `SortedLook`, `SortedKey` (`values`, `in_files`, `format`, `map_format`), upgraded `AutoFilter.sorted` & `Table.sorted` to `Vec<SortedKey>`, added `AutoFilter.{taken_in, given_area, map_formats}` and structural `taken_in` recomputation.
+- **M4–M6 (`definitions.blood`, `name_table.blood`, `structural.blood`):** Added `LeftOutOfSubtotals` + `ExternalSheet.{unsupported, left_out}`, folder-aware `Definitions.external_file_names()`, `UNNUMBERED`, `Table.{column_key, column_place}`, `DataTable.input_cells()`, `Definitions.{bands_hidden, with_names_of}`, and `NameTable.version()`.
+- **M7–M11 (`chart.blood`, `drawing.blood`, `root.blood`, `view_part.blood`, `structural.blood`):** Added `label_field_mark`/`label_field_of`/`label_with_fields`, `Chart.followed_edits`, `Shape.{text_link_now, rewrite_current_text_links}`, `ModelRoot.array_containing` dynamic-cell filter + `ModelRoot.area_holds_a_cell`, `ViewPart.{with_table_gone, following_charts, without_gone_tables}` + whole-band `vp_cells_of`, and sheet-rename rewrites for `FormControl.{link, range}` & `SparklineGroup.{data, dates}`.

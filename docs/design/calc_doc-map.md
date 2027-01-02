@@ -1,17 +1,17 @@
 # `pkg/calc_doc` (Chunk C2-2 & Chunk C2-3 + C2-4 Roadmap) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Chunk C2-2 Critic-Approved & Shipped (`critic_c2_2_audit_v3`, commit `595a27c`); **Chunk C2-3 70-File Sync Map Ready for Critic Review** (C2-4 placeholder in §5.2)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, pinned for Chunks C2-0..C2-4; never modified)
-- **Blood Toolchain:** `v0.0.27` (`#b574eb11`, store vintage `#b6a0044a`)
+- **Status:** Chunk C2-2 & C2-3 Shipped & Verified Synced at `a9b172f4` (Work Area 1b Wave S2 **D1–D15**; C2-4 `xlsb/`/`xls/` + **D16** next in Work Area 2)
+- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, synced from `df269046`; never modified)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **Companion Pre-Code Audit:** [`docs/design/calc_doc-audit.md`](calc_doc-audit.md)
 - **Total Upstream Accounting:** `184 / 184` Rust `src/**/*.rs` files (`105,868` LOC, `171` unit tests verified live: `66` C2-2 + `56` C2-3 + `49` C2-4) + `4 / 4` embedded runtime assets (`95,156` B) + `32` test/support files (`29,758` LOC, `362` integration tests):
-  - **Chunk C2-2 (Shipped `595a27c`):** `66` `.rs` files (`31,326` LOC, `66` unit tests + `4` hoisted from C2-3 `save/{text,reader}.rs`) + `4` assets + hoisted Wave 1/2 helpers + `9` integration test suites + C2-2 `acceptance` subset + NIST FIPS-197 AES vectors + `115`-row `doc-open` differential parity
-  - **Chunk C2-3 (§5.1 Complete):** `70` `.rs` files (`44,870` LOC, `56` unit tests = `4` already in C2-2 + `52` new) + deferred C2-3 hooks (`load.blood`, `load_page_setup.blood`, `custom_views.blood`, `lib.blood`, `source.blood`) + `14` integration suites + `108`-row `doc-roundtrip` (`--formats xlsx,xlsm`) differential parity
-  - **Chunk C2-4 (Placeholder §5.2):** `48` `.rs` files (`29,672` LOC, `49` unit tests)
+  - **Chunk C2-2 (Shipped `595a27c`, synced to `a9b172f4`):** `66` `.rs` files + `4` assets + hoisted Wave 1/2 helpers + `9` integration test suites + C2-2 `acceptance` subset + NIST FIPS-197 AES vectors + `115`-row `doc-open` differential parity
+  - **Chunk C2-3 (Shipped `68322b5`, synced to `a9b172f4`):** `70` `.rs` files + deferred C2-3 hooks + `14` integration suites + `108`-row `doc-roundtrip` (`--formats xlsx,xlsm`) differential parity
+  - **Chunk C2-4 (Work Area 2, §5.2):** `48` `.rs` files (`29,672` LOC, `49` unit tests) + **D16** XLSB SST blanking
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-doc/
   ```
 
@@ -317,3 +317,12 @@ Every worker in a wave owns a strictly disjoint file set. `blood check --all-err
 | `std::path::{Path, PathBuf}` in `save/relocate.rs` | Pure lexical `str` path math in `save_relocate.blood` | Keep `SaveRelocation` 100% pure (`caps: []`, zero `std.sys.Fs`), handling both `/` and `\` / Windows drive prefixes lexically. |
 | Rust `format!("{:?}", enum)` in `c2_doc.rs` (`OpenError`, `LoadError`, `SaveRefusal`, `WriteError`) | Explicit `rust_debug_*` helpers in `tools/parity_driver/{doc_open,doc_roundtrip}.blood` | Never pass Blood `@derive(Show)` output into `canonical_workbook_digest` or error tags (Blood includes type prefix). |
 | Rust `format!("{value}")` / `format!("{value:e}")` (`save/text.rs:107-121`) | `std.text.push_f64_shortest_compact` + explicit `[1e-5, 1e15)` positional vs uppercase `E+`/`E-` scientific conversion (`xml_text.blood`) | Never use `Show for f64` (`push_f64_shortest`, which appends `.0` to integers) in XML `<v>` serialization; explicitly convert positional outputs like `9007199254740992` to `9.007199254740992E+15` when `|v| >= 1e15` or `0 < |v| < 1e-5` and any scientific output to positional when `1e-5 <= |v| < 1e15` (verified by all 3 `save/text.rs` unit tests). |
+
+---
+
+## 7. Work Area 1b Wave S2 Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+- **D1–D2 (`book_settings.blood`, `load_drawing.blood`, `save_controls.blood`, `drawing_save_tests.blood`):** Balanced nested `brackets()` scanner in `book_numbers` (`'`/`&apos;` escapes, 8 `names_book` assertions); VML caption whitespace fidelity (`KEPT_SPACE = '\u{1f}'`, `mso-spacerun:yes`, ASCII-only trim/split preserving Unicode spaces + 2 ported `drawing_layer.rs` tests).
+- **D3–D4 (`load_chart*.blood`, `save_chart*.blood`):** Chart bundle (`followed_edits`, `label_field_mark`/`label_field_of`, theme `chart_colour_known`, `paint.dash`/`dropLines`/`hiLowLines`/data-table cleanup, `same_points` `data.numeric` & spilled `source.values`, `Shape.text_link_now` in `scs_rewritable` & `with_current_links`).
+- **D5–D8 (`load_{filter,tables,sheet,external,review,scenario,conditional}.blood`, `save_{filter,tables,template_merge,external_links,book_settings,conditional,conditional_bars}.blood`, `session_look.blood`):** Rich `SortedKey` & `taken_in` load/validate/save (`caseSensitive`, `sortBy`, `dxfId`, `iconSet`/`iconId`, `customList` `_xHHHH_`, `dc:visibility taken`, `_xlnm._FilterDatabase`), `last_row` spill guard, `ExternalSheet.{unsupported, left_out}` + `save_external_links` `with_names`/`#N/A` + `sbs_leave_links_out`, fresh `Serial.new()` on loaded/copied notes, scenarios, and conditional rules.
+- **D9–D15 (`load.blood`, `load_sheet_names.blood`, `save_{author,types,controls_edit,file_form,strings,sheet,structural}.blood`, `save.blood`, `session.blood`, `edit.blood`, `vba_write_tests.blood`, `{session_preserved,acceptance_save,d1_save}_tests.blood`):** `all_controls_read`/`controls_follow`/`without_control_cells`, `ControlCells` + `ActiveXPlace`, `name_meant` & `file_form_on_sheet`, unreferenced `<si>` blanking (`SharedStrings.changed`/`rewrite`, `the_items_that_cells_show`), formula `vm` preservation on matching cached error (`an_edit_elsewhere_leaves_the_reasons_of_errors`), `shifted(sheet)` & `model` passed to `structural_moved_{sparklines,controls}`, `SaveFormat.from_spreadsheet`, `VwtWorkbookLiteralSheet` `SheetRead` update. **D16** (`xlsb/back/mod.rs` SST blanking) deferred cleanly to Work Area 2 Chunk C2-4.

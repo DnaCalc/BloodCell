@@ -58,11 +58,14 @@ pub fn build_callable_table(fns: [DefinedFn]) -> Result<calc_fml.CallableTable, 
 
 /// Invokes a C `dna_function` callback registered in `fns[host_token]` using an ephemeral
 /// `CallContextBox` (`CALL_CTX_KEY`) and `DnaFuncCb`.
+/// Frees any `DnaTable` texts allocated via `dna_convert(..., DNA_TEXT, ...)` upon callback return.
 /// Returns `#VALUE!` (`2015`) if the callback does not call `dna_answer`.
 /// Shared with Wave B1c (`workbook.blood`).
 pub fn invoke_c_udf(
     fns: [DefinedFn],
     host_token: u64,
+    engine_slot_handle: u64,
+    date_1904: bool,
     arguments: [calc_value.CalcValue],
 ) -> Result<calc_value.CalcValue, str> needs { std.Unsafe, CAlloc, DnaFuncCb } {
     if host_token >= fns.len() {
@@ -100,7 +103,12 @@ pub fn invoke_c_udf(
 
     // Allocate ephemeral `CallContextBox` strictly around the callback.
     let ctx_handle: u64 = match std.hot.try_box_new_shared_with_key<CallContextBox>(
-        CallContextBox { answer: .None },
+        CallContextBox {
+            answer: .None,
+            engine_slot_handle,
+            date_1904,
+            texts: [],
+        },
         CALL_CTX_KEY,
     ) {
         .Ok(h) => h
@@ -127,6 +135,11 @@ pub fn invoke_c_udf(
                 let (lease, box_val): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
                     std.hot.box_open<CallContextBox>(move ticket)
                 std.hot.box_retire<CallContextBox>(move lease)
+                let ti: u64 = 0u64
+                while ti < box_val.texts.len() {
+                    free_c_table(.Some(box_val.texts[ti]))
+                    ti = ti + 1u64
+                }
                 box_val.answer
             }
             .Invalid | .Busy => .None
@@ -142,6 +155,8 @@ pub fn invoke_c_udf(
 /// (matching Rust `UserFunction::call_with_context` -> `argument_values_of` -> `values_of`).
 priv struct FormulaUdfFrame {
     pub fns: Vec<DefinedFn>
+    pub engine_slot_handle: u64
+    pub date_1904: bool
     pub sheets: Vec<(str, calc_value.SheetId)>
     pub inputs: Map<calc_value.CellKey, calc_value.CalcValue>
     pub others_empty: bool
@@ -253,6 +268,8 @@ priv fn deref_formula_udf_argument(
 pub service ActiveUdfTable {
     fn push_frame(
         fns: [DefinedFn],
+        engine_slot_handle: u64,
+        date_1904: bool,
         move sheets: Vec<(str, calc_value.SheetId)>,
         move inputs: Map<calc_value.CellKey, calc_value.CalcValue>,
         others_empty: bool,
@@ -273,6 +290,8 @@ pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable ne
 
     fn push_frame(
         fns: [DefinedFn],
+        engine_slot_handle: u64,
+        date_1904: bool,
         move sheets: Vec<(str, calc_value.SheetId)>,
         move inputs: Map<calc_value.CellKey, calc_value.CalcValue>,
         others_empty: bool,
@@ -286,6 +305,8 @@ pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable ne
         std.sync.Shared.with_mutex(frames) { mut st =>
             st.push(FormulaUdfFrame {
                 fns: move snap,
+                engine_slot_handle,
+                date_1904,
                 sheets: move sheets,
                 inputs: move inputs,
                 others_empty,
@@ -311,7 +332,7 @@ pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable ne
         spec: calc_fml.UserFunctionSpec,
         arguments: [calc_value.CalcValue],
     ) -> Result<calc_value.CalcValue, str> {
-        let pair: (Vec<DefinedFn>, Result<Vec<calc_value.CalcValue>, str>) =
+        let quad: (Vec<DefinedFn>, u64, bool, Result<Vec<calc_value.CalcValue>, str>) =
             std.sync.Shared.with_mutex(frames) { mut st =>
                 if st.is_empty() {
                     let raw_args: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
@@ -320,9 +341,11 @@ pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable ne
                         raw_args.push(arguments[i].clone())
                         i = i + 1u64
                     }
-                    ([], .Ok(move raw_args))
+                    ([], 0u64, false, .Ok(move raw_args))
                 } else {
                     let top_idx: u64 = st.len() - 1u64
+                    let eng_h: u64 = st[top_idx].engine_slot_handle
+                    let d1904: bool = st[top_idx].date_1904
                     let out_fns: Vec<DefinedFn> = Vec.with_capacity(st[top_idx].fns.len())
                     let fi: u64 = 0u64
                     while fi < st[top_idx].fns.len() {
@@ -358,14 +381,14 @@ pub layer CDefinedUserFunctionHost: calc_fml.UserFunctionHost, ActiveUdfTable ne
                         .Some(why) => .Err(why)
                         .None => .Ok(move resolved)
                     }
-                    (move out_fns, move res_args)
+                    (move out_fns, eng_h, d1904, move res_args)
                 }
             }
-        let resolved_args: Vec<calc_value.CalcValue> = match pair.1 {
+        let resolved_args: Vec<calc_value.CalcValue> = match quad.3 {
             .Ok(v) => move v
             .Err(why) => return .Err(why)
         }
-        invoke_c_udf(pair.0.view_of(), spec.host_token, resolved_args.view_of())
+        invoke_c_udf(quad.0.view_of(), spec.host_token, quad.1, quad.2, resolved_args.view_of())
     }
     fn start(
         _handle: calc_func.UserCallableIdentity,
@@ -394,6 +417,14 @@ pub struct FormulaSlot {
     pub inner_handle: u64
 }
 
+/// One calculation of a formula cached in `FormulaInner.last` (`FFI5`),
+/// reused by `dna_formula_steps` and `dna_formula_reads` until invalidated.
+pub struct FormulaRan {
+    pub value: calc_value.CalcValue
+    pub nodes: calc_fml.RecordedNodes
+    pub reads: Vec<str>
+}
+
 /// Standalone Level-0 formula session stored in its own independent `std.hot` box.
 pub struct FormulaInner {
     pub sheets: Vec<(str, calc_value.SheetId)>
@@ -407,6 +438,7 @@ pub struct FormulaInner {
     pub functions: calc_fml.CallableTable
     pub compiled: Map<str, (calc_value.CellKey, calc_fml.CompiledPlan)>
     pub scratch: calc_fml.EvalScratch
+    pub last: Option<FormulaRan>
 }
 
 priv const FORMULA_SLOT_KEY: std.hot.BoxKey<FormulaSlot> = std.hot.box_key<FormulaSlot>()
@@ -491,6 +523,7 @@ pub fn sync_formula_functions(h: u64, fns: [DefinedFn]) -> Result<(), str> needs
             inner.defined_fns = move copied
             inner.functions = move table
             inner.compiled.clear()
+            inner.last = .None
             std.hot.box_restore<FormulaInner>(move ilease, move inner)
             .Ok(())
         }
@@ -789,6 +822,22 @@ priv layer FormulaSheetReader(
         }
     }
 
+    fn read_unfiled(
+        _request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome {
+        try {
+            let v: calc_value.CalcValue = inputs.get(at)?
+            if v.is_empty() {
+                .Blank
+            } else {
+                .Value { value: move v }
+            }
+        } catch {
+            std.NotFound => if others_empty { .Blank } else { .Missing }
+        }
+    }
+
     fn read_area(
         _request: calc_fml.ReadRequest,
         area: calc_value.GridArea,
@@ -928,7 +977,7 @@ priv layer FormulaSheetReader(
         .None
     }
     fn keep_sum(_area: calc_value.GridArea, _sum: calc_fml.AreaSum) {}
-    fn rows_hold_a_cell(_sheet: calc_value.SheetId, _first_row: u32, _last_row: u32) -> Option<bool> {
+    fn holds_a_cell(_area: calc_value.GridArea) -> Option<bool> {
         .None
     }
     fn subtotal_exclusions(area: calc_value.GridArea) -> Option<calc_func.SubtotalExclusions> {
@@ -1023,6 +1072,8 @@ priv layer FormulaHostFacts(
     fn application_facts() -> Option<calc_func.ApplicationFacts> { .None }
     fn open_worksheets() -> Option<u32> { .None }
     fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind { .NoConnection }
+    fn calculated_each_time() {}
+    fn rows_were_hidden(_sheet: calc_value.SheetId, _first: u32, _last: u32) -> bool { false }
 }
 
 priv layer FormulaRandom(header_ptr: u64): calc_func.RandomSource needs { HdrShim } {
@@ -1144,6 +1195,7 @@ priv fn session_compile_text(
 
 priv fn session_eval_inner(
     mut inner: FormulaInner,
+    engine_slot_handle: u64,
     header_ptr: u64,
     formula: str,
     tracing: bool,
@@ -1243,8 +1295,11 @@ priv fn session_eval_inner(
         }
     }
 
+    let udf_date_1904: bool = HdrShim.engine_date_1904(header_ptr) != 0u32
     ActiveUdfTable.push_frame(
         inner.defined_fns.view_of(),
+        engine_slot_handle,
+        udf_date_1904,
         move udf_sheets,
         move udf_inputs,
         inner.others_empty,
@@ -1346,6 +1401,7 @@ priv fn session_eval_inner(
 /// Evaluates `formula` under the engine's selected 3-way lexical `Fpu` layer (B2-7).
 priv fn session_calculate_text(
     mut inner: FormulaInner,
+    engine_slot_handle: u64,
     header_ptr: u64,
     formula: str,
     tracing: bool,
@@ -1361,17 +1417,92 @@ priv fn session_calculate_text(
     let resolved_proc: u32 = HdrShim.engine_processor(header_ptr)
     if resolved_proc == DNA_PROCESSOR_INTEL {
         provide { calc_soft87.SoftIntelFpu } {
-            session_eval_inner(mut inner, header_ptr, formula, tracing)
+            session_eval_inner(mut inner, engine_slot_handle, header_ptr, formula, tracing)
         }
     } else if resolved_proc == DNA_PROCESSOR_THIS {
         provide { calc_x87_hw.HardFpu } {
-            session_eval_inner(mut inner, header_ptr, formula, tracing)
+            session_eval_inner(mut inner, engine_slot_handle, header_ptr, formula, tracing)
         }
     } else {
         provide { calc_soft87.SoftAmdFpu } {
-            session_eval_inner(mut inner, header_ptr, formula, tracing)
+            session_eval_inner(mut inner, engine_slot_handle, header_ptr, formula, tracing)
         }
     }
+}
+
+/// Calculates `inner.formula` with tracing enabled and caches the `FormulaRan` in `inner.last` (`FFI5`).
+priv fn session_run_and_cache(
+    fslot: FormulaSlot,
+    mut inner: FormulaInner,
+) -> Result<(), DnaFault> needs {
+    std.Unsafe,
+    std.sys.Clock,
+    calc_x87_hw.X87Shim,
+    HdrShim,
+    CAlloc,
+    calc_fml.UserFunctionHost,
+    ActiveUdfTable,
+} {
+    inner.last = .None
+    let text: str = inner.formula.clone()
+    let calc: FormulaCalcResult =
+        session_calculate_text(mut inner, fslot.engine_slot_handle, fslot.engine_header_ptr, text, true)
+    let val: calc_value.CalcValue = match calc_result_answer(inner.sheets.view_of(), calc) {
+        .Ok(v) => v
+        .Err(fault) => return .Err(fault)
+    }
+    let seen: Vec<calc_value.GridArea> = []
+    let reads: Vec<str> = []
+    let i: u64 = 0u64
+    while i < calc.reads.len() {
+        let area: calc_value.GridArea = calc.reads[i]
+        let already: bool = false
+        let j: u64 = 0u64
+        while j < seen.len() {
+            if seen[j] == area {
+                already = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !already {
+            seen.push(area)
+            reads.push(display_area_with(
+                sheet_name_of_list(inner.sheets.view_of(), area.sheet()),
+                area,
+            ))
+        }
+        i = i + 1u64
+    }
+    let nodes: calc_fml.RecordedNodes = calc.recorded ?? calc_fml.RecordedNodes {
+        nodes: [],
+        truncated: false,
+    }
+    inner.last = .Some(FormulaRan {
+        value: move val,
+        nodes: move nodes,
+        reads: move reads,
+    })
+    .Ok(())
+}
+
+/// Ensures `inner.last` is populated, reusing the last calculation if no mutator cleared it (`FFI5`).
+priv fn session_ensure_ran(
+    fslot: FormulaSlot,
+    mut inner: FormulaInner,
+) -> Result<(), DnaFault> needs {
+    std.Unsafe,
+    std.sys.Clock,
+    calc_x87_hw.X87Shim,
+    HdrShim,
+    CAlloc,
+    calc_fml.UserFunctionHost,
+    ActiveUdfTable,
+} {
+    if inner.last is .Some(_) {
+        return .Ok(())
+    }
+    session_run_and_cache(fslot, mut inner)
 }
 
 /// Extracts the calculated value or classifies the first diagnostic (`session.rs:112-128`).
@@ -1494,6 +1625,7 @@ pub fn dna_formula_new_impl(
             functions: move table,
             compiled: Map.new(),
             scratch: calc_fml.EvalScratch.new(),
+            last: .None,
         }
         let inner_handle: u64 = match std.hot.try_box_new_shared_with_key<FormulaInner>(
             move inner,
@@ -1569,6 +1701,7 @@ pub fn dna_formula_text_impl(
     text_opt: Option<std.ffi.Ptr<u16>>,
 ) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
     on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        inner.last = .None
         let new_text: str = match read_api_text(text_opt) {
             .Ok(s) => s
             .Err(f) => return .Err(f)
@@ -1583,6 +1716,7 @@ pub fn dna_formula_place_impl(
     address_opt: Option<std.ffi.Ptr<u16>>,
 ) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
     on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        inner.last = .None
         let addr: str = match read_api_text(address_opt) {
             .Ok(s) => s
             .Err(f) => return .Err(f)
@@ -1608,7 +1742,8 @@ pub fn dna_formula_set_impl(
     cells_opt: Option<std.ffi.Ptr<DnaValue>>,
     count: u32,
 ) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
-    on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+    on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        inner.last = .None
         let address: str = match read_api_text(address_opt) {
             .Ok(s) => s
             .Err(f) => return .Err(f)
@@ -1668,20 +1803,14 @@ pub fn dna_formula_set_impl(
         }
         let rows: u32 = last.row() - first.row() + 1u32
         let cols: u32 = last.column() - first.column() + 1u32
-        if rows.to_u64() * cols.to_u64() != raw_cells.len() {
-            let msg: str = address.clone()
-            msg.push(" has ")
-            msg.push_u64(rows.to_u64())
-            msg.push(" rows of ")
-            msg.push_u64(cols.to_u64())
-            msg.push(" cells, and ")
-            msg.push_u64(raw_cells.len())
-            msg.push(" values were given")
-            return .Err(dna_bad(msg))
+        let fitted: Vec<DnaValue> = match fitting_cells(address, rows, cols, raw_cells.view_of()) {
+            .Ok(v) => move v
+            .Err(f) => return .Err(f)
         }
+        let date_1904: bool = HdrShim.engine_date_1904(fslot.engine_header_ptr) != 0u32
 
         let idx: u64 = 0u64
-        while idx < raw_cells.len() {
+        while idx < fitted.len() {
             let row_off: u32 = (idx / cols.to_u64()).to_u32()
             let col_off: u32 = (idx % cols.to_u64()).to_u32()
             let at: calc_value.CellKey = try {
@@ -1693,7 +1822,7 @@ pub fn dna_formula_set_impl(
                     return .Err(dna_bad("the cells do not fit on a sheet"))
                 }
             }
-            let decoded: calc_value.CalcValue = match dna_value_to_cell(raw_cells[idx]) {
+            let decoded: calc_value.CalcValue = match dna_value_to_cell_from(fitted[idx], date_1904) {
                 .Ok(v) => v
                 .Err(why) => return .Err(dna_bad(why))
             }
@@ -1720,9 +1849,15 @@ pub fn dna_formula_name_impl(
     meaning_opt: Option<std.ffi.Ptr<u16>>,
 ) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
     on_formula(formula_opt, |_fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        inner.last = .None
         let name: str = match read_api_text(name_opt) {
             .Ok(s) => s
             .Err(f) => return .Err(f)
+        }
+        if session_parse_cell(inner, name) is .Ok(_) {
+            let msg: str = name.clone()
+            msg.push(" is the address of a cell, so a formula takes it for that cell and not for a name")
+            return .Err(dna_bad(msg))
         }
         let meaning_raw: str = match read_api_text(meaning_opt) {
             .Ok(s) => s
@@ -1744,15 +1879,16 @@ pub fn dna_formula_value_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
     on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
-        let text: str = inner.formula.clone()
-        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
-        let val: calc_value.CalcValue = match calc_result_answer(inner.sheets.view_of(), calc) {
-            .Ok(v) => v
+        match session_run_and_cache(fslot, mut inner) {
+            .Ok(()) => {}
             .Err(fault) => return .Err(fault)
         }
-        let tbl: std.ffi.Ptr<DnaTable> = match table_of_calc_value(val) {
-            .Ok(t) => t
-            .Err(why) => return .Err(dna_not_modelled(why))
+        let tbl: std.ffi.Ptr<DnaTable> = match inner.last {
+            .Some(ran) => match table_of_calc_value(ran.value) {
+                .Ok(t) => t
+                .Err(why) => return .Err(dna_not_modelled(why))
+            }
+            .None => return .Err(dna_failed("no value and no reason"))
         }
         give_table(answer_opt, tbl)
     })
@@ -1798,11 +1934,13 @@ pub fn dna_formula_shown_impl(
             .Ok(s) => s
             .Err(f) => return .Err(f)
         }
-        let text: str = inner.formula.clone()
-        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
-        let val: calc_value.CalcValue = match calc_result_answer(inner.sheets.view_of(), calc) {
-            .Ok(v) => v
+        match session_run_and_cache(fslot, mut inner) {
+            .Ok(()) => {}
             .Err(fault) => return .Err(fault)
+        }
+        let val: calc_value.CalcValue = match inner.last {
+            .Some(ran) => ran.value.clone()
+            .None => return .Err(dna_failed("no value and no reason"))
         }
         let locale: str = engine_locale_str(fslot.engine_header_ptr)
         let profile: calc_func.FormatProfile =
@@ -1858,7 +1996,8 @@ pub fn dna_formula_problems_impl(
 ) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
     on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
         let text: str = inner.formula.clone()
-        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
+        let calc: FormulaCalcResult =
+            session_calculate_text(mut inner, fslot.engine_slot_handle, fslot.engine_header_ptr, text, false)
         let places: Places = Places.of(text)
         let rows: TableBuilder = TableBuilder.with_capacity(calc.diagnostics.len() * 3u64)
         let i: u64 = 0u64
@@ -1892,19 +2031,17 @@ pub fn dna_formula_steps_impl(
     table_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
     on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
+        match session_ensure_ran(fslot, mut inner) {
+            .Ok(()) => {}
+            .Err(fault) => return .Err(fault)
+        }
         let text: str = inner.formula.clone()
-        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, true)
-        match calc_result_answer(inner.sheets.view_of(), calc) {
-            .Ok(_) => {}
-            .Err(fault) => return .Err(fault)
-        }
-        let nodes: calc_fml.RecordedNodes = calc.recorded ?? calc_fml.RecordedNodes {
-            nodes: [],
-            truncated: false,
-        }
-        let tbl: std.ffi.Ptr<DnaTable> = match build_steps_table(text, nodes) {
-            .Ok(t) => t
-            .Err(fault) => return .Err(fault)
+        let tbl: std.ffi.Ptr<DnaTable> = match inner.last {
+            .Some(ran) => match build_steps_table(text, ran.nodes) {
+                .Ok(t) => t
+                .Err(fault) => return .Err(fault)
+            }
+            .None => return .Err(dna_failed("no value and no reason"))
         }
         give_table(table_opt, tbl)
     })
@@ -1925,6 +2062,7 @@ pub fn dna_formula_part_impl(
             |part_formula: str| -> Result<calc_value.CalcValue, str> {
                 let calc: FormulaCalcResult = session_calculate_text(
                     mut inner,
+                    fslot.engine_slot_handle,
                     fslot.engine_header_ptr,
                     part_formula,
                     false,
@@ -1947,35 +2085,20 @@ pub fn dna_formula_reads_impl(
     table_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc, calc_fml.UserFunctionHost, ActiveUdfTable } {
     on_formula(formula_opt, |fslot: FormulaSlot, mut inner: FormulaInner| -> Result<(), DnaFault> {
-        let text: str = inner.formula.clone()
-        let calc: FormulaCalcResult = session_calculate_text(mut inner, fslot.engine_header_ptr, text, false)
-        match calc_result_answer(inner.sheets.view_of(), calc) {
-            .Ok(_) => {}
+        match session_ensure_ran(fslot, mut inner) {
+            .Ok(()) => {}
             .Err(fault) => return .Err(fault)
         }
         let rows: TableBuilder = TableBuilder.new()
-        let seen: Vec<calc_value.GridArea> = []
-        let i: u64 = 0u64
-        while i < calc.reads.len() {
-            let area: calc_value.GridArea = calc.reads[i]
-            let already: bool = false
-            let j: u64 = 0u64
-            while j < seen.len() {
-                if seen[j] == area {
-                    already = true
-                    break
+        match inner.last {
+            .Some(ran) => {
+                let i: u64 = 0u64
+                while i < ran.reads.len() {
+                    rows.text(ran.reads[i])
+                    i = i + 1u64
                 }
-                j = j + 1u64
             }
-            if !already {
-                seen.push(area)
-                let label: str = display_area_with(
-                    sheet_name_of_list(inner.sheets.view_of(), area.sheet()),
-                    area,
-                )
-                rows.text(label)
-            }
-            i = i + 1u64
+            .None => return .Err(dna_failed("no value and no reason"))
         }
         let tbl: std.ffi.Ptr<DnaTable> = match rows.build_list(1u32) {
             .Ok(t) => t
@@ -2136,12 +2259,18 @@ pub fn dna_define_impl(
         if function_raw == 0u64 {
             return .Err(dna_bad("the function is null"))
         }
-        // Guardrail #2: validate UDF name (`DNA_REFUSED`) BEFORE checking
+        // Guardrail #2: validate UDF name (`DNA_REFUSED`) BEFORE built-in check and
         // `engine_is_calculating` (`DNA_BAD_ARGUMENT` `"the engine is calculating"`).
         let probe: calc_fml.CallableTable = calc_fml.CallableTable.new()
         match probe.register(name, calc_fml.UserFunctionSpec.new(0u64)) {
             .Ok(()) => {}
             .Err(why) => return .Err(dna_refused(why))
+        }
+        let upper: str = std.text.upper(name)
+        if calc_func.catalogue_resolve_surface(.Call, upper) is .Ok(_) {
+            let msg: str = name.clone()
+            msg.push(" is a worksheet function of Excel, which a formula would call instead: give yours another name")
+            return .Err(dna_bad(msg))
         }
         if engine_is_calculating(eslot.header_ptr) {
             return .Err(dna_bad("the engine is calculating"))
@@ -2173,13 +2302,170 @@ pub fn dna_answer_impl(
         .Claimed { value: ticket } => {
             let (lease, ctx): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
                 std.hot.box_open<CallContextBox>(move ticket)
-            let decoded: Option<calc_value.CalcValue> = match dna_value_to_calc(vp.read(), true, 0u32) {
-                .Ok(v) => .Some(move v)
-                .Err(_) => .None
-            }
+            let decoded: Option<calc_value.CalcValue> =
+                match dna_value_to_calc_from(vp.read(), true, ctx.date_1904, 0u32) {
+                    .Ok(v) => .Some(move v)
+                    .Err(_) => .None
+                }
             ctx.answer = move decoded
             std.hot.box_restore<CallContextBox>(move lease, move ctx)
         }
         .Invalid | .Busy => {}
     }
+}
+
+priv fn convert_read_text_number(
+    eslot: EngineSlot,
+    function: str,
+    given: DnaValue,
+) -> Option<f64> needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, CAlloc } {
+    match direct_call_values(eslot, function, [given]) {
+        .Ok(tbl) => {
+            let cell: DnaValue = tbl.read().cells.read()
+            let out: Option<f64> = if cell.kind == DNA_NUMBER {
+                .Some(cell.payload.number)
+            } else if cell.kind == DNA_BOOL {
+                .Some(cell.payload.integer.to_f64())
+            } else {
+                .None
+            }
+            free_c_table(.Some(tbl))
+            out
+        }
+        .Err(_) => .None
+    }
+}
+
+/// 52. `dna_convert` implementation (`calc-ffi-formulas/src/lib.rs:739-789`).
+pub fn dna_convert_impl(
+    call_opt: Option<std.ffi.Ptr<DnaCallContext>>,
+    given_opt: Option<std.ffi.Ptr<DnaValue>>,
+    kind: u32,
+    converted_opt: Option<std.ffi.MutPtr<DnaValue>>,
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+    let cp: std.ffi.Ptr<DnaCallContext> = match call_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let gp: std.ffi.Ptr<DnaValue> = match given_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    let out_ptr: std.ffi.MutPtr<DnaValue> = match converted_opt {
+        .Some(p) => p
+        .None => return DNA_BAD_ARGUMENT
+    }
+    if cp.is_null() || gp.is_null() || out_ptr.is_null() {
+        return DNA_BAD_ARGUMENT
+    }
+    let ctx_raw: u64 = cp.raw()
+    let (eng_slot_handle, date_1904): (u64, bool) =
+        match std.hot.try_box_ticket<CallContextBox>(ctx_raw, CALL_CTX_KEY) {
+            .Claimed { value: ticket } => {
+                let (lease, ctx): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
+                    std.hot.box_open<CallContextBox>(move ticket)
+                let pair: (u64, bool) = (ctx.engine_slot_handle, ctx.date_1904)
+                std.hot.box_restore<CallContextBox>(move lease, move ctx)
+                pair
+            }
+            .Invalid | .Busy => return DNA_BAD_ARGUMENT
+        }
+    if eng_slot_handle == 0u64 {
+        return DNA_BAD_ARGUMENT
+    }
+    let eng_ptr: std.ffi.MutPtr<DnaEngine> = std.ffi.MutPtr.from_raw<DnaEngine>(eng_slot_handle)
+    on_engine(.Some(eng_ptr), |eslot: EngineSlot| -> Result<(), DnaFault> {
+        let g: DnaValue = gp.read()
+        if kind == DNA_TEXT.to_u32() {
+            if g.kind == DNA_ERROR {
+                return .Err(dna_refused("the cell has an error"))
+            }
+            if g.kind == DNA_ARRAY || g.kind == DNA_RANGE {
+                return .Err(dna_refused("one value was expected, and not an array"))
+            }
+            let g2: DnaValue = if g.kind == DNA_MISSING {
+                DnaValue {
+                    kind: DNA_EMPTY,
+                    state: g.state,
+                    length: g.length,
+                    payload: g.payload,
+                }
+            } else {
+                g
+            }
+            let tbl: std.ffi.Ptr<DnaTable> = match direct_call_values(eslot, "CONCAT", [g2]) {
+                .Ok(t) => t
+                .Err(f) => return .Err(f)
+            }
+            let cell: DnaValue = tbl.read().cells.read()
+            match std.hot.try_box_ticket<CallContextBox>(ctx_raw, CALL_CTX_KEY) {
+                .Claimed { value: ticket } => {
+                    let (lease, ctx): (std.hot.BoxLease<CallContextBox>, CallContextBox) =
+                        std.hot.box_open<CallContextBox>(move ticket)
+                    ctx.texts.push(tbl)
+                    std.hot.box_restore<CallContextBox>(move lease, move ctx)
+                    out_ptr.write(cell)
+                    return .Ok(())
+                }
+                .Invalid | .Busy => {
+                    free_c_table(.Some(tbl))
+                    return .Err(dna_bad("invalid call context"))
+                }
+            }
+        }
+
+        let number: f64 = if g.kind == DNA_EMPTY || g.kind == DNA_MISSING {
+            0.0
+        } else if g.kind == DNA_NUMBER {
+            g.payload.number
+        } else if g.kind == DNA_BOOL {
+            g.payload.integer.to_f64()
+        } else if g.kind == DNA_TEXT {
+            let logical: Option<f64> = if kind == DNA_BOOL.to_u32() {
+                match convert_read_text_number(eslot, "NOT", g) {
+                    .Some(not_v) => .Some(1.0 - not_v)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            match logical {
+                .Some(n) => n
+                .None => match convert_read_text_number(eslot, "VALUE", g) {
+                    .Some(n) => n
+                    .None => return .Err(dna_refused("the text is no number"))
+                }
+            }
+        } else if g.kind == DNA_ERROR {
+            return .Err(dna_refused("the cell has an error"))
+        } else {
+            return .Err(dna_refused("one value was expected, and not an array"))
+        }
+
+        if kind == DNA_NUMBER.to_u32() {
+            out_ptr.write(DnaValue {
+                kind: DNA_NUMBER,
+                state: 0u16,
+                length: 0u32,
+                payload: DnaAs { number },
+            })
+        } else if kind == DNA_DATE.to_u32() {
+            out_ptr.write(DnaValue {
+                kind: DNA_DATE,
+                state: 0u16,
+                length: 0u32,
+                payload: DnaAs { number: serial_to_dna_date(number, date_1904) },
+            })
+        } else if kind == DNA_BOOL.to_u32() {
+            out_ptr.write(DnaValue {
+                kind: DNA_BOOL,
+                state: 0u16,
+                length: 0u32,
+                payload: DnaAs { integer: if number != 0.0 { 1i64 } else { 0i64 } },
+            })
+        } else {
+            return .Err(dna_bad("the kind is DNA_NUMBER, DNA_TEXT, DNA_DATE or DNA_BOOL"))
+        }
+        .Ok(())
+    })
 }

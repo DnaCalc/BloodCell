@@ -1,14 +1,14 @@
 # `calc_xml` (`pkg/calc_xml`) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Implemented (C2-1) — Critic-Approved & Verified (Campaign 2, Chunk C2-1)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, pinned for Chunks C2-0..C2-4; never modified)
-- **Blood Toolchain:** `v0.0.27` (`#b574eb11`, store vintage `#b6a0044a`)
-- **First-Party Blood Dependency:** `Dep { name: "xml", source: .Blood, caps: [] }` (`refs/tags/v0.0.27`, commit `635fdfc3b31d20361847ba01d5da6d3fd8193937`, `path: "pkg/xml"`)
+- **Status:** Implemented (C2-1) & Verified Synced at `a9b172f4` (`0` upstream deltas in `df269046..a9b172f4`)
+- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `0` deltas since `df269046`; never modified)
+- **Blood Toolchain:** `v0.0.30`
+- **First-Party Blood Dependency:** `Dep { name: "xml", source: .Blood, caps: [] }`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **Companion Pre-Code Audit:** [`docs/design/calc_xml-audit.md`](calc_xml-audit.md)
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-xml/ \
     crates/calc-doc/tests/acceptance.rs
   ```

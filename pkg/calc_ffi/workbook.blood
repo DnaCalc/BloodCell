@@ -149,10 +149,54 @@ pub fn sync_workbook_functions(h: u64, fns: [DefinedFn]) -> Result<(), str> need
 
 // --- Workbook Guard & Engine-Wrapped Execution Helpers ---
 
+/// Refreshes the live clock on all non-calculating workbooks of `eng_slot` when the
+/// engine has no fixed `now` (`calc-hosting-ffi/src/lib.rs:188-198`).
+priv fn wind_workbooks(eng_slot: EngineSlot) needs { std.sys.Clock, HdrShim } {
+    if HdrShim.engine_has_now(eng_slot.header_ptr) != 0u32 {
+        return
+    }
+    let now_serial: f64 = system_clock_with_clock()
+    let wslots: Vec<u64> = match with_engine_inner<Vec<u64>>(
+        eng_slot.inner_handle,
+        |mut inner: EngineInner| -> Vec<u64> {
+            let out: Vec<u64> = Vec.with_capacity(inner.workbook_slots.len())
+            let i: u64 = 0u64
+            while i < inner.workbook_slots.len() {
+                out.push(inner.workbook_slots[i])
+                i = i + 1u64
+            }
+            out
+        },
+    ) {
+        .Some(v) => move v
+        .None => []
+    }
+    let wi: u64 = 0u64
+    while wi < wslots.len() {
+        match peek_workbook_slot(wslots[wi]) {
+            .Some(ws) => {
+                if HdrShim.workbook_calculating(ws.book_header_ptr) == 0u32 {
+                    match std.hot.try_box_ticket<WorkbookInner>(ws.inner_handle, WB_INNER_KEY) {
+                        .Claimed { value: ticket } => {
+                            let (lease, wb_inner): (std.hot.BoxLease<WorkbookInner>, WorkbookInner) =
+                                std.hot.box_open<WorkbookInner>(move ticket)
+                            wb_inner.engine.set_clock(.Some(now_serial))
+                            std.hot.box_restore<WorkbookInner>(move lease, move wb_inner)
+                        }
+                        .Invalid | .Busy => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        wi = wi + 1u64
+    }
+}
+
 priv fn on_workbook(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     body: |EngineSlot, WorkbookSlot| -> Result<(), DnaFault> from { body },
-) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     let bp: std.ffi.MutPtr<DnaWorkbook> = match book_opt {
         .Some(p) => p
         .None => return DNA_BAD_ARGUMENT
@@ -166,6 +210,7 @@ priv fn on_workbook(
         .Err(status) => return status
     }
     on_engine_slot(eng_slot, |es: EngineSlot| -> Result<(), DnaFault> {
+        wind_workbooks(es)
         body(es, wb_slot)
     })
 }
@@ -241,7 +286,8 @@ priv fn workbook_environment(
     }
 }
 
-/// Resolves an A1 cell or range address against `inner.model` anchored at `active_sheet!A1`.
+/// Resolves an A1 cell, range, or spill-suffix (`D1#`) address against `inner.model`
+/// anchored at `active_sheet!A1` (`calc-hosting-ffi/src/lib.rs:347-363`).
 priv fn resolve_workbook_area(
     inner: view WorkbookInner,
     address: str,
@@ -262,6 +308,35 @@ priv fn resolve_workbook_area(
         | calc_value.GridError.ColumnOutOfRange { .. }
         | calc_value.GridError.SheetMismatch { .. } => return .Err(dna_bad("the workbook has no sheet"))
     }
+    // `D1#` is all that the formula in D1 fills.
+    if std.text.ends_with(address, "#") {
+        let first: str = address[..address.len() - 1u64].clone()
+        return match calc_engine.resolve_reference_text(inner.model, at, first) {
+            .Area { area } => {
+                if area.cell_count() == 1u64 {
+                    match inner.engine.spill(area.first()) {
+                        .Some(sp) => .Ok(sp.area())
+                        .None => {
+                            let msg: str = debug_quote_str(address)
+                            msg.push(" names no cells: the formula in ")
+                            msg.push(first)
+                            msg.push(" fills no others")
+                            .Err(dna_bad(msg))
+                        }
+                    }
+                } else {
+                    let msg: str = debug_quote_str(address)
+                    msg.push(" names no cells of this workbook")
+                    .Err(dna_bad(msg))
+                }
+            }
+            .Invalid | .NotModelled => {
+                let msg: str = debug_quote_str(address)
+                msg.push(" names no cells of this workbook")
+                .Err(dna_bad(msg))
+            }
+        }
+    }
     match calc_engine.resolve_reference_text(inner.model, at, address) {
         .Area { area } => .Ok(area)
         .Invalid | .NotModelled => {
@@ -272,27 +347,90 @@ priv fn resolve_workbook_area(
     }
 }
 
-/// Formats `NotModeled` identically to Rust `calc-engine/src/result.rs:185-196` for `dna_why`.
+priv fn why_function_spelling(id: calc_func.FunctionId) -> str {
+    match calc_func.catalogue_resolve_opt(id) {
+        .Some(entry) => entry.spelling()
+        .None => "a function"
+    }
+}
+
+/// Formats `NotModeled` identically to Rust `calc-host/src/names.rs:108-149` (`calculation_reason`) for `dna_why`.
 priv fn display_not_modeled(refusal: view calc_engine.NotModeled) -> str {
     match refusal {
-        .FormulaText => "the formula text holds an unpaired surrogate"
-        .Compile { error } => {
-            let s: str = "CalcFml refused to compile it: "
-            std.Show.show(error, mut s)
-            s
+        .FormulaText => "The formula holds a broken character."
+        .Compile { error } => match error {
+            .Rejected { .. } => "Excel does not accept this formula."
+            .Reference { error: berr, .. } => match berr {
+                .OutsideGrid => "The formula refers to a cell outside the sheet."
+                .UnknownSheet { name } => {
+                    let s: str = "The workbook has no sheet "
+                    s.push(name)
+                    s.push(".")
+                    s
+                }
+                .UnknownTable { name } => {
+                    let s: str = "The workbook has no table "
+                    s.push(name)
+                    s.push(".")
+                    s
+                }
+                .UnknownColumn { name } => {
+                    let s: str = "The table has no column "
+                    s.push(name)
+                    s.push(".")
+                    s
+                }
+                .ExternalWorkbook => "DNA Calc cannot follow this reference to another workbook."
+                _ => "DNA Calc cannot follow a reference in this formula."
+            }
+            .NotModelled { gap, .. } => match gap {
+                .UnknownFunction { spelling } => {
+                    let s: str = "DNA Calc does not have the function "
+                    s.push(spelling)
+                    s.push(".")
+                    s
+                }
+                .NumberLiteral => "DNA Calc cannot read a number in this formula as Excel does."
+                .Construct { construct, .. } => {
+                    if std.text.ends_with(construct, "built-in function") {
+                        "DNA Calc does not have a function that this formula uses."
+                    } else {
+                        let s: str = "DNA Calc cannot calculate a part of this formula yet: "
+                        s.push(construct)
+                        s.push(".")
+                        s
+                    }
+                }
+            }
         }
-        .Evaluation { fault } => {
-            let s: str = "CalcFml refused to evaluate it: "
-            std.Show.show(fault, mut s)
-            s
+        .Evaluation { fault } => match fault {
+            .MissingInput { .. } => "The formula reads a cell that is not calculated."
+            .NotModelled { construct, .. } => {
+                let s: str = "DNA Calc cannot calculate a part of this formula yet: "
+                s.push(construct)
+                s.push(".")
+                s
+            }
+            .Function { fault: ff } => match ff {
+                .NotHeld { id, .. } | .Deferred { id, .. } => {
+                    let s: str = "DNA Calc does not have the function "
+                    s.push(why_function_spelling(id))
+                    s.push(".")
+                    s
+                }
+                .NotImplemented { id, .. }
+                | .ExactUnavailable { id }
+                | .ReferenceUnreadable { id, .. } => {
+                    let s: str = "DNA Calc cannot calculate "
+                    s.push(why_function_spelling(id))
+                    s.push(" with these arguments yet.")
+                    s
+                }
+                _ => "DNA Calc cannot calculate a function in this formula yet."
+            }
+            _ => "DNA Calc cannot calculate this formula yet."
         }
-        .Result { value } => {
-            let s: str = "it evaluated to a value no cell holds here: "
-            std.Show.show(value, mut s)
-            s
-        }
-        .Circular => "a circular array formula cannot be held here"
-        .Spill => "the array spill exceeds engine bounds"
+        .Result { .. } | .Circular | .Spill => "DNA Calc cannot calculate this formula yet."
     }
 }
 
@@ -631,12 +769,19 @@ priv fn eval_inspection_for_proc(
 /// (matching Rust `UserFunction::call_in_context` -> `argument_values_of`).
 priv struct WorkbookUdfFrame {
     pub fns: Vec<DefinedFn>
+    pub engine_slot_handle: u64
+    pub date_1904: bool
     pub cells: Map<calc_value.CellKey, calc_value.CalcValue>
 }
 
 /// Scoped UDF + cell-snapshot context for Layer 3 workbook recalculation.
 pub service WorkbookUdfContext {
-    fn push_frame(fns: [DefinedFn], move cells: Map<calc_value.CellKey, calc_value.CalcValue>)
+    fn push_frame(
+        fns: [DefinedFn],
+        engine_slot_handle: u64,
+        date_1904: bool,
+        move cells: Map<calc_value.CellKey, calc_value.CalcValue>,
+    )
     fn pop_frame()
 }
 
@@ -791,7 +936,12 @@ pub layer WorkbookUserFunctionHost: calc_fml.UserFunctionHost, WorkbookUdfContex
     let frames: std.sync.Shared<std.sync.Mutex<Vec<WorkbookUdfFrame>>> =
         std.sync.Shared.new_mutex<Vec<WorkbookUdfFrame>>([])
 
-    fn push_frame(fns: [DefinedFn], move cells: Map<calc_value.CellKey, calc_value.CalcValue>) {
+    fn push_frame(
+        fns: [DefinedFn],
+        engine_slot_handle: u64,
+        date_1904: bool,
+        move cells: Map<calc_value.CellKey, calc_value.CalcValue>,
+    ) {
         let snap: Vec<DefinedFn> = Vec.with_capacity(fns.len())
         let i: u64 = 0u64
         while i < fns.len() {
@@ -799,7 +949,12 @@ pub layer WorkbookUserFunctionHost: calc_fml.UserFunctionHost, WorkbookUdfContex
             i = i + 1u64
         }
         std.sync.Shared.with_mutex(frames) { mut st =>
-            st.push(WorkbookUdfFrame { fns: move snap, cells: move cells })
+            st.push(WorkbookUdfFrame {
+                fns: move snap,
+                engine_slot_handle,
+                date_1904,
+                cells: move cells,
+            })
         }
     }
 
@@ -816,7 +971,7 @@ pub layer WorkbookUserFunctionHost: calc_fml.UserFunctionHost, WorkbookUdfContex
         spec: calc_fml.UserFunctionSpec,
         arguments: [calc_value.CalcValue],
     ) -> Result<calc_value.CalcValue, str> {
-        let pair: (Vec<DefinedFn>, Result<Vec<calc_value.CalcValue>, str>) =
+        let quad: (Vec<DefinedFn>, u64, bool, Result<Vec<calc_value.CalcValue>, str>) =
             std.sync.Shared.with_mutex(frames) { mut st =>
                 if st.is_empty() {
                     let raw_args: Vec<calc_value.CalcValue> = Vec.with_capacity(arguments.len())
@@ -825,9 +980,11 @@ pub layer WorkbookUserFunctionHost: calc_fml.UserFunctionHost, WorkbookUdfContex
                         raw_args.push(arguments[i].clone())
                         i = i + 1u64
                     }
-                    ([], .Ok(move raw_args))
+                    ([], 0u64, false, .Ok(move raw_args))
                 } else {
                     let top: view WorkbookUdfFrame = st[st.len() - 1u64]
+                    let eng_h: u64 = top.engine_slot_handle
+                    let d1904: bool = top.date_1904
                     let out_fns: Vec<DefinedFn> = Vec.with_capacity(top.fns.len())
                     let fi: u64 = 0u64
                     while fi < top.fns.len() {
@@ -851,14 +1008,14 @@ pub layer WorkbookUserFunctionHost: calc_fml.UserFunctionHost, WorkbookUdfContex
                         .Some(why) => .Err(why)
                         .None => .Ok(move resolved)
                     }
-                    (move out_fns, move res_args)
+                    (move out_fns, eng_h, d1904, move res_args)
                 }
             }
-        let resolved_args: Vec<calc_value.CalcValue> = match pair.1 {
+        let resolved_args: Vec<calc_value.CalcValue> = match quad.3 {
             .Ok(v) => move v
             .Err(why) => return .Err(why)
         }
-        invoke_c_udf(pair.0.view_of(), spec.host_token, resolved_args.view_of())
+        invoke_c_udf(quad.0.view_of(), spec.host_token, quad.1, quad.2, resolved_args.view_of())
     }
     fn start(
         _handle: calc_func.UserCallableIdentity,
@@ -914,10 +1071,19 @@ priv fn step_workbook_once(
     }
 }
 
+/// Returns whether `inner` uses the 1904 date system.
+priv fn workbook_date_1904(eng_slot: EngineSlot, inner: view WorkbookInner) -> bool needs { HdrShim } {
+    match inner.engine.environment() {
+        .Some(env) => env.date_system == .System1904
+        .None => HdrShim.engine_date_1904(eng_slot.header_ptr) != 0u32
+    }
+}
+
 /// Runs a workbook recalculation pass under `WorkbookUdfContext` + `UserFunctions.FromTable`
 /// and the engine's selected 3-way `Fpu` layer (Policy §3.6: serial `threads = 1`).
 priv fn run_workbook_recalc(
     eng_slot: EngineSlot,
+    wb_slot: WorkbookSlot,
     mut inner: WorkbookInner,
     selection: calc_engine.EvalSelection,
 ) -> Result<(), DnaFault> needs {
@@ -949,6 +1115,7 @@ priv fn run_workbook_recalc(
         }
     }
 
+    let wb_date_1904: bool = workbook_date_1904(eng_slot, inner)
     let progress: calc_engine.RecalcProgress = if inner.defined_fns.is_empty() {
         step_workbook_once(
             resolved_proc,
@@ -963,7 +1130,12 @@ priv fn run_workbook_recalc(
         while true {
             let snap: Map<calc_value.CellKey, calc_value.CalcValue> =
                 snapshot_workbook_cells(inner.model, inner.engine)
-            WorkbookUdfContext.push_frame(inner.defined_fns.view_of(), move snap)
+            WorkbookUdfContext.push_frame(
+                inner.defined_fns.view_of(),
+                wb_slot.engine_slot_handle,
+                wb_date_1904,
+                move snap,
+            )
             p = step_workbook_once(
                 resolved_proc,
                 inner.engine,
@@ -1013,6 +1185,7 @@ priv fn run_workbook_recalc(
 /// Settles any pending calculation on `inner` (equivalent to `Book::settle` in `lib.rs:320`).
 priv fn settle_workbook(
     eng_slot: EngineSlot,
+    wb_slot: WorkbookSlot,
     mut inner: WorkbookInner,
 ) -> Result<(), DnaFault> needs {
     std.Unsafe,
@@ -1026,7 +1199,7 @@ priv fn settle_workbook(
     if !inner.pending_calc && !inner.engine.needs_recalc(inner.model) {
         return .Ok(())
     }
-    run_workbook_recalc(eng_slot, mut inner, .DirtyAndVolatile)
+    run_workbook_recalc(eng_slot, wb_slot, mut inner, .DirtyAndVolatile)
 }
 
 // --- Cell Value Projection (Exact Parity with `calc-host/src/project.rs:372-604`) ---
@@ -1330,23 +1503,24 @@ pub fn dna_workbook_new_impl(
             with_engine_inner<(u64, Vec<DefinedFn>)>(
                 eng_slot.inner_handle,
                 |mut inner: EngineInner| -> (u64, Vec<DefinedFn>) {
-                    let count: u64 = inner.workbook_slots.len()
+                    inner.books_made = inner.books_made + 1u64
+                    let book_num: u64 = inner.books_made
                     let fns: Vec<DefinedFn> = Vec.with_capacity(inner.defined_functions.len())
                     let i: u64 = 0u64
                     while i < inner.defined_functions.len() {
                         fns.push(DefinedFn.dup(inner.defined_functions[i]))
                         i = i + 1u64
                     }
-                    (count, fns)
+                    (book_num, fns)
                 },
             )
-        let (existing_count, fns): (u64, Vec<DefinedFn>) = match snap_opt {
+        let (book_num, fns): (u64, Vec<DefinedFn>) = match snap_opt {
             .Some(s) => s
             .None => return .Err(dna_failed("engine state unavailable"))
         }
 
         let book_name: str = "Book"
-        book_name.push_u64(existing_count + 1u64)
+        book_name.push_u64(book_num)
 
         let functions: calc_fml.CallableTable = match build_callable_table(fns.view_of()) {
             .Ok(t) => move t
@@ -1464,21 +1638,24 @@ pub fn dna_workbook_new_impl(
 /// 40. `dna_workbook_close`
 pub fn dna_workbook_close_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
-) needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
     let bp: std.ffi.MutPtr<DnaWorkbook> = match book_opt {
         .Some(p) => p
-        .None => return
+        .None => return DNA_OK
     }
     let raw: u64 = bp.raw()
+    if raw == 0u64 {
+        return DNA_OK
+    }
     let wb_slot: WorkbookSlot = match peek_workbook_slot(raw) {
         .Some(s) => s
-        .None => return
+        .None => return DNA_BAD_ARGUMENT
     }
     let eng_slot: EngineSlot = match peek_engine_slot_if_owner(wb_slot.engine_slot_handle) {
         .Ok(s) => s
-        .Err(_) => return
+        .Err(status) => return status
     }
-    let _status: i32 = on_engine_slot(eng_slot, |es: EngineSlot| -> Result<(), DnaFault> {
+    on_engine_slot(eng_slot, |es: EngineSlot| -> Result<(), DnaFault> {
         if HdrShim.workbook_calculating(wb_slot.book_header_ptr) != 0u32 {
             return .Err(dna_bad("the workbook is calculating"))
         }
@@ -1488,12 +1665,46 @@ pub fn dna_workbook_close_impl(
     })
 }
 
-/// 41. `dna_enter`
+priv fn make_formula_op(
+    model: calc_doc_model.ModelRoot,
+    at: calc_value.CellKey,
+    formula_str: str,
+) -> Result<calc_doc_model.WorkbookOp, DnaFault> {
+    let (file_text, is_dynamic): (calc_value.ExcelText, bool) =
+        to_file_form(model, at, formula_str)
+    let final_text: calc_value.ExcelText =
+        if file_text.len_utf16_code_units() > FORMULA_MAX_UTF16_UNITS {
+            calc_value.ExcelText.from_utf16_code_units(std.utf16.utf8_to_utf16(formula_str))
+        } else {
+            move file_text
+        }
+    let form: calc_syntax.FormulaForm = if is_dynamic { .Dynamic } else { .Legacy }
+    let ftext: calc_doc_model.FormulaText = try {
+        calc_doc_model.FormulaText.with_form(move final_text, form)?
+    } catch {
+        calc_doc_model.FormulaTextError.Empty => {
+            return .Err(dna_refused("the entry is a formula with no text"))
+        }
+    }
+    if is_dynamic {
+        .Ok(.SetArray {
+            array: calc_doc_model.ArrayFormula.new(
+                calc_value.GridArea.cell(at),
+                .Dynamic { collapsed: false },
+            ),
+            input: .Formula { value: move ftext },
+        })
+    } else {
+        .Ok(.SetCell { at, input: .Formula { value: move ftext } })
+    }
+}
+
+/// 41. `dna_enter` (single cell or multi-cell Ctrl+Enter relocating relative formula refs)
 pub fn dna_enter_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     address_opt: Option<std.ffi.Ptr<u16>>,
     entry_opt: Option<std.ffi.Ptr<u16>>,
-) -> i32 needs { std.Unsafe, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, calc_x87_hw.X87Shim, HdrShim, FpuGuard, CAlloc } {
     on_workbook(book_opt, |eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         with_workbook_inner(wb_slot, |mut inner: WorkbookInner| -> Result<(), DnaFault> {
             let addr: str = match read_api_text(address_opt) {
@@ -1504,7 +1715,13 @@ pub fn dna_enter_impl(
                 .Ok(a) => a
                 .Err(f) => return .Err(f)
             }
-            let at: calc_value.CellKey = area.first()
+            let total_cells: u64 = area.cell_count()
+            if total_cells > MAX_WORKBOOK_READ_CELLS {
+                let msg: str = addr
+                msg.push(" is too large to enter at once")
+                return .Err(dna_refused(msg))
+            }
+            let origin: calc_value.CellKey = area.first()
             let text: str = match read_api_text(entry_opt) {
                 .Ok(s) => s
                 .Err(f) => return .Err(f)
@@ -1512,7 +1729,7 @@ pub fn dna_enter_impl(
             let env_opt: Option<calc_func.CalcEnvironment> = inner.engine.environment()
             let resolved_proc: u32 = HdrShim.engine_processor(eng_slot.header_ptr)
 
-            // Parse under engine's 3-way FPU layer matching `calc-host/src/entry.rs:53-73`.
+            // Parse under engine's 3-way FPU layer matching `calc-host/src/entry.rs:53-75`.
             let read_res: Result<Option<(Entry, calc_func.EntryFormat)>, EntryRefusal> =
                 read_entry_for_proc(resolved_proc, text, env_opt)
 
@@ -1522,6 +1739,11 @@ pub fn dna_enter_impl(
                         match signed_formula(text) {
                             .Ok(_) => .Some(move entry)
                             .Err(refusal) => return .Err(dna_refused(EntryRefusal.display(refusal)))
+                        }
+                    } else if entry is .Text { .. } {
+                        match newer_error(text) {
+                            .Some(code) => .Some(.Error { code })
+                            .None => .Some(move entry)
                         }
                     } else {
                         .Some(move entry)
@@ -1551,7 +1773,7 @@ pub fn dna_enter_impl(
                     } else {
                         text.clone()
                     }
-                    match calc_engine.read_entry_in_r1c1(inner.model, typed, at) {
+                    match calc_engine.read_entry_in_r1c1(inner.model, typed, origin) {
                         .Some(converted) => {
                             let with_eq: str = "="
                             with_eq.push(converted)
@@ -1568,54 +1790,162 @@ pub fn dna_enter_impl(
                 .Err(refusal) => return .Err(dna_refused(EntryRefusal.display(refusal)))
             }
 
-            let op: calc_doc_model.WorkbookOp = match parsed_entry {
-                .None => .Clear { area: calc_value.GridArea.cell(at) }
-                .Some(.Number { value }) => match calc_doc_model.FiniteNumber.new(value) {
-                    .Some(f) => .SetCell { at, input: .Number { value: f } }
-                    .None => return .Err(dna_refused("non-finite number"))
+            let ops: Vec<calc_doc_model.WorkbookOp> = Vec.with_capacity(total_cells)
+            match parsed_entry {
+                .None => {
+                    ops.push(.Clear { area })
                 }
-                .Some(.Text { value }) => match calc_doc_model.CellText.new(move value) {
-                    .Some(ct) => .SetCell { at, input: .Text { value: move ct } }
-                    .None => return .Err(dna_refused("text too long for cell"))
+                .Some(.Number { value }) => {
+                    let f: calc_doc_model.FiniteNumber = match calc_doc_model.FiniteNumber.new(value) {
+                        .Some(n) => n
+                        .None => return .Err(dna_refused("non-finite number"))
+                    }
+                    let r: u32 = area.first().row()
+                    while r <= area.last().row() {
+                        let c: u32 = area.first().column()
+                        while c <= area.last().column() {
+                            let at: calc_value.CellKey = try {
+                                calc_value.CellKey.new(area.sheet(), r, c)?
+                            } catch {
+                                calc_value.GridError.RowOutOfRange { .. }
+                                | calc_value.GridError.ColumnOutOfRange { .. }
+                                | calc_value.GridError.SheetMismatch { .. } => {
+                                    return .Err(dna_bad("cell outside sheet"))
+                                }
+                            }
+                            ops.push(.SetCell { at, input: .Number { value: f } })
+                            c = c + 1u32
+                        }
+                        r = r + 1u32
+                    }
                 }
-                .Some(.Logical { value }) => .SetCell { at, input: .Logical { value } }
-                .Some(.Error { code }) => .SetCell { at, input: .Error { code } }
+                .Some(.Text { value }) => {
+                    let ct: calc_doc_model.CellText = match calc_doc_model.CellText.new(move value) {
+                        .Some(t) => move t
+                        .None => return .Err(dna_refused("text too long for cell"))
+                    }
+                    let r: u32 = area.first().row()
+                    while r <= area.last().row() {
+                        let c: u32 = area.first().column()
+                        while c <= area.last().column() {
+                            let at: calc_value.CellKey = try {
+                                calc_value.CellKey.new(area.sheet(), r, c)?
+                            } catch {
+                                calc_value.GridError.RowOutOfRange { .. }
+                                | calc_value.GridError.ColumnOutOfRange { .. }
+                                | calc_value.GridError.SheetMismatch { .. } => {
+                                    return .Err(dna_bad("cell outside sheet"))
+                                }
+                            }
+                            ops.push(.SetCell { at, input: .Text { value: ct.clone() } })
+                            c = c + 1u32
+                        }
+                        r = r + 1u32
+                    }
+                }
+                .Some(.Logical { value }) => {
+                    let r: u32 = area.first().row()
+                    while r <= area.last().row() {
+                        let c: u32 = area.first().column()
+                        while c <= area.last().column() {
+                            let at: calc_value.CellKey = try {
+                                calc_value.CellKey.new(area.sheet(), r, c)?
+                            } catch {
+                                calc_value.GridError.RowOutOfRange { .. }
+                                | calc_value.GridError.ColumnOutOfRange { .. }
+                                | calc_value.GridError.SheetMismatch { .. } => {
+                                    return .Err(dna_bad("cell outside sheet"))
+                                }
+                            }
+                            ops.push(.SetCell { at, input: .Logical { value } })
+                            c = c + 1u32
+                        }
+                        r = r + 1u32
+                    }
+                }
+                .Some(.Error { code }) => {
+                    let r: u32 = area.first().row()
+                    while r <= area.last().row() {
+                        let c: u32 = area.first().column()
+                        while c <= area.last().column() {
+                            let at: calc_value.CellKey = try {
+                                calc_value.CellKey.new(area.sheet(), r, c)?
+                            } catch {
+                                calc_value.GridError.RowOutOfRange { .. }
+                                | calc_value.GridError.ColumnOutOfRange { .. }
+                                | calc_value.GridError.SheetMismatch { .. } => {
+                                    return .Err(dna_bad("cell outside sheet"))
+                                }
+                            }
+                            ops.push(.SetCell { at, input: .Error { code } })
+                            c = c + 1u32
+                        }
+                        r = r + 1u32
+                    }
+                }
                 .Some(.Formula { value }) => {
                     let f_str: str = value.to_string_lossy()
                     let closed_str: str = match close_trailing_parens(f_str) {
                         .Some(c) => c
                         .None => f_str
                     }
-                    let (file_text, is_dynamic): (calc_value.ExcelText, bool) =
-                        to_file_form(inner.model, at, closed_str)
-                    let final_text: calc_value.ExcelText =
-                        if file_text.len_utf16_code_units() > FORMULA_MAX_UTF16_UNITS {
-                            calc_value.ExcelText.from_utf16_code_units(std.utf16.utf8_to_utf16(closed_str))
-                        } else {
-                            move file_text
-                        }
-                    let form: calc_syntax.FormulaForm = if is_dynamic { .Dynamic } else { .Legacy }
-                    let ftext: calc_doc_model.FormulaText = try {
-                        calc_doc_model.FormulaText.with_form(move final_text, form)?
-                    } catch {
-                        calc_doc_model.FormulaTextError.Empty => {
-                            return .Err(dna_refused("the entry is a formula with no text"))
-                        }
-                    }
-                    if is_dynamic {
-                        .SetArray {
-                            array: calc_doc_model.ArrayFormula.new(
-                                calc_value.GridArea.cell(at),
-                                .Dynamic { collapsed: false },
-                            ),
-                            input: .Formula { value: move ftext },
+                    if total_cells == 1u64 {
+                        match make_formula_op(inner.model, origin, closed_str) {
+                            .Ok(op) => ops.push(move op)
+                            .Err(f) => return .Err(f)
                         }
                     } else {
-                        .SetCell { at, input: .Formula { value: move ftext } }
+                        let base_ftext: calc_doc_model.FormulaText = try {
+                            calc_doc_model.FormulaText.with_form(
+                                calc_value.ExcelText.from_utf16_code_units(
+                                    std.utf16.utf8_to_utf16(closed_str),
+                                ),
+                                .Dynamic,
+                            )?
+                        } catch {
+                            calc_doc_model.FormulaTextError.Empty => {
+                                return .Err(dna_refused("the entry is a formula with no text"))
+                            }
+                        }
+                        let copies: calc_fml.Relocator = calc_fml.Relocator.new()
+                        let r: u32 = area.first().row()
+                        while r <= area.last().row() {
+                            let c: u32 = area.first().column()
+                            while c <= area.last().column() {
+                                let at: calc_value.CellKey = try {
+                                    calc_value.CellKey.new(area.sheet(), r, c)?
+                                } catch {
+                                    calc_value.GridError.RowOutOfRange { .. }
+                                    | calc_value.GridError.ColumnOutOfRange { .. }
+                                    | calc_value.GridError.SheetMismatch { .. } => {
+                                        return .Err(dna_bad("cell outside sheet"))
+                                    }
+                                }
+                                let op_res: Result<calc_doc_model.WorkbookOp, DnaFault> = if at == origin {
+                                    make_formula_op(inner.model, at, closed_str)
+                                } else {
+                                    match calc_engine.relocate_formula_among(
+                                        mut copies,
+                                        inner.model,
+                                        base_ftext,
+                                        origin,
+                                        at,
+                                    ) {
+                                        .Some(placed) => make_formula_op(inner.model, at, placed.text().to_string_lossy())
+                                        .None => return .Err(dna_refused("formula cannot be relocated")),
+                                    }
+                                }
+                                match op_res {
+                                    .Ok(op) => ops.push(move op)
+                                    .Err(f) => return .Err(f)
+                                }
+                                c = c + 1u32
+                            }
+                            r = r + 1u32
+                        }
                     }
                 }
             }
-            let ops: Vec<calc_doc_model.WorkbookOp> = [move op]
             apply_workbook_ops(mut inner, move ops)
         })
     })
@@ -1629,6 +1959,7 @@ pub fn dna_set_impl(
     count: u32,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -1647,36 +1978,24 @@ pub fn dna_set_impl(
                 .Ok(a) => a
                 .Err(f) => return .Err(f)
             }
-            let rows: u64 = (area.last().row() - area.first().row() + 1u32).to_u64()
-            let cols: u64 = (area.last().column() - area.first().column() + 1u32).to_u64()
-            let expected: u64 = rows * cols
-            let cells_ptr_is_null: bool = match cells_opt {
-                .Some(p) => p.is_null()
-                .None => true
+            let rows_u32: u32 = area.row_count()
+            let cols_u32: u32 = area.column_count()
+            let raw_cells: Vec<DnaValue> = match read_c_values(cells_opt, count) {
+                .Ok(v) => move v
+                .Err(f) => return .Err(f)
             }
-            if expected != count.to_u64() || cells_ptr_is_null {
-                let msg: str = ""
-                msg.push_u64(rows)
-                msg.push(" rows of ")
-                msg.push_u64(cols)
-                msg.push(" cells take ")
-                msg.push_u64(expected)
-                msg.push(" values, and ")
-                msg.push_u64(count.to_u64())
-                msg.push(" were given")
-                return .Err(dna_bad(msg))
+            let fitted: Vec<DnaValue> = match fitting_cells(addr, rows_u32, cols_u32, raw_cells.view_of()) {
+                .Ok(v) => move v
+                .Err(f) => return .Err(f)
             }
-            let cells_ptr: std.ffi.Ptr<DnaValue> = match cells_opt {
-                .Some(p) => p
-                .None => return .Err(dna_bad("the values are null"))
-            }
+            let expected: u64 = fitted.len()
+            let wb_date_1904: bool = workbook_date_1904(eng_slot, inner)
 
             // Decode all values before mutating (preserving `-0.0` & subnormals bit-exact).
             let decoded: Vec<calc_value.CalcValue> = Vec.with_capacity(expected)
             let i: u64 = 0u64
             while i < expected {
-                let raw_val: DnaValue = cells_ptr.read_at(i)
-                match dna_value_to_calc(raw_val, true, 0u32) {
+                match dna_value_to_cell_from(fitted[i], wb_date_1904) {
                     .Ok(cv) => decoded.push(move cv)
                     .Err(why) => return .Err(dna_bad(why))
                 }
@@ -1734,7 +2053,7 @@ pub fn dna_set_impl(
                 .Ok(()) => {}
                 .Err(f) => return .Err(f)
             }
-            settle_workbook(eng_slot, mut inner)
+            settle_workbook(eng_slot, wb_slot, mut inner)
         })
     })
 }
@@ -1746,6 +2065,7 @@ pub fn dna_get_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -1760,7 +2080,7 @@ pub fn dna_get_impl(
                 .Ok(s) => s
                 .Err(f) => return .Err(f)
             }
-            match settle_workbook(eng_slot, mut inner) {
+            match settle_workbook(eng_slot, wb_slot, mut inner) {
                 .Ok(()) => {}
                 .Err(f) => return .Err(f)
             }
@@ -1874,6 +2194,7 @@ pub fn dna_why_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -1888,7 +2209,7 @@ pub fn dna_why_impl(
                 .Ok(s) => s
                 .Err(f) => return .Err(f)
             }
-            match settle_workbook(eng_slot, mut inner) {
+            match settle_workbook(eng_slot, wb_slot, mut inner) {
                 .Ok(()) => {}
                 .Err(f) => return .Err(f)
             }
@@ -1956,19 +2277,16 @@ pub fn dna_calculate_impl(
 } {
     on_workbook(book_opt, |eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         with_workbook_inner_calculating(wb_slot, |mut inner: WorkbookInner| -> Result<(), DnaFault> {
-            match settle_workbook(eng_slot, mut inner) {
+            match settle_workbook(eng_slot, wb_slot, mut inner) {
                 .Ok(()) => {}
                 .Err(f) => return .Err(f)
-            }
-            if HdrShim.engine_has_now(eng_slot.header_ptr) == 0u32 {
-                inner.engine.set_clock(.Some(system_clock_with_clock()))
             }
             let selection: calc_engine.EvalSelection = if everything != 0i32 {
                 .ForceAll
             } else {
                 .DirtyAndVolatile
             }
-            run_workbook_recalc(eng_slot, mut inner, selection)
+            run_workbook_recalc(eng_slot, wb_slot, mut inner, selection)
         })
     })
 }
@@ -1977,6 +2295,7 @@ pub fn dna_calculate_impl(
 /// requires a formula cell (`"<cell> has no formula"`), and opens `FormulaInspection`.
 priv fn inspect_workbook_cell(
     eng_slot: EngineSlot,
+    wb_slot: WorkbookSlot,
     mut inner: WorkbookInner,
     cell_str: str,
 ) -> Result<(str, calc_engine.FormulaInspection), DnaFault> needs {
@@ -1988,7 +2307,7 @@ priv fn inspect_workbook_cell(
     calc_fml.UserFunctionHost,
     WorkbookUdfContext,
 } {
-    match settle_workbook(eng_slot, mut inner) {
+    match settle_workbook(eng_slot, wb_slot, mut inner) {
         .Ok(()) => {}
         .Err(f) => return .Err(f)
     }
@@ -2029,6 +2348,7 @@ pub fn dna_workbook_formula_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -2044,7 +2364,7 @@ pub fn dna_workbook_formula_impl(
                 .Err(f) => return .Err(f)
             }
             let (shown, _insp): (str, calc_engine.FormulaInspection) =
-                match inspect_workbook_cell(eng_slot, mut inner, cell_str) {
+                match inspect_workbook_cell(eng_slot, wb_slot, mut inner, cell_str) {
                     .Ok(p) => move p
                     .Err(f) => return .Err(f)
                 }
@@ -2066,6 +2386,7 @@ pub fn dna_workbook_steps_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -2081,7 +2402,7 @@ pub fn dna_workbook_steps_impl(
                 .Err(f) => return .Err(f)
             }
             let (shown, insp): (str, calc_engine.FormulaInspection) =
-                match inspect_workbook_cell(eng_slot, mut inner, cell_str) {
+                match inspect_workbook_cell(eng_slot, wb_slot, mut inner, cell_str) {
                     .Ok(p) => move p
                     .Err(f) => return .Err(f)
                 }
@@ -2110,6 +2431,7 @@ pub fn dna_workbook_part_impl(
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
 ) -> i32 needs {
     std.Unsafe,
+    std.sys.Clock,
     calc_x87_hw.X87Shim,
     HdrShim,
     FpuGuard,
@@ -2125,7 +2447,7 @@ pub fn dna_workbook_part_impl(
                 .Err(f) => return .Err(f)
             }
             let (shown, insp): (str, calc_engine.FormulaInspection) =
-                match inspect_workbook_cell(eng_slot, mut inner, cell_str) {
+                match inspect_workbook_cell(eng_slot, wb_slot, mut inner, cell_str) {
                     .Ok(p) => move p
                     .Err(f) => return .Err(f)
                 }
@@ -2257,7 +2579,7 @@ pub fn dna_workbook_open_bytes_impl(
 pub fn dna_workbook_save_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     path_opt: Option<std.ffi.Ptr<u16>>,
-) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     on_workbook(book_opt, |_eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         let _path: str = match read_api_text(path_opt) {
             .Ok(s) => s
@@ -2274,7 +2596,7 @@ pub fn dna_workbook_save_bytes_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     bytes_out_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>,
     length_out_opt: Option<std.ffi.MutPtr<u64>>,
-) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     on_workbook(book_opt, |_eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         if (bytes_out_opt is .None) || (length_out_opt is .None) {
             return .Err(dna_bad("there is no place for the answer"))
@@ -2294,7 +2616,7 @@ pub fn dna_member_impl(
     arguments_opt: Option<std.ffi.Ptr<DnaValue>>,
     count: u32,
     _answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
-) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     on_workbook(book_opt, |_eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         if how != DNA_GET && how != DNA_PUT && how != DNA_CALL {
             return .Err(dna_bad("how is DNA_GET, DNA_PUT or DNA_CALL"))
@@ -2320,7 +2642,7 @@ pub fn dna_class_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     _object: u64,
     answer_opt: Option<std.ffi.MutPtr<std.ffi.Ptr<DnaTable>>>,
-) -> i32 needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) -> i32 needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     on_workbook(book_opt, |_eng_slot: EngineSlot, wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         if answer_opt is .None {
             return .Err(dna_bad("there is no place for the answer"))
@@ -2337,7 +2659,7 @@ pub fn dna_class_impl(
 pub fn dna_release_impl(
     book_opt: Option<std.ffi.MutPtr<DnaWorkbook>>,
     _object: u64,
-) needs { std.Unsafe, HdrShim, FpuGuard, CAlloc } {
+) needs { std.Unsafe, std.sys.Clock, HdrShim, FpuGuard, CAlloc } {
     let _status: i32 = on_workbook(book_opt, |_eng_slot: EngineSlot, _wb_slot: WorkbookSlot| -> Result<(), DnaFault> {
         .Ok(())
     })

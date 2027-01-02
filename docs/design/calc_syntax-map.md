@@ -1,12 +1,12 @@
 # Rust-to-BloodCell Sync Map: `pkg/calc_syntax`
 
 - **BloodCell Package:** `pkg/calc_syntax` (`namespace calc_syntax`, `caps: []`, `deps: [calc_value]`, `test_deps: [verify]`, pure WASM32-clean, zero `unsafe`)
-- **Synced Rust `DnaCalc` Commit:** `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream commits across `crates/calc-syntax` & `crates/calc-fml/src/syntax/` since `77ec2d12` / `278a68fb`)
-- **Blood Toolchain:** `v0.0.25`
-- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`).
+- **Synced Rust `DnaCalc` Commit:** `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; Work Area 1b Wave S1a **S1** `begins_grouping` in `parser.blood`; `0` deltas in `crates/calc-syntax`)
+- **Blood Toolchain:** `v0.0.30`
+- **Status:** Approved, Implemented (Chunk 1), & Verified Synced at `a9b172f4`.
 - **Sync Command for Future Updates:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-syntax/ \
     crates/calc-fml/src/syntax/ \
     crates/calc-func/src/ported/address_name_classes.rs \
@@ -29,7 +29,7 @@
 | `crates/calc-fml/src/syntax/lexer.rs` | `pkg/calc_syntax/lexer.blood` | `lex(input: str) -> Vec<Token>`, `lex_chars(chars: [u32]) -> Vec<RawToken>`, `quoted_text_is_closed`, `consume_quoted`, `consume_number_literal`, `consume_error_literal`, `consume_balanced_bracket_group`, `is_bracket_escape`. Calls `calc_value.is_combining_mark` & `name_classes.name_character`. |
 | `crates/calc-fml/src/syntax/tree.rs` | `pkg/calc_syntax/tree.blood` | `SyntaxKind` (23 variants), flat arena-indexed `SyntaxTree` (`SyntaxNodeId`, `TokenId`, `SyntaxElement`, `SyntaxNodeData`), lossless `source_text()`, `node_text()`, `tokens()`, `tree_eq()`, plus canonical `shape()` / `expr_shape()` / `node_shape()` helpers. |
 | *(BloodCell unparser/formatter)* | `pkg/calc_syntax/unparser.blood` | Lossless `unparse(tree)` and canonical round-trip `format_formula(tree)` (strips superfluous `leading_trivia`, preserves CST `IntersectionExpr` `Whitespace` tokens verbatim, guards all lexer/parser token-boundary merges). |
-| `crates/calc-fml/src/syntax/parser.rs` (lines 1–1110) + `reference/notation.rs:298-302` (`a1_column`) | `pkg/calc_syntax/parser.blood` | `MAX_FUNCTION_NESTING = 64`, `parse_formula(source: str) -> SyntaxTree`, iterative `Rule`/`Step`/`Resume` engine using `SyntaxNodeId` handles, `a1_column` (checked against `calc_value.MAX_COLUMNS = 16_384`) / `column_or_row` / `whole_range` / `at_column_before_sheet`. |
+| `crates/calc-fml/src/syntax/parser.rs` (lines 1–1110+) + `reference/notation.rs:298-302` (`a1_column`) | `pkg/calc_syntax/parser.blood` | `MAX_FUNCTION_NESTING = 64`, `parse_formula(source: str) -> SyntaxTree`, iterative `Rule`/`Step`/`Resume` engine using `SyntaxNodeId` handles, `a1_column` (checked against `calc_value.MAX_COLUMNS = 16_384`) / `column_or_row` / `whole_range` / `at_column_before_sheet`, and **S1** (`f02c1a17e`) `begins_grouping` preventing grouped `=(Sheet1:Sheet3!A1)` from parsing as `SheetSpan3DReferenceExpr`. |
 | `crates/calc-fml/src/syntax/mod.rs` | *(namespace `calc_syntax`)* | Blood namespaces share all files in `pkg/calc_syntax/` without a `mod.rs` re-export shim. |
 | `crates/calc-fml/src/syntax/parser.rs` (`#[cfg(test)] mod tests`, lines 1111–1839), `crates/calc-fml/tests/acceptance.rs` (`cfml_m1_1__*`, `dc_2mlz__maximum_length`), `view_id` contract tests, & BloodCell `verify` fuzz/regression tests | `pkg/calc_syntax/calc_syntax_tests.blood` | Consolidated single test batch (replacing separate `parser_tests`/`acceptance_tests`/`fuzz_tests`/`view_id_tests` files): 1-to-1 port of all unit & acceptance tests, `pkg/verify` (`verify.compare`, `verify.property`, `std.Tape`) round-trip fuzzing, Rust differential tests, and unparser token-boundary regressions. |
 

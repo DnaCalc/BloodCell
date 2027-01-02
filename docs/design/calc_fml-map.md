@@ -1,15 +1,15 @@
 # `calc_fml` (Formula Reference Binding, Compiler & Evaluator) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 3), & Synced to `487f6c21` (Deliverable 2b Wave 2b-2)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
-- **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
+- **Status:** Approved, Implemented (Chunk 3), & Synced to `a9b172f4` (Work Area 1b Wave S1b **F1–F16 + F-UFE**)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **BloodCell Target Package:** `pkg/calc_fml` (`namespace calc_fml`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
 - **Companion Pre-Code Audit:** [`docs/design/calc_fml-audit.md`](calc_fml-audit.md)
 - **Syntax Cross-Reference (Chunk 1):** `$DNACALC_ROOT/crates/calc-fml/src/syntax/*` (`5` files, `2,762` LOC) already lives in `pkg/calc_syntax` — see [`docs/design/calc_syntax-map.md`](calc_syntax-map.md).
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-fml \
     crates/calc-macro-security
   ```
@@ -160,4 +160,15 @@ Once Phase B1 compiles and all 163 unit tests pass, Phase B2 lands with strictly
 | `reference/mod.rs:347-395`, `eval/run.rs:3953-3960` (`7b845bb04`) | `ref_types.blood`, `run.blood` | `ReferenceOperand.instantiate_for_record -> Result<GridArea, PlacementError>` cross-sheet fixed vs unqualified relative (**F2b-4**). |
 | `reference/transform.rs:1632-1645` (`7b845bb04`) | `ref_transform.blood` | `keeps_second` preserving second-end sheet qualifier on copy/fill while preserving `EXCEL_VS_RUST.md` **#1** (`split_range_ends`) (**F2b-5**, **G2b-7**). |
 | Wave 2b-2 unit tests | `sync_r3_tests.blood` | `D2bSheetRead` + 5 dedicated tests covering `F2b-1..5` and Deviation **#1**. |
+
+---
+
+## 7. Work Area 1b Wave S1b Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+| Items | BloodCell File(s) (`pkg/calc_fml/`) | Summary |
+|---|---|---|
+| **F1–F4** | `array_form.blood`, `assist.blood`, `callable.blood`, `rtd.blood` | `address_axes`, `numbered_books`, folder-aware external link matching, `Shape.chosen` + `takes_one_choice`, `FORMULATEXT` uppercase normalization & `hidden` completion skip, `CallableDescriptor.hidden`, `CallableTable.xll_functions()`, in-place `RtdLedger.admit`. |
+| **F5–F11** | `sheet_read.blood`, `run_bridges.blood`, `ref_{structured,text,written,transform}.blood`, `entry.blood`, `refops.blood` | `SheetRead.{read_unfiled, holds_a_cell}`, `FmlBridgeControl.take_each_time`, `qualified_table`/`respell`, 5 `INDIRECT` text-ref fixes, qualified written order, `kept_at_the_edge`/`qualified_pair`/`Rect.pulled`/`stays` (preserving Deviation **#1** at `ref_transform.blood:3424-3445` & `L3508`), `.IntersectionExpr` bare-fn rule, `refops` `#CALC!`/`#SPILL!` → `#VALUE!`. |
+| **F12–F16, F-UFE** | `numbers.blood`, `plan.blood`, `compile.blood`, `legacy.blood`, `run.blood` | `FormulaInstance.surely_reads`, `Instruction.{ImplicitOffset, WholeReference, KeepReferences}`, `CompiledPlan.picked_from_references`, `runs_for_each_reference`, `UserFunctionEffects.{purpose, watching, asked, withholding}`, 12 compiler updates, `with_lambda_intersections`/`without_lambda_intersections` & full legacy `@` readback overhaul, 15 VM runtime updates (`fixed`, `keeps_references`, `note_each_time`, array near-zero, `refuses_a_blank_value`, `toolpak_error`, `ROUNDUP`/`ROUNDDOWN` probe, `IFERROR`/`IFNA` & scalar `IF` blank preservation). Fast-calc/gradients `allows.rs`/`slopes.rs` (**F17**) deferred to Campaign 3. |
+
 

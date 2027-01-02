@@ -1,14 +1,14 @@
 # `calc_engine` (Incremental + Runtime-Discovered DAG Engine) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 4), & Synced to `487f6c21` (Deliverable 2b Wave 2b-3)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; synced from `278a68fb` / `77ec2d12`)
-- **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
+- **Status:** Approved, Implemented (Chunk 4), & Synced to `a9b172f4` (Work Area 1b Wave S2 **E1–E22**)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
-- **BloodCell Target Package:** `pkg/calc_engine` (`namespace calc_engine`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func, calc_fml]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
+- **BloodCell Target Package:** `pkg/calc_engine` (`namespace calc_engine`, `caps: []`, `test_caps: [.Env, .Fs, .Stdio, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_syntax, calc_func, calc_fml, calc_doc_model]`, `test_deps: [verify]`, zero `unsafe`, zero FFI, WASM32-clean)
 - **Companion Pre-Code Audit:** [`docs/design/calc_engine-audit.md`](calc_engine-audit.md)
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-engine \
     crates/calc-doc-model
   ```
@@ -210,5 +210,17 @@ Once Phase B1 compiles and passes all inline unit tests, Phase B2 executes with 
 | `crates/calc-engine/src/recalc.rs:1651-1655,9666-9683,9724-9860` (`a5c960faf`, `7b845bb04`) | `recalc.blood` | `begin_with_scope` `filter_left` advance, `try_reuse_unchanged` SUBTOTAL `dependencies` check (**E2b-1**), `priv enum CseProbe { Const \| Array }` + `cell_by_cell` adaptive retry loop (**E2b-3**, **G2b-5**). Deviations **#2, #4, #6** untouched (**G2b-7**). |
 | `crates/calc-engine/src/structural.rs:551-565`, `schedule_trace.rs:12-13` (`7b845bb04`) | `structural.blood`, `contract.blood` | `reach_new_rows` reversed-row ranges `A3:A2` (**E2b-5**); `ScheduleStep.Begin { wave_limit: u32 }` without altering `TraceEvent.Begin` (**E2b-6**, **G2b-5**). |
 | `crates/calc-engine/tests/engine_review.rs:481,545` + Wave 2b-3 regression tests | `engine_review_tests.blood`, `sync_d2b_tests.blood` *(new, 7 tests)* | Updated `SUM(Ja!A2:Ja!B3)` (**E2b-7**, paired with **F2b-5**) and added 7 dedicated tests covering **D2b-1** & **E2b-1..6**. |
+
+---
+
+## 7. Work Area 1b Wave S2 Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+| Items | BloodCell File(s) (`pkg/calc_engine/`) | Summary |
+|---|---|---|
+| **E1–E7** | `recalc.blood`, `recalc_plan.blood`, `table_waits.blood`, `spill.blood`, `read.blood` | Placement cycle settling (`WaitInfo.placement`, `work.settled`, `settle_placement`), iterative seek-before-sweep (`Sought`, `surely_wait`, `seek`, `sweep_what_waits`, `PassStart.fill`, `change_of_fill`, O(1) `LiveReadContext.caller_is_sought` & `RecalcWork.waits_source`), dynamic cycle `wait_cycle` hold & `work.held_through`, `came_before_spill` / `whole_workbook`, `range_trials` / `admit_range_trial`, `table_waits` direct-change invalidation, `SpillIndex.crowded` + `read_spill_extent` standing-spill fix. |
+| **E8–E12** | `contract.blood`, `read.blood`, `data_table.blood` | `ReadDetails.read_past` + `SheetRead.Live.read_unfiled` (strictly preserving Deviation **#5** on `read_cell`), `holds_a_cell(area)` & `HostFacts.{calculated_each_time, rows_were_hidden}` & `ExternalSheet.left_out`, `file_array` / `legacy_extent`, `SheetRead.WhatIf` `holds_a_cell` + `tried_input_cells`, exact UTF-16 sheet match before case-fold. Deviations **#2–#6** preserved intact. |
+| **E13–E21** | `edit.blood`, `state.blood`, `structural.blood`, `detached.blood`, `data_table.blood`, `recalc.blood`, `result.blood` | `SetFormat`/empty-`Clear` non-write, `binds_table_users_alone`, `EngineState.names_version` / `Table` rename & `binds_table_users`, `result.is_error()`, `name_change` form-control/sparkline/shape link rewrites, `CallPurpose` propagation into `DetachedFormula.{compile_with_bindings, has_user_calls, evaluate_asked, written_link_areas, link_areas_of}`, `supersede_recalc_scoped` staged reuse with `only_inputs` & `rounded_before` (`format_edits`) + `carry_waiting_calls` `halfway`, `cell_by_cell` unbounded budget & `.AsyncWait` refusal, `reads.udf_volatility`, `same_value_since` `is_error_with_reason()` check; verified dense slot-indexed `result.blood` has no `Weak<CompiledPlan>` leak (**E21**). Fast-calc/gradients `data_table/{fast_calc,gradients}.rs` (**D-ENG1**) deferred to Campaign 3. |
+| **E22** | `engine_review_tests.blood`, `engine_s1_s8_tests.blood`, `sync_s2_tests.blood` *(NEW)* | Ported 20,000-row `a_circle_only_by_names_is_calculated_in_its_order` & `formulas_sure_to_be_circular_are_swept_at_once`, plus targeted `E1–E20` regression suite (`sync_s2_tests.blood`). |
+
 
 

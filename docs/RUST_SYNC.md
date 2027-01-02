@@ -10,8 +10,8 @@ same captured Excel witness/formula corpora.
 | Field | Value |
 |---|---|
 | Upstream repository | `DnaCalc/DnaCalc` |
-| Last synced commit | `df26904663ca356d8e2217c9f84227b7cc408e0c` *(Pinned Campaign 2 Start SHA)* |
-| Sync date | `2026-12-30` (`+15` commits from `487f6c21`: `0` `.rs` source deltas in Campaign 1 crates; only `calc-host` Excel fixtures + TSV status updates; `+951` total from `77ec2d12`) |
+| Last synced commit | `a9b172f498785559a47d425cad347145cf8f7a57` *(Work Area 1b Full-Stack Resync; `CalcVBA` @ `8f658e997e963073a7bb6821623e1382539bc5af`)* |
+| Sync date | `2027-01-02` (`+1,042` commits from `df269046`; `+1,993` total from `77ec2d12`; Blood `v0.0.30`) |
 | Oracle root env var | `DNACALC_ROOT` (default `../DnaCalc`) |
 
 ## Recorded Rust-vs-Excel Baseline
@@ -40,18 +40,18 @@ idiomatic Blood architecture inside each package.
 
 | Rust Crate (`DnaCalc`) | BloodCell Package | Design & Sync Map | Campaign | Status |
 |---|---|---|---|---|
-| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Synced to `487f6c21` (`0` deltas in `278a68fb..487f6c21` — 100% 0-ULP) |
-| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced to `487f6c21` (`0` deltas in `278a68fb..487f6c21` — 558/558 AMD & Intel silicon, 0-ULP) |
-| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced to `487f6c21` (`0` upstream commits — 100% 0-ULP) |
-| `calc-func` + `calc-catalogue` (worksheet functions & catalogue) | `calc_func` (`calc_catalogue` retained in `pkg/calc_func`) | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced to `df269046` (`0` `.rs` deltas since `487f6c21` — `532/532` sweep + `549/549` decls, 0 system `libm`, 100% 0-ULP) |
-| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced to `df269046` (`0` `.rs` deltas since `487f6c21` — Wave 2b-2 `F2b-1..5`, 100% 0-ULP) |
-| `calc-engine` | `calc_engine` (rewired onto `pkg/calc_doc_model`) | `docs/design/calc_engine-map.md` | 1 (Chunk 4) / 2 (C2-1 rewire) | Synced to `df269046` (zero-regression C2-1 rewire onto `pkg/calc_doc_model`, `model_{types,root}.blood` deleted, 100% 0-ULP) |
-| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Synced to `df269046` (`0` `.rs` deltas since `487f6c21` — `51/51` symbols + `unload.c`, `libdnacalc.a` `bridge_syms=0`) |
-| `CalcVBA` (`calcvba-ovba`, isolated bridge) | `calc_ovba_api`, `calc_vba_bridge` | `docs/design/calc_vba_bridge-map.md` | 2 (Chunk C2-0) | Synced to `df269046` (`CalcVBA` `7b168006` — `ovba-diff` `41/41` 0d SHA-256) |
-| `calc-xml` | `calc_xml` | `docs/design/calc_xml-map.md` | 2 (Chunk C2-1) | Synced to `df269046` (`caps: []`, `pkg/xml`, `xml-diff` `118/118` 0d, `25/25` rel+VM) |
-| `calc-doc-model` | `calc_doc_model` | `docs/design/calc_doc_model-map.md` | 2 (Chunk C2-1) | Synced to `df269046` (`caps: []`, `std.json.Pull`, `doc-model-diff` `8/8` 0d, `44/44` rel+VM) |
-| `calc-doc` (C2-2 + C2-3 OOXML Loader, Preserving Writer, VBA Write & Session Codec) | `calc_doc` | `docs/design/calc_doc-map.md` | 2 (Chunks C2-2 & C2-3) | Synced to `df269046` (`caps: []`, `doc-open-diff` `115/115` `0d`, `doc-roundtrip-diff` `108/108` `0d` `ok=107`, `313/313` rel + `7/7` VM pure; C2-4 binary formats next) |
-| `calc-host`, `CalcVBA` (native), `CalcForms`, add-ins, UI | Campaign 2+ packages (`C2-4+`) | TBD | 2+ | Planned |
+| `calc-value` | `calc_value` | `docs/design/calc_value-map.md` | 1 (Chunk 1) | Synced to `a9b172f4` (Work Area 1b **V1** `ErrorWithReason` — 100% 0-ULP) |
+| `calc-func` (`excel_numeric` / x87) | `calc_soft87`, `calc_x87_hw` | `docs/design/calc_numeric-map.md` | 1 (Chunk 1) | Synced to `a9b172f4` (Work Area 1b **N1–N2** `float_status`/`excel_last_sum` — 558/558 AMD & Intel silicon, 0-ULP) |
+| `calc-fml` (syntax/parser) | `calc_syntax` | `docs/design/calc_syntax-map.md` | 1 (Chunk 1) | Synced to `a9b172f4` (Work Area 1b **S1** `begins_grouping` — 100% 0-ULP) |
+| `calc-func` + `calc-catalogue` (worksheet functions & catalogue) | `calc_func` (`calc_catalogue` retained in `pkg/calc_func`) | `docs/design/calc_func-map.md` | 1 (Chunk 2) | Synced to `a9b172f4` (Work Area 1b **C1–C29 + C-CP** — `532/532` sweep + `549/549` decls, `41,030/41,030` witnesses, `87,819/87,819` captures, 0 system `libm`, 100% 0-ULP) |
+| `calc-fml` (evaluator & coercion) | `calc_fml` | `docs/design/calc_fml-map.md` | 1 (Chunk 3) | Synced to `a9b172f4` (Work Area 1b **F1–F16 + F-UFE** — `323/323` captures, `276/276` `fml-diff`, Deviation `#1` preserved, 100% 0-ULP) |
+| `calc-engine` | `calc_engine` (rewired onto `pkg/calc_doc_model`) | `docs/design/calc_engine-map.md` | 1 (Chunk 4) / 2 (C2-1 rewire) | Synced to `a9b172f4` (Work Area 1b **E1–E22** — `1,719/1,719` captures, `1,000/1,000` DAGs / `24,154/24,154` probes, `8/8` S1–S8, Deviations `#2–#6` preserved, 100% 0-ULP) |
+| `calc-ffi` (C ABI layers 1–3) | `calc_ffi` | `docs/design/calc_ffi-map.md` | 1 (Chunk 5) | Synced to `a9b172f4` (Work Area 1b **FFI1–FFI13** — **`52/52` `dna_*` (+ `dna_convert`) + `5/5` `dnacalc_rt_*`**, `10/10` C11 incl. `unload.c`, `libdnacalc.a` `bridge_syms=0`) |
+| `CalcVBA` (`calcvba-ovba`, isolated bridge) | `calc_ovba_api`, `calc_vba_bridge` | `docs/design/calc_vba_bridge-map.md` | 2 (Chunk C2-0) | Synced to `a9b172f4` (`CalcVBA` `8f658e99` **B1** — `ovba-diff` `41/41` 0d SHA-256, `3/3` Cargo tests) |
+| `calc-xml` | `calc_xml` | `docs/design/calc_xml-map.md` | 2 (Chunk C2-1) | Synced to `a9b172f4` (`0` upstream deltas in `df269046..a9b172f4` — `caps: []`, `xml-diff` `118/118` 0d) |
+| `calc-doc-model` | `calc_doc_model` | `docs/design/calc_doc_model-map.md` | 2 (Chunk C2-1) | Synced to `a9b172f4` (Work Area 1b **M1–M11** — `caps: []`, `doc-model-diff` `8/8` 0d) |
+| `calc-doc` (C2-2 + C2-3 OOXML Loader, Preserving Writer, VBA Write & Session Codec) | `calc_doc` | `docs/design/calc_doc-map.md` | 2 (Chunks C2-2 & C2-3) | Synced to `a9b172f4` (Work Area 1b **D1–D15** — `caps: []`, `doc-open-diff` `115/115` `0d`, `doc-roundtrip-diff` `108/108` `0d` `ok=107`; C2-4 `xlsb/`/`xls/` + **D16** next) |
+| `calc-host`, `CalcVBA` (native), `CalcForms`, add-ins, UI | Campaign 2+ packages (`C2-4+`) | TBD | 2+ | In progress / Planned |
 
 ## Chunk 1 BloodCell Parity Verification
 
@@ -277,6 +277,17 @@ RESULT: PASS (13/13 checks, BLOOD_NO_VERDICT_CACHE=1, 362.85s)
 | Adversarial Schema & Authoring Audit (`challenger_c2_3_authoring_schema`) | ECMA-376 schema order, file-form, nested `<extLst>`, checked anchors, `vba_write`, `session` | `50 / 50` adversarial `doc-open` `0d` + `43 / 43` adversarial `doc-roundtrip` `0d` + `108 / 108` upstream `doc-roundtrip` `0d` + all `177` C2-3 tests / `1,503` asserts audited (`0` stubs/skips) |
 | Suite, Quick Status & Stop Hook | `--suite c2-all`, `--quick-status --milestone c2-3`, clean-env `parity-stop-hook.sh` | `--suite c2-all` `8 / 8 PASS` (`1.84s`), `--quick-status --milestone c2-3` `8 / 8 PASS` (`1.69s`, `632` chars), clean-env `parity-stop-hook.sh` `EXIT=0` (`1.99s`, empty stdout) |
 | Independent Forensic Audit (`auditor_c2_3_forensic`) | Unanimous 5/5 Verification Wave: anti-hardcoding, binary freshness, `caps: []`/zero-FFI/unsafe, `6/6` cryptographic runtime-nonce `.xlsx`/`.xlsm` `doc-roundtrip` + `doc-open` (`0d`), `libdnacalc.a` purity | **CLEAN** (`0` integrity violations, `6/6` runtime-nonce `0d`, `libdnacalc.a` `bridge_syms=0`, `DNACALC_DIRTY=0`) |
+
+## Work Area 1b — Full-Stack Rust Resynchronization (`df269046` → `a9b172f4`)
+
+Resynchronized the entire implemented Campaign 1 + Campaign 2 (C2-0..C2-3) BloodCell stack on **Blood `v0.0.30`** across **`+1,042` upstream commits** (`df26904663ca356d8e2217c9f84227b7cc408e0c` → `a9b172f498785559a47d425cad347145cf8f7a57`, `DNACALC_DIRTY=0`) plus bumped `tools/bridges/calcvba-bridge` and `tools/parity-driver-rust` to `DnaCalc/CalcVBA` @ `8f658e997e963073a7bb6821623e1382539bc5af` (`0` deltas in `crates/calcvba-ovba`), per Critic-approved [`docs/design/rust-sync-df269046-to-a9b172f4.md`](design/rust-sync-df269046-to-a9b172f4.md) (**116 / 116** Must-Port items across Waves S1a, S1b, and S2, strictly preserving all **6 / 6** Excel-exact fixes in [`docs/deviations/EXCEL_VS_RUST.md`](deviations/EXCEL_VS_RUST.md) whose upstream line citations were re-verified LIVE at `a9b172f4`):
+
+| Wave | Scope & Items | Key Synced Invariants & Consolidated Pre-Gate Results |
+|---|---|---|
+| **Wave S1a** | `calc_value` (**V1**), `calc_soft87` (**N1–N2**), `calc_syntax` (**S1**), `calc_doc_model` (**M1–M11**), `calc_func` (**C1–C29 + C-CP**), `calcvba-bridge` (**B1**), `parity-driver-rust` (**H1**) | `ErrorWithReason` (`V1`), `float_status` + `excel_last_sum` (`N1–N2`), `begins_grouping` (`S1`), `Serial`/`SortedKey`/`LeftOutOfSubtotals`/`label_field_*`/`Shape.text_link_now`/`ViewPart` (`M1–M11`), `CellReader.{read_unfiled, holds_a_cell}`, `HostFacts.{calculated_each_time, rows_were_hidden}`, `CallPurpose`, UTF-16 `FILTERXML`, `REGEX*` `ErrorWithReason`, `COUNTBLANK`/`SORTBY`/`SUMIF`/`GROUPBY`/`PIVOTBY`/`FORECAST.ETS*`/`CONVERT`/`XIRR`/`bond_*` (`C1–C29 + C-CP`). |
+| **Wave S1b** | `calc_fml` (**F1–F16 + F-UFE**) | `SheetRead.{read_unfiled, holds_a_cell}`, `FmlBridgeControl.take_each_time`, `UserFunctionEffects.{purpose, watching, asked, withholding}`, `FormulaInstance.surely_reads`, `Instruction.{ImplicitOffset, WholeReference, KeepReferences}`, `with_lambda_intersections`/`without_lambda_intersections`, array near-zero, `refuses_a_blank_value`, `toolpak_error`, scalar `IF`/`IFERROR` blank preservation, preserving Deviation `#1` (`ref_transform.blood:3424-3445` & `L3508`). |
+| **Wave S2** | `calc_engine` (**E1–E22**), `calc_ffi` (**FFI1–FFI13**), `calc_doc` (**D1–D15**), `tools/parity-gate` (**H2**), `tools/parity_driver` (`C5`/`F5`) | Placement settling, iterative seek-before-sweep (`Sought`/`surely_wait`/O(1) `caller_is_sought` & `waits_source`, 20k-row `a_circle_only_by_names_is_calculated_in_its_order`), `wait_cycle` hold, `came_before_spill`, `range_trials`, `read_unfiled` (`read_past`), `supersede_recalc_scoped` staged reuse (`only_inputs` + `rounded_before`), preserving Deviations `#2–#6`; **52nd** portable native C ABI symbol `dna_convert`, `int32_t` `dna_engine_free`/`dna_workbook_close`, `DNA_DATE`, `D1#`, multi-cell `dna_enter`; VML caption whitespace, chart `followed_edits`/`text_link_now`, rich `SortedKey`/`taken_in`, unreferenced `<si>` blanking, formula `vm` preservation (`D16` XLSB deferred to C2-4). |
+| **Consolidated Pre-Gate Verification** | Fresh `parity-driver-rust@a9b172f4`, `parity_driver`, `libdnacalc.{so,a}`, `dnacalc_blood.h`, `dnacalc`, `calcvba-bridge@8f658e99` | `--suite c2-all`: **`8/8 PASS`** (`ovba 41/41 0d`, `xml 118/118 0d`, `doc-model 8/8 0d`, `doc-open 115/115 0d`, `doc-roundtrip 108/108 0d ok=107`); `--suite ffi`: **`5/5 PASS`** (`52/52 dna_* + 5/5 dnacalc_rt_*`, `0` leaks, `10/10` C11, branding PASS); Campaign 1 suites: `witnesses 41,030/41,030 0d`, `func-captures 87,819/87,819 0d`, `fml-captures 323/323 0d`, `fml-diff 276/276 0d`, `engine-captures 1,719/1,719 0d`, `engine-dag-fuzz 1,000/1,000 (24,154/24,154) 0d` *(full uncached `--milestone chunk5`, `--milestone c2-3`, `--self-test` owned by Phase C Gate Reviewer)*. |
 
 ## Ongoing Sync Workflow
 

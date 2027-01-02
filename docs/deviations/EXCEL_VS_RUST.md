@@ -7,9 +7,9 @@ Per [`AGENTS.md`](../../AGENTS.md) §1 Rule 4 (*Conflict rule*): where Excel cap
 ## 1. `calc-fml`: `convert_notation` (`R1C1 -> A1`) fails to convert R1C1 trim-ranges with relative offsets
 
 - **Discovered:** 2026-12-27 (Chunk 3 `calc_fml`, `calc_fml.vdiff_a1_r1c1_roundtrip` via `pkg/verify` `verify.compare` automatic shrink in 102 replays, replay token `bt1_23_vdiff_a1_r1c1_roundtrip_12195008740892188865_0_1_0_2_0_1_z10`).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-fml/src/reference/transform.rs:1508-1515`
-- **BloodCell Location:** `pkg/calc_fml/ref_transform.blood:3044-3069`
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-fml/src/reference/transform.rs:1735-1742` *(shifted from `1508-1515` at `77ec2d12`)*
+- **BloodCell Location:** `pkg/calc_fml/ref_transform.blood:3424-3445` & `L3508` (`split_range_ends` at `L842`)
 
 ### Minimal Reproducer
 
@@ -25,7 +25,7 @@ Per [`AGENTS.md`](../../AGENTS.md) §1 Rule 4 (*Conflict rule*): where Excel cap
 
 ### Root Cause in Upstream Rust
 
-In `crates/calc-fml/src/reference/transform.rs:1508-1515`:
+In `crates/calc-fml/src/reference/transform.rs:1735-1742`:
 
 ```rust
 if super::structured::is_selector(selector)
@@ -49,8 +49,8 @@ Replace `selector.split(':')` on line 1511 with `split_range(selector).into_iter
 ## 2. `calc-engine`: `keep()` leaks suspended `EvalContinuation` in `work.local.activation` / `work.suspended` across spill rewaves (`next_wave`)
 
 - **Discovered:** 2026-12-28 (Chunk 4 `calc_engine`, `challenger_chunk4_diff_fuzz` adversarial chaos scenario `adv_f12_chs_0083`).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:7348` (`keep()`) & `crates/calc-engine/src/recalc.rs:7245` (`next_wave()`)
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:7950-8024` (`keep()`) & `crates/calc-engine/src/recalc.rs:7846-7937` (`next_wave()`) *(shifted from `7348` & `7245` at `77ec2d12`)*
 - **BloodCell Location:** `pkg/calc_engine/recalc.blood` (`keep_circular()` & `next_wave()`)
 
 ### Minimal Reproducer A (3 cells, `adv_f12_chs_0083`, `iteration = false`)
@@ -103,8 +103,8 @@ On Reproducer B, both `D3` and `E3` leak their Wave-0 suspended continuations (p
 ## 3. `calc-engine`: `read_occupied` calls `read_spill_anchor` without flushing `BATCH = 256` buffer, leaking `spill_anchor_read` past early short-circuit errors
 
 - **Discovered:** 2026-12-28 (Chunk 4 `calc_engine`, `challenger_chunk4_diff_fuzz_v3` `chaos2_0139`/`chaos2_0231` & `challenger_chunk4_mutation_scale_v3` Finding 3B).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:1818, 1858-1868` (`WorkbookReader::read_occupied`)
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:2084` (`BATCH`), `2115` (`formula_lookup`), `2124-2127` (`read_spill_anchor`) *(shifted from `1818, 1849, 1858-1868` at `77ec2d12`)*
 - **BloodCell Location:** `pkg/calc_engine/read.blood` (`live_read_area_runs` + deferred `pending_spill_anchor` in `live_read_area_prefix` / `live_commit_area_stop`)
 
 ### Minimal Reproducer A (2 cells, `no_gap_C3_D3`, `iteration = false`)
@@ -172,7 +172,7 @@ Err(Unread::Waits(node)) if self.can_read_spill_anchor(node, at) => match flush(
 ### Extension — `read_occupied` `formula_lookup` `iterative_reads` `BATCH = 256` Leak (`crates/calc-engine/src/read.rs:1849`)
 
 - **Discovered:** 2026-12-29 (Chunk 4 Iteration 4, `challenger_chunk4_diff_fuzz_v5` `proof_iter_batch_256`).
-- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:1818, 1849` (`WorkbookReader::read_occupied` -> `self.formula_lookup(at)`)
+- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:2084, 2115` (`WorkbookReader::read_occupied` -> `self.formula_lookup(at)`) *(shifted from `1818, 1849` at `77ec2d12`)*
 - **BloodCell Location:** `pkg/calc_engine/read.blood` (`ActiveAreaPrefix` + `live_trim_area_prefix`)
 
 #### Minimal Reproducer (`proof_iter_batch_256`, `iteration = true, max_iterations = 1, max_change = 0.5`)
@@ -193,8 +193,8 @@ At `crates/calc-engine/src/read.rs:1849`, `self.formula_lookup(at)` mutates `sel
 ## 4. `calc-engine`: Eager `WorkbookReader::overlays()` Wait & Side-Effect Leak Before Row-Major Scanning
 
 - **Discovered:** 2026-12-29 (Chunk 4 Iteration 4, independently proved by `challenger_chunk4_mutation_scale_v5`, `challenger_chunk4_diff_fuzz_v5`, and `reviewer_chunk4_code_quality_v5`).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:2711` (`read_area`), `read.rs:2195, 2237` (`overlays`), `read.rs:2082, 2096, 2117-2120, 2136` (`overlay`)
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-engine/src/read.rs:3033` (`read_area`), `read.rs:2434-2523` (`overlays`, `2515` `self.overlay(at)`) *(shifted from `2711`, `2195, 2237` at `77ec2d12`)*
 - **BloodCell Location:** `pkg/calc_engine/read.blood` (read-only `live_overlay_candidates_in`, lazy row-major `emit_gap_runs`, `live_trim_area_prefix`)
 
 ### Minimal Reproducers
@@ -258,8 +258,8 @@ Split `WorkbookReader::overlays(area)` into a read-only candidate index (`BTreeM
 ## 5. `calc-engine`: `Observed::read_cell` & `Observed::read_area_by` omit terminal `CellRead::Missing` from `value_reads`, leaving downstream readers stale after spill repair
 
 - **Discovered:** 2026-12-29 (Chunk 4 Iteration 7, `challenger_chunk4_diff_fuzz_v7` `s9e_0093`/`0211`/`0289`/`0291` & `explorer_chunk4_iter7_read_stamp`).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:8225` (`Observed::read_cell`) & `crates/calc-engine/src/recalc.rs:8028` (`Observed::read_area_by`)
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:8978-8982` (`Observed::read_cell`) *(shifted from `8225` at `77ec2d12`; new `read_unfiled` at `recalc.rs:8994` intentionally omits `value_reads` and is kept separate from `read_cell`)*
 - **BloodCell Location:** `pkg/calc_engine/read.blood` (`live_read_cell`, `live_read_area`, `live_commit_area_stop` recording terminal non-pending `MissingInput(at)` in `eff.stamp_areas` -> `ReadSpan`)
 
 ### Minimal Reproducers
@@ -302,8 +302,8 @@ Record `GridArea::cell(at)` in `self.value_reads` on terminal non-pending `Ok(Ce
 ## 6. `calc-engine`: `stage()` leaves stale pre-spill operands in `work.suspended` under iterative calculation (`shared.iterates.is_some()` suppresses `ResultStamp`)
 
 - **Discovered:** 2026-12-29 (Chunk 4 Iteration 7, `challenger_chunk4_diff_fuzz_v7` `iter6_bug4_iter_dyn_reader_stale_5cell` / `s9b_0097` & `explorer_chunk4_iter7_iter_sched`).
-- **Synced Rust SHA:** `77ec2d12ff138f566a396ca492e795b833f336f1`
-- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:7890-7892` (`stage()`), `recalc.rs:8660` (skipping `ResultStamp` when `shared.iterates.is_some()`), `recalc.rs:9580-9586`, & `crates/calc-fml/src/eval/run.rs:870-878`
+- **Synced Rust SHA:** `a9b172f498785559a47d425cad347145cf8f7a57` *(originally discovered at `77ec2d12`; re-verified LIVE & unfixed at `a9b172f4`)*
+- **Upstream Rust Location:** `crates/calc-engine/src/recalc.rs:8607-8609` (`stage()`), `recalc.rs:9569` (skipping `ResultStamp` when `shared.iterates.is_some()`) *(shifted from `7890-7892`, `8660` at `77ec2d12`)*
 - **BloodCell Location:** `pkg/calc_engine/recalc.blood` (`stage_result()` dropping pure non-async `work.suspended.remove(r)` on `before != after` spill change)
 
 ### Minimal Reproducers

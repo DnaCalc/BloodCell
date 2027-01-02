@@ -217,7 +217,7 @@ fn evaluate_batch(rows: &[QuestionRow], processor: Processor) -> Result<Vec<Wire
         }
         let target = CellKey::new(sheet_id, row.top, ANSWER_COL)
             .map_err(|e| format!("target CellKey({}, {ANSWER_COL}): {e:?}", row.top))?;
-        entries.push((GridArea::cell(target), lower_formula(&row.formula, down)));
+        entries.push((GridArea::cell(target), lower_formula(&row.formula, down).into()));
         targets.push(target);
     }
 

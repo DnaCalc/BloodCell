@@ -275,6 +275,9 @@ pub enum Instruction {
     ThisRow
     ImplicitReference
     ImplicitName
+    ImplicitOffset
+    WholeReference
+    KeepReferences
     ImplicitResult
     HandOn
     FormulaTextSource { boxed: bool, own_cell: bool }
@@ -340,6 +343,9 @@ impl std.Hash for Instruction {
             .ThisRow => h = pl_hash_combine(h, 12u64)
             .ImplicitReference => h = pl_hash_combine(h, 13u64)
             .ImplicitName => h = pl_hash_combine(h, 14u64)
+            .ImplicitOffset => h = pl_hash_combine(h, 29u64)
+            .WholeReference => h = pl_hash_combine(h, 30u64)
+            .KeepReferences => h = pl_hash_combine(h, 31u64)
             .ImplicitResult => h = pl_hash_combine(h, 15u64)
             .HandOn => h = pl_hash_combine(h, 16u64)
             .FormulaTextSource { boxed, own_cell } => {
@@ -520,6 +526,10 @@ pub struct UserFunctionEffects {
     pub next_name: u64
     pub name_invocations: Vec<NameInvocation>
     pub omitted_name_invocations: u64
+    pub purpose: calc_func.CallPurpose = .Calculation
+    pub watching: bool = false
+    pub asked: bool = false
+    pub withheld: bool = false
 }
 
 pub fn UserFunctionEffects.new() -> UserFunctionEffects {
@@ -535,7 +545,31 @@ pub fn UserFunctionEffects.new() -> UserFunctionEffects {
         next_name: 0u64,
         name_invocations: [],
         omitted_name_invocations: 0u64,
+        purpose: .Calculation,
+        watching: false,
+        asked: false,
+        withheld: false,
     }
+}
+
+pub fn UserFunctionEffects.watching(purpose: calc_func.CallPurpose) -> UserFunctionEffects {
+    let e: UserFunctionEffects = UserFunctionEffects.new()
+    e.watching = true
+    e.purpose = purpose
+    e
+}
+
+pub fn UserFunctionEffects.asked(purpose: calc_func.CallPurpose) -> UserFunctionEffects {
+    let e: UserFunctionEffects = UserFunctionEffects.new()
+    e.asked = true
+    e.purpose = purpose
+    e
+}
+
+pub fn UserFunctionEffects.withholding(purpose: calc_func.CallPurpose) -> UserFunctionEffects {
+    let e: UserFunctionEffects = UserFunctionEffects.watching(purpose)
+    e.withheld = true
+    e
 }
 
 impl std.Default for UserFunctionEffects {
@@ -1426,6 +1460,165 @@ pub fn CompiledPlan.unread_reference_arguments(p: CompiledPlan, functions: Calla
     let ri: u64 = 0u64
     while ri < n {
         if unread[ri] && !ordinary[ri] {
+            out.push(ri)
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+/// Whether `target` at argument `index` runs once per reference when given an array of references
+/// (as INDEX or XLOOKUP over an array of positions or keys produces).
+pub fn runs_for_each_reference(target: calc_func.FunctionCallTarget, index: u64) -> bool {
+    if target.parameter_class(index) == .Some(.Value) {
+        return false
+    }
+    let sp: str = target.spelling()
+    if sp == "ROWS" || sp == "COLUMNS" {
+        return true
+    }
+    let is_array_place: bool = match target.legacy_place(index) {
+        .Some(.ArrayAlways)
+        | .Some(.ArrayAlwaysRepeated)
+        | .Some(.ArrayAtRoot)
+        | .Some(.ArrayAtRootRepeated) => true
+        _ => false
+    }
+    !is_array_place || target.traits().lift_dynamic_references
+}
+
+/// Where each argument of the call at `at` of `block` is written, when all of them are literals,
+/// references and calls.
+priv fn argument_spans(block: [Instruction], at: u64, argc: u64) -> Option<Vec<(u64, u64)>> {
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(argc)
+    let end: u64 = if at > 0u64 && (block[at - 1u64] is .KeepReferences) { at - 1u64 } else { at }
+    let i: u64 = 0u64
+    while i < argc {
+        if end == 0u64 {
+            return .None
+        }
+        let last: u64 = end - 1u64
+        let start: u64 = match block[last] {
+            .Literal { .. } | .Omitted | .Reference { .. } => last
+            .Call { argc: 0u64, retain: false, .. } => last
+            .Call { argc: inner_argc, retain: false, .. } => match argument_spans(block, last, inner_argc) {
+                .Some(inner_spans) => {
+                    if inner_spans.is_empty() {
+                        return .None
+                    }
+                    inner_spans[0u64].0
+                }
+                .None => return .None
+            }
+            _ => return .None
+        }
+        spans.push((start, end))
+        end = start
+        i = i + 1u64
+    }
+    spans.reverse()
+    .Some(move spans)
+}
+
+/// References out of which INDEX or XLOOKUP picks several cells by a list of positions or keys,
+/// written nowhere else in the formula. `several` says whether reference operand `index` is of
+/// more than one cell. A circle that goes only through such references is none to Excel.
+pub fn CompiledPlan.picked_from_references(p: CompiledPlan, several: u64 -> bool) -> Vec<u64> {
+    let n: u64 = p.references.len()
+    let picked: Vec<bool> = Vec.with_capacity(n)
+    let ordinary: Vec<bool> = Vec.with_capacity(n)
+    let init_i: u64 = 0u64
+    while init_i < n {
+        picked.push(false)
+        ordinary.push(false)
+        init_i = init_i + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < p.blocks.len() {
+        let block: [Instruction] = p.blocks[bi].view_of()
+        let blen: u64 = block.len()
+        let from: Vec<bool> = Vec.with_capacity(blen)
+        let fi: u64 = 0u64
+        while fi < blen {
+            from.push(false)
+            fi = fi + 1u64
+        }
+        let at: u64 = 0u64
+        while at < blen {
+            match block[at] {
+                .Call { target, argc, .. } => {
+                    let sp: str = target.spelling()
+                    let (source, sel_lo, sel_hi): (u64, u64, u64) = if sp == "INDEX" {
+                        (0u64, 1u64, 3u64)
+                    } else if sp == "XLOOKUP" {
+                        (2u64, 0u64, 1u64)
+                    } else {
+                        at = at + 1u64
+                        continue
+                    }
+                    match argument_spans(block, at, argc) {
+                        .Some(arguments) => {
+                            let any_list: bool = false
+                            let ai: u64 = 0u64
+                            while ai < arguments.len() {
+                                if ai >= sel_lo && ai < sel_hi {
+                                    let (_s_start, s_end): (u64, u64) = arguments[ai]
+                                    if s_end > 0u64 {
+                                        let is_list: bool = match block[s_end - 1u64] {
+                                            .Literal { value: .Array { rows, cols, .. } } => rows * cols > 1u64
+                                            .Reference { index } => several(index)
+                                            .Call { target: inner_t, .. } => calc_func.returns_array(inner_t.spelling())
+                                            _ => false
+                                        }
+                                        if is_list {
+                                            any_list = true
+                                            break
+                                        }
+                                    }
+                                }
+                                ai = ai + 1u64
+                            }
+                            if any_list && source < arguments.len() {
+                                let (src_start, src_end): (u64, u64) = arguments[source]
+                                if src_end == src_start + 1u64 {
+                                    from[src_start] = true
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+            at = at + 1u64
+        }
+        let j: u64 = 0u64
+        while j < blen {
+            match block[j] {
+                .Reference { index } => {
+                    if from[j] {
+                        picked[index] = true
+                    } else {
+                        ordinary[index] = true
+                    }
+                }
+                .Reference3D { first, count } => {
+                    let k: u64 = first
+                    while k < first + count {
+                        ordinary[k] = true
+                        k = k + 1u64
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let out: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        if picked[ri] && !ordinary[ri] {
             out.push(ri)
         }
         ri = ri + 1u64

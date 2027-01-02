@@ -1718,6 +1718,7 @@ pub struct WorkbookFactsSnapshot {
     pub column_widths: Map<(calc_value.SheetId, u32), calc_func.ColumnWidth>
     pub top_left_cells: Map<calc_value.SheetId, calc_value.CellKey>
     pub last_formatted_rows: Map<calc_value.SheetId, u32>
+    pub hidden_rows_ever: Map<calc_value.SheetId, std.BTreeSet<u32>> = Map.new()
 }
 
 pub fn WorkbookFactsSnapshot.empty() -> WorkbookFactsSnapshot {
@@ -1731,6 +1732,25 @@ pub fn WorkbookFactsSnapshot.empty() -> WorkbookFactsSnapshot {
         column_widths: Map.new(),
         top_left_cells: Map.new(),
         last_formatted_rows: Map.new(),
+        hidden_rows_ever: Map.new(),
+    }
+}
+
+pub fn WorkbookFactsSnapshot.rows_were_hidden(
+    f: WorkbookFactsSnapshot,
+    sheet: calc_value.SheetId,
+    first: u32,
+    last: u32,
+) -> bool {
+    match f.hidden_rows_ever.get_view(sheet) {
+        .Some(rows) => {
+            let found: bool = false
+            rows.for_each_range(.Included { value: first }, .Included { value: last }) { _r =>
+                found = true
+            }
+            found
+        }
+        .None => false
     }
 }
 
@@ -1767,6 +1787,16 @@ pub fn WorkbookFactsSnapshot.clone_facts(f: WorkbookFactsSnapshot) -> WorkbookFa
         lr.insert(lr_k[m], lr_v[m])
         m = m + 1u64
     }
+    let hr: Map<calc_value.SheetId, std.BTreeSet<u32>> = Map.with_capacity(f.hidden_rows_ever.len())
+    let hr_k: [calc_value.SheetId] = f.hidden_rows_ever.keys_view()
+    let hr_v: [std.BTreeSet<u32>] = f.hidden_rows_ever.values_view()
+    let n: u64 = 0u64
+    while n < hr_k.len() {
+        let cp: std.BTreeSet<u32> = std.BTreeSet.new()
+        hr_v[n].for_each { r => let _ins: bool = cp.insert(r) }
+        hr.insert(hr_k[n], move cp)
+        n = n + 1u64
+    }
     WorkbookFactsSnapshot {
         workbook_file: f.workbook_file.clone(),
         active_cell: f.active_cell,
@@ -1777,6 +1807,7 @@ pub fn WorkbookFactsSnapshot.clone_facts(f: WorkbookFactsSnapshot) -> WorkbookFa
         column_widths: move cw,
         top_left_cells: move tl,
         last_formatted_rows: move lr,
+        hidden_rows_ever: move hr,
     }
 }
 
@@ -1829,6 +1860,7 @@ pub struct EngineState {
     pub filter_reach: Option<(calc_value.SheetId, u32)>
     pub spills: SpillIndex
     pub released_spills: std.BTreeMap<calc_value.CellKey, Spill>
+    pub crowded_spills: Vec<Spill>
     pub cached_arrays: SpillIndex
     pub blocked_spills: std.BTreeMap<calc_value.CellKey, calc_value.GridArea>
     pub random_seed: u64
@@ -1845,6 +1877,7 @@ pub struct EngineState {
     pub calc_chain: Option<Vec<calc_value.CellKey>>
     pub entry_log: Vec<calc_value.CellKey>
     pub circular_reported: Option<calc_value.CellKey>
+    pub circular_before_entries: Option<Vec<calc_value.CellKey>>
     pub entered: std.BTreeSet<calc_value.NodeId>
     pub tables_deferred: bool
     pub table_waits: TableWaits
@@ -2074,6 +2107,7 @@ pub fn EngineState.new(inputs: calc_doc_model.ModelRoot) -> EngineState {
         filter_reach: .None,
         spills: SpillIndex.new(),
         released_spills: std.BTreeMap.new(),
+        crowded_spills: [],
         cached_arrays: SpillIndex.new(),
         blocked_spills: std.BTreeMap.new(),
         random_seed: 0u64,
@@ -2090,6 +2124,7 @@ pub fn EngineState.new(inputs: calc_doc_model.ModelRoot) -> EngineState {
         calc_chain: .None,
         entry_log: [],
         circular_reported: .None,
+        circular_before_entries: .None,
         entered: std.BTreeSet.new(),
         tables_deferred: false,
         table_waits: TableWaits.new(),
@@ -2507,6 +2542,35 @@ pub fn EngineState.mark_valueless_pending(mut state: EngineState) {
     }
 }
 
+/// Marks the formulas in `areas` pending with all that read them, as Excel's `Range.Dirty` does (E14).
+pub fn EngineState.mark_areas_pending(
+    mut state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+    areas: [calc_value.GridArea],
+) {
+    let root_set: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    let ai: u64 = 0u64
+    while ai < areas.len() {
+        let nodes: Vec<calc_value.NodeId> = state.nodes_anchored_in(areas[ai])
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            let _ins: bool = root_set.insert(nodes[ni])
+            ni = ni + 1u64
+        }
+        ai = ai + 1u64
+    }
+    let roots: Vec<calc_value.NodeId> = root_set.to_vec_cloned()
+    let cls: Closure = dirty_closure(state, inputs, roots.view_of()) { node =>
+        invalidation_areas_for_state(state, inputs, node)
+    }
+    let i: u64 = 0u64
+    while i < roots.len() {
+        let _ins: bool = state.pending.insert(roots[i])
+        i = i + 1u64
+    }
+    state.contract.invalidate(cls.members_view())
+}
+
 pub fn EngineState.mark_all_pending(mut state: EngineState) {
     state.contract.force_all = true
     let all: Vec<calc_value.NodeId> = state.nodes_in_order()
@@ -2821,6 +2885,7 @@ pub fn EngineState.rebind_names(mut state: EngineState, node: calc_value.NodeId)
 
 pub fn EngineState.rebuild_bindings(mut state: EngineState) {
     state.circular_reported = .None
+    state.circular_before_entries = .None
     state.index.clear()
     let nodes: Vec<calc_value.NodeId> = state.nodes_in_order()
     let i: u64 = 0u64
@@ -2941,7 +3006,7 @@ pub fn EngineState.apply_moves(
     state.retired.clear()
     state.released_spills.clear()
     state.spills = SpillIndex.new()
-    state.spills.insert_apart(move held_spills)
+    state.crowded_spills = state.spills.insert_apart(move held_spills)
     state.cached_arrays = move new_cached
     state.blocked_spills.clear()
     state.spill_epoch = state.spill_epoch + 1u64
@@ -3592,6 +3657,23 @@ pub fn EngineState.blocked_spill_area(
 
 pub fn EngineState.spills_all(state: EngineState) -> Vec<Spill> {
     state.spills.all_spills()
+}
+
+/// The spills that the last move of cells brought onto others and left without a place (E14).
+pub fn EngineState.crowded_spills(state: EngineState) -> [Spill] {
+    state.crowded_spills.view_of()
+}
+
+/// The spills standing on the sheet now: published spills plus uncalculated file-cached arrays (E14).
+pub fn EngineState.standing_spills(state: EngineState) -> Vec<Spill> {
+    let out: Vec<Spill> = state.spills.all_spills()
+    let cached: Vec<Spill> = state.cached_arrays.all_spills()
+    let i: u64 = 0u64
+    while i < cached.len() {
+        out.push(cached[i].clone())
+        i = i + 1u64
+    }
+    out
 }
 
 pub fn EngineState.cached_array(state: EngineState, anchor: calc_value.CellKey) -> Option<view Spill> {
@@ -4424,6 +4506,7 @@ pub fn EngineState.snapshot_for_save(state: EngineState, save: CommandId) -> Eng
         filter_reach: state.filter_reach,
         spills: SpillIndex.new(),
         released_spills: std.BTreeMap.new(),
+        crowded_spills: state.crowded_spills.clone(),
         cached_arrays: SpillIndex.new(),
         blocked_spills: std.BTreeMap.new(),
         random_seed: state.random_seed,
@@ -4451,6 +4534,7 @@ pub fn EngineState.snapshot_for_save(state: EngineState, save: CommandId) -> Eng
         calc_chain: state.calc_chain.clone(),
         entry_log: state.entry_log.clone(),
         circular_reported: state.circular_reported,
+        circular_before_entries: state.circular_before_entries.clone(),
         entered: std.BTreeSet.new(),
         tables_deferred: false,
         table_waits: state.table_waits.clone_waits(),
@@ -4610,7 +4694,7 @@ pub fn EngineState.rebuilt_holding_results(
         }
         i = i + 1u64
     }
-    out.spills.insert_apart(move spills)
+    out.crowded_spills = out.spills.insert_apart(move spills)
     out
 }
 

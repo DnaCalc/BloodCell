@@ -1,21 +1,21 @@
 # `calc_vba_bridge` (`pkg/calc_ovba_api` + `pkg/calc_vba_bridge` + `tools/bridges/calcvba-bridge` + C2 Harness) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Revised — Ready for Critic Re-Review (Chunk C2-0)
-- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `df26904663ca356d8e2217c9f84227b7cc408e0c` (`master`, pinned for Chunks C2-0..C2-4)
-- **Pinned External Rust Crate (`CalcVBA`):** `https://github.com/DnaCalc/CalcVBA.git` @ `7b168006edfd7f666313d02928dfe567da9fc30f` (`calcvba-ovba` `0.1.2`, cached locally at `/opt/cargo/git/checkouts/calcvba-348068a480d10b0f/7b16800`)
-- **Blood Toolchain:** `v0.0.27` (`#b574eb11`, store vintage `#b6a0044a`)
+- **Status:** Implemented (C2-0) & Verified Synced at `a9b172f4` (`CalcVBA@8f658e99`, Work Area 1b **B1**)
+- **Synced Rust Baseline (`$DNACALC_ROOT`, strictly read-only):** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, synced from `df269046`)
+- **Pinned External Rust Crate (`CalcVBA`):** `https://github.com/DnaCalc/CalcVBA.git` @ `8f658e997e963073a7bb6821623e1382539bc5af` (`calcvba-ovba` `0.1.2`, bumped from `7b168006`; `0` deltas in `crates/calcvba-ovba` verified via `git diff --stat`)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
 - **Companion Pre-Code Audit:** [`docs/design/calc_vba_bridge-audit.md`](calc_vba_bridge-audit.md)
 - **Diff Commands for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-doc/src/vba_write.rs \
     crates/calc-doc/src/xls/cfb.rs \
     crates/calc-doc/src/xls/cfb_write.rs \
     crates/calc-doc/Cargo.toml \
     crates/calc-doc/tests/vba_writer.rs
   ```
-  *(Also inspect `git -C "$DNACALC_ROOT" diff df26904663ca356d8e2217c9f84227b7cc408e0c..HEAD -- Cargo.lock` for any bump of the pinned `calcvba-ovba` revision.)*
+  *(Also inspect `git -C "$DNACALC_ROOT" diff a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- Cargo.lock` for any bump of the pinned `calcvba-ovba` revision.)*
 
 ---
 
@@ -25,7 +25,7 @@
 
 | # | Upstream Rust File (`$DNACALC_ROOT`) | LOC | BloodCell Destination | Disposition & Structural Notes |
 |---:|---|---:|---|---|
-| 1 | `crates/calc-doc/Cargo.toml` (`:25` `calcvba-ovba` git pin) | 1 | `tools/bridges/calcvba-bridge/Cargo.toml` | Pins exact `git = "https://github.com/DnaCalc/CalcVBA.git", rev = "7b168006edfd7f666313d02928dfe567da9fc30f"` (`staticlib`, `panic = "abort"`, Cargo target dir `target/rust-bridges/`). |
+| 1 | `crates/calc-doc/Cargo.toml` (`:25` `calcvba-ovba` git pin) | 1 | `tools/bridges/calcvba-bridge/Cargo.toml` | Pins exact `git = "https://github.com/DnaCalc/CalcVBA.git", rev = "8f658e997e963073a7bb6821623e1382539bc5af"` (`staticlib`, `panic = "abort"`, Cargo target dir `target/rust-bridges/`, `Cargo.lock` watched in `ensure_calcvba_bridge` **H2**). |
 | 2 | `crates/calc-doc/src/vba_write.rs` (`:5,56-80`: `SourceModule`, `SourceModuleKind`, `From<WriteError>`, `write_vba_project`, `compress_vba_stream`) | 236 *(~30 bridge)* | `pkg/calc_ovba_api/{types.blood, service.blood}` + `pkg/calc_vba_bridge/live.blood` *(workbook wrapper `source_vba_package*` / `document_project` / `SessionVba` lands in C2-3 `pkg/calc_doc/vba_write.blood`)* | Core OVBA project write & `compress_vba_stream` round-trip guard exposed via pure `service OvbaBridge` in C2-0; high-level `.xlsm` blank-package wrappers consume `OvbaBridge` purely in C2-3. |
 | 3 | `crates/calc-doc/src/xls/cfb.rs` | 4 | `pkg/calc_ovba_api/{types.blood, service.blood}` | Thin re-export of `Compound`, `EntryKind`, `SIGNATURE`, `is_compound` absorbed into `calc_ovba_api` (**B3-3**). |
 | 4 | `crates/calc-doc/src/xls/cfb_write.rs` | 3 | `pkg/calc_ovba_api/{types.blood, service.blood}` | Thin re-export of `Node`, `write` absorbed into `calc_ovba_api` (**B3-3**). |

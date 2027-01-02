@@ -172,6 +172,20 @@ priv fn sheet_units_match(units: [u16], wanted_u16: [u16], wanted_str: str) -> b
     }
 }
 
+priv fn sheet_units_exact(units: [u16], wanted_u16: [u16]) -> bool {
+    if units.len() != wanted_u16.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < units.len() {
+        if units[i] != wanted_u16[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 priv fn catalog_sheet_named(
     inputs: calc_doc_model.ModelRoot,
     unbound: [str],
@@ -186,13 +200,22 @@ priv fn catalog_sheet_named(
     }
     let wanted: Vec<u16> = std.utf16.utf8_to_utf16(name)
     let sheets: [calc_doc_model.SheetEntry] = inputs.sheets()
+    // E12: Prefer exact UTF-16 code-unit match before workbook_names_equal fallback (`Kır` vs `Kir`).
     let i: u64 = 0u64
     while i < sheets.len() {
         let units: [u16] = sheets[i].name.text().utf16_code_units()
-        if sheet_units_match(units, wanted.view_of(), name) {
+        if sheet_units_exact(units, wanted.view_of()) {
             return .Some(sheets[i].id)
         }
         i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < sheets.len() {
+        let units: [u16] = sheets[j].name.text().utf16_code_units()
+        if sheet_units_match(units, wanted.view_of(), name) {
+            return .Some(sheets[j].id)
+        }
+        j = j + 1u64
     }
     .None
 }
@@ -1470,6 +1493,9 @@ pub struct LiveReadContext {
     pub range_refused: std.BTreeSet<calc_value.NodeId>
     pub boundary_caches: Option<BoundarySnapshot>
     pub iterates: Option<IterativeSweepView>
+    pub caller_is_sought: bool = false
+    pub settled: std.BTreeSet<calc_value.NodeId> = std.BTreeSet.new()
+    pub waits_source: std.BTreeMap<calc_value.NodeId, calc_value.GridArea> = std.BTreeMap.new()
     pub kept_nodes: Option<std.BTreeSet<calc_value.NodeId>>
     pub own_cells: Option<Spill>
     pub tried: Option<std.BTreeMap<calc_value.CellKey, calc_value.CalcValue>>
@@ -1485,6 +1511,9 @@ pub fn LiveReadContext.standard() -> LiveReadContext {
         range_refused: std.BTreeSet.new(),
         boundary_caches: .None,
         iterates: .None,
+        caller_is_sought: false,
+        settled: std.BTreeSet.new(),
+        waits_source: std.BTreeMap.new(),
         kept_nodes: .None,
         own_cells: .None,
         tried: .None,
@@ -1602,6 +1631,7 @@ pub struct ReadEffects {
     pub boundary_used: bool
     pub imported_used: bool
     pub kept: bool
+    pub read_past: bool = false
     pub spill_anchor: bool
     pub prior_blank: bool
     pub footprint_areas: Vec<calc_value.GridArea>
@@ -1636,6 +1666,7 @@ pub fn ReadEffects.new(caller: Option<calc_value.NodeId>) -> ReadEffects {
         boundary_used: false,
         imported_used: false,
         kept: false,
+        read_past: false,
         spill_anchor: false,
         prior_blank: false,
         footprint_areas: [],
@@ -2138,22 +2169,16 @@ priv fn live_spill_at_any(
         .None => {}
     }
     // An iterating circle starts from what the file stores, of the cells of a spill too (f54b7d107).
-    match state.cached_arrays.covering(at) {
+    match live_file_spill(state, progress, ctx, eff.caller, at) {
         .Some(sp) => {
-            let anchor: calc_value.CellKey = sp.anchor()
-            match state.node_at(anchor) {
+            match state.node_at(sp.anchor()) {
                 .Some(node) => {
                     let in_sweep: bool = match ctx.iterates {
                         .Some(sw) => sw.contains(node)
                         .None => false
                     }
                     if in_sweep {
-                        match live_shape_standing(state, progress, ctx, eff.caller, node, anchor) {
-                            .Published { result: .Some(.FileCached { .. }) } => {
-                                return .Ok(.Some(sp.to_owned()))
-                            }
-                            _ => {}
-                        }
+                        return .Ok(.Some(move sp))
                     }
                 }
                 .None => {}
@@ -2164,7 +2189,24 @@ priv fn live_spill_at_any(
     .Ok(.None)
 }
 
-/// Own-spill visibility (Excel P05): caller sees cells occupied by its own prior spill as blank.
+/// The array over `at` as the opened file stores it while its formula has not been calculated since (E2).
+priv fn live_file_spill(
+    state: EngineState,
+    progress: Progress,
+    ctx: LiveReadContext,
+    caller: Option<calc_value.NodeId>,
+    at: calc_value.CellKey,
+) -> Option<Spill> {
+    let .Some(sp) = state.cached_arrays.covering(at) else { return .None }
+    let anchor: calc_value.CellKey = sp.anchor()
+    let .Some(node) = state.node_at(anchor) else { return .None }
+    match live_shape_standing(state, progress, ctx, caller, node, anchor) {
+        .Published { result: .Some(.FileCached { .. }) } => .Some(sp.to_owned())
+        _ => .None
+    }
+}
+
+/// Own-spill visibility (Excel P05 + E2 self-reading iterative spill & sought wait).
 priv fn live_spill_at(
     state: EngineState,
     progress: Progress,
@@ -2173,6 +2215,55 @@ priv fn live_spill_at(
     mut eff: ReadEffects,
     at: calc_value.CellKey,
 ) -> Result<Option<Spill>, (calc_value.NodeId, calc_value.CellKey)> {
+    // E2: On an iterated circle, a dynamic array reads what it filled in the pass before.
+    if !ctx.cached_observation {
+        match (ctx.iterates, eff.caller) {
+            (.Some(sw), .Some(caller)) => {
+                if sw.contains(caller) {
+                    let found: Option<Spill> = match spills.covering(at) {
+                        .Some(sp) => .Some(sp.to_owned())
+                        .None => {
+                            if !state.entered.contains(caller) && (progress.staged(caller) is .None) {
+                                match state.spills.covering(at) {
+                                    .Some(sp) => .Some(sp.to_owned())
+                                    .None => live_file_spill(state, progress, ctx, eff.caller, at)
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                    }
+                    match found {
+                        .Some(sp) => {
+                            if state.node_at(sp.anchor()) == .Some(caller) {
+                                return .Ok(.Some(move sp))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        // E2: Wait for itself while sought until known to be on the circle.
+        if ctx.caller_is_sought {
+            match eff.caller {
+                .Some(caller) => {
+                    if !state.entered.contains(caller) {
+                        match state.spills.covering(at) {
+                            .Some(sp) => {
+                                if state.node_at(sp.anchor()) == .Some(caller) {
+                                    return .Err((caller, sp.anchor()))
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
     match live_spill_at_any(state, progress, spills, ctx, mut eff, at) {
         .Ok(.Some(sp)) => {
             if !ctx.cached_observation {
@@ -2676,7 +2767,7 @@ priv fn push_cached_external_gap(
         runs.push(.Missing { count })
         return
     }
-    if !held.refresh_error {
+    if !held.refresh_error && held.unsupported.is_empty() {
         runs.push(.Blank { count })
         return
     }
@@ -2690,36 +2781,76 @@ priv fn push_cached_external_gap(
         first.column() + ((end - 1u64) % width).to_u32(),
     )
     let last_col: u32 = first.column() + width.to_u32() - 1u32
-    let blank_idxs: Vec<u64> = []
-    held.blanks.for_each_range(
+    // Collect sorted special indices: (idx, kind) where kind 1 = unsupported (Missing), 2 = blank.
+    let unsup_idxs: Vec<u64> = []
+    held.unsupported.for_each_range(
         .Included { value: start_key },
         .Included { value: end_key },
     ) { coord =>
         if coord.1 >= first.column() && coord.1 <= last_col {
             let idx: u64 = (coord.0 - first.row()).to_u64() * width + (coord.1 - first.column()).to_u64()
             if idx >= from && idx < end {
-                blank_idxs.push(idx)
+                unsup_idxs.push(idx)
+            }
+        }
+    }
+    let blank_idxs: Vec<u64> = []
+    if held.refresh_error {
+        held.blanks.for_each_range(
+            .Included { value: start_key },
+            .Included { value: end_key },
+        ) { coord =>
+            if coord.1 >= first.column() && coord.1 <= last_col {
+                let idx: u64 = (coord.0 - first.row()).to_u64() * width + (coord.1 - first.column()).to_u64()
+                if idx >= from && idx < end {
+                    blank_idxs.push(idx)
+                }
             }
         }
     }
     let cur: u64 = from
+    let ui: u64 = 0u64
     let bi: u64 = 0u64
-    while bi < blank_idxs.len() {
-        let idx: u64 = blank_idxs[bi]
-        if idx > cur {
-            push_ref_error_runs(idx - cur, mut runs)
-        }
-        let b_len: u64 = 1u64
-        while bi + 1u64 < blank_idxs.len() && blank_idxs[bi + 1u64] == idx + b_len {
-            b_len = b_len + 1u64
+    while ui < unsup_idxs.len() || bi < blank_idxs.len() {
+        let next_u: u64 = if ui < unsup_idxs.len() { unsup_idxs[ui] } else { end }
+        let next_b: u64 = if bi < blank_idxs.len() { blank_idxs[bi] } else { end }
+        if next_u <= next_b {
+            if next_u > cur {
+                if held.refresh_error {
+                    push_ref_error_runs(next_u - cur, mut runs)
+                } else {
+                    runs.push(.Blank { count: next_u - cur })
+                }
+            }
+            runs.push(.Missing { count: 1u64 })
+            cur = next_u + 1u64
+            ui = ui + 1u64
+            while bi < blank_idxs.len() && blank_idxs[bi] < cur {
+                bi = bi + 1u64
+            }
+        } else {
+            if next_b > cur {
+                push_ref_error_runs(next_b - cur, mut runs)
+            }
+            let b_len: u64 = 1u64
+            while bi + 1u64 < blank_idxs.len()
+                && blank_idxs[bi + 1u64] == next_b + b_len
+                && next_b + b_len < next_u
+            {
+                b_len = b_len + 1u64
+                bi = bi + 1u64
+            }
+            runs.push(.Blank { count: b_len })
+            cur = next_b + b_len
             bi = bi + 1u64
         }
-        runs.push(.Blank { count: b_len })
-        cur = idx + b_len
-        bi = bi + 1u64
     }
     if cur < end {
-        push_ref_error_runs(end - cur, mut runs)
+        if held.refresh_error {
+            push_ref_error_runs(end - cur, mut runs)
+        } else {
+            runs.push(.Blank { count: end - cur })
+        }
     }
 }
 
@@ -3514,6 +3645,60 @@ pub fn live_read_cell(
     outcome
 }
 
+/// E8: Unfiled single-cell read past the end of a reference (`LOOKUP` past result line).
+/// Intentionally sets `eff.read_past = true` and does NOT record `at` into `eff.stamp_areas`
+/// (kept strictly separate from `live_read_cell` Deviation #5 terminal `MissingInput` stamping).
+pub fn live_read_unfiled(
+    state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+    progress: Progress,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    mut eff: ReadEffects,
+    request: calc_fml.ReadRequest,
+    at: calc_value.CellKey,
+) -> calc_fml.CellReadOutcome {
+    eff.read_past = true
+    eff.spill_work.cell_reads = eff.spill_work.cell_reads + 1u64
+    eff.growth_work.visited = eff.growth_work.visited + 1u64
+    if inputs.definitions().external_sheet(at.sheet()) is .Some(_) {
+        let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+            state,
+            inputs,
+            progress,
+            spills,
+            ctx,
+            mut eff,
+            request,
+            calc_value.GridArea.cell(at),
+            true,
+        )
+        return calc_fml.cell_outcome_from_runs(runs.view_of(), at, eff.effective_denial())
+    }
+    match live_read_single_occupied(state, inputs, progress, ctx, mut eff, at) {
+        .Value { value } => return .Value { value: move value }
+        .Missing => {
+            return match eff.effective_denial() {
+                .Some(denial) => .Denied { denial }
+                .None => .Missing
+            }
+        }
+        .EmptyCell => {}
+    }
+    let runs: Vec<calc_fml.CellRun> = live_read_area_runs(
+        state,
+        inputs,
+        progress,
+        spills,
+        ctx,
+        mut eff,
+        request,
+        calc_value.GridArea.cell(at),
+        true,
+    )
+    calc_fml.cell_outcome_from_runs(runs.view_of(), at, eff.effective_denial())
+}
+
 /// Core area read helper (raises `EvalWait` on pending producer unless `DiagnosticSnapshot`).
 pub fn live_read_area(
     state: EngineState,
@@ -3709,9 +3894,7 @@ priv fn live_spill_extent_inner(
                             eff.external = true
                         }
                         return match pin.spills.get(anchor) {
-                            .Some(sp) => {
-                                if sp.is_fixed() { .NotModelled } else { .Area { area: sp.area() } }
-                            }
+                            .Some(sp) => .Area { area: sp.area() }
                             .None => .Area { area: calc_value.GridArea.cell(anchor) }
                         }
                     }
@@ -3747,25 +3930,140 @@ priv fn live_spill_extent_inner(
         }
     match res_opt {
         .Some(.Calculated { .. }) => match sp_opt {
-            .Some(sp) => if sp.is_fixed() { .NotModelled } else { .Area { area: sp.area() } }
+            .Some(sp) => .Area { area: sp.area() }
             .None => .Area { area: calc_value.GridArea.cell(anchor) }
         }
         _ => .NotModelled
     }
 }
 
-/// Core `is_dynamic_array` helper for `INDIRECT("A1#")`.
+/// Core `is_dynamic_array` helper for `INDIRECT("A1#")` (E10).
 pub fn live_is_dynamic_array(state: EngineState, anchor: calc_value.CellKey) -> Option<bool> {
     let .Some(node) = state.node_at(anchor) else { return .None }
     match state.bindings.get_view(node) {
         .Some(.Placed { instance, role: .Cell | .Spill, .. }) => {
             .Some(instance.plan_view().is_indirect_spill_anchor())
         }
+        .Some(.Placed { role: .LegacyCell | .LegacyFill { .. }, .. }) => .Some(false)
         _ => .None
     }
 }
 
-/// Core `subtotal_exclusions` helper (`SUBTOTAL` / `AGGREGATE`).
+/// Legacy (Ctrl+Shift+Enter) arrays meeting `area` (E9).
+pub fn legacy_arrays_meeting(
+    definitions: calc_doc_model.Definitions,
+    area: calc_value.GridArea,
+) -> Vec<calc_doc_model.ArrayFormula> {
+    let arrs: Vec<calc_doc_model.ArrayFormula> = definitions.arrays_meeting(area)
+    let out: Vec<calc_doc_model.ArrayFormula> = []
+    let i: u64 = 0u64
+    while i < arrs.len() {
+        if arrs[i].kind() == .Legacy {
+            out.push(arrs[i])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Input cells of what-if tables that at least one formula reads (E9).
+pub fn tried_input_cells(
+    state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+) -> Vec<calc_value.CellKey> {
+    let out: Vec<calc_value.CellKey> = []
+    let tables: [calc_doc_model.DataTable] = inputs.definitions().data_tables()
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        let cs: Vec<calc_value.CellKey> = tables[ti].input_cells()
+        let ci: u64 = 0u64
+        while ci < cs.len() {
+            if !state.readers_of_area(inputs, calc_value.GridArea.cell(cs[ci])).is_empty() {
+                out.push(cs[ci])
+            }
+            ci = ci + 1u64
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Core `holds_a_cell(area)` helper (`COUNTBLANK` 16-row blocks & bounding-box checks, E9).
+pub fn live_holds_a_cell(
+    state: EngineState,
+    inputs: calc_doc_model.ModelRoot,
+    spills: SpillIndex,
+    ctx: LiveReadContext,
+    entered: bool,
+    area: calc_value.GridArea,
+) -> Option<bool> {
+    if inputs.definitions().external_sheet(area.sheet()) is .Some(_) {
+        return .None
+    }
+    if inputs.sheet_by_id(area.sheet()) is .None {
+        return .None
+    }
+    let first: calc_value.CellKey = area.first()
+    let last: calc_value.CellKey = area.last()
+    let whole_rows: bool = area.column_count() == calc_value.MAX_COLUMNS
+    let defs: view calc_doc_model.Definitions = inputs.definitions()
+    if whole_rows && !defs.hidden_rows(area.sheet(), first.row(), last.row()).is_empty() {
+        return .Some(true)
+    }
+    if !spills.meeting_anchors(area).is_empty()
+        || !state.spills.meeting_anchors(area).is_empty()
+        || !state.cached_arrays.meeting_anchors(area).is_empty()
+        || !legacy_arrays_meeting(defs, area).is_empty()
+    {
+        return .Some(true)
+    }
+    let tried_inps: Vec<calc_value.CellKey> = tried_input_cells(state, inputs)
+    let ti: u64 = 0u64
+    while ti < tried_inps.len() {
+        if area.contains(tried_inps[ti]) {
+            return .Some(true)
+        }
+        ti = ti + 1u64
+    }
+    if whole_rows {
+        let were_hidden: bool = match state.workbook_facts {
+            .Some(wf) => wf.rows_were_hidden(area.sheet(), first.row(), last.row())
+            .None => false
+        }
+        if were_hidden {
+            return .Some(true)
+        }
+    }
+    if !entered {
+        return .Some(inputs.area_holds_a_cell(area))
+    }
+    match ctx.tried {
+        .None => .Some(inputs.area_holds_a_cell(area))
+        .Some(tried) => {
+            let found_tried: bool = false
+            tried.for_each { at, val =>
+                if !found_tried && area.contains(at) && !val.is_empty() {
+                    found_tried = true
+                }
+            }
+            if found_tried {
+                return .Some(true)
+            }
+            let found_cell: bool = false
+            inputs.for_each_cell_in(area) { at, _cell =>
+                if !tried.contains(at) {
+                    found_cell = true
+                    false
+                } else {
+                    true
+                }
+            }
+            .Some(found_cell)
+        }
+    }
+}
+
+/// Core `subtotal_exclusions` helper (`SUBTOTAL` / `AGGREGATE`, E11 external left_out).
 pub fn live_subtotal_exclusions(
     state: EngineState,
     inputs: calc_doc_model.ModelRoot,
@@ -3775,6 +4073,42 @@ pub fn live_subtotal_exclusions(
     mut eff: ReadEffects,
     area: calc_value.GridArea,
 ) -> Option<calc_func.SubtotalExclusions> {
+    match inputs.definitions().external_sheet(area.sheet()) {
+        .Some(held) => {
+            let first_row: u32 = area.first().row()
+            let last_row: u32 = area.last().row()
+            let first_col: u32 = area.first().column()
+            let last_col: u32 = area.last().column()
+            let nested: Vec<calc_value.CellKey> = []
+            held.left_out.subtotals.for_each_range(
+                .Included { value: (first_row, 0u32) },
+                .Included { value: (last_row, std.u32.MAX) },
+            ) { coord =>
+                if coord.1 >= first_col && coord.1 <= last_col {
+                    match try_cell_key(area.sheet(), coord.0, coord.1) {
+                        .Some(k) => nested.push(k)
+                        .None => {}
+                    }
+                }
+            }
+            let hidden: Vec<u32> = []
+            held.left_out.hidden.for_each_range(
+                .Included { value: first_row },
+                .Included { value: last_row },
+            ) { r => hidden.push(r) }
+            let filtered: Vec<u32> = []
+            held.left_out.filtered.for_each_range(
+                .Included { value: first_row },
+                .Included { value: last_row },
+            ) { r => filtered.push(r) }
+            return .Some(calc_func.SubtotalExclusions {
+                nested_subtotals: move nested,
+                hidden_rows: move hidden,
+                filtered_rows: move filtered,
+            })
+        }
+        .None => {}
+    }
     let nested_set: std.BTreeSet<calc_value.CellKey> = std.BTreeSet.new()
     state.subtotal_cells.for_each_range(
         .Included { value: area.first() },
@@ -4326,6 +4660,15 @@ pub layer SheetRead.Live(
         }
     }
 
+    fn read_unfiled(
+        request: calc_fml.ReadRequest,
+        at: calc_value.CellKey,
+    ) -> calc_fml.CellReadOutcome {
+        std.sync.Mutex.with(effects) { mut eff =>
+            live_read_unfiled(state, inputs, progress, spills, ctx, mut eff, request, at)
+        }
+    }
+
     fn read_area(
         request: calc_fml.ReadRequest,
         area: calc_value.GridArea,
@@ -4352,7 +4695,7 @@ pub layer SheetRead.Live(
             let saved_uncomputed: Option<(calc_value.CellKey, calc_value.NodeId)> = eff.uncomputed
             let saved_kept: bool = eff.kept
             let saved_anchor: bool = eff.enable_spill_anchor_read
-            let hid_anchor: bool = eff.lazy_anchor && saved_anchor
+            let hid_anchor: bool = saved_anchor
             if hid_anchor {
                 eff.enable_spill_anchor_read = false
             }
@@ -4623,18 +4966,9 @@ pub layer SheetRead.Live(
         }
     }
 
-    fn rows_hold_a_cell(
-        sheet: calc_value.SheetId,
-        first_row: u32,
-        last_row: u32,
-    ) -> Option<bool> {
-        if inputs.definitions().external_sheet(sheet) is .Some(_) {
-            return .None
-        }
-        if inputs.sheet_by_id(sheet) is .None {
-            return .None
-        }
-        .Some(inputs.rows_hold_a_cell(sheet, first_row, last_row))
+    fn holds_a_cell(area: calc_value.GridArea) -> Option<bool> {
+        let entered: bool = std.sync.Mutex.with(effects) { mut eff => eff.manual_entry }
+        live_holds_a_cell(state, inputs, spills, ctx, entered, area)
     }
 
     fn subtotal_exclusions(
@@ -5698,6 +6032,7 @@ pub fn check_spill_placement(
         }
         bi = bi + 1u64
     }
+    let is_settled: bool = ctx.settled.contains(node)
     // Check staged spills of other anchors
     let staged_hit: Vec<Spill> = spills.meeting(extent)
     let si: u64 = 0u64
@@ -5720,11 +6055,31 @@ pub fn check_spill_placement(
                             // An old array formula blocks below by its definition; without one its
                             // former cells are free (936644549).
                             if !pub_hit[pub_i].is_fixed() {
-                                let hit_cell: calc_value.CellKey = match extent.intersection(pub_hit[pub_i].area()) {
-                                    .Some(part) => part.first()
-                                    .None => other
+                                if is_settled {
+                                    let fills: Option<calc_value.GridArea> = match progress.staged(other_node) {
+                                        .Some(_) => progress.footprints().get(other_node)
+                                        .None => .Some(pub_hit[pub_i].area())
+                                    }
+                                    match fills {
+                                        .Some(f) => if areas_meet(f, extent) { return (extent, .Blocked) }
+                                        .None => {}
+                                    }
+                                } else {
+                                    match ctx.waits_source.get_cloned(other_node) {
+                                        .Some(current) => {
+                                            if areas_meet(current, extent) {
+                                                return (extent, .Blocked)
+                                            }
+                                        }
+                                        .None => {
+                                            let hit_cell: calc_value.CellKey = match extent.intersection(pub_hit[pub_i].area()) {
+                                                .Some(part) => part.first()
+                                                .None => other
+                                            }
+                                            return (extent, .Waits { on: other_node, cell: hit_cell })
+                                        }
+                                    }
                                 }
-                                return (extent, .Waits { on: other_node, cell: hit_cell })
                             }
                         }
                         .Staged { .. } => {}
@@ -5736,7 +6091,7 @@ pub fn check_spill_placement(
         }
         pub_i = pub_i + 1u64
     }
-    // Check file-defined ArrayFormula extents (dc-0k9, 5c50db974, cfdd7eda1)
+    // Check file-defined ArrayFormula extents (dc-0k9, 5c50db974, cfdd7eda1, E1)
     let file_arrs: Vec<calc_doc_model.ArrayFormula> = inputs.definitions().arrays_meeting(extent)
     let fai: u64 = 0u64
     while fai < file_arrs.len() {
@@ -5758,12 +6113,27 @@ pub fn check_spill_placement(
                     if !already_calc {
                         match live_shape_standing(state, progress, ctx, .Some(node), owner, other) {
                             .Pending => {
-                                return (extent, .Waits { on: owner, cell: other })
+                                if is_settled {
+                                    let fills: Option<calc_value.GridArea> = match progress.staged(owner) {
+                                        .Some(_) => progress.footprints().get(owner)
+                                        .None => .Some(arr.area())
+                                    }
+                                    match fills {
+                                        .Some(f) => if areas_meet(f, extent) { return (extent, .Blocked) }
+                                        .None => {}
+                                    }
+                                } else {
+                                    return (extent, .Waits { on: owner, cell: other })
+                                }
                             }
                             .Staged { result } => {
                                 if !(result is .Calculated { .. }) {
                                     return (extent, .Unknown)
                                 }
+                            }
+                            .Published { result: .Some(.FileCached { .. }) } => {
+                                // E1: Not calculated now, so it stands where the file has it.
+                                return (extent, .Blocked)
                             }
                             .Published { result: .Some(res) } => {
                                 if !(res is .Calculated { .. }) {
@@ -6074,13 +6444,21 @@ pub layer EngineHostFacts(
             .Some(a) => a
             .None => return .Some(last)
         }
-        let arrs: Vec<calc_doc_model.ArrayFormula> = inputs.definitions().arrays_meeting(full)
+        let arrs: Vec<calc_doc_model.ArrayFormula> = legacy_arrays_meeting(inputs.definitions(), full)
         let ai: u64 = 0u64
         while ai < arrs.len() {
             if arrs[ai].area().last().row() > last {
                 last = arrs[ai].area().last().row()
             }
             ai = ai + 1u64
+        }
+        let tried_inps: Vec<calc_value.CellKey> = tried_input_cells(state, inputs)
+        let ti: u64 = 0u64
+        while ti < tried_inps.len() {
+            if tried_inps[ti].sheet() == sheet && tried_inps[ti].row() > last {
+                last = tried_inps[ti].row()
+            }
+            ti = ti + 1u64
         }
         let unls: Vec<(calc_value.CellKey, calc_doc_model.UnloadedCell)> = inputs.definitions().unloaded_in(full)
         let ui: u64 = 0u64
@@ -6090,7 +6468,7 @@ pub layer EngineHostFacts(
             }
             ui = ui + 1u64
         }
-        let sps: Vec<Spill> = state.spills.all_spills()
+        let sps: Vec<Spill> = state.standing_spills()
         let si: u64 = 0u64
         while si < sps.len() {
             if sps[si].anchor().sheet() == sheet && sps[si].area().last().row() > last {
@@ -6221,6 +6599,36 @@ pub layer EngineHostFacts(
     fn cube_connection_kind(_connection: str) -> calc_func.CubeConnectionKind {
         .NoConnection
     }
+
+    fn calculated_each_time() {}
+
+    fn rows_were_hidden(sheet: calc_value.SheetId, first: u32, last: u32) -> bool {
+        match state.workbook_facts {
+            .Some(wf) => wf.rows_were_hidden(sheet, first, last)
+            .None => false
+        }
+    }
+}
+
+/// Wrapping `HostFacts` layer including active-wave `spills` in `last_used_row` (E9).
+pub layer EngineHostFactsWithSpills(
+    spills: view SpillIndex,
+): calc_func.HostFacts needs { calc_func.HostFacts } {
+    fn last_used_row(sheet: calc_value.SheetId) -> Option<u32> {
+        let .Some(base) = calc_func.HostFacts.last_used_row(sheet) else { return .None }
+        let last: u32 = base
+        let sps: Vec<Spill> = spills.all_spills()
+        let i: u64 = 0u64
+        while i < sps.len() {
+            if sps[i].anchor().sheet() == sheet && sps[i].area().last().row() > last {
+                last = sps[i].area().last().row()
+            }
+            i = i + 1u64
+        }
+        .Some(last)
+    }
+
+    ..
 }
 
 /// Wrapping `HostFacts` layer for what-if data table trials: overridden input cells
@@ -6314,6 +6722,12 @@ pub layer HostFactsTried(
     fn cube_connection_kind(connection: str) -> calc_func.CubeConnectionKind {
         calc_func.HostFacts.cube_connection_kind(connection)
     }
+    fn calculated_each_time() {
+        calc_func.HostFacts.calculated_each_time()
+    }
+    fn rows_were_hidden(sheet: calc_value.SheetId, first: u32, last: u32) -> bool {
+        calc_func.HostFacts.rows_were_hidden(sheet, first, last)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6369,6 +6783,7 @@ pub fn eval_formula_live(
         calc_fml.ReferenceHandlesService.Null,
         calc_fml.CachedSheetRead.None,
         EngineHostFacts(state, inputs),
+        EngineHostFactsWithSpills(spills),
         calc_func.ConditionalObserver.Null,
         calc_func.CubeProvider.Null,
     } {

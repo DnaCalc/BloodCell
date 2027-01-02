@@ -1,14 +1,14 @@
 # `calc_ffi` (Layered C ABI — Layers 1, 2, 3 & CLI Branding) — Rust ↔ BloodCell Sync Map
 
-- **Status:** Approved, Implemented (Chunk 5), & Verified Synced at `487f6c21` (`0` upstream deltas in `278a68fb..487f6c21`)
-- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `487f6c21b10b0bd94f058cc0533047cc2b9bef87` (`master`, `2026-12-29T23:42:59+02:00`; `0` upstream deltas in `278a68fb..487f6c21`, synced from `77ec2d12ff138f566a396ca492e795b833f336f1`; strictly read-only)
-- **Blood Toolchain:** `v0.0.25` (`store vintage #e480e909`)
+- **Status:** Approved, Implemented (Chunk 5), & Verified Synced at `a9b172f4` (Work Area 1b Wave S2 **FFI1–FFI13**, **52** portable native `dna_*` symbols)
+- **Synced Rust Baseline:** `DnaCalc/DnaCalc` @ `a9b172f498785559a47d425cad347145cf8f7a57` (`master`, `2027-01-02`; synced from `df269046` / `487f6c21` / `278a68fb` / `77ec2d12`; strictly read-only)
+- **Blood Toolchain:** `v0.0.30`
 - **Oracle Root Env Var:** `$DNACALC_ROOT` (default `../DnaCalc`; strictly read-only, never vendored)
-- **BloodCell Target Package:** `pkg/calc_ffi` (`namespace calc_ffi`, `entry: "calc_ffi.main"`, `caps: [.Clock, .Env, .Stdio, .Tty, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_x87_hw (allow_ffi: true), calc_syntax, calc_func, calc_fml, calc_engine]`)
+- **BloodCell Target Package:** `pkg/calc_ffi` (`namespace calc_ffi`, `entry: "calc_ffi.main"`, `caps: [.Clock, .Env, .Stdio, .Tty, .Scheduler]`, `deps: [calc_value, calc_soft87, calc_x87_hw (allow_ffi: true), calc_syntax, calc_func, calc_fml, calc_doc_model, calc_engine]`)
 - **Companion Pre-Code Audit:** [`docs/design/calc_ffi-audit.md`](calc_ffi-audit.md)
 - **Diff Command for Future Syncs:**
   ```bash
-  git -C "$DNACALC_ROOT" log 487f6c21b10b0bd94f058cc0533047cc2b9bef87..HEAD -- \
+  git -C "$DNACALC_ROOT" log a9b172f498785559a47d425cad347145cf8f7a57..HEAD -- \
     crates/calc-ffi-functions \
     crates/calc-ffi-formulas \
     crates/calc-formula-kernel \
@@ -16,7 +16,7 @@
     crates/calc-hosting-ffi
   ```
 
-This map establishes a 100% complete, zero-omission correspondence between every upstream Rust FFI crate (`calc-ffi-functions`, `calc-ffi-formulas`, `calc-formula-kernel`, `calc-formula-host`, `calc-hosting-ffi`), every single one of the **51** portable native `dna_*` C ABI symbols, and every upstream Rust test & C example, mapped to their exact BloodCell `pkg/calc_ffi` equivalents.
+This map establishes a 100% complete, zero-omission correspondence between every upstream Rust FFI crate (`calc-ffi-functions`, `calc-ffi-formulas`, `calc-formula-kernel`, `calc-formula-host`, `calc-hosting-ffi`), every single one of the **52** portable native `dna_*` C ABI symbols (`14` L1 + `18` L2 incl. `dna_convert` + `20` L3), and every upstream Rust test & C example, mapped to their exact BloodCell `pkg/calc_ffi` equivalents.
 
 ---
 
@@ -161,3 +161,12 @@ When syncing future commits via `git log 487f6c21..HEAD -- crates/calc-ffi-* cra
 - **`pkg/calc_ffi/engine.blood` (C3, `7a73098d0`/`af7c2c3c0`):** `DNA_PROCESSOR_DEFAULT` resolves to `DNA_PROCESSOR_INTEL` on Apple Silicon (`macOS` `aarch64`) when hardware x87 is unavailable (tested in `ffi_l1_tests.blood` and `tests_c/test_abi_full.c`).
 - **`pkg/calc_ffi/c/fpu_guard.c` (C4 + Guardrail G4, `ac7de6b97`):** Added `static void __attribute__((constructor)) bc_pin_dso_nodelete(void)` pinning `libdnacalc.so` with `RTLD_NODELETE` so verbatim `calc-hosting-ffi/tests/unload.c` passes (`EXIT=0`, `ended\n`).
 - **`tools/parity-gate` (C5):** Flipped Intel silicon baseline/gate checks from `557/558` to **`558/558`** (`0` diffs) and wired verbatim `$DNACALC_ROOT/crates/calc-hosting-ffi/tests/unload.c` into `run_chunk5_ffi_c11_abi`.
+
+---
+
+## 6. Work Area 1b Wave S2 Sync Additions (`df269046` → `a9b172f498785559a47d425cad347145cf8f7a57`)
+
+- **FFI1 (`exports_l1.blood`, `engine.blood`, `exports_l3.blood`, `workbook.blood`):** Breaking C ABI return type change (`void` → `int32_t`): `dna_engine_free` and `dna_workbook_close` return `DNA_OK (0)`, `DNA_WRONG_THREAD (4)`, or `DNA_BAD_ARGUMENT (1)` when calculating.
+- **FFI2 (`exports_l2.blood`, `formula_session.blood`, `workbook.blood`, `direct.blood`):** Added **52nd** portable native C ABI symbol `dna_convert(call, given, kind, converted) -> i32`, expanded `CallContextBox` (`engine_slot_handle`, `date_1904`, `texts` freed on UDF exit), and wired caller calendar `date_1904` through `invoke_c_udf`/`dna_answer`.
+- **FFI3–FFI5 (`table.blood`, `direct.blood`, `formula_session.blood`, `workbook.blood`):** `DNA_DATE` 1900/1904 serial conversion, `DNA_EMPTY`+`DNA_UNSUPPORTED (4)` refusal, `DNA_MISSING` → `CalcValue.empty()` & `has_blanks`, `fitting()` single `DNA_ARRAY`/`DNA_RANGE`, `dna_define` built-in rejection, `dna_formula_name` cell-address rejection, `FormulaInner.last` cached `Ran { value, nodes, reads }`.
+- **FFI6–FFI13 (`parts_entry.blood`, `engine.blood`, `workbook.blood`, `tests_c/*`, `tools/parity-gate`):** `#GETTING_DATA` & `newer_error`, `parts::evaluable` transitive `LAMBDA` shadowing (8 ported tests), monotonic `EngineInner.books_made`, `D1#` spill suffix, multi-cell Ctrl+Enter `dna_enter`, live clock winding on `on_workbook`, exact `dna_why` sentences, updated `test_layout_assert.c`/`test_abi_full.c`/`loan_in_memory.c` & `51 → 52` symbol gate.
