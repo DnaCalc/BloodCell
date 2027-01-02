@@ -1,0 +1,608 @@
+/// Value conversions, sheet handle mapping, XLREF12 decoding, Excel whole-argument rounding,
+/// xlCoerce mask/scalar coercion, worksheet callbacks, and later worksheet function numbers.
+namespace calc_xll_values
+
+/// Opaque nonzero C API sheet identities. Generational DNA identities never become pointers.
+pub struct SheetMap {
+    priv sheets: Map<calc_value.SheetId, u64>
+    /// `by_handle[h - 1]` is the sheet with handle `h`: decode is an index, not a scan.
+    priv by_handle: Vec<calc_value.SheetId>
+}
+
+pub fn SheetMap.new() -> SheetMap {
+    SheetMap {
+        sheets: Map.new<calc_value.SheetId, u64>(),
+        by_handle: [],
+    }
+}
+
+impl std.Default for SheetMap {
+    fn default() -> SheetMap {
+        SheetMap.new()
+    }
+}
+
+pub fn SheetMap.encode(mut m: SheetMap, sheet: calc_value.SheetId) -> u64 {
+    match m.sheets.lookup(sheet) {
+        .Some(existing) => existing
+        .None => {
+            let next: u64 = m.by_handle.len() + 1u64
+            let _ = m.sheets.put(sheet, next)
+            m.by_handle.push(sheet)
+            next
+        }
+    }
+}
+
+pub fn SheetMap.decode(m: SheetMap, handle: u64) -> Option<calc_value.SheetId> {
+    if handle == 0u64 {
+        return .None
+    }
+    let idx: u64 = handle - 1u64
+    if idx < m.by_handle.len() {
+        .Some(m.by_handle[idx])
+    } else {
+        .None
+    }
+}
+
+/// Maps an Excel worksheet error code to its published XLOPER12 error integer, if one exists.
+pub fn error_number(error: calc_value.WorksheetErrorCode) -> Option<i32> {
+    match error {
+        .Null => .Some(0i32)
+        .Div0 => .Some(7i32)
+        .Value => .Some(15i32)
+        .Ref => .Some(23i32)
+        .Name => .Some(29i32)
+        .Num => .Some(36i32)
+        .NA => .Some(42i32)
+        .GettingData => .Some(43i32)
+        _ => .None
+    }
+}
+
+/// The XLOPER12 error code of a worksheet error (#VALUE! for one without an Excel 12 code).
+pub fn error_operand_code(code: calc_value.WorksheetErrorCode) -> i32 {
+    match error_number(code) {
+        .Some(n) => n
+        .None => 15i32
+    }
+}
+
+priv fn xll_cell(sheet: calc_value.SheetId, row: i32, col: i32) -> Result<calc_value.CellKey, str> {
+    if row < 0i32 {
+        return .Err("negative XLL row")
+    }
+    if col < 0i32 {
+        return .Err("negative XLL column")
+    }
+    let r: u32 = row.to_u32() + 1u32
+    let c: u32 = col.to_u32() + 1u32
+    try {
+        .Ok(calc_value.CellKey.new(sheet, r, c)?)
+    } catch {
+        err => {
+            let msg: str = ""
+            std.Show.show(err, mut msg)
+            .Err(msg)
+        }
+    }
+}
+
+/// The area of an XLREF12: `[row_first, row_last, col_first, col_last]`, 0-based inclusive.
+pub fn rectangle(bounds: [i32; 4], sheet: calc_value.SheetId) -> Result<calc_value.GridArea, str> {
+    let row_first: i32 = bounds[0u64]
+    let row_last: i32 = bounds[1u64]
+    let col_first: i32 = bounds[2u64]
+    let col_last: i32 = bounds[3u64]
+    if row_first > row_last || col_first > col_last {
+        return .Err("inverted XLL rectangle")
+    }
+    let c1: calc_value.CellKey = match xll_cell(sheet, row_first, col_first) {
+        .Ok(v) => v
+        .Err(why) => return .Err(why)
+    }
+    let c2: calc_value.CellKey = match xll_cell(sheet, row_last, col_last) {
+        .Ok(v) => v
+        .Err(why) => return .Err(why)
+    }
+    try {
+        .Ok(calc_value.GridArea.new(c1, c2)?)
+    } catch {
+        err => {
+            let msg: str = ""
+            std.Show.show(err, mut msg)
+            .Err(msg)
+        }
+    }
+}
+
+priv fn split_book_sheet(name: str) -> (Option<str>, str) {
+    if std.text.starts_with(name, "[") {
+        let rest: str = name[1u64..name.len()]
+        return try {
+            let p: std.text.Pair = std.text.split_once(rest, "]")?
+            (.Some(calc_value.fold_workbook_name(p.before)), calc_value.fold_workbook_name(p.after))
+        } catch {
+            std.NotFound => (.None, calc_value.fold_workbook_name(name))
+        }
+    }
+    (.None, calc_value.fold_workbook_name(name))
+}
+
+/// The sheet an `xlSheetId` name designates. `[Book]Sheet` matches a whole stored name; a bare
+/// `Sheet` matches the sheet part of the names in the selected sheet's workbook, or in the only
+/// workbook there is. Comparison uses the engine's workbook-name case fold.
+pub fn sheet_by_name(
+    names: std.BTreeMap<calc_value.SheetId, str>,
+    selected: Option<calc_value.SheetId>,
+    wanted: str,
+) -> Option<calc_value.SheetId> {
+    let folded: str = calc_value.fold_workbook_name(wanted)
+    let entries: Vec<(calc_value.SheetId, str)> = names.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (sheet, ref_name) = entries[i]
+        if calc_value.fold_workbook_name(ref_name) == folded {
+            return .Some(sheet)
+        }
+    }
+    if std.text.starts_with(folded, "[") {
+        return .None
+    }
+    let selected_book: Option<Option<str>> = match selected {
+        .Some(sel) => match names.get_view(sel) {
+            .Some(n) => .Some(split_book_sheet(n.to_owned()).0)
+            .None => .None
+        }
+        .None => .None
+    }
+    let target_book: Option<str> = match selected_book {
+        .Some(b) => b
+        .None => {
+            let books: Vec<Option<str>> = []
+            for i in 0u64..entries.len() {
+                let b: Option<str> = split_book_sheet(entries[i].1).0
+                let seen: bool = for j in 0u64..books.len() {
+                    if books[j] == b {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    books.push(b)
+                }
+            }
+            if books.len() == 1u64 {
+                books[0u64].clone()
+            } else {
+                return .None
+            }
+        }
+    }
+    for i in 0u64..entries.len() {
+        let (sheet, ref_name) = entries[i]
+        let (b, s) = split_book_sheet(ref_name)
+        if b == target_book && s == folded {
+            return .Some(sheet)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Coerced {
+    /// Excel's status 32 with this error in the result operand.
+    Failed(i32)
+    NotModelled(str)
+}
+
+/// Active reading environment from `XllReadingEnv`, falling back to `en-US` if `profile` is `.None`.
+pub fn active_reading_env() -> calc_func.CalcEnvironment needs { XllReadingEnv } {
+    let env: calc_func.CalcEnvironment = XllReadingEnv.environment()
+    if env.profile is .None {
+        env.profile = calc_func.FormatProfile.for_culture("en-US")
+    }
+    env
+}
+
+/// Local adapter matching upstream `calc_func::read_number_text` 1:1 on the `68322b5` base:
+/// - `Unread.Rejected` -> `.Ok(.None)` (not a number -> `Coerced.Failed(FAILED)`)
+/// - `Unread.NotModelled` or `env.profile == .None` -> `.Err(())` (triggers `"dc-snz.2: xlCoerce text parsing is not modelled"` -> `Coerced.NotModelled`)
+pub fn xll_read_number_text(
+    units: [u16],
+    env: calc_func.CalcEnvironment,
+) -> Result<Option<f64>, ()> needs { calc_soft87.Fpu } {
+    let profile: calc_func.FormatProfile = match env.profile {
+        .Some(p) => p
+        .None => return .Err(())
+    }
+    let ctx: calc_func.ReadContext = calc_func.ReadContext.new(profile, env.date_system, env.now)
+    match calc_func.value_text_read_entry(units, ctx) {
+        .Ok((v, _)) => .Ok(.Some(v))
+        .Err(.Rejected) => .Ok(.None)
+        .Err(.NotModelled) => .Err(())
+    }
+}
+
+/// The whole number that a parameter of a whole-number type gets for `number`, or `.None` where the formula shows `#NUM!`.
+/// Excel 16.0.20729: `0.5 -> 1`, `-0.5 -> 0`, `-0.6 -> -1`, `-1.5 -> -2`; `UShort` takes `|number|` so `-0.5 -> 1`;
+/// and `Int`/`IntPointer` accepts `(-2147483649.0, -2147483648.5]` as `i32::MIN`.
+pub fn whole_argument(kind: XllType, number: f64) -> Option<f64> {
+    let nearest: f64 = if number < -0.5 {
+        std.f64.trunc(number - 0.5)
+    } else {
+        std.f64.trunc(number + 0.5)
+    }
+    let (rounded, low, high): (f64, f64, f64) = match kind {
+        .Short | .ShortPointer => (nearest, -32768.0, 32767.0)
+        .UShort => {
+            let a: f64 = std.f64.abs(number)
+            let na: f64 = if a < -0.5 { std.f64.trunc(a - 0.5) } else { std.f64.trunc(a + 0.5) }
+            (na, 0.0, 65535.0)
+        }
+        .Int | .IntPointer => {
+            if number <= -2147483648.5 && number > -2147483649.0 {
+                return .Some(-2147483648.0)
+            }
+            (nearest, -2147483648.0, 2147483647.0)
+        }
+        _ => return .Some(number)
+    }
+    if rounded >= low && rounded <= high {
+        .Some(rounded)
+    } else {
+        .None
+    }
+}
+
+/// Coerces one value against a single XLOPER12 target type code.
+pub fn coerce(
+    move value: calc_value.CalcValue,
+    kind: u32,
+) -> Result<calc_value.CalcValue, (i32, str)> needs { calc_soft87.Fpu, XllReadingEnv } {
+    let matches_target: bool = match kind {
+        1u32 => value.as_number() is .Some(_)     // XL_NUM
+        2048u32 => false                           // XL_INT never short-circuits on Number
+        2u32 => value.as_text() is .Some(_)        // XL_STR
+        4u32 => value.as_logical() is .Some(_)     // XL_BOOL
+        64u32 => value.as_array() is .Some(_)      // XL_MULTI
+        8u32 => value.as_reference() is .Some(_)   // XL_REF
+        _ => false
+    }
+    if matches_target {
+        return .Ok(value)
+    }
+    if kind == XL_NUM || kind == XL_INT {
+        match value.core() {
+            .Text { value: t } => {
+                let parsed: Option<f64> = match xll_read_number_text(t.utf16_code_units(), active_reading_env()) {
+                    .Ok(opt) => opt
+                    .Err(()) => return .Err((FAILED, "dc-snz.2: xlCoerce text parsing is not modelled"))
+                }
+                match parsed {
+                    .Some(n) => return coerce(calc_value.CalcValue.number(n), kind)
+                    .None => return .Err((FAILED, "xlCoerce text is not a number"))
+                }
+            }
+            .Number { value: n } => {
+                if kind == XL_INT && n >= -2147483648.0 && n <= 2147483647.0 {
+                    return .Ok(calc_value.CalcValue.number(std.f64.trunc(n)))
+                }
+                return .Err((FAILED, "dc-snz.2: xlCoerce conversion not modelled"))
+            }
+            .Logical { value: b } => {
+                return .Ok(calc_value.CalcValue.number(if b { 1.0 } else { 0.0 }))
+            }
+            .Empty | .Missing => {
+                return .Ok(calc_value.CalcValue.number(0.0))
+            }
+            _ => return .Err((FAILED, "dc-snz.2: xlCoerce conversion not modelled"))
+        }
+    }
+    if kind == XL_BOOL {
+        match value.core() {
+            .Number { value: n } => return .Ok(calc_value.CalcValue.logical(n != 0.0))
+            .Empty | .Missing => return .Ok(calc_value.CalcValue.logical(false))
+            .Text { value: t } => {
+                let txt: str = t.to_string_lossy()
+                if std.text.eq_ignore_ascii_case(txt, "TRUE") {
+                    return .Ok(calc_value.CalcValue.logical(true))
+                }
+                if std.text.eq_ignore_ascii_case(txt, "FALSE") {
+                    return .Ok(calc_value.CalcValue.logical(false))
+                }
+                return .Err((FAILED, "xlCoerce text is not a logical"))
+            }
+            _ => return .Err((FAILED, "dc-snz.2: xlCoerce conversion not modelled"))
+        }
+    }
+    if kind == XL_STR {
+        let can_concat: bool = match value.core() {
+            .Number { value: _ } | .Logical { value: _ } | .Empty | .Missing => true
+            _ => false
+        }
+        if can_concat {
+            return match worksheet_value("CONCATENATE", [value]) {
+                .Ok(v) => .Ok(v)
+                .Err(why) => .Err((FAILED, why))
+            }
+        }
+        return .Err((FAILED, "dc-snz.2: xlCoerce conversion not modelled"))
+    }
+    if kind == XL_MULTI && value.as_reference() is .None {
+        return .Ok(calc_value.CalcValue.array(calc_value.CalcArray.from_scalar(move value)))
+    }
+    .Err((FAILED, "dc-snz.2: xlCoerce conversion not modelled"))
+}
+
+/// One value against an XLOPER12 type mask; the bool says the answer is an `xltypeInt`.
+pub fn coerce_mask(
+    move value: calc_value.CalcValue,
+    mask: u32,
+) -> Result<(calc_value.CalcValue, bool), Coerced> needs { calc_soft87.Fpu, XllReadingEnv } {
+    if value.as_array() is .Some(_) && (mask & XL_MULTI) != 0u32 {
+        return .Ok((value, false))
+    }
+    let scalar: calc_value.CalcValue = match value.as_array() {
+        .Some(arr) => match arr.get(0u64, 0u64) {
+            .Some(cell) => cell.to_owned()
+            .None => calc_value.CalcValue.empty()
+        }
+        .None => value
+    }
+    let kind: u32 = match scalar.core() {
+        .Number { value: _ } => XL_NUM
+        .Text { value: _ } => XL_STR
+        .Logical { value: _ } => XL_BOOL
+        .Error { code: _ } => XL_ERR
+        _ => 0u32
+    }
+    if kind != 0u32 && (mask & kind) != 0u32 {
+        return .Ok((scalar, false))
+    }
+    match scalar.as_error() {
+        .Some(code) => {
+            // An error converts only into an array holding it (x14: #N/A and #VALUE! to Multi).
+            if (mask & XL_MULTI) != 0u32 {
+                return .Ok((
+                    calc_value.CalcValue.array(calc_value.CalcArray.from_scalar(move scalar)),
+                    false,
+                ))
+            }
+            return .Err(.Failed(error_operand_code(code)))
+        }
+        .None => {}
+    }
+    let targets: [u32; 6] = [XL_NUM, XL_STR, XL_BOOL, XL_INT, XL_MULTI, XL_ERR]
+    for i in 0u64..6u64 {
+        let target: u32 = targets[i]
+        if (mask & target) == 0u32 {
+            continue
+        }
+        if target == XL_ERR {
+            // Any non-error value coerces to #VALUE! with status 0.
+            return .Ok((calc_value.CalcValue.error(.Value), false))
+        }
+        match coerce(scalar.clone(), target) {
+            .Ok(converted) => return .Ok((converted, target == XL_INT))
+            .Err((_, why)) => {
+                if std.text.starts_with(why, "dc-snz.2: xlCoerce text parsing")
+                    || std.text.starts_with(why, "dc-snz.2: worksheet callback")
+                {
+                    return .Err(.NotModelled(why))
+                }
+            }
+        }
+    }
+    // Every allowed conversion failed (or the mask holds Ref alone for a value).
+    .Err(.Failed(15i32))
+}
+
+/// Invokes a worksheet function by catalogue surface name with already-evaluated `values`.
+pub fn worksheet_value(
+    name: str,
+    values: [calc_value.CalcValue],
+) -> Result<calc_value.CalcValue, str> needs { calc_soft87.Fpu, XllReadingEnv } {
+    let target: calc_func.FunctionCallTarget = match calc_func.catalogue_resolve_surface(.Call, name) {
+        .Ok(t) => t
+        .Err(e) => {
+            let msg: str = "dc-snz.2: worksheet callback ${name}: "
+            std.Show.show(e, mut msg)
+            return .Err(msg)
+        }
+    }
+    let env_cfg: calc_func.CalcEnvironment = active_reading_env()
+    let env: calc_func.EvalEnv = calc_func.EvalEnv.fast().with_environment(move env_cfg)
+    let scratch: calc_func.FunctionCallScratch = calc_func.FunctionCallScratch.new()
+    let args: Vec<calc_value.CalcValue> = Vec.with_capacity(values.len())
+    for i in 0u64..values.len() {
+        args.push(values[i].clone())
+    }
+    let res: Result<calc_value.CalcValue, calc_func.FunctionFault> = provide { calc_func.NullServices } {
+        calc_func.invoke_values(target, move args, mut env, mut scratch)
+    }
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            let msg: str = "dc-snz.2: worksheet callback ${name}: "
+            std.Show.show(e, mut msg)
+            .Err(msg)
+        }
+    }
+}
+
+/// Extracts a numeric argument from `Number`, `Logical`, `Empty`, or `Missing`.
+pub fn numeric(value: calc_value.CalcValue) -> Result<f64, str> {
+    match value.core() {
+        .Number { value: n } => .Ok(n)
+        .Logical { value: b } => .Ok(if b { 1.0 } else { 0.0 })
+        .Empty | .Missing => .Ok(0.0)
+        _ => .Err("XLL requires a numeric argument")
+    }
+}
+
+/// The worksheet functions of Excel 2010 and 2013 (`xlfAggregate` to `xlfEncodeurl`, 112 entries: 485..=597 minus 524).
+pub const LATER_WORKSHEET_FUNCTIONS: [(i32, str); 112] = [
+    (485i32, "AGGREGATE"),
+    (486i32, "BINOM.DIST"),
+    (487i32, "BINOM.INV"),
+    (488i32, "CONFIDENCE.NORM"),
+    (489i32, "CONFIDENCE.T"),
+    (490i32, "CHISQ.TEST"),
+    (491i32, "F.TEST"),
+    (492i32, "COVARIANCE.P"),
+    (493i32, "COVARIANCE.S"),
+    (494i32, "EXPON.DIST"),
+    (495i32, "GAMMA.DIST"),
+    (496i32, "GAMMA.INV"),
+    (497i32, "MODE.MULT"),
+    (498i32, "MODE.SNGL"),
+    (499i32, "NORM.DIST"),
+    (500i32, "NORM.INV"),
+    (501i32, "PERCENTILE.EXC"),
+    (502i32, "PERCENTILE.INC"),
+    (503i32, "PERCENTRANK.EXC"),
+    (504i32, "PERCENTRANK.INC"),
+    (505i32, "POISSON.DIST"),
+    (506i32, "QUARTILE.EXC"),
+    (507i32, "QUARTILE.INC"),
+    (508i32, "RANK.AVG"),
+    (509i32, "RANK.EQ"),
+    (510i32, "STDEV.S"),
+    (511i32, "STDEV.P"),
+    (512i32, "T.DIST"),
+    (513i32, "T.DIST.2T"),
+    (514i32, "T.DIST.RT"),
+    (515i32, "T.INV"),
+    (516i32, "T.INV.2T"),
+    (517i32, "VAR.S"),
+    (518i32, "VAR.P"),
+    (519i32, "WEIBULL.DIST"),
+    (520i32, "NETWORKDAYS.INTL"),
+    (521i32, "WORKDAY.INTL"),
+    (522i32, "ECMA.CEILING"),
+    (523i32, "ISO.CEILING"),
+    (525i32, "BETA.DIST"),
+    (526i32, "BETA.INV"),
+    (527i32, "CHISQ.DIST"),
+    (528i32, "CHISQ.DIST.RT"),
+    (529i32, "CHISQ.INV"),
+    (530i32, "CHISQ.INV.RT"),
+    (531i32, "F.DIST"),
+    (532i32, "F.DIST.RT"),
+    (533i32, "F.INV"),
+    (534i32, "F.INV.RT"),
+    (535i32, "HYPGEOM.DIST"),
+    (536i32, "LOGNORM.DIST"),
+    (537i32, "LOGNORM.INV"),
+    (538i32, "NEGBINOM.DIST"),
+    (539i32, "NORM.S.DIST"),
+    (540i32, "NORM.S.INV"),
+    (541i32, "T.TEST"),
+    (542i32, "Z.TEST"),
+    (543i32, "ERF.PRECISE"),
+    (544i32, "ERFC.PRECISE"),
+    (545i32, "GAMMALN.PRECISE"),
+    (546i32, "CEILING.PRECISE"),
+    (547i32, "FLOOR.PRECISE"),
+    (548i32, "ACOT"),
+    (549i32, "ACOTH"),
+    (550i32, "COT"),
+    (551i32, "COTH"),
+    (552i32, "CSC"),
+    (553i32, "CSCH"),
+    (554i32, "SEC"),
+    (555i32, "SECH"),
+    (556i32, "IMTAN"),
+    (557i32, "IMCOT"),
+    (558i32, "IMCSC"),
+    (559i32, "IMCSCH"),
+    (560i32, "IMSEC"),
+    (561i32, "IMSECH"),
+    (562i32, "BITAND"),
+    (563i32, "BITOR"),
+    (564i32, "BITXOR"),
+    (565i32, "BITLSHIFT"),
+    (566i32, "BITRSHIFT"),
+    (567i32, "PERMUTATIONA"),
+    (568i32, "COMBINA"),
+    (569i32, "XOR"),
+    (570i32, "PDURATION"),
+    (571i32, "BASE"),
+    (572i32, "DECIMAL"),
+    (573i32, "DAYS"),
+    (574i32, "BINOM.DIST.RANGE"),
+    (575i32, "GAMMA"),
+    (576i32, "SKEW.P"),
+    (577i32, "GAUSS"),
+    (578i32, "PHI"),
+    (579i32, "RRI"),
+    (580i32, "UNICHAR"),
+    (581i32, "UNICODE"),
+    (582i32, "MUNIT"),
+    (583i32, "ARABIC"),
+    (584i32, "ISOWEEKNUM"),
+    (585i32, "NUMBERVALUE"),
+    (586i32, "SHEET"),
+    (587i32, "SHEETS"),
+    (588i32, "FORMULATEXT"),
+    (589i32, "ISFORMULA"),
+    (590i32, "IFNA"),
+    (591i32, "CEILING.MATH"),
+    (592i32, "FLOOR.MATH"),
+    (593i32, "IMSINH"),
+    (594i32, "IMCOSH"),
+    (595i32, "FILTERXML"),
+    (596i32, "WEBSERVICE"),
+    (597i32, "ENCODEURL"),
+]
+
+priv fn later_worksheet_name(number: i32) -> Option<str> {
+    let lo: u64 = 0u64
+    let hi: u64 = 112u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let entry: (i32, str) = LATER_WORKSHEET_FUNCTIONS[mid]
+        if entry.0 == number {
+            return .Some(entry.1)
+        } else if entry.0 < number {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Resolves an Excel C API worksheet function number to its Excel spelling.
+pub fn worksheet_name(number: i32) -> Option<str> {
+    // New C API numbers are not serialized Ftab IDs. The original xlOil 0.22.1
+    // dynamic-array probe uses 614 (observed in the paired Excel trace).
+    if number == 614i32 {
+        return .Some("FILTER")
+    }
+    if number < 0i32 || number > 65535i32 {
+        return .None
+    }
+    match calc_func.binary_function(number.to_u16()) {
+        .Some((spelling, _)) => .Some(spelling)
+        .None => later_worksheet_name(number)
+    }
+}
+
+/// Normalizes an XLL UDF return value: non-finite numbers become `#NUM!`; Missing/Empty become `0.0`.
+pub fn normalize_return(move value: calc_value.CalcValue) -> calc_value.CalcValue {
+    match value.as_number() {
+        .Some(n) => {
+            if !std.f64.is_finite(n) {
+                return calc_value.CalcValue.error(.Num)
+            }
+        }
+        .None => {}
+    }
+    if value.is_missing() || value.is_empty() {
+        return calc_value.CalcValue.number(0.0)
+    }
+    value
+}

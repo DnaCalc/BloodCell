@@ -1,0 +1,992 @@
+// The object model for add-ins that have the Excel C API and no COM: an add-in rebuilt for Linux or for a
+// browser. One `Excel12` function of DNA Calc's own, `xlDnaObject`, carries one member call.
+namespace calc_object_model
+
+priv const ADDIN_OWNER: str = "dc-4oxcr"
+priv const ADDIN_MAX_UNPACKED: u64 = 1_048_576u64
+priv const ADDIN_MAX_KIND_LEN: u64 = 32_767u64
+
+/// Host service for `xlDnaObject` `"message"` verb (`MsgBox` buttons).
+/// Returns `.None` in a host without a window or when buttons are unsupported.
+pub service AddinMessageHost default AddinMessageHost.Null {
+    fn show_message(text: str, title: str, buttons: i32) -> Option<i32>
+}
+
+/// Default no-window `AddinMessageHost` returning `.None`.
+pub layer AddinMessageHost.Null: AddinMessageHost {
+    fn show_message(_text: str, _title: str, _buttons: i32) -> Option<i32> {
+        .None
+    }
+}
+
+/// Explicit refcounted object slot replacing Rust's `Rc<ObjectRef>` + `Rc::into_inner`.
+priv struct HeldSlot {
+    object: ObjectRef
+    refs: u32
+}
+
+/// The objects the add-ins of one program hold, by the number that stands for each.
+pub struct AddinObjects {
+    slots: std.Map<u64, HeldSlot>
+    next_slot: u64
+    held: std.BTreeMap<u64, u64>
+    last: u64
+    /// Event subscriptions and queued event notifications for add-ins.
+    pub listeners: Listeners
+}
+
+impl std.Default for AddinObjects {
+    fn default() -> AddinObjects {
+        AddinObjects.new()
+    }
+}
+
+/// Create an empty `AddinObjects` table starting handle numbering after 0.
+pub fn AddinObjects.new() -> AddinObjects {
+    AddinObjects.numbered_from(0u64)
+}
+
+/// Objects whose numbers come after `first`.
+pub fn AddinObjects.numbered_from(first: u64) -> AddinObjects {
+    AddinObjects {
+        slots: std.Map.new(),
+        next_slot: 1u64,
+        held: std.BTreeMap.new(),
+        last: first,
+        listeners: Listeners.new(),
+    }
+}
+
+/// Show a message box and wait. `.None` in a program without a window, or when it has no such buttons.
+pub fn AddinObjects.message(
+    text: str,
+    title: str,
+    buttons: i32,
+) -> Option<i32> needs { AddinMessageHost } {
+    AddinMessageHost.show_message(text, title, buttons)
+}
+
+/// How many objects are held and not released.
+pub fn AddinObjects.held(ao: AddinObjects) -> u64 {
+    ao.held.len()
+}
+
+/// How many refcounted shared object slots are currently live (held handles + queued events).
+pub fn AddinObjects.live_shared_slots(ao: AddinObjects) -> u64 {
+    ao.slots.len()
+}
+
+/// Allocate a new refcounted slot with `refs = 1`.
+fn addin_acquire_slot(mut ao: AddinObjects, move object: ObjectRef) -> u64 {
+    let slot_id: u64 = ao.next_slot
+    ao.next_slot = slot_id + 1u64
+    let _ = ao.slots.put(slot_id, HeldSlot { object, refs: 1u32 })
+    slot_id
+}
+
+/// Increment the refcount of `slot_id` and return it.
+fn addin_clone_slot(mut ao: AddinObjects, slot_id: u64) -> u64 {
+    match ao.slots.remove(slot_id) {
+        .Some(slot) => {
+            let updated: HeldSlot = HeldSlot { object: slot.object, refs: slot.refs + 1u32 }
+            let _ = ao.slots.put(slot_id, move updated)
+        }
+        .None => {}
+    }
+    slot_id
+}
+
+/// Read a copy of the `ObjectRef` in `slot_id`.
+fn addin_slot_object(ao: AddinObjects, slot_id: u64) -> Option<ObjectRef> {
+    match ao.slots.get_view(slot_id) {
+        .Some(slot) => .Some(slot.object.clone())
+        .None => .None
+    }
+}
+
+/// Give up a share of `slot_id`; when the last share drops, call `ObjectModel.released`.
+fn addin_release_slot(mut ao: AddinObjects, slot_id: u64) needs { ObjectModel } {
+    match ao.slots.remove(slot_id) {
+        .Some(slot) => {
+            if slot.refs <= 1u32 {
+                ObjectModel.released(slot.object)
+            } else {
+                let updated: HeldSlot = HeldSlot { object: slot.object, refs: slot.refs - 1u32 }
+                let _ = ao.slots.put(slot_id, move updated)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Keep an already-acquired slot for an add-in (transfers ownership of 1 ref): the number that stands for it.
+fn addin_hold_slot(mut ao: AddinObjects, slot_id: u64) -> u64 {
+    let number: u64 = ao.last + 1u64
+    ao.last = number
+    ao.held.insert(number, slot_id)
+    number
+}
+
+priv fn addin_f64_to_u64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        0u64
+    } else if v >= 18446744073709551615.0 {
+        18446744073709551615u64
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn addin_f64_to_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        if v > 0.0 {
+            2147483647i32
+        } else if v < 0.0 {
+            -2147483648i32
+        } else {
+            0i32
+        }
+    } else if v >= 2147483647.0 {
+        2147483647i32
+    } else if v <= -2147483648.0 {
+        -2147483648i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn addin_object(ao: AddinObjects, number: f64) -> Result<ObjectRef, AutoError> {
+    let key: u64 = addin_f64_to_u64(number)
+    let .Some(slot_id) = ao.held.get_cloned(key) else {
+        return .Err(.Disconnected)
+    }
+    match addin_slot_object(ao, slot_id) {
+        .Some(obj) => .Ok(obj)
+        .None => .Err(.Disconnected)
+    }
+}
+
+/// Answer one `xlDnaObject` call on the provided `ObjectModel` service.
+pub fn AddinObjects.call(
+    mut ao: AddinObjects,
+    d: Descriptor,
+    operands: [calc_value.CalcValue],
+) -> calc_value.CalcValue needs { ObjectModel, AddinMessageHost } {
+    let is_event: bool = if operands.len() >= 3u64 {
+        match operands[2u64].as_text() {
+            .Some(t) => t.to_string_lossy() == "event"
+            .None => false
+        }
+    } else {
+        false
+    }
+    let answer: Result<calc_value.CalcValue, AutoError> = if is_event {
+        ao.next_event(d)
+    } else {
+        match addin_invoke(mut ao, d, operands) {
+            .Ok(val) => addin_answer(mut ao, d, move val)
+            .Err(e) => .Err(e)
+        }
+    }
+    match answer {
+        .Ok(val) => val
+        .Err(error) => {
+            let row0: Vec<calc_value.CalcValue> = Vec.with_capacity(2u64)
+            row0.push(addin_word("x"))
+            row0.push(calc_value.CalcValue.number(error.number().to_f64()))
+            let row1: Vec<calc_value.CalcValue> = Vec.with_capacity(2u64)
+            row1.push(calc_value.CalcValue.empty())
+            row1.push(addin_word(error.description()))
+            let rows: Vec<Vec<calc_value.CalcValue>> = Vec.with_capacity(2u64)
+            rows.push(move row0)
+            rows.push(move row1)
+            match calc_value.CalcArray.from_rows(move rows) {
+                .Some(arr) => calc_value.CalcValue.array(move arr)
+                .None => {
+                    om_trap("two rows of two")
+                    calc_value.CalcValue.empty()
+                }
+            }
+        }
+    }
+}
+
+/// Give up every object, as when the last add-in is unloaded or another workbook is served.
+pub fn AddinObjects.release_all(mut ao: AddinObjects) needs { ObjectModel } {
+    ao.forget_workbook()
+    let entries: Vec<(u64, u64)> = ao.held.entries_cloned()
+    ao.held.clear()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (_, slot_id) = entries[i]
+        addin_release_slot(mut ao, slot_id)
+        i = i + 1u64
+    }
+}
+
+priv fn addin_operand_text(v: calc_value.CalcValue) -> str {
+    match v.as_text() {
+        .Some(t) => t.to_string_lossy()
+        .None => ""
+    }
+}
+
+priv fn addin_split_ascii_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.is_ascii_space(s.byte(i)) {
+            i = i + 1u64
+        }
+        let start: u64 = i
+        while i < n && !std.text.is_ascii_space(s.byte(i)) {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn addin_invoke(
+    mut ao: AddinObjects,
+    d: Descriptor,
+    operands: [calc_value.CalcValue],
+) -> Result<AutoValue, AutoError> needs { ObjectModel, AddinMessageHost } {
+    if operands.len() < 4u64 {
+        return .Err(bad_count())
+    }
+    let name: str = addin_operand_text(operands[1u64])
+    let how: str = addin_operand_text(operands[2u64])
+    let types_str: str = addin_operand_text(operands[3u64])
+    let given_len: u64 = operands.len() - 4u64
+
+    if how == "release" {
+        let gi: u64 = 0u64
+        while gi < given_len {
+            match operands[4u64 + gi].as_number() {
+                .Some(num) => {
+                    let key: u64 = addin_f64_to_u64(num)
+                    match ao.held.remove(key) {
+                        .Some(slot_id) => addin_release_slot(mut ao, slot_id)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            gi = gi + 1u64
+        }
+        return .Ok(.Empty)
+    }
+    if how == "message" {
+        if given_len != 3u64 {
+            return .Err(bad_count())
+        }
+        let text: str = addin_operand_text(operands[4u64])
+        let title: str = addin_operand_text(operands[5u64])
+        let buttons_f: f64 = match operands[6u64].as_number() {
+            .Some(n) => n
+            .None => return .Err(type_mismatch())
+        }
+        let buttons: i32 = addin_f64_to_i32(buttons_f)
+        return match AddinObjects.message(text, title, buttons) {
+            .Some(ans) => .Ok(.I4 { value: ans })
+            .None => .Err(AutoError.not_modelled("a message box with these buttons", ADDIN_OWNER))
+        }
+    }
+    if how == "constant" {
+        return match addin_constant(d, name) {
+            .Some(val) => .Ok(.I4 { value: (val.to_u64() & 0xFFFF_FFFFu64).to_u32().to_i32() })
+            .None => {
+                let desc: str = "There is no constant "
+                desc.push(name)
+                .Err(AutoError.excel(438i32, desc))
+            }
+        }
+    }
+    let number: f64 = match operands[0u64].as_number() {
+        .Some(n) => n
+        .None => return .Err(type_mismatch())
+    }
+    let target: ObjectRef = if number == 0.0 {
+        ObjectModel.application()
+    } else {
+        match addin_object(ao, number) {
+            .Ok(obj) => obj
+            .Err(e) => return .Err(e)
+        }
+    }
+    if how == "cancel" {
+        if given_len == 0u64 {
+            return .Err(type_mismatch())
+        }
+        let flag_val: bool = match operands[4u64].as_logical() {
+            .Some(b) => b
+            .None => return .Err(type_mismatch())
+        }
+        ao.listeners.cancel = flag_val
+        return .Ok(.Empty)
+    }
+    if how == "listen" {
+        if given_len == 0u64 {
+            return .Err(bad_count())
+        }
+        let command: str = match operands[4u64].as_text() {
+            .Some(t) => t.to_string_lossy()
+            .None => return .Err(bad_count())
+        }
+        return ao.listen(d, target, number, name, command)
+    }
+    if how == "describe" {
+        return match addin_described(d, target, name) {
+            .Some(desc) => .Ok(.Text { value: calc_value.ExcelText.from_interop_assignment(desc) })
+            .None => .Err(addin_no_member(d, target, name))
+        }
+    }
+    if how == "runs" {
+        return .Ok(.Bool { value: ObjectModel.runs_written_code(target) })
+    }
+    let type_tokens: Vec<str> = addin_split_ascii_whitespace(types_str)
+    let args: Vec<AutoValue> = Vec.with_capacity(given_len)
+    let gi: u64 = 0u64
+    while gi < given_len {
+        let kind: str = if gi < type_tokens.len() { type_tokens[gi] } else { "v" }
+        match addin_argument(ao, d, kind, operands[4u64 + gi]) {
+            .Ok(av) => args.push(move av)
+            .Err(e) => return .Err(e)
+        }
+        gi = gi + 1u64
+    }
+    AddinObjects.member(d, target, name, how, move args)
+}
+
+/// Call member `name` of `target` by its name, with Automation values: `how` is `get`, `put` or `call`.
+pub fn AddinObjects.member(
+    d: Descriptor,
+    target: ObjectRef,
+    name: str,
+    how: str,
+    move args: Vec<AutoValue>,
+) -> Result<AutoValue, AutoError> needs { ObjectModel } {
+    let k0: InvokeKind = if how == "get" {
+        .Get
+    } else if how == "put" {
+        .Put
+    } else if how == "call" {
+        .Method
+    } else {
+        return .Err(type_mismatch())
+    }
+    let k1: InvokeKind = if how == "get" {
+        .Method
+    } else if how == "put" {
+        .Putref
+    } else {
+        .Get
+    }
+    let interface: InterfaceId = target.interface
+    let member_opt: Option<Member> = match d.member(interface, name, k0) {
+        .Some(m) => .Some(m.to_owned())
+        .None => match d.member(interface, name, k1) {
+            .Some(m) => .Some(m.to_owned())
+            .None => .None
+        }
+    }
+    let .Some(member) = member_opt else {
+        return .Err(addin_no_member(d, target, name))
+    }
+    let declared: u64 = member.argument_count()
+    // The assigned value is the last argument, after the optional ones that were left out.
+    if how == "put" && args.len() > 0u64 && args.len() < declared {
+        let assigned: AutoValue = match try args.pop() {
+            .Ok(v) => v
+            .Err(_) => .Empty
+        }
+        while args.len() + 1u64 < declared {
+            args.push(.Missing)
+        }
+        args.push(move assigned)
+    }
+    // `Cells(1, 10)`: Cells takes no argument, so they are for the default member of what it answers.
+    if declared == 0u64 && how != "put" && args.len() > 0u64 && member.invoke == .Get {
+        let got: AutoValue = match ObjectModel.invoke(target, Call.new(interface, move member, Vec.new(), 0u32)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let .Object { value: found } = got else {
+            return .Err(bad_count())
+        }
+        let members: Vec<Member> = d.members(found.interface)
+        let default_opt: Option<Member> = .None
+        let mi: u64 = 0u64
+        while mi < members.len() {
+            if members[mi].dispid == 0i32 && members[mi].invoke == .Get {
+                default_opt = .Some(members[mi].clone())
+                break
+            }
+            mi = mi + 1u64
+        }
+        let .Some(default_member) = default_opt else {
+            return .Err(bad_count())
+        }
+        let answer: Result<AutoValue, AutoError> = ObjectModel.invoke(
+            found,
+            Call.new(found.interface, move default_member, move args, 0u32),
+        )
+        ObjectModel.released(found)
+        return answer
+    }
+    let declared_params: Vec<Param> = member.arguments()
+    let limit: u64 = if args.len() < declared_params.len() { args.len() } else { declared_params.len() }
+    let ai: u64 = 0u64
+    while ai < limit {
+        match args[ai] {
+            .Bool { value: yes } => {
+                if addin_takes_number(declared_params[ai].type_ref()) {
+                    // Automation's own change of type: `True` for an MsoTriState is msoTrue.
+                    args[ai] = .I4 { value: if yes { -1i32 } else { 0i32 } }
+                }
+            }
+            _ => {}
+        }
+        ai = ai + 1u64
+    }
+    ObjectModel.invoke(target, Call.new(interface, move member, move args, 0u32))
+}
+
+priv fn addin_parse_i32_strict(s: str) -> Option<i32> {
+    let parsed: Option<i64> = try std.text.parse_i64(s)
+    match parsed {
+        .Some(n) => {
+            if n >= -2147483648i64 && n <= 2147483647i64 {
+                .Some(n.to_i32())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn addin_decode_cells(
+    letters_spec: str,
+    value: calc_value.CalcValue,
+) -> Result<Vec<AutoValue>, AutoError> {
+    let .Some(letters) = addin_unpacked(letters_spec) else {
+        return .Err(type_mismatch())
+    }
+    match value.as_array() {
+        .Some(arr) => {
+            let cells: [calc_value.CalcValue] = arr.cells_view()
+            let out: Vec<AutoValue> = Vec.with_capacity(cells.len())
+            let i: u64 = 0u64
+            while i < cells.len() {
+                let ch: u8 = if i < letters.len() { letters[i] } else { 118u8 }
+                match addin_simple(ch, cells[i]) {
+                    .Ok(av) => out.push(move av)
+                    .Err(e) => return .Err(e)
+                }
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+        .None => {
+            let ch: u8 = if letters.len() > 0u64 { letters[0u64] } else { 118u8 }
+            match addin_simple(ch, value) {
+                .Ok(av) => {
+                    let out: Vec<AutoValue> = Vec.with_capacity(1u64)
+                    out.push(move av)
+                    .Ok(out)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+priv fn addin_argument(
+    ao: AddinObjects,
+    d: Descriptor,
+    kind: str,
+    value: calc_value.CalcValue,
+) -> Result<AutoValue, AutoError> {
+    let (form, letters) = match try std.text.split_once(kind, ":") {
+        .Ok(p) => (p.before, p.after)
+        .Err(_) => (kind.clone(), "")
+    }
+    if form == "o" {
+        let num: f64 = match value.as_number() {
+            .Some(n) => n
+            .None => return .Err(type_mismatch())
+        }
+        return match addin_object(ao, num) {
+            .Ok(obj) => .Ok(.Object { value: obj })
+            .Err(e) => .Err(e)
+        }
+    }
+    if form == "k" {
+        let control: str = match value.as_text() {
+            .Some(t) => t.to_string_lossy()
+            .None => return .Err(type_mismatch())
+        }
+        let (id, tag) = match try std.text.split_once(control, "\n") {
+            .Ok(p) => (p.before, p.after)
+            .Err(_) => return .Err(type_mismatch())
+        }
+        let iface: InterfaceId = match d.id("IRibbonControl") {
+            .Some(i) => i
+            .None => { om_trap("Office's IRibbonControl is described"); InterfaceId { index: 0u32 } }
+        }
+        return .Ok(.Object { value: ObjectRef.new(iface, .RibbonControl { id, tag }) })
+    }
+    let shape: calc_value.ArrayShape = match value.as_array() {
+        .Some(arr) => arr.shape()
+        .None => calc_value.ArrayShape { rows: 1u64, cols: 1u64 }
+    }
+    if std.text.starts_with(form, "r") {
+        let lower_s: str = form[1u64..form.len()].clone()
+        let .Some(lower) = addin_parse_i32_strict(lower_s) else {
+            return .Err(type_mismatch())
+        }
+        let cells: Vec<AutoValue> = match addin_decode_cells(letters, value) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(.Array { value: std.Box.new(AutoArray.vector(lower, move cells)) })
+    }
+    if std.text.starts_with(form, "a") {
+        let lower_s: str = form[1u64..form.len()].clone()
+        let (rows_s, cols_s) = match try std.text.split_once(lower_s, ",") {
+            .Ok(p) => (p.before, p.after)
+            .Err(_) => return .Err(type_mismatch())
+        }
+        let .Some(r_lo) = addin_parse_i32_strict(rows_s) else {
+            return .Err(type_mismatch())
+        }
+        let .Some(c_lo) = addin_parse_i32_strict(cols_s) else {
+            return .Err(type_mismatch())
+        }
+        let cells: Vec<AutoValue> = match addin_decode_cells(letters, value) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        let array: AutoArray = AutoArray.matrix(
+            shape.rows.to_u32(),
+            shape.cols.to_u32(),
+            (r_lo, c_lo),
+            move cells,
+        )
+        return .Ok(.Array { value: std.Box.new(move array) })
+    }
+    if form == "v" {
+        match value.as_reference() {
+            .Some(cells) => {
+                let iface: InterfaceId = match d.id("Range") {
+                    .Some(i) => i
+                    .None => { om_trap("Range is described"); InterfaceId { index: 0u32 } }
+                }
+                return .Ok(.Object {
+                    value: ObjectRef.new(iface, .Range { reference: .Inline { reference: cells.to_owned() } }),
+                })
+            }
+            .None => {}
+        }
+    }
+    if form.len() == 1u64 {
+        addin_simple(form.byte(0u64), value)
+    } else {
+        .Err(type_mismatch())
+    }
+}
+
+priv fn addin_answer(
+    mut ao: AddinObjects,
+    d: Descriptor,
+    move value: AutoValue,
+) -> Result<calc_value.CalcValue, AutoError> needs { ObjectModel } {
+    match value {
+        .Object { value: obj } => {
+            let kind: calc_value.CalcValue = addin_word(addin_object_kind(d, obj))
+            let slot_id: u64 = addin_acquire_slot(mut ao, move obj)
+            let handle: u64 = addin_hold_slot(mut ao, slot_id)
+            let row0: Vec<calc_value.CalcValue> = Vec.with_capacity(2u64)
+            row0.push(move kind)
+            row0.push(calc_value.CalcValue.number(handle.to_f64()))
+            let rows: Vec<Vec<calc_value.CalcValue>> = Vec.with_capacity(1u64)
+            rows.push(move row0)
+            match calc_value.CalcArray.from_rows(move rows) {
+                .Some(arr) => .Ok(calc_value.CalcValue.array(move arr))
+                .None => .Err(type_mismatch())
+            }
+        }
+        .Array { value: boxed } => {
+            let arr: AutoArray = boxed.into_inner()
+            let form: str = match arr.shape {
+                .Vector { lower } => {
+                    let s: str = "r"
+                    std.text.push_i64(mut s, lower.to_i64())
+                    s
+                }
+                .Matrix { rows: _, columns: _, lower } => {
+                    let (r_lo, c_lo) = lower
+                    let s: str = "a"
+                    std.text.push_i64(mut s, r_lo.to_i64())
+                    s.push(",")
+                    std.text.push_i64(mut s, c_lo.to_i64())
+                    s
+                }
+            }
+            let (_, columns) = arr.grid_size()
+            if columns == 0u32 || arr.values.len() == 0u64 {
+                let empty_kind: str = form
+                empty_kind.push(":")
+                return .Ok(addin_pair(empty_kind, calc_value.CalcValue.empty()))
+            }
+            let n: u64 = arr.values.len()
+            let letters: Vec<u8> = Vec.with_capacity(n)
+            let cells: Vec<calc_value.CalcValue> = Vec.with_capacity(n)
+            let all_v: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                match arr.values[i] {
+                    .Object { value: obj } => ObjectModel.released(obj)
+                    _ => {}
+                }
+                match addin_letter(arr.values[i].clone()) {
+                    .Ok((ch, cell)) => {
+                        if ch != 118u8 {
+                            all_v = false
+                        }
+                        letters.push(ch)
+                        cells.push(move cell)
+                    }
+                    .Err(e) => return .Err(e)
+                }
+                i = i + 1u64
+            }
+            let kind: str = if all_v {
+                form
+            } else {
+                let s: str = form
+                s.push(":")
+                s.push(addin_packed(letters.view_of()))
+                s
+            }
+            if kind.len() > ADDIN_MAX_KIND_LEN {
+                return .Err(AutoError.not_modelled("so large an array of mixed types", ADDIN_OWNER))
+            }
+            let cols: u64 = columns.to_u64()
+            let head: Vec<calc_value.CalcValue> = Vec.with_capacity(cols)
+            head.push(addin_word(kind))
+            let hi: u64 = 1u64
+            while hi < cols {
+                head.push(calc_value.CalcValue.empty())
+                hi = hi + 1u64
+            }
+            let row_count: u64 = n / cols
+            let rows: Vec<Vec<calc_value.CalcValue>> = Vec.with_capacity(row_count + 1u64)
+            rows.push(move head)
+            let ri: u64 = 0u64
+            while ri < n {
+                let row: Vec<calc_value.CalcValue> = Vec.with_capacity(cols)
+                let ci: u64 = 0u64
+                while ci < cols && ri + ci < n {
+                    row.push(cells[ri + ci].clone())
+                    ci = ci + 1u64
+                }
+                rows.push(move row)
+                ri = ri + cols
+            }
+            match calc_value.CalcArray.from_rows(move rows) {
+                .Some(out_arr) => .Ok(calc_value.CalcValue.array(move out_arr))
+                .None => .Err(type_mismatch())
+            }
+        }
+        other => {
+            match addin_letter(move other) {
+                .Ok((ch, cell)) => .Ok(addin_pair(addin_byte_str(ch), move cell))
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+}
+
+fn addin_byte_str(b: u8) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(1u64)
+    bytes.push(b)
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+fn addin_word(text: str) -> calc_value.CalcValue {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    calc_value.CalcValue.text(calc_value.ExcelText.from_utf16_code_units(move units))
+}
+
+/// RLE pack: `vvd` as `v2d`.
+pub fn addin_packed(letters: [u8]) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    let n: u64 = letters.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = letters[i]
+        let start: u64 = i
+        i = i + 1u64
+        while i < n && letters[i] == ch {
+            i = i + 1u64
+        }
+        let run_len: u64 = i - start
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+        if run_len > 1u64 {
+            b.push_u64(run_len)
+        }
+    }
+    b.finish()
+}
+
+/// RLE unpack: `v2d` as `[b'v', b'v', b'd']`, capped at `1_048_576` elements.
+pub fn addin_unpacked(text: str) -> Option<Vec<u8>> {
+    let letters: Vec<u8> = Vec.new()
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = text.byte(i)
+        if !std.text.is_ascii_alpha(ch) {
+            return .None
+        }
+        i = i + 1u64
+        let digit_start: u64 = i
+        while i < n && std.text.is_ascii_digit(text.byte(i)) {
+            i = i + 1u64
+        }
+        let count: u64 = if i == digit_start {
+            1u64
+        } else {
+            let num_s: str = text[digit_start..i].clone()
+            let parsed: Option<u64> = try std.text.parse_u64(num_s)
+            match parsed {
+                .Some(c) => {
+                    if c > 4_294_967_295u64 {
+                        return .None
+                    }
+                    c
+                }
+                .None => return .None
+            }
+        }
+        // No array of a call has more elements than a worksheet's column.
+        if count > ADDIN_MAX_UNPACKED || letters.len() > ADDIN_MAX_UNPACKED - count {
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < count {
+            letters.push(ch)
+            k = k + 1u64
+        }
+    }
+    .Some(letters)
+}
+
+fn addin_pair(kind: str, move value: calc_value.CalcValue) -> calc_value.CalcValue {
+    let row0: Vec<calc_value.CalcValue> = Vec.with_capacity(2u64)
+    row0.push(addin_word(kind))
+    row0.push(move value)
+    let rows: Vec<Vec<calc_value.CalcValue>> = Vec.with_capacity(1u64)
+    rows.push(move row0)
+    match calc_value.CalcArray.from_rows(move rows) {
+        .Some(arr) => calc_value.CalcValue.array(move arr)
+        .None => {
+            om_trap("one row of two")
+            calc_value.CalcValue.empty()
+        }
+    }
+}
+
+fn addin_object_kind(d: Descriptor, object: ObjectRef) -> str {
+    let s: str = "o:"
+    s.push(addin_class_name(d, object))
+    s
+}
+
+/// The class name a client knows the object by: `Workbook` for the interface `_Workbook`.
+priv fn addin_class_name(d: Descriptor, object: ObjectRef) -> str {
+    let raw: str = d.ty(object.interface).name
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    while start < n && raw.byte(start) == 95u8 {
+        start = start + 1u64
+    }
+    raw[start..n].clone()
+}
+
+priv fn addin_takes_number(ty: TypeRef) -> bool {
+    match ty {
+        .Base { name } => name == "I2" || name == "I4" || name == "INT" || name == "R4" || name == "R8"
+        .Enum { name: _, base: _ } => true
+        .Alias { name: _, base } => addin_takes_number(base.view().clone())
+        _ => false
+    }
+}
+
+priv fn addin_no_member(d: Descriptor, object: ObjectRef, name: str) -> AutoError {
+    let s: str = "Object doesn't support this property or method: "
+    s.push(addin_class_name(d, object))
+    s.push(".")
+    s.push(name)
+    AutoError.excel(438i32, s)
+}
+
+/// What a member is, for a language that asks before it calls: `method` or `property`, then the names of its
+/// arguments, each after a space, with a `?` behind those that can be left out. Of a property, they are those
+/// of reading it.
+pub fn addin_described(d: Descriptor, object: ObjectRef, name: str) -> Option<str> {
+    let found_member: Option<Member> = .None
+    let word_kind: str = ""
+    match d.member(object.interface, name, .Get) {
+        .Some(m) => {
+            found_member = .Some(m.to_owned())
+            word_kind = "property"
+        }
+        .None => match d.member(object.interface, name, .Method) {
+            .Some(m) => {
+                found_member = .Some(m.to_owned())
+                word_kind = "method"
+            }
+            .None => match d.member(object.interface, name, .Put) {
+                .Some(m) => {
+                    found_member = .Some(m.to_owned())
+                    word_kind = "property"
+                }
+                .None => {}
+            }
+        }
+    }
+    let .Some(member) = found_member else {
+        return .None
+    }
+    let text: str = word_kind
+    if member.invoke == .Put {
+        return .Some(text)
+    }
+    let args: Vec<Param> = member.arguments()
+    let i: u64 = 0u64
+    while i < args.len() {
+        text.push(" ")
+        match args[i].name {
+            .Some(pname) => text.push(pname)
+            .None => text.push("Arg")
+        }
+        if args[i].has(.Optional) || args[i].has(.Hasdefault) {
+            text.push("?")
+        }
+        i = i + 1u64
+    }
+    .Some(text)
+}
+
+/// The value of a constant such as `xlUp`, by its name in any case.
+pub fn addin_constant(d: Descriptor, name: str) -> Option<i64> {
+    let libs: [str; 2] = ["Excel", "Office"]
+    let li: u64 = 0u64
+    while li < 2u64 {
+        let enums: [Enumeration] = d.enumerations(libs[li])
+        let ei: u64 = 0u64
+        while ei < enums.len() {
+            let members: [EnumMember] = enums[ei].members.view_of()
+            let mi: u64 = 0u64
+            while mi < members.len() {
+                if std.text.eq_ignore_ascii_case(members[mi].name, name) {
+                    return .Some(members[mi].value)
+                }
+                mi = mi + 1u64
+            }
+            ei = ei + 1u64
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+/// A value's letter, and what stands for it on a worksheet: `v` is a number, text, a logical, an error or
+/// nothing, as it is; `e` the Automation number of another error; `n` nothing; `l` Null; `m` left out;
+/// `i` a whole number; `d` a date's serial number; `c` Currency, as the text of its ten thousandths.
+fn addin_letter(move value: AutoValue) -> Result<(u8, calc_value.CalcValue), AutoError> {
+    match value {
+        .Empty => .Ok((118u8, calc_value.CalcValue.empty()))
+        .Null => .Ok((108u8, calc_value.CalcValue.empty()))
+        .Missing => .Ok((109u8, calc_value.CalcValue.empty()))
+        .I2 { value: n } => .Ok((105u8, calc_value.CalcValue.number(n.to_f64())))
+        .I4 { value: n } => .Ok((105u8, calc_value.CalcValue.number(n.to_f64())))
+        .Date { value: serial } => .Ok((100u8, calc_value.CalcValue.number(serial)))
+        .Currency { value: amount } => {
+            let s: str = ""
+            std.text.push_i64(mut s, amount)
+            .Ok((99u8, addin_word(s)))
+        }
+        .Error { code } => match to_calc(.Error { code }) {
+            .Ok(err_val) => .Ok((118u8, err_val))
+            .Err(_) => .Ok((101u8, calc_value.CalcValue.number(code.to_f64())))
+        }
+        .R4 { value: v } => match to_calc(.R4 { value: v }) {
+            .Ok(cv) => .Ok((118u8, cv))
+            .Err(e) => .Err(e)
+        }
+        .R8 { value: v } => match to_calc(.R8 { value: v }) {
+            .Ok(cv) => .Ok((118u8, cv))
+            .Err(e) => .Err(e)
+        }
+        .Bool { value: v } => match to_calc(.Bool { value: v }) {
+            .Ok(cv) => .Ok((118u8, cv))
+            .Err(e) => .Err(e)
+        }
+        .Text { value: v } => match to_calc(.Text { value: v }) {
+            .Ok(cv) => .Ok((118u8, cv))
+            .Err(e) => .Err(e)
+        }
+        .Object { value: _ } | .Foreign { handle: _ } | .Array { value: _ } => {
+            .Err(AutoError.not_modelled("this value for an add-in without COM", ADDIN_OWNER))
+        }
+    }
+}
+
+priv fn addin_simple(letter: u8, value: calc_value.CalcValue) -> Result<AutoValue, AutoError> {
+    if letter == 118u8 {
+        return from_calc(value)
+    }
+    if letter == 110u8 {
+        return .Ok(.Empty)
+    }
+    if letter == 108u8 {
+        return .Ok(.Null)
+    }
+    if letter == 109u8 {
+        return .Ok(.Missing)
+    }
+    if letter == 105u8 {
+        let .Some(n) = value.as_number() else { return .Err(type_mismatch()) }
+        return .Ok(.I4 { value: addin_f64_to_i32(n) })
+    }
+    if letter == 100u8 {
+        let .Some(n) = value.as_number() else { return .Err(type_mismatch()) }
+        return .Ok(.Date { value: n })
+    }
+    if letter == 99u8 {
+        let .Some(t) = value.as_text() else { return .Err(type_mismatch()) }
+        let parsed: Option<i64> = try std.text.parse_i64(t.to_string_lossy())
+        match parsed {
+            .Some(amount) => return .Ok(.Currency { value: amount })
+            .None => return .Err(type_mismatch())
+        }
+    }
+    if letter == 101u8 {
+        let .Some(n) = value.as_number() else { return .Err(type_mismatch()) }
+        return .Ok(.Error { code: addin_f64_to_i32(n) })
+    }
+    .Err(type_mismatch())
+}

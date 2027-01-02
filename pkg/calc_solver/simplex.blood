@@ -1,0 +1,1712 @@
+/// Pure-Blood Ruiz-equilibrated Bounded-Variable Revised Primal + Dual Simplex LP solver.
+///
+/// Pure Blood (`caps: []`, `needs { std.sys.Clock }` for turn polling), no FFI, no system `libm`.
+namespace calc_solver
+
+priv const PRIMAL_TOL: f64 = 1e-7
+priv const DUAL_TOL: f64 = 1e-7
+priv const PIVOT_TOL: f64 = 1e-9
+priv const SINGULAR_TOL: f64 = 1e-12
+priv const REFACTOR_INTERVAL: u64 = 40u64
+priv const BLAND_THRESHOLD: u64 = 20u64
+priv const MAX_SIMPLEX_ITERS: u64 = 200_000u64
+priv const TURN_NS: u64 = 100_000_000u64
+
+pub struct SolverRow {
+    pub terms: Vec<(u64, f64)>
+    pub rel: Relation
+    pub rhs: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sense {
+    Minimize
+    Maximize
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScaleMode {
+    Equilibrated
+    Unscaled
+}
+
+@derive(Copy, Eq, Show)
+pub enum VarStatus {
+    Basic { row: u64 }
+    AtLower
+    AtUpper
+    FreeZero
+}
+
+pub struct SimplexProblem {
+    pub num_vars: u64
+    pub num_rows: u64
+    /// CSC column pointers (length `num_vars + 1`).
+    pub col_ptr: Vec<u64>
+    /// CSC row indices.
+    pub row_idx: Vec<u64>
+    /// CSC scaled nonzero values.
+    pub col_val: Vec<f64>
+    /// Scaled right-hand side (length `num_rows`).
+    pub rhs: Vec<f64>
+    /// Scaled minimize objective for all `num_vars + num_rows` columns.
+    pub cost: Vec<f64>
+    /// Unscaled minimize objective for structural variables (length `num_vars`).
+    pub raw_min_cost: Vec<f64>
+    /// Scaled bounds for all `num_vars + num_rows` columns.
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    /// Column scaling factors `C_j` (`x_j = x_tilde_j / C_j`), length `num_vars`.
+    pub col_scale: Vec<f64>
+    /// Row scaling factors `R_i`, length `num_rows`.
+    pub row_scale: Vec<f64>
+    /// Positive objective normalization factor.
+    pub obj_scale: f64
+}
+
+pub struct SimplexState {
+    pub basis: Vec<u64>
+    pub status: Vec<VarStatus>
+    pub x_basic: Vec<f64>
+}
+
+pub struct EtaVec {
+    pivot_row: u64
+    pivot_val: f64
+    rows: Vec<u64>
+    vals: Vec<f64>
+}
+
+pub struct BasisFactor {
+    m: u64
+    lu: Vec<f64>
+    row_perm: Vec<u64>
+    etas: Vec<EtaVec>
+}
+
+@derive(Copy)
+pub struct SearchCtrl {
+    pub timer: std.time.Timer
+    pub time_limit_ns: Option<u64>
+    pub next_turn_ns: u64
+    pub branch_limit: Option<u64>
+    pub nodes_solved: u64
+}
+
+pub fn SearchCtrl.start(options: Options) -> SearchCtrl needs { std.sys.Clock } {
+    let lim: Option<u64> = match options.time {
+        .Some(d) => .Some(if d.ns <= 0i64 { 0u64 } else { d.ns.to_u64() }),
+        .None => .None,
+    }
+    SearchCtrl {
+        timer: std.time.Timer.start(),
+        time_limit_ns: lim,
+        next_turn_ns: TURN_NS,
+        branch_limit: options.branches,
+        nodes_solved: 0u64,
+    }
+}
+
+pub fn SearchCtrl.check_time_and_turn<M: SolverModel>(mut ctrl: SearchCtrl, mut model: M) -> Option<End> needs { std.sys.Clock } {
+    let elapsed = ctrl.timer.elapsed_ns()
+    match ctrl.time_limit_ns {
+        .Some(lim) => {
+            if elapsed >= lim {
+                return .Some(End.Limit)
+            }
+        },
+        .None => {},
+    }
+    if elapsed >= ctrl.next_turn_ns {
+        ctrl.next_turn_ns = elapsed + TURN_NS
+        if !model.goes_on() {
+            return .Some(End.Stopped)
+        }
+    }
+    .None
+}
+
+pub enum LpStatus {
+    Optimal { x_unscaled: Vec<f64>, obj_unscaled: f64, state: SimplexState }
+    Infeasible
+    Unbounded
+    Interrupted { end: End }
+    Failed { detail: str }
+}
+
+/// Builds a scaled (or unscaled) bounded-variable LP in CSC form with Ruiz equilibration.
+pub fn build_simplex_problem(
+    vars: [(f64, f64, bool)],
+    sense: Sense,
+    objective: [f64],
+    rows: [SolverRow],
+    scale_mode: ScaleMode,
+) -> SimplexProblem {
+    let maximize = sense == Sense.Maximize
+    let apply_scaling = scale_mode == ScaleMode.Equilibrated
+    let n = vars.len
+    let m = rows.len
+    let total = n + m
+
+    let row_scale: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < m {
+        row_scale.push(1.0)
+        i += 1u64
+    }
+    let col_scale: Vec<f64> = []
+    let j: u64 = 0u64
+    while j < n {
+        col_scale.push(1.0)
+        j += 1u64
+    }
+
+    // Working copy of row coefficients for Ruiz equilibration.
+    let work_rows: Vec<Vec<(u64, f64)>> = []
+    i = 0u64
+    while i < m {
+        let r_terms: Vec<(u64, f64)> = []
+        let k: u64 = 0u64
+        while k < rows[i].terms.len() {
+            r_terms.push(rows[i].terms[k])
+            k += 1u64
+        }
+        work_rows.push(r_terms)
+        i += 1u64
+    }
+
+    if apply_scaling && m > 0u64 && n > 0u64 {
+        // Initial exact column inf-norm normalization prevents diagonal badly-scaled LPs
+        // (e.g. 1e-6*x <= 1, 1e6*y <= 1) from pushing column scale into row scale.
+        let init_cmax: Vec<f64> = []
+        j = 0u64
+        while j < n {
+            init_cmax.push(0.0)
+            j += 1u64
+        }
+        i = 0u64
+        while i < m {
+            let k: u64 = 0u64
+            while k < work_rows[i].len() {
+                let c_idx = work_rows[i][k].0
+                let a = std.f64.abs(work_rows[i][k].1)
+                if a > init_cmax[c_idx] { init_cmax[c_idx] = a }
+                k += 1u64
+            }
+            i += 1u64
+        }
+        j = 0u64
+        while j < n {
+            if init_cmax[j] > 0.0 {
+                col_scale[j] = init_cmax[j]
+            }
+            j += 1u64
+        }
+        i = 0u64
+        while i < m {
+            let k: u64 = 0u64
+            while k < work_rows[i].len() {
+                let c_idx = work_rows[i][k].0
+                let v = work_rows[i][k].1
+                work_rows[i][k] = (c_idx, v / col_scale[c_idx])
+                k += 1u64
+            }
+            i += 1u64
+        }
+
+        let pass: u64 = 0u64
+        while pass < 8u64 {
+            let max_dev = 0.0
+            // Row equilibration.
+            i = 0u64
+            while i < m {
+                let rmax = 0.0
+                let k: u64 = 0u64
+                while k < work_rows[i].len() {
+                    let a = std.f64.abs(work_rows[i][k].1)
+                    if a > rmax { rmax = a }
+                    k += 1u64
+                }
+                if rmax > 0.0 {
+                    let dev = std.f64.abs(1.0 - rmax)
+                    if dev > max_dev { max_dev = dev }
+                    let d = std.f64.sqrt(rmax)
+                    row_scale[i] = row_scale[i] * d
+                    k = 0u64
+                    while k < work_rows[i].len() {
+                        let c_idx = work_rows[i][k].0
+                        let v = work_rows[i][k].1
+                        work_rows[i][k] = (c_idx, v / d)
+                        k += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            // Column equilibration.
+            let cmax: Vec<f64> = []
+            j = 0u64
+            while j < n {
+                cmax.push(0.0)
+                j += 1u64
+            }
+            i = 0u64
+            while i < m {
+                let k: u64 = 0u64
+                while k < work_rows[i].len() {
+                    let c_idx = work_rows[i][k].0
+                    let a = std.f64.abs(work_rows[i][k].1)
+                    if a > cmax[c_idx] { cmax[c_idx] = a }
+                    k += 1u64
+                }
+                i += 1u64
+            }
+            let col_div: Vec<f64> = []
+            j = 0u64
+            while j < n {
+                if cmax[j] > 0.0 {
+                    let dev = std.f64.abs(1.0 - cmax[j])
+                    if dev > max_dev { max_dev = dev }
+                    let e = std.f64.sqrt(cmax[j])
+                    col_scale[j] = col_scale[j] * e
+                    col_div.push(e)
+                } else {
+                    col_div.push(1.0)
+                }
+                j += 1u64
+            }
+            i = 0u64
+            while i < m {
+                let k: u64 = 0u64
+                while k < work_rows[i].len() {
+                    let c_idx = work_rows[i][k].0
+                    let v = work_rows[i][k].1
+                    work_rows[i][k] = (c_idx, v / col_div[c_idx])
+                    k += 1u64
+                }
+                i += 1u64
+            }
+            if max_dev < 1e-3 {
+                break
+            }
+            pass += 1u64
+        }
+    }
+
+    // Build CSC for structural columns 0..n.
+    let col_counts: Vec<u64> = []
+    j = 0u64
+    while j < n {
+        col_counts.push(0u64)
+        j += 1u64
+    }
+    i = 0u64
+    while i < m {
+        let k: u64 = 0u64
+        while k < work_rows[i].len() {
+            let c_idx = work_rows[i][k].0
+            col_counts[c_idx] = col_counts[c_idx] + 1u64
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let col_ptr: Vec<u64> = []
+    let total_nnz: u64 = 0u64
+    j = 0u64
+    while j < n {
+        col_ptr.push(total_nnz)
+        total_nnz += col_counts[j]
+        j += 1u64
+    }
+    col_ptr.push(total_nnz)
+    let row_idx: Vec<u64> = []
+    let col_val: Vec<f64> = []
+    let z: u64 = 0u64
+    while z < total_nnz {
+        row_idx.push(0u64)
+        col_val.push(0.0)
+        z += 1u64
+    }
+    let cursor: Vec<u64> = []
+    j = 0u64
+    while j < n {
+        cursor.push(col_ptr[j])
+        j += 1u64
+    }
+    i = 0u64
+    while i < m {
+        let k: u64 = 0u64
+        while k < work_rows[i].len() {
+            let c_idx = work_rows[i][k].0
+            let pos = cursor[c_idx]
+            row_idx[pos] = i
+            col_val[pos] = work_rows[i][k].1
+            cursor[c_idx] = pos + 1u64
+            k += 1u64
+        }
+        i += 1u64
+    }
+
+    // Scaled RHS, bounds, and objective.
+    let rhs: Vec<f64> = []
+    i = 0u64
+    while i < m {
+        rhs.push(rows[i].rhs / row_scale[i])
+        i += 1u64
+    }
+    let raw_min_cost: Vec<f64> = []
+    let cost: Vec<f64> = []
+    let lower: Vec<f64> = []
+    let upper: Vec<f64> = []
+    let max_c = 0.0
+    j = 0u64
+    while j < n {
+        let rc = if maximize { -objective[j] } else { objective[j] }
+        raw_min_cost.push(rc)
+        let sc = rc / col_scale[j]
+        let a = std.f64.abs(sc)
+        if a > max_c { max_c = a }
+        cost.push(sc)
+        let lo = vars[j].0
+        let hi = vars[j].1
+        lower.push(if std.f64.is_finite(lo) { lo * col_scale[j] } else { lo })
+        upper.push(if std.f64.is_finite(hi) { hi * col_scale[j] } else { hi })
+        j += 1u64
+    }
+    let obj_scale = if apply_scaling && max_c > 0.0 { max_c } else { 1.0 }
+    if obj_scale != 1.0 {
+        j = 0u64
+        while j < n {
+            cost[j] = cost[j] / obj_scale
+            j += 1u64
+        }
+    }
+    i = 0u64
+    while i < m {
+        cost.push(0.0)
+        match rows[i].rel {
+            .AtMost => {
+                lower.push(0.0)
+                upper.push(std.f64.INFINITY)
+            },
+            .AtLeast => {
+                lower.push(std.f64.NEG_INFINITY)
+                upper.push(0.0)
+            },
+            .Equal => {
+                lower.push(0.0)
+                upper.push(0.0)
+            },
+        }
+        i += 1u64
+    }
+    let _ = total
+    SimplexProblem {
+        num_vars: n,
+        num_rows: m,
+        col_ptr: col_ptr,
+        row_idx: row_idx,
+        col_val: col_val,
+        rhs: rhs,
+        cost: cost,
+        raw_min_cost: raw_min_cost,
+        lower: lower,
+        upper: upper,
+        col_scale: col_scale,
+        row_scale: row_scale,
+        obj_scale: obj_scale,
+    }
+}
+
+priv fn nonbasic_val(status: VarStatus, lo: f64, hi: f64) -> f64 {
+    match status {
+        .AtLower => lo,
+        .AtUpper => hi,
+        .FreeZero => 0.0,
+        .Basic { .. } => 0.0,
+    }
+}
+
+priv fn default_nonbasic_status(lo: f64, hi: f64) -> VarStatus {
+    if std.f64.is_finite(lo) {
+        if std.f64.is_finite(hi) && std.f64.abs(hi) < std.f64.abs(lo) {
+            VarStatus.AtUpper
+        } else {
+            VarStatus.AtLower
+        }
+    } else if std.f64.is_finite(hi) {
+        VarStatus.AtUpper
+    } else {
+        VarStatus.FreeZero
+    }
+}
+
+priv fn factorize_basis(prob: SimplexProblem, basis: [u64]) -> Option<BasisFactor> {
+    let m = prob.num_rows
+    let lu: Vec<f64> = []
+    let z: u64 = 0u64
+    while z < m * m {
+        lu.push(0.0)
+        z += 1u64
+    }
+    let row_perm: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < m {
+        row_perm.push(i)
+        i += 1u64
+    }
+    // Fill dense m x m basis matrix M[:, k] = A[:, basis[k]].
+    let k: u64 = 0u64
+    while k < m {
+        let col = basis[k]
+        if col < prob.num_vars {
+            let p = prob.col_ptr[col]
+            let end_p = prob.col_ptr[col + 1u64]
+            while p < end_p {
+                let r = prob.row_idx[p]
+                lu[r * m + k] = prob.col_val[p]
+                p += 1u64
+            }
+        } else {
+            let slack_row = col - prob.num_vars
+            lu[slack_row * m + k] = 1.0
+        }
+        k += 1u64
+    }
+    // Gaussian elimination with partial pivoting.
+    k = 0u64
+    while k < m {
+        let piv_row = k
+        let best_abs = std.f64.abs(lu[k * m + k])
+        let r = k + 1u64
+        while r < m {
+            let a = std.f64.abs(lu[r * m + k])
+            if a > best_abs {
+                best_abs = a
+                piv_row = r
+            }
+            r += 1u64
+        }
+        if best_abs < SINGULAR_TOL {
+            return .None
+        }
+        if piv_row != k {
+            let tmp_p = row_perm[k]
+            row_perm[k] = row_perm[piv_row]
+            row_perm[piv_row] = tmp_p
+            let c: u64 = 0u64
+            while c < m {
+                let tmp = lu[k * m + c]
+                lu[k * m + c] = lu[piv_row * m + c]
+                lu[piv_row * m + c] = tmp
+                c += 1u64
+            }
+        }
+        let piv = lu[k * m + k]
+        r = k + 1u64
+        while r < m {
+            let mult = lu[r * m + k] / piv
+            lu[r * m + k] = mult
+            if mult != 0.0 {
+                let c = k + 1u64
+                while c < m {
+                    lu[r * m + c] = lu[r * m + c] - mult * lu[k * m + c]
+                    c += 1u64
+                }
+            }
+            r += 1u64
+        }
+        k += 1u64
+    }
+    .Some(BasisFactor { m: m, lu: lu, row_perm: row_perm, etas: [] })
+}
+
+/// Solves `B x = rhs` writing result into `out` (length `m`).
+priv fn ftran(fac: BasisFactor, rhs: [f64], mut out: Vec<f64>) {
+    let m = fac.m
+    let k: u64 = 0u64
+    while k < m {
+        out[k] = rhs[fac.row_perm[k]]
+        k += 1u64
+    }
+    // Forward solve L y = P rhs.
+    k = 0u64
+    while k < m {
+        let yk = out[k]
+        if yk != 0.0 {
+            let i = k + 1u64
+            while i < m {
+                out[i] = out[i] - fac.lu[i * m + k] * yk
+                i += 1u64
+            }
+        }
+        k += 1u64
+    }
+    // Back solve U x = y.
+    if m > 0u64 {
+        let idx = m
+        while idx > 0u64 {
+            idx -= 1u64
+            let sum = out[idx]
+            let c = idx + 1u64
+            while c < m {
+                sum -= fac.lu[idx * m + c] * out[c]
+                c += 1u64
+            }
+            out[idx] = sum / fac.lu[idx * m + idx]
+        }
+    }
+    // Apply product-form eta updates in forward order.
+    let e: u64 = 0u64
+    while e < fac.etas.len() {
+        let p = fac.etas[e].pivot_row
+        let v = out[p] / fac.etas[e].pivot_val
+        out[p] = v
+        if v != 0.0 {
+            let t: u64 = 0u64
+            while t < fac.etas[e].rows.len() {
+                let r = fac.etas[e].rows[t]
+                out[r] = out[r] - fac.etas[e].vals[t] * v
+                t += 1u64
+            }
+        }
+        e += 1u64
+    }
+}
+
+/// Solves `B^T y = rhs` writing result into `out` (length `m`), using `work` (length `m`).
+priv fn btran(fac: BasisFactor, rhs: [f64], mut work: Vec<f64>, mut out: Vec<f64>) {
+    let m = fac.m
+    let k: u64 = 0u64
+    while k < m {
+        work[k] = rhs[k]
+        k += 1u64
+    }
+    // Apply eta transposes in reverse order.
+    let e = fac.etas.len()
+    while e > 0u64 {
+        e -= 1u64
+        let p = fac.etas[e].pivot_row
+        let sum = work[p]
+        let t: u64 = 0u64
+        while t < fac.etas[e].rows.len() {
+            let r = fac.etas[e].rows[t]
+            sum -= fac.etas[e].vals[t] * work[r]
+            t += 1u64
+        }
+        work[p] = sum / fac.etas[e].pivot_val
+    }
+    // Forward solve U^T v = work.
+    k = 0u64
+    while k < m {
+        let sum = work[k]
+        let i: u64 = 0u64
+        while i < k {
+            sum -= fac.lu[i * m + k] * work[i]
+            i += 1u64
+        }
+        work[k] = sum / fac.lu[k * m + k]
+        k += 1u64
+    }
+    // Back solve L^T u = v.
+    if m > 0u64 {
+        let idx = m
+        while idx > 0u64 {
+            idx -= 1u64
+            let sum = work[idx]
+            let i = idx + 1u64
+            while i < m {
+                sum -= fac.lu[i * m + idx] * work[i]
+                i += 1u64
+            }
+            work[idx] = sum
+        }
+    }
+    // Inverse permute: out[row_perm[k]] = u[k].
+    k = 0u64
+    while k < m {
+        out[fac.row_perm[k]] = work[k]
+        k += 1u64
+    }
+}
+
+priv fn ftran_col(prob: SimplexProblem, fac: BasisFactor, col: u64, mut rhs_buf: Vec<f64>, mut out: Vec<f64>) {
+    let m = prob.num_rows
+    let i: u64 = 0u64
+    while i < m {
+        rhs_buf[i] = 0.0
+        i += 1u64
+    }
+    if col < prob.num_vars {
+        let p = prob.col_ptr[col]
+        let end_p = prob.col_ptr[col + 1u64]
+        while p < end_p {
+            rhs_buf[prob.row_idx[p]] = prob.col_val[p]
+            p += 1u64
+        }
+    } else {
+        rhs_buf[col - prob.num_vars] = 1.0
+    }
+    ftran(fac, rhs_buf.view_of(), mut out)
+}
+
+priv fn dot_col(prob: SimplexProblem, pi: [f64], col: u64) -> f64 {
+    if col < prob.num_vars {
+        let s = 0.0
+        let p = prob.col_ptr[col]
+        let end_p = prob.col_ptr[col + 1u64]
+        while p < end_p {
+            s += pi[prob.row_idx[p]] * prob.col_val[p]
+            p += 1u64
+        }
+        s
+    } else {
+        pi[col - prob.num_vars]
+    }
+}
+
+priv fn recompute_x_basic(
+    prob: SimplexProblem,
+    fac: BasisFactor,
+    status: [VarStatus],
+    lower: [f64],
+    upper: [f64],
+    mut rhs_buf: Vec<f64>,
+    mut x_basic: Vec<f64>,
+) {
+    let m = prob.num_rows
+    let total = prob.num_vars + m
+    let i: u64 = 0u64
+    while i < m {
+        rhs_buf[i] = prob.rhs[i]
+        i += 1u64
+    }
+    let col: u64 = 0u64
+    while col < total {
+        match status[col] {
+            .Basic { .. } => {},
+            st => {
+                let v = nonbasic_val(st, lower[col], upper[col])
+                if v != 0.0 {
+                    if col < prob.num_vars {
+                        let p = prob.col_ptr[col]
+                        let end_p = prob.col_ptr[col + 1u64]
+                        while p < end_p {
+                            let r = prob.row_idx[p]
+                            rhs_buf[r] = rhs_buf[r] - prob.col_val[p] * v
+                            p += 1u64
+                        }
+                    } else {
+                        let r = col - prob.num_vars
+                        rhs_buf[r] = rhs_buf[r] - v
+                    }
+                }
+            },
+        }
+        col += 1u64
+    }
+    ftran(fac, rhs_buf.view_of(), mut x_basic)
+}
+
+priv fn push_eta(mut fac: BasisFactor, pivot_row: u64, d: [f64]) {
+    let rows: Vec<u64> = []
+    let vals: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < d.len {
+        if i != pivot_row && std.f64.abs(d[i]) > 1e-15 {
+            rows.push(i)
+            vals.push(d[i])
+        }
+        i += 1u64
+    }
+    fac.etas.push(EtaVec {
+        pivot_row: pivot_row,
+        pivot_val: d[pivot_row],
+        rows: rows,
+        vals: vals,
+    })
+}
+
+priv fn extract_unscaled(
+    prob: SimplexProblem,
+    basis: [u64],
+    status: [VarStatus],
+    x_basic: [f64],
+    lower: [f64],
+    upper: [f64],
+) -> (Vec<f64>, f64) {
+    let n = prob.num_vars
+    let x: Vec<f64> = []
+    let j: u64 = 0u64
+    while j < n {
+        let scaled = match status[j] {
+            .Basic { row } => x_basic[row],
+            st => nonbasic_val(st, lower[j], upper[j]),
+        }
+        let clamped = if std.f64.is_finite(lower[j]) && scaled < lower[j] {
+            lower[j]
+        } else if std.f64.is_finite(upper[j]) && scaled > upper[j] {
+            upper[j]
+        } else {
+            scaled
+        }
+        x.push(clamped / prob.col_scale[j])
+        j += 1u64
+    }
+    let _ = basis
+    let obj = 0.0
+    j = 0u64
+    while j < n {
+        obj += prob.raw_min_cost[j] * x[j]
+        j += 1u64
+    }
+    (x, obj)
+}
+
+priv fn solve_zero_row_lp(prob: SimplexProblem, lower: [f64], upper: [f64]) -> LpStatus {
+    let n = prob.num_vars
+    let x: Vec<f64> = []
+    let status: Vec<VarStatus> = []
+    let obj = 0.0
+    let j: u64 = 0u64
+    while j < n {
+        let lo = lower[j]
+        let hi = upper[j]
+        if lo > hi + PRIMAL_TOL * std.f64.max(std.f64.abs(hi), 1.0) {
+            return LpStatus.Infeasible
+        }
+        let c = prob.raw_min_cost[j]
+        let val = if c < 0.0 {
+            if !std.f64.is_finite(hi) {
+                return LpStatus.Unbounded
+            }
+            status.push(VarStatus.AtUpper)
+            hi
+        } else if c > 0.0 {
+            if !std.f64.is_finite(lo) {
+                return LpStatus.Unbounded
+            }
+            status.push(VarStatus.AtLower)
+            lo
+        } else {
+            let st = default_nonbasic_status(lo, hi)
+            status.push(st)
+            nonbasic_val(st, lo, hi)
+        }
+        let unscaled = val / prob.col_scale[j]
+        x.push(unscaled)
+        obj += c * unscaled
+        j += 1u64
+    }
+    LpStatus.Optimal {
+        x_unscaled: x,
+        obj_unscaled: obj,
+        state: SimplexState { basis: [], status: status, x_basic: [] },
+    }
+}
+
+priv fn reset_to_identity(
+    prob: SimplexProblem,
+    lower: [f64],
+    upper: [f64],
+    mut basis: Vec<u64>,
+    mut status: Vec<VarStatus>,
+) {
+    let n = prob.num_vars
+    let m = prob.num_rows
+    let j: u64 = 0u64
+    while j < n {
+        status[j] = default_nonbasic_status(lower[j], upper[j])
+        j += 1u64
+    }
+    let i: u64 = 0u64
+    while i < m {
+        basis[i] = n + i
+        status[n + i] = VarStatus.Basic { row: i }
+        i += 1u64
+    }
+}
+
+/// Bounded-variable Revised Primal Simplex (Phase I bound-infeasibility + Phase II optimality)
+/// with Harris two-pass ratio test and automatic Bland anti-cycling.
+pub fn solve_lp_primal<M: SolverModel>(
+    prob: SimplexProblem,
+    lower: [f64],
+    upper: [f64],
+    warm: Option<SimplexState>,
+    mut ctrl: SearchCtrl,
+    mut model: M,
+) -> LpStatus needs { std.sys.Clock } {
+    let n = prob.num_vars
+    let m = prob.num_rows
+    let total = n + m
+    if m == 0u64 {
+        return solve_zero_row_lp(prob, lower, upper)
+    }
+
+    // Validate variable bounds first.
+    let col: u64 = 0u64
+    while col < total {
+        if lower[col] > upper[col] + PRIMAL_TOL * std.f64.max(std.f64.abs(upper[col]), 1.0) {
+            return LpStatus.Infeasible
+        }
+        col += 1u64
+    }
+
+    let basis: Vec<u64> = []
+    let status: Vec<VarStatus> = []
+    let x_basic: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < m {
+        basis.push(n + i)
+        x_basic.push(0.0)
+        i += 1u64
+    }
+    col = 0u64
+    while col < total {
+        status.push(VarStatus.FreeZero)
+        col += 1u64
+    }
+    match warm {
+        .Some(w) => {
+            i = 0u64
+            while i < m {
+                basis[i] = w.basis[i]
+                i += 1u64
+            }
+            col = 0u64
+            while col < total {
+                let st = w.status[col]
+                match st {
+                    .Basic { .. } => status[col] = st,
+                    .AtLower => status[col] = if std.f64.is_finite(lower[col]) { VarStatus.AtLower } else { default_nonbasic_status(lower[col], upper[col]) },
+                    .AtUpper => status[col] = if std.f64.is_finite(upper[col]) { VarStatus.AtUpper } else { default_nonbasic_status(lower[col], upper[col]) },
+                    .FreeZero => status[col] = default_nonbasic_status(lower[col], upper[col]),
+                }
+                col += 1u64
+            }
+        },
+        .None => reset_to_identity(prob, lower, upper, mut basis, mut status),
+    }
+
+    let rhs_buf: Vec<f64> = []
+    let pi: Vec<f64> = []
+    let work: Vec<f64> = []
+    let d: Vec<f64> = []
+    let w_b: Vec<f64> = []
+    i = 0u64
+    while i < m {
+        rhs_buf.push(0.0)
+        pi.push(0.0)
+        work.push(0.0)
+        d.push(0.0)
+        w_b.push(0.0)
+        i += 1u64
+    }
+
+    let fac = match factorize_basis(prob, basis.view_of()) {
+        .Some(f) => f,
+        .None => {
+            reset_to_identity(prob, lower, upper, mut basis, mut status)
+            match factorize_basis(prob, basis.view_of()) {
+                .Some(f2) => f2,
+                .None => return LpStatus.Failed { detail: "identity basis singular" },
+            }
+        },
+    }
+    recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+
+    let iter: u64 = 0u64
+    let degen_streak: u64 = 0u64
+    let phase1 = true
+
+    while iter < MAX_SIMPLEX_ITERS {
+        iter += 1u64
+        if (iter & 255u64) == 0u64 {
+            match ctrl.check_time_and_turn<M>(mut model) {
+                .Some(end_reason) => return LpStatus.Interrupted { end: end_reason },
+                .None => {},
+            }
+        }
+
+        // Check primal feasibility to decide Phase I vs Phase II.
+        let sum_infeas = 0.0
+        let max_infeas = 0.0
+        i = 0u64
+        while i < m {
+            let bcol = basis[i]
+            let lo = lower[bcol]
+            let hi = upper[bcol]
+            let xb = x_basic[i]
+            let tol_i = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+            if std.f64.is_finite(lo) && xb < lo - tol_i {
+                let viol = lo - xb
+                w_b[i] = -1.0
+                sum_infeas += viol
+                if viol > max_infeas { max_infeas = viol }
+            } else if std.f64.is_finite(hi) && xb > hi + tol_i {
+                let viol = xb - hi
+                w_b[i] = 1.0
+                sum_infeas += viol
+                if viol > max_infeas { max_infeas = viol }
+            } else {
+                w_b[i] = 0.0
+            }
+            i += 1u64
+        }
+
+        if sum_infeas == 0.0 {
+            if phase1 {
+                phase1 = false
+                degen_streak = 0u64
+            }
+            // Phase II cost vector c_B.
+            i = 0u64
+            while i < m {
+                w_b[i] = prob.cost[basis[i]]
+                i += 1u64
+            }
+        } else {
+            if !phase1 {
+                // Lost feasibility slightly: refactorize and re-check.
+                match factorize_basis(prob, basis.view_of()) {
+                    .Some(f) => {
+                        fac = f
+                        recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                    },
+                    .None => {
+                        reset_to_identity(prob, lower, upper, mut basis, mut status)
+                        fac = match factorize_basis(prob, basis.view_of()) {
+                            .Some(f2) => f2,
+                            .None => return LpStatus.Failed { detail: "basis refactorization failed" },
+                        }
+                        recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                    },
+                }
+                phase1 = true
+                continue
+            }
+        }
+
+        // BTRAN: B^T pi = w_b.
+        btran(fac, w_b.view_of(), mut work, mut pi)
+
+        // Pricing: choose entering column q and direction (+1 or -1).
+        let use_bland = degen_streak >= BLAND_THRESHOLD
+        let enter_col: Option<u64> = .None
+        let enter_dir: f64 = 0.0
+        let best_rc: f64 = 0.0
+
+        col = 0u64
+        while col < total {
+            let st = status[col]
+            match st {
+                .Basic { .. } => {},
+                _ => {
+                    let lo = lower[col]
+                    let hi = upper[col]
+                    let fixed = std.f64.is_finite(lo) && std.f64.is_finite(hi) && hi <= lo
+                    if !fixed {
+                        let c_j = if phase1 { 0.0 } else { prob.cost[col] }
+                        let pi_dot = dot_col(prob, pi.view_of(), col)
+                        let rc = c_j - pi_dot
+                        let col_tol = if !phase1 {
+                            let mag = std.f64.max(std.f64.abs(c_j), std.f64.abs(pi_dot))
+                            if mag > 0.0 {
+                                std.f64.min(DUAL_TOL, std.f64.max(1e-14, mag * 1e-6))
+                            } else {
+                                DUAL_TOL
+                            }
+                        } else {
+                            DUAL_TOL
+                        }
+                        let cand_dir: f64 = 0.0
+                        let viol: f64 = 0.0
+                        match st {
+                            .AtLower => {
+                                if rc < -col_tol {
+                                    cand_dir = 1.0
+                                    viol = -rc
+                                }
+                            },
+                            .AtUpper => {
+                                if rc > col_tol {
+                                    cand_dir = -1.0
+                                    viol = rc
+                                }
+                            },
+                            .FreeZero => {
+                                if rc < -col_tol {
+                                    cand_dir = 1.0
+                                    viol = -rc
+                                } else if rc > col_tol {
+                                    cand_dir = -1.0
+                                    viol = rc
+                                }
+                            },
+                            .Basic { .. } => {},
+                        }
+                        if cand_dir != 0.0 {
+                            if use_bland {
+                                enter_col = .Some(col)
+                                enter_dir = cand_dir
+                                break
+                            } else if viol > best_rc {
+                                best_rc = viol
+                                enter_col = .Some(col)
+                                enter_dir = cand_dir
+                            }
+                        }
+                    }
+                },
+            }
+            col += 1u64
+        }
+
+        let q = match enter_col {
+            .Some(q_col) => q_col,
+            .None => {
+                // Verify with fresh factorization if we have accumulated etas.
+                if fac.etas.len() > 0u64 {
+                    match factorize_basis(prob, basis.view_of()) {
+                        .Some(f) => {
+                            fac = f
+                            recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                            continue
+                        },
+                        .None => {},
+                    }
+                }
+                if phase1 {
+                    return LpStatus.Infeasible
+                }
+                let res = extract_unscaled(prob, basis.view_of(), status.view_of(), x_basic.view_of(), lower, upper)
+                return LpStatus.Optimal {
+                    x_unscaled: res.0,
+                    obj_unscaled: res.1,
+                    state: SimplexState { basis: basis, status: status, x_basic: x_basic },
+                }
+            },
+        }
+
+        // FTRAN: B d = a_q.
+        ftran_col(prob, fac, q, mut rhs_buf, mut d)
+
+        // Ratio test (Harris two-pass, or exact Bland when cycling).
+        let q_lo = lower[q]
+        let q_hi = upper[q]
+        let flip_bound = if std.f64.is_finite(q_lo) && std.f64.is_finite(q_hi) {
+            q_hi - q_lo
+        } else {
+            std.f64.INFINITY
+        }
+
+        // Pass 1: find tightest relaxed step theta_max.
+        let theta_max = flip_bound
+        i = 0u64
+        while i < m {
+            let alpha = enter_dir * d[i]
+            let bcol = basis[i]
+            let lo = lower[bcol]
+            let hi = upper[bcol]
+            let xb = x_basic[i]
+            let tol_i = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+            let is_below = std.f64.is_finite(lo) && xb < lo - tol_i
+            let is_above = std.f64.is_finite(hi) && xb > hi + tol_i
+
+            if !phase1 || (!is_below && !is_above) {
+                // Feasible basic variable: must not cross lower or upper bound.
+                if alpha > PIVOT_TOL && std.f64.is_finite(lo) {
+                    let t = std.f64.max(0.0, (xb - lo + tol_i) / alpha)
+                    if t < theta_max { theta_max = t }
+                } else if alpha < -PIVOT_TOL && std.f64.is_finite(hi) {
+                    let t = std.f64.max(0.0, (xb - hi - tol_i) / alpha)
+                    if t < theta_max { theta_max = t }
+                }
+            } else if is_below && alpha < -PIVOT_TOL {
+                // Phase I infeasible-below moving UP toward lower bound.
+                let t = (xb - lo) / alpha
+                if t >= 0.0 && t < theta_max { theta_max = t }
+            } else if is_above && alpha > PIVOT_TOL {
+                // Phase I infeasible-above moving DOWN toward upper bound.
+                let t = (xb - hi) / alpha
+                if t >= 0.0 && t < theta_max { theta_max = t }
+            }
+            i += 1u64
+        }
+
+        if !std.f64.is_finite(theta_max) {
+            if fac.etas.len() > 0u64 {
+                match factorize_basis(prob, basis.view_of()) {
+                    .Some(f) => {
+                        fac = f
+                        recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                        continue
+                    },
+                    .None => {},
+                }
+            }
+            if phase1 {
+                return LpStatus.Infeasible
+            }
+            return LpStatus.Unbounded
+        }
+
+        // Pass 2: select leaving row (largest |alpha| within theta_max, or smallest basis[i] under Bland).
+        let leave_row: Option<u64> = .None
+        let leave_status = VarStatus.AtLower
+        let best_alpha = 0.0
+        let best_bland_col: u64 = 18_446_744_073_709_551_615u64
+        let chosen_theta = theta_max
+
+        if use_bland {
+            // Exact minimum ratio, ties broken by smallest leaving variable index.
+            let exact_min = flip_bound
+            i = 0u64
+            while i < m {
+                let alpha = enter_dir * d[i]
+                let bcol = basis[i]
+                let lo = lower[bcol]
+                let hi = upper[bcol]
+                let xb = x_basic[i]
+                let tol_i = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+                let is_below = std.f64.is_finite(lo) && xb < lo - tol_i
+                let is_above = std.f64.is_finite(hi) && xb > hi + tol_i
+                let cand_t = std.f64.INFINITY
+                let cand_st = VarStatus.AtLower
+                if !phase1 || (!is_below && !is_above) {
+                    if alpha > PIVOT_TOL && std.f64.is_finite(lo) {
+                        cand_t = std.f64.max(0.0, (xb - lo) / alpha)
+                        cand_st = VarStatus.AtLower
+                    } else if alpha < -PIVOT_TOL && std.f64.is_finite(hi) {
+                        cand_t = std.f64.max(0.0, (xb - hi) / alpha)
+                        cand_st = VarStatus.AtUpper
+                    }
+                } else if is_below && alpha < -PIVOT_TOL {
+                    cand_t = (xb - lo) / alpha
+                    cand_st = VarStatus.AtLower
+                } else if is_above && alpha > PIVOT_TOL {
+                    cand_t = (xb - hi) / alpha
+                    cand_st = VarStatus.AtUpper
+                }
+                if cand_t < exact_min - 1e-12 || (std.f64.abs(cand_t - exact_min) <= 1e-12 && bcol < best_bland_col) {
+                    if cand_t < std.f64.INFINITY {
+                        exact_min = cand_t
+                        best_bland_col = bcol
+                        leave_row = .Some(i)
+                        leave_status = cand_st
+                        chosen_theta = cand_t
+                    }
+                }
+                i += 1u64
+            }
+            if flip_bound < exact_min - 1e-12 {
+                leave_row = .None
+                chosen_theta = flip_bound
+            }
+        } else {
+            let is_flip = false
+            if flip_bound <= theta_max + 1e-12 {
+                is_flip = true
+                chosen_theta = flip_bound
+            }
+            i = 0u64
+            while i < m {
+                let alpha = enter_dir * d[i]
+                let a_abs = std.f64.abs(alpha)
+                let bcol = basis[i]
+                let lo = lower[bcol]
+                let hi = upper[bcol]
+                let xb = x_basic[i]
+                let tol_i = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+                let is_below = std.f64.is_finite(lo) && xb < lo - tol_i
+                let is_above = std.f64.is_finite(hi) && xb > hi + tol_i
+                let cand_t = std.f64.INFINITY
+                let cand_st = VarStatus.AtLower
+                if !phase1 || (!is_below && !is_above) {
+                    if alpha > PIVOT_TOL && std.f64.is_finite(lo) {
+                        cand_t = std.f64.max(0.0, (xb - lo) / alpha)
+                        cand_st = VarStatus.AtLower
+                    } else if alpha < -PIVOT_TOL && std.f64.is_finite(hi) {
+                        cand_t = std.f64.max(0.0, (xb - hi) / alpha)
+                        cand_st = VarStatus.AtUpper
+                    }
+                } else if is_below && alpha < -PIVOT_TOL {
+                    cand_t = (xb - lo) / alpha
+                    cand_st = VarStatus.AtLower
+                } else if is_above && alpha > PIVOT_TOL {
+                    cand_t = (xb - hi) / alpha
+                    cand_st = VarStatus.AtUpper
+                }
+                if cand_t <= theta_max + 1e-12 && a_abs > best_alpha {
+                    best_alpha = a_abs
+                    leave_row = .Some(i)
+                    leave_status = cand_st
+                    chosen_theta = cand_t
+                    is_flip = false
+                }
+                i += 1u64
+            }
+            if is_flip {
+                leave_row = .None
+            }
+        }
+
+        if chosen_theta < 1e-12 {
+            degen_streak += 1u64
+        } else {
+            degen_streak = 0u64
+        }
+
+        // Perform bound flip or basis pivot.
+        match leave_row {
+            .None => {
+                // Flip non-basic variable q to its opposite bound.
+                let delta = enter_dir * flip_bound
+                i = 0u64
+                while i < m {
+                    x_basic[i] = x_basic[i] - delta * d[i]
+                    i += 1u64
+                }
+                status[q] = if enter_dir > 0.0 { VarStatus.AtUpper } else { VarStatus.AtLower }
+            },
+            .Some(p) => {
+                let q_old = nonbasic_val(status[q], q_lo, q_hi)
+                let delta = enter_dir * chosen_theta
+                i = 0u64
+                while i < m {
+                    if i != p {
+                        x_basic[i] = x_basic[i] - delta * d[i]
+                    }
+                    i += 1u64
+                }
+                x_basic[p] = q_old + delta
+                let old_basic = basis[p]
+                basis[p] = q
+                status[old_basic] = leave_status
+                status[q] = VarStatus.Basic { row: p }
+
+                if fac.etas.len() >= REFACTOR_INTERVAL || std.f64.abs(d[p]) < 1e-6 {
+                    match factorize_basis(prob, basis.view_of()) {
+                        .Some(f) => {
+                            fac = f
+                            recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                        },
+                        .None => {
+                            // Recover from singular pivot by resetting basis.
+                            reset_to_identity(prob, lower, upper, mut basis, mut status)
+                            fac = match factorize_basis(prob, basis.view_of()) {
+                                .Some(f2) => f2,
+                                .None => return LpStatus.Failed { detail: "singular basis recovery failed" },
+                            }
+                            recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                        },
+                    }
+                } else {
+                    push_eta(mut fac, p, d.view_of())
+                }
+            },
+        }
+    }
+
+    LpStatus.Failed { detail: "simplex iteration limit exceeded" }
+}
+
+/// Dual Simplex warm-start for Branch-and-Bound child nodes starting from a parent dual-feasible basis.
+/// Automatically falls back to Primal Simplex if dual feasibility is lost numerically.
+pub fn solve_lp_dual_warm<M: SolverModel>(
+    prob: SimplexProblem,
+    lower: [f64],
+    upper: [f64],
+    move warm: SimplexState,
+    mut ctrl: SearchCtrl,
+    mut model: M,
+) -> LpStatus needs { std.sys.Clock } {
+    let n = prob.num_vars
+    let m = prob.num_rows
+    let total = n + m
+    if m == 0u64 {
+        return solve_zero_row_lp(prob, lower, upper)
+    }
+
+    let col: u64 = 0u64
+    while col < total {
+        if lower[col] > upper[col] + PRIMAL_TOL * std.f64.max(std.f64.abs(upper[col]), 1.0) {
+            return LpStatus.Infeasible
+        }
+        col += 1u64
+    }
+
+    let basis = warm.basis
+    let status = warm.status
+    let x_basic = warm.x_basic
+
+    let rhs_buf: Vec<f64> = []
+    let pi: Vec<f64> = []
+    let work: Vec<f64> = []
+    let d: Vec<f64> = []
+    let rho: Vec<f64> = []
+    let c_b: Vec<f64> = []
+    let e_p: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < m {
+        rhs_buf.push(0.0)
+        pi.push(0.0)
+        work.push(0.0)
+        d.push(0.0)
+        rho.push(0.0)
+        c_b.push(0.0)
+        e_p.push(0.0)
+        i += 1u64
+    }
+
+    // Clamp non-basic statuses to valid bounds.
+    col = 0u64
+    while col < total {
+        match status[col] {
+            .Basic { .. } => {},
+            .AtLower => {
+                if !std.f64.is_finite(lower[col]) {
+                    return solve_lp_primal<M>(prob, lower, upper, .None, mut ctrl, mut model)
+                }
+            },
+            .AtUpper => {
+                if !std.f64.is_finite(upper[col]) {
+                    return solve_lp_primal<M>(prob, lower, upper, .None, mut ctrl, mut model)
+                }
+            },
+            .FreeZero => {
+                if std.f64.is_finite(lower[col]) || std.f64.is_finite(upper[col]) {
+                    return solve_lp_primal<M>(prob, lower, upper, .None, mut ctrl, mut model)
+                }
+            },
+        }
+        col += 1u64
+    }
+
+    let fac = match factorize_basis(prob, basis.view_of()) {
+        .Some(f) => f,
+        .None => return solve_lp_primal<M>(prob, lower, upper, .None, mut ctrl, mut model),
+    }
+    recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+
+    // Verify dual feasibility before running dual simplex; otherwise fall back to primal.
+    i = 0u64
+    while i < m {
+        c_b[i] = prob.cost[basis[i]]
+        i += 1u64
+    }
+    btran(fac, c_b.view_of(), mut work, mut pi)
+    let rc: Vec<f64> = []
+    col = 0u64
+    while col < total {
+        let r = prob.cost[col] - dot_col(prob, pi.view_of(), col)
+        rc.push(r)
+        match status[col] {
+            .Basic { .. } => {},
+            .AtLower => {
+                let fixed = std.f64.is_finite(upper[col]) && upper[col] <= lower[col]
+                if !fixed && r < -DUAL_TOL * 10.0 {
+                    return solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+                }
+            },
+            .AtUpper => {
+                let fixed = std.f64.is_finite(lower[col]) && upper[col] <= lower[col]
+                if !fixed && r > DUAL_TOL * 10.0 {
+                    return solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+                }
+            },
+            .FreeZero => {
+                if std.f64.abs(r) > DUAL_TOL * 10.0 {
+                    return solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+                }
+            },
+        }
+        col += 1u64
+    }
+
+    let iter: u64 = 0u64
+    let degen_streak: u64 = 0u64
+    while iter < MAX_SIMPLEX_ITERS {
+        iter += 1u64
+        if (iter & 255u64) == 0u64 {
+            match ctrl.check_time_and_turn<M>(mut model) {
+                .Some(end_reason) => return LpStatus.Interrupted { end: end_reason },
+                .None => {},
+            }
+        }
+
+        // Choose leaving row p with largest primal bound violation (or smallest row index under Bland).
+        let use_bland = degen_streak >= BLAND_THRESHOLD
+        let leave_row: Option<u64> = .None
+        let leave_dir: f64 = 0.0
+        let best_viol = 0.0
+        i = 0u64
+        while i < m {
+            let bcol = basis[i]
+            let lo = lower[bcol]
+            let hi = upper[bcol]
+            let xb = x_basic[i]
+            let tol_i = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+            if std.f64.is_finite(lo) && xb < lo - tol_i {
+                let viol = lo - xb
+                if use_bland {
+                    leave_row = .Some(i)
+                    leave_dir = -1.0
+                    break
+                } else if viol > best_viol {
+                    best_viol = viol
+                    leave_row = .Some(i)
+                    leave_dir = -1.0
+                }
+            } else if std.f64.is_finite(hi) && xb > hi + tol_i {
+                let viol = xb - hi
+                if use_bland {
+                    leave_row = .Some(i)
+                    leave_dir = 1.0
+                    break
+                } else if viol > best_viol {
+                    best_viol = viol
+                    leave_row = .Some(i)
+                    leave_dir = 1.0
+                }
+            }
+            i += 1u64
+        }
+
+        let p = match leave_row {
+            .Some(r) => r,
+            .None => {
+                if fac.etas.len() > 0u64 {
+                    match factorize_basis(prob, basis.view_of()) {
+                        .Some(f) => {
+                            fac = f
+                            recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                            // Re-check primal feasibility after fresh factorization.
+                            let still_ok = true
+                            let ri: u64 = 0u64
+                            while ri < m {
+                                let bc = basis[ri]
+                                let xb = x_basic[ri]
+                                let tol_r = PRIMAL_TOL * std.f64.max(std.f64.abs(xb), 1.0)
+                                if (std.f64.is_finite(lower[bc]) && xb < lower[bc] - tol_r)
+                                    || (std.f64.is_finite(upper[bc]) && xb > upper[bc] + tol_r)
+                                {
+                                    still_ok = false
+                                    break
+                                }
+                                ri += 1u64
+                            }
+                            if !still_ok {
+                                continue
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                let res = extract_unscaled(prob, basis.view_of(), status.view_of(), x_basic.view_of(), lower, upper)
+                return LpStatus.Optimal {
+                    x_unscaled: res.0,
+                    obj_unscaled: res.1,
+                    state: SimplexState { basis: basis, status: status, x_basic: x_basic },
+                }
+            },
+        }
+
+        // Compute pivot row rho^T = e_p^T B^{-1} via BTRAN(e_p).
+        i = 0u64
+        while i < m {
+            e_p[i] = if i == p { 1.0 } else { 0.0 }
+            i += 1u64
+        }
+        btran(fac, e_p.view_of(), mut work, mut rho)
+
+        // Dual ratio test over non-basic columns.
+        let enter_col: Option<u64> = .None
+        let min_ratio = std.f64.INFINITY
+        let best_abs_alpha = 0.0
+        col = 0u64
+        while col < total {
+            let st = status[col]
+            match st {
+                .Basic { .. } => {},
+                _ => {
+                    let lo = lower[col]
+                    let hi = upper[col]
+                    let fixed = std.f64.is_finite(lo) && std.f64.is_finite(hi) && hi <= lo
+                    if !fixed {
+                        let alpha = dot_col(prob, rho.view_of(), col)
+                        let eligible = false
+                        let ratio = std.f64.INFINITY
+                        if leave_dir < 0.0 {
+                            // Need x_Bp to increase => -alpha * delta_q > 0.
+                            match st {
+                                .AtLower => {
+                                    if alpha < -PIVOT_TOL {
+                                        eligible = true
+                                        ratio = std.f64.max(0.0, rc[col]) / (-alpha)
+                                    }
+                                },
+                                .AtUpper => {
+                                    if alpha > PIVOT_TOL {
+                                        eligible = true
+                                        ratio = std.f64.max(0.0, -rc[col]) / alpha
+                                    }
+                                },
+                                .FreeZero => {
+                                    if std.f64.abs(alpha) > PIVOT_TOL {
+                                        eligible = true
+                                        ratio = 0.0
+                                    }
+                                },
+                                .Basic { .. } => {},
+                            }
+                        } else {
+                            // Need x_Bp to decrease => -alpha * delta_q < 0.
+                            match st {
+                                .AtLower => {
+                                    if alpha > PIVOT_TOL {
+                                        eligible = true
+                                        ratio = std.f64.max(0.0, rc[col]) / alpha
+                                    }
+                                },
+                                .AtUpper => {
+                                    if alpha < -PIVOT_TOL {
+                                        eligible = true
+                                        ratio = std.f64.max(0.0, -rc[col]) / (-alpha)
+                                    }
+                                },
+                                .FreeZero => {
+                                    if std.f64.abs(alpha) > PIVOT_TOL {
+                                        eligible = true
+                                        ratio = 0.0
+                                    }
+                                },
+                                .Basic { .. } => {},
+                            }
+                        }
+                        if eligible {
+                            let a_abs = std.f64.abs(alpha)
+                            if use_bland {
+                                if ratio < min_ratio - 1e-12 {
+                                    min_ratio = ratio
+                                    enter_col = .Some(col)
+                                }
+                            } else if ratio < min_ratio - 1e-10
+                                || (std.f64.abs(ratio - min_ratio) <= 1e-10 && a_abs > best_abs_alpha)
+                            {
+                                min_ratio = ratio
+                                best_abs_alpha = a_abs
+                                enter_col = .Some(col)
+                            }
+                        }
+                    }
+                },
+            }
+            col += 1u64
+        }
+
+        let q = match enter_col {
+            .Some(q_col) => q_col,
+            .None => {
+                if fac.etas.len() > 0u64 {
+                    match factorize_basis(prob, basis.view_of()) {
+                        .Some(f) => {
+                            fac = f
+                            recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                            i = 0u64
+                            while i < m {
+                                c_b[i] = prob.cost[basis[i]]
+                                i += 1u64
+                            }
+                            btran(fac, c_b.view_of(), mut work, mut pi)
+                            col = 0u64
+                            while col < total {
+                                rc[col] = prob.cost[col] - dot_col(prob, pi.view_of(), col)
+                                col += 1u64
+                            }
+                            continue
+                        },
+                        .None => {},
+                    }
+                }
+                return LpStatus.Infeasible
+            },
+        }
+
+        if min_ratio < 1e-12 {
+            degen_streak += 1u64
+        } else {
+            degen_streak = 0u64
+        }
+
+        // FTRAN(a_q) and pivot.
+        ftran_col(prob, fac, q, mut rhs_buf, mut d)
+        if std.f64.abs(d[p]) < PIVOT_TOL {
+            return solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+        }
+        let bcol = basis[p]
+        let target_bound = if leave_dir < 0.0 { lower[bcol] } else { upper[bcol] }
+        let leave_st = if leave_dir < 0.0 { VarStatus.AtLower } else { VarStatus.AtUpper }
+        let delta_q = (x_basic[p] - target_bound) / d[p]
+        let q_old = nonbasic_val(status[q], lower[q], upper[q])
+        i = 0u64
+        while i < m {
+            if i != p {
+                x_basic[i] = x_basic[i] - delta_q * d[i]
+            }
+            i += 1u64
+        }
+        x_basic[p] = q_old + delta_q
+        basis[p] = q
+        status[bcol] = leave_st
+        status[q] = VarStatus.Basic { row: p }
+
+        if fac.etas.len() >= REFACTOR_INTERVAL || std.f64.abs(d[p]) < 1e-6 {
+            match factorize_basis(prob, basis.view_of()) {
+                .Some(f) => {
+                    fac = f
+                    recompute_x_basic(prob, fac, status.view_of(), lower, upper, mut rhs_buf, mut x_basic)
+                },
+                .None => {
+                    return solve_lp_primal<M>(prob, lower, upper, .None, mut ctrl, mut model)
+                },
+            }
+        } else {
+            push_eta(mut fac, p, d.view_of())
+        }
+
+        // Recompute duals & reduced costs; if dual feasibility drifted, hand off to primal simplex.
+        i = 0u64
+        while i < m {
+            c_b[i] = prob.cost[basis[i]]
+            i += 1u64
+        }
+        btran(fac, c_b.view_of(), mut work, mut pi)
+        let dual_ok = true
+        col = 0u64
+        while col < total {
+            let r = prob.cost[col] - dot_col(prob, pi.view_of(), col)
+            rc[col] = r
+            match status[col] {
+                .Basic { .. } => {},
+                .AtLower => {
+                    let fixed = std.f64.is_finite(upper[col]) && upper[col] <= lower[col]
+                    if !fixed && r < -DUAL_TOL * 100.0 { dual_ok = false }
+                },
+                .AtUpper => {
+                    let fixed = std.f64.is_finite(lower[col]) && upper[col] <= lower[col]
+                    if !fixed && r > DUAL_TOL * 100.0 { dual_ok = false }
+                },
+                .FreeZero => {
+                    if std.f64.abs(r) > DUAL_TOL * 100.0 { dual_ok = false }
+                },
+            }
+            col += 1u64
+        }
+        if !dual_ok {
+            return solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+        }
+    }
+
+    solve_lp_primal<M>(prob, lower, upper, .Some(SimplexState { basis: basis, status: status, x_basic: x_basic }), mut ctrl, mut model)
+}
