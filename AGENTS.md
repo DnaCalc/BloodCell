@@ -1,7 +1,7 @@
 # Working on BloodCell (DNA Calc — BloodCell Edition)
 
 **DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed, long-term
-parallel implementation of **DNA Calc** written in **Blood (`v0.0.27`)**,
+parallel implementation of **DNA Calc** written in **Blood (`v0.0.30`)**,
 maintained alongside the Rust `DnaCalc` codebase.
 All user-facing UI, CLI (`--version`/`--about`), splash, About, and installer
 surfaces must follow [`docs/specs/EDITION_BRANDING.md`](docs/specs/EDITION_BRANDING.md)
@@ -71,7 +71,7 @@ current Rust crate into:
    corner case depends on it, and record the mapping in `<pkg>-map.md` so future
    Rust commits remain straightforward to translate.
 
-## 4. Idiomatic Blood `v0.0.27` Architecture & Verification
+## 4. Idiomatic Blood `v0.0.30` Architecture & Verification
 
 Read Blood's own `skills/blood/SKILL.md`, `docs/guide/{effects,testing,perf}.md`,
 [`docs/BLOOD_TOOLCHAIN_NOTES.md`](docs/BLOOD_TOOLCHAIN_NOTES.md), and

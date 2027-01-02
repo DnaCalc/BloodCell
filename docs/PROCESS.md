@@ -33,29 +33,34 @@ Each campaign follows a clean four-phase sync rhythm so upstream churn never des
    - Commit and push cleanly at every chunk exit gate.
 3. **Campaign End — Full-Stack Resync:**
    - Once all Campaign N chunks are green and pushed, fast-forward `$DNACALC_ROOT` to current `origin/master` and resync the **complete** BloodCell stack (Campaign 1..N) to that latest commit, updating [`docs/RUST_SYNC.md`](RUST_SYNC.md) and `<pkg>-map.md`.
-4. **Post-Resync Optimization (Optional, Strictly After Parity + Resync):**
+4. **Mandatory Post-Major-Area Introspection & Process/Performance Tweaking Round:**
+   - After **every** major work area completes (e.g., full-stack Rust resync, Campaign 2 completion, Campaign 3 completion, etc.), perform a short data-backed introspection round: inspect agent/test logs, wall-clock bottlenecks, redundant test executions against unchanged code, and Blood/Rust compiler/tooling flags. Apply concrete throughput and performance tweaks with zero quality compromise, and record permanent lessons in this document before starting the next major work area.
+5. **Post-Resync Performance Optimization (Optional, Strictly After Parity + Resync):**
    - Profile only after parity & resync are green, on an idle VM with `blood profile --against` (`ck=verified`) and `@budget(max_heap_allocs: 0)`.
 
 ---
 
 ## 3. Bounded Verification & Anti-Loop Guardrails
 
-Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-2 proved that unbounded adversarial escalation and redundant serial verification waves burn substantial time without adding signal. The following guardrails are permanent:
+Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-3 proved that unbounded adversarial escalation, mid-chunk test churn, and redundant serial verification waves burn substantial time without adding signal. The following guardrails are permanent:
 
-1. **Programmatic First-Pass Critic Audits (0 Forward Cross-Wave Edges):**
-   - Before parallel implementation workers start coding any multi-wave package, run a programmatic cross-wave symbol dependency check confirming **`0` forward cross-wave symbol edges** (every wave compiles cleanly on its own at its barrier) and pin inter-worker contracts up front in `docs/design/<pkg>-audit.md` and `docs/design/<pkg>-map.md`.
-2. **Max 2 Adversarial Discovery Iterations per Chunk:**
+1. **Bulk-Edit-First, Test-After Discipline (Do Not Waste Time Testing Mid-Chunk):**
+   - While authoring bulk feature code or applying bulk Rust-sync edits across waves, **do NOT run full or unrelated test suites mid-chunk** unless the specific test area is directly affected by an uncertain design question.
+   - Keep `blood check --all-errors` (fast incremental typechecking) and `blood lint pkg/<active>` clean during bulk authoring; **defer consolidated test-and-fix execution until the bulk changes for the chunk/sync are in place**.
+2. **Programmatic First-Pass Critic Audits (0 Forward Cross-Wave Edges):**
+   - Before parallel implementation workers start coding any multi-wave package, run a programmatic cross-wave symbol dependency check confirming **`0` forward cross-wave symbol edges** (every wave compiles cleanly on its own) and pin inter-worker contracts up front in `docs/design/<pkg>-audit.md` and `docs/design/<pkg>-map.md`.
+3. **Max 2 Adversarial Discovery Iterations per Chunk:**
    - **Iteration 1:** Execute Phase C verification in **one parallel Wave C1** — Gate Reviewer (sole serialized `blood test` owner running the single authoritative uncached `--milestone` gate), read-only Code Reviewer (`--read-only-store`), and read-only Challengers (probing pre-built `target/blood/parity_driver` and `target/rust-oracle/release/parity-driver-rust` without touching `.blood-cache`) — followed by the **Non-Skippable Forensic Auditor**.
    - **Iteration 2+ (Frozen Corpus):** Freeze the challenger test corpus after Iteration 1. Do NOT invent brand-new chaos suites mid-landing; only re-run the frozen corpus plus targeted regression tests for confirmed failures.
    - Any non-blocking observation or speculative stress idea discovered on Iteration 2+ is logged as a follow-up item rather than blocking the chunk gate.
-3. **Single Authoritative Uncached Gate per Wave & Scoped Regression Skipping:**
+4. **Single Authoritative Uncached Gate per Wave & Scoped Regression Skipping:**
    - Run the heavy uncached `--milestone` gate **ONCE per verification wave** via the Gate Reviewer (`BLOOD_NO_VERDICT_CACHE=1`).
    - **Skip redundant out-of-scope regressions:** Skip Campaign 1 (`--milestone chunk5` / `--suite ffi`) and `--self-test` re-runs whenever `git diff --name-only` proves zero touched files in those scopes (Campaign 1 crates or `parity-gate --self-test` paths).
    - **Lean Phase D commit:** After bumping `.parity-milestone` on a green gate, Phase D runs ONLY `tools/parity-stop-hook.sh` (fast `--quick-status` `< 10s`, `< 1,500` chars) before committing and pushing — never repeating the full uncached `--milestone` run that the Gate Reviewer just proved.
    - Code Reviewers, Challengers, and Forensic Auditors inspect the verbatim gate output and run **targeted/novel probes** (`blood check --read-only-store`, `blood lint`, targeted `blood test -k ...`, novel differential/hostile cases) instead of repeating identical full-workspace builds back-to-back.
-4. **Warm Wave Barrier Holder (Zero Cold Barrier Spawns):**
-   - Within each implementation wave, designate **one warm worker** to hold open before writing its final `handoff.md` and execute the wave's `--dev` barrier once all peer workers finish their source-only writes — avoiding cold-spawning a fresh barrier subagent while still **never reusing any subagent after it delivers its final handoff**.
-5. **One-Shot Independent Victory Audit (No Auto-Remediation):**
+5. **Warm Wave Barrier Holder (Zero Cold Barrier Spawns):**
+   - Within each implementation wave, designate **one warm worker** to hold open before writing its final `handoff.md` and run `blood check` + `blood lint` (and `--dev` tests ONLY once bulk edits for the chunk/sync are complete, or on directly affected tests) once all peer workers finish their source-only writes — avoiding cold-spawning a fresh barrier subagent while still **never reusing any subagent after it delivers its final handoff**.
+6. **One-Shot Independent Victory Audit (No Auto-Remediation):**
    - At campaign completion, run the zero-shared-context Independent Victory Audit **once** and report the verbatim verdict and any findings directly to the owner without launching an automatic remediation loop.
 
 ---
@@ -64,25 +69,26 @@ Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-2 proved that unbounded advers
 
 | Phase | Blood Command Pattern | Verdict Cache | Scope | Typical Wall Time |
 |---|---|---|---|---|
-| **Worker Inner Loop & Intermediate Wave Barriers** (active coding, wave barriers & fix iterations) | `blood check --all-errors` → `blood lint pkg/<active>` → `blood test pkg/<active> --dev` (plus `--failed -x` on retries) → package-scoped `./tools/parity-gate --suite <active>` / `--quick-status` | **Allowed (ON)** — skips unchanged tests automatically; `--release` + `BLOOD_NO_VERDICT_CACHE=1` are reserved for the final Chunk Exit Gate | Active package(s) only | `0.1s – 20s` |
-| **Chunk Exit Gate** (`CN-0`..`CN-k`, run ONCE via Phase C Gate Reviewer) | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone c<N>-<k>` (package-scoped `--release` + paired `--engine vm` + differential suites + `blood lint`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Campaign N packages + affected downstream (skip Campaign 1 / `--self-test` if `git diff --name-only` proves 0 touched files in scope) | `30s – 3 min` |
+| **Bulk Authoring / Bulk Sync Waves** (writing code across modules before chunk completion) | `blood check pkg/<active> --all-errors` → `blood lint pkg/<active>` *(skip test execution mid-wave unless a specific test area is directly affected)* | **Allowed (ON)** | Active package closure only (`v0.0.29+` scoped store heads) | `0.1s – 3s` |
+| **Post-Bulk Consolidated Test & Fix Pass** (once bulk changes for the chunk/sync are in place) | `blood test pkg/<active> --dev --failed -x` → package-scoped `./tools/parity-gate --suite <active>` / `--quick-status` | **Allowed (ON)** — skips unchanged tests automatically; `--release` + `BLOOD_NO_VERDICT_CACHE=1` reserved for the final Exit Gate | Affected package(s) only | `5s – 30s` |
+| **Chunk Exit Gate** (`CN-0`..`CN-k`, run ONCE via Phase C Gate Reviewer) | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone c<N>-<k>` (package-scoped `--release` + paired `--engine vm` + differential suites + `blood lint`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Campaign N packages + affected downstream (skip untouched Campaign 1 / `--self-test` if `git diff --name-only` proves 0 touched files in scope) | `30s – 3 min` |
 | **Phase D Commit Hook** (after bumping `.parity-milestone`) | `./tools/parity-stop-hook.sh` (`--quick-status --milestone current`) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Fast differential Stop-hook sanity check | `< 10s` (`< 1,500` chars) |
-| **Campaign Sign-Off / Resync Gate** | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone <full>` (`--all-reaching --release` + `--engine vm` + `--self-test` + Stop Hook) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Entire workspace | `~10–15 min` |
+| **Campaign Sign-Off / Full-Stack Resync Gate** | `BLOOD_NO_VERDICT_CACHE=1 ./tools/parity-gate --milestone <full>` (`--all-reaching --release` + `--engine vm` + `--self-test` + Stop Hook) | **Disabled** (`BLOOD_NO_VERDICT_CACHE=1`) | Entire workspace | `~3–10 min` |
 
 ---
 
 ## 5. Toolchain, Caching & Process Hygiene Settings
 
-### Blood (`v0.0.27+`)
-- **Pinned workspace toolchain:** `workspace.blood` tracks `toolchain: "0.0.27"` (benefiting from `Ffi.archives` `#12066`, 2-/4-shard `Release` tiers `#12107`, bulk-copy constant `Vec` literals `#12030`, and `blood-lint.json` `#11570`).
+### Blood (`v0.0.30+`)
+- **Pinned workspace toolchain:** `workspace.blood` tracks `toolchain: "0.0.30"` (benefiting from `v0.0.27`'s 2-/4-shard `Release` tiers `#12107`, bulk-copy constant `Vec` literals `#12030`, `blood-lint.json` `#11570`, `v0.0.28`'s fast test selection `#12427` & single-block `provide { std.Unsafe, ... }` `#12323`, `v0.0.29`'s per-package scoped `blood check`/`test`/`build` store heads `#13072`/`#13233`/`#13370` & `Ffi.links` `#12371`, and `v0.0.30`'s layout-consistent staged builds).
 - **Lint configuration:** Repo root [`blood-lint.json`](../blood-lint.json) configures `{"blood_repo": false, "lexicon": false}` so Blood-internal naming rules do not trigger on Excel/Rust-mirrored public APIs while all correctness/clone/capability lints remain active.
 - **Compiler & Linker Tuning:**
   - Install **`lld`** (`ld.lld`) on Linux hosts so `--lto thin` is available for release binaries (`parity_driver`, `libdnacalc.so`, `dnacalc`) and benchmarks.
   - Prefer `BLOOD_TEST_CC=libllvm` when faster on the host (verified empirically via `BLOOD_TEST_PROFILE=1` and `--slowest 10`).
   - Read-only inspectors/reviewers pass `--read-only-store` when running `blood check`/`blood lint`/`blood map` so they run safely in parallel with the single Wave C1 Gate Reviewer without contending on `.blood-cache`.
 - **Cache Lock Serialization & Orphan Prevention:**
-  - Never run two `blood build` / `blood test` processes concurrently on the same workspace (`.blood-cache` contention). Parallel workers perform source-only edits while the designated warm barrier holder runs the wave's single `--dev` barrier; in Phase C Wave C1, only the Gate Reviewer runs `blood test`.
-  - [`tools/parity-gate`](../tools/parity-gate) serializes Blood build/test phases with `flock` (`BLOODCELL_BUILD_LOCK`, default `/tmp/bloodcell-build.lock`) and executes long test suites inside a clean process group with `EXIT`/`INT`/`TERM` trap cleanup so timed-out runs never leave orphan `cohort.bin` zombies behind.
+  - Never run two `blood build` / `blood test` processes concurrently on the same workspace (`.blood-cache` contention). Parallel workers perform source-only edits while the designated warm barrier holder runs the wave's check/barrier; in Phase C Wave C1, only the Gate Reviewer runs `blood test`.
+  - [`tools/parity-gate`](../tools/parity-gate) serializes Blood build/test phases with `flock` (`BLOODCELL_BUILD_LOCK`, default `/tmp/bloodcell-build.lock`) and executes long test suites inside a clean process group with Linux `PR_SET_PDEATHSIG` + `EXIT`/`INT`/`TERM` trap cleanup so timed-out runs never leave orphan `cohort.bin` zombies behind.
 
 ### Rust Oracle & Bridge Crates (`tools/parity-driver-rust`, `tools/bridges/*`)
 - **Fast Linking & Shared Caching (Auto-Detected in `tools/parity-gate`):**
@@ -91,5 +97,5 @@ Campaign 1 Chunk 4 and Campaign 2 Chunks C2-0..C2-2 proved that unbounded advers
 - **Lean Oracle Release Profile:** `tools/parity-driver-rust/Cargo.toml` sets `[profile.release]` with `debug = 0` and `codegen-units = 16` for fast oracle rebuilds with zero behavioral impact.
 
 ### Pre-Code Isolation Rule for External Rust Bridges (`CalcVBA`, `CalcForms`)
-- Until Campaign 5 implements native Blood replacements, `DnaCalc/CalcVBA` (`calcvba-ovba`, `calcvba-office`) and `DnaCalc/CalcForms` (`calcforms-designer`, `calcforms-formfile`) live strictly behind narrow Blood `service` traits (`OvbaBridge`, `VbaOfficeBridge`, `FormsBridge`).
-- Bridge crates (`tools/bridges/*`) compile to per-target native static archives pinned via Blood `v0.0.27`'s `Ffi.archives` inside dedicated bridge packages (`pkg/calc_vba_bridge`, `pkg/calc_forms_bridge`), keeping `pkg/calc_doc` and `pkg/calc_host` 100% pure Blood (`caps: []`, zero `ffi`).
+- Until Campaign 5 implements native Blood replacements, `DnaCalc/CalcVBA` (`calcvba-ovba`, `calcvba-office`) and `DnaCalc/CalcForms` (`calcforms-designer`, `calcforms-formfile`) live strictly behind narrow Blood `service` traits (`OvbaBridge`, `VbaOfficeBridge`, `FormsBridge`) in pure `caps: []` API packages (`pkg/calc_ovba_api`, etc.).
+- Bridge crates (`tools/bridges/*`) compile to per-target native static archives linked inside dedicated bridge packages (`pkg/calc_vba_bridge`, `pkg/calc_forms_bridge`), keeping `pkg/calc_doc` and `pkg/calc_host` 100% pure Blood (`caps: []`, zero `ffi`).

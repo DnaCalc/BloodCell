@@ -2,7 +2,7 @@
 
 **DNA Calc — BloodCell Edition** is a clean-sheet, MIT-licensed, long-term
 parallel implementation of the **DNA Calc** Excel-compatible spreadsheet stack
-in **[Blood](https://blood-lang.org) (`v0.0.27`)**, maintained alongside the
+in **[Blood](https://blood-lang.org) (`v0.0.30`)**, maintained alongside the
 Rust [`DnaCalc`](https://github.com/DnaCalc/DnaCalc) implementation and
 distributed together on `dnacalc.com`.
 
@@ -32,7 +32,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for Campaigns 2–5 (`calc_doc` → `ca
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — Engineering, honesty, Complication Audit, Rust sync, and Blood `v0.0.27` standards
+- [AGENTS.md](AGENTS.md) — Engineering, honesty, Complication Audit, Rust sync, and Blood `v0.0.30` standards
 - [docs/PROCESS.md](docs/PROCESS.md) — Development, bounded verification, fast inner-loop vs. gate workflow, Blood/Rust tooling settings, and campaign sync rhythm
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Five-campaign master roadmap, Rust `CalcVBA`/`CalcForms` isolation strategy, and Campaign 2 dependency audit
 - [docs/RUST_SYNC.md](docs/RUST_SYNC.md) — Synced Rust `DnaCalc` baseline SHA, crate-to-package map, and bidirectional sync rules
