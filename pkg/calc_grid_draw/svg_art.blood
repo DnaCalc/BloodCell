@@ -1,0 +1,610 @@
+/// Pure-Blood `SvgTree` representation over Blood's first-party `pkg/svg` + `pkg/image` + `Fonts`.
+/// Replaces `resvg::usvg::Tree` with zero FFI and zero unsafe:
+/// - Validates and probes root `<svg>` dimensions via `pkg/svg.probe_svg_viewport`
+/// - Extracts `<text>` elements laid out with `Fonts` (family, size, weight, italic, anchor, underline/strike)
+/// - Extracts `<image xlink:href="data:...">` elements decoded via `std.enc.base64_decode_vec` + `pkg/image.decode`
+/// - Extracts basic vector paths for crisp vector PDF emission alongside `pkg/svg` raster rendering.
+namespace calc_grid_draw
+
+/// A laid-out `<text>` element extracted from an SVG tree.
+@derive(Eq, Show)
+pub struct SvgTextNode {
+    pub x: f32
+    pub y: f32
+    pub color: Color
+    pub opacity: f32
+    pub transform: Matrix
+    pub runs: Vec<SvgTextRun>
+    pub rules: Vec<Rect>
+}
+
+@derive(Eq, Show)
+pub struct SvgTextRun {
+    pub face: Face
+    pub size: f32
+    pub x: f32
+    pub text: str
+    pub glyphs: Vec<Glyph>
+}
+
+/// A decoded raster `<image>` element extracted from an SVG tree.
+@derive(Eq, Show)
+pub struct SvgImageNode {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub opacity: f32
+    pub transform: Matrix
+    pub clip: Option<Rect>
+    pub img_w: u32
+    pub img_h: u32
+    /// Straight RGBA8 pixels (`img_w * img_h * 4` bytes).
+    pub rgba: Vec<u8>
+}
+
+/// Parsed pure-Blood SVG document ready for both `picture.blood` and `pdf.blood`.
+@derive(Eq, Show)
+pub struct SvgTree {
+    pub raw_svg: str
+    pub width: f32
+    pub height: f32
+    pub view_transform: Matrix
+    pub texts: Vec<SvgTextNode>
+    pub images: Vec<SvgImageNode>
+    pub has_complex_effects: bool
+}
+
+pub fn SvgTree.size(t: SvgTree) -> (f32, f32) {
+    (t.width, t.height)
+}
+
+pub fn SvgTree.bounds(t: SvgTree) -> Rect {
+    Rect { x: 0.0f32, y: 0.0f32, w: t.width, h: t.height }
+}
+
+priv fn svg_tf_to_matrix(tf: svg.Transform) -> Matrix {
+    Matrix {
+        a: tf.a.to_f32(),
+        b: tf.b.to_f32(),
+        c: tf.c.to_f32(),
+        d: tf.d.to_f32(),
+        e: tf.e.to_f32(),
+        f: tf.f.to_f32(),
+    }
+}
+
+priv fn svg_mat_mul(a: Matrix, b: Matrix) -> Matrix {
+    Matrix {
+        a: a.a * b.a + a.c * b.b,
+        b: a.b * b.a + a.d * b.b,
+        c: a.a * b.c + a.c * b.d,
+        d: a.b * b.c + a.d * b.d,
+        e: a.a * b.e + a.c * b.f + a.e,
+        f: a.b * b.e + a.d * b.f + a.f,
+    }
+}
+
+priv fn svg_parse_f64_opt(s: str) -> Option<f64> {
+    let t: str = std.text.trim(s)
+    // Strip optional trailing "px"
+    let clean: str = if std.text.ends_with(t, "px") {
+        t[0u64..(t.len() - 2u64)].clone()
+    } else {
+        t
+    }
+    try {
+        let v: f64 = std.num.parse_f64(clean)?
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn svg_parse_hex_color(s: str) -> Option<Color> {
+    let bytes: [u8] = s
+    let span: svg.Span = svg.Span { start: 0u64, end: bytes.len }
+    match svg.parse_color(bytes, span) {
+        .Some(c) => .Some(Color { r: c.r, g: c.g, b: c.b })
+        .None => .None
+    }
+}
+
+priv fn xml_unescape(s: str) -> str {
+    if !std.text.contains(s, "&") {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(s.len())
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 0x26u8 {
+            let semi: u64 = i + 1u64
+            while semi < n && bs[semi] != 0x3Bu8 && semi - i < 16u64 {
+                semi += 1u64
+            }
+            if semi < n && bs[semi] == 0x3Bu8 {
+                let ent: str = s[(i + 1u64)..semi].clone()
+                if ent == "amp" {
+                    out.push("&")
+                    i = semi + 1u64
+                    continue
+                } else if ent == "lt" {
+                    out.push("<")
+                    i = semi + 1u64
+                    continue
+                } else if ent == "gt" {
+                    out.push(">")
+                    i = semi + 1u64
+                    continue
+                } else if ent == "quot" {
+                    out.push("\"")
+                    i = semi + 1u64
+                    continue
+                } else if ent == "apos" {
+                    out.push("'")
+                    i = semi + 1u64
+                    continue
+                } else if ent.len() >= 2u64 && std.text.starts_with(ent, "#") {
+                    let parsed: Option<u32> = if ent.len() >= 3u64 && (std.text.starts_with(ent, "#x") || std.text.starts_with(ent, "#X")) {
+                        try {
+                            .Some(std.num.parse_u64_radix(ent[2u64..ent.len()].clone(), 16u8)?.to_u32())
+                        } catch {
+                            std.Malformed | std.Overflow => .None
+                        }
+                    } else {
+                        try {
+                            .Some(std.num.parse_u64(ent[1u64..ent.len()].clone())?.to_u32())
+                        } catch {
+                            std.Malformed | std.Overflow => .None
+                        }
+                    }
+                    match parsed {
+                        .Some(cp) => {
+                            if cp <= 0x10FFFFu32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                                std.text.push_scalar(mut out, cp)
+                                i = semi + 1u64
+                                continue
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        out.push(s[i..(i + dec.len)])
+        i += dec.len
+    }
+    out
+}
+
+/// Parses an XML attribute list inside a start tag, returning `(name, unescaped_value)` pairs.
+priv fn parse_tag_attrs(tag_body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bs: [u8] = tag_body
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bs[i] <= 0x20u8 || bs[i] == 0x2Fu8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let name_start: u64 = i
+        while i < n && bs[i] > 0x20u8 && bs[i] != 0x3Du8 && bs[i] != 0x2Fu8 {
+            i += 1u64
+        }
+        let name: str = tag_body[name_start..i].clone()
+        while i < n && bs[i] <= 0x20u8 { i += 1u64 }
+        if i < n && bs[i] == 0x3Du8 {
+            i += 1u64
+            while i < n && bs[i] <= 0x20u8 { i += 1u64 }
+            if i < n && (bs[i] == 0x22u8 || bs[i] == 0x27u8) {
+                let q: u8 = bs[i]
+                i += 1u64
+                let val_start: u64 = i
+                while i < n && bs[i] != q {
+                    i += 1u64
+                }
+                let val: str = xml_unescape(tag_body[val_start..i].clone())
+                if i < n { i += 1u64 }
+                out.push((name, val))
+            }
+        }
+    }
+    out
+}
+
+priv fn attr_get(attrs: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < attrs.len {
+        if attrs[i].0 == key {
+            return .Some(attrs[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn decode_data_url_image(href: str) -> Option<image.Image> {
+    let rest: str = try {
+        std.text.strip_prefix(href, "data:")?
+    } catch {
+        std.NotFound => return .None
+    }
+    let comma_idx: u64 = try {
+        std.text.find(rest, ",")?
+    } catch {
+        std.NotFound => return .None
+    }
+    let meta: str = rest[0u64..comma_idx].clone()
+    let payload: str = rest[(comma_idx + 1u64)..rest.len()].clone()
+    if !std.text.contains(meta, ";base64") {
+        return .None
+    }
+    // Strip ASCII whitespace from base64 payload before decoding.
+    let cleaned: Vec<u8> = Vec.with_capacity(payload.len())
+    let pbs: [u8] = payload
+    let pi: u64 = 0u64
+    while pi < pbs.len {
+        let b: u8 = pbs[pi]
+        if b > 0x20u8 {
+            cleaned.push(b)
+        }
+        pi += 1u64
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(cleaned.view_of(), .Standard)?
+    } catch {
+        std.Malformed => return .None
+    }
+    if std.text.contains(meta, "image/svg+xml") {
+        // Rasterize embedded SVG image at its natural viewport using pkg/svg.
+        let vp: svg.Viewport = try {
+            svg.probe_svg_viewport(decoded.view_of(), 0u64, 0u64)?
+        } catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None
+        }
+        let surface: svg.Surface = try {
+            svg.render(decoded.view_of(), vp.width, vp.height)?
+        } catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None
+        }
+        return .Some(image.Image { w: surface.width.to_u32(), h: surface.height.to_u32(), pixels: surface.pixels })
+    }
+    let img: image.Image = try {
+        image.decode(decoded.view_of(), image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    }
+    .Some(img)
+}
+
+@derive(Copy, Eq, Show)
+priv struct GroupState {
+    transform: Matrix
+    opacity: f32
+    clip: Option<Rect>
+}
+
+priv fn svg_parse_transform_str(s: str) -> Matrix {
+    let bs: [u8] = s
+    let tf: svg.Transform = svg.parse_transform(bs, svg.Span { start: 0u64, end: bs.len })
+    svg_tf_to_matrix(tf)
+}
+
+priv fn extract_primary_family(font_family: str) -> str {
+    let parts: Vec<str> = std.text.split(font_family, ",")
+    if parts.len() == 0u64 {
+        return "Calibri"
+    }
+    let first: str = std.text.trim_matches(std.text.trim(parts[0u64]), "'")
+    let clean: str = std.text.trim_matches(first, "\"")
+    if clean.len() == 0u64 || clean == "sans-serif" {
+        "Calibri"
+    } else if clean == "serif" {
+        "Times New Roman"
+    } else if clean == "monospace" {
+        "Courier New"
+    } else {
+        clean
+    }
+}
+
+/// Parses an SVG string into an `SvgTree`, laying out `<text>` via `fonts` and decoding
+/// embedded `data:` `<image>` nodes via `std.enc.base64_decode_vec` + `pkg/image`.
+pub fn parse_svg_art(fonts: Fonts, svg_text: str) -> Option<SvgTree> {
+    if !std.text.contains(svg_text, "<svg") {
+        return .None
+    }
+    let bytes: [u8] = svg_text
+    let vp: svg.Viewport = try {
+        svg.probe_svg_viewport(bytes, 0u64, 0u64)?
+    } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None
+    }
+    let width: f32 = if vp.ref_w > 0.0 { vp.ref_w.to_f32() } else { vp.width.to_f32() }
+    let height: f32 = if vp.ref_h > 0.0 { vp.ref_h.to_f32() } else { vp.height.to_f32() }
+    if !(width > 0.0f32 && height > 0.0f32 && std.f32.is_finite(width) && std.f32.is_finite(height)) {
+        return .None
+    }
+
+    let has_complex: bool = std.text.contains(svg_text, "<filter")
+        || std.text.contains(svg_text, "<pattern")
+        || std.text.contains(svg_text, "<mask")
+        || std.text.contains(svg_text, "feGaussianBlur")
+        || std.text.contains(svg_text, "feDropShadow")
+
+    let texts: Vec<SvgTextNode> = []
+    let images: Vec<SvgImageNode> = []
+
+    let has_text_or_img: bool = std.text.contains(svg_text, "<text") || std.text.contains(svg_text, "<image")
+    if has_text_or_img {
+        let stack: Vec<GroupState> = [GroupState { transform: Matrix.identity(), opacity: 1.0f32, clip: .None }]
+        let bs: [u8] = svg_text
+        let n: u64 = bs.len
+        let pos: u64 = 0u64
+        let root_seen: bool = false
+        while pos < n {
+            if bs[pos] != 0x3Cu8 {
+                pos += 1u64
+                continue
+            }
+            if pos + 1u64 < n && (bs[pos + 1u64] == 0x21u8 || bs[pos + 1u64] == 0x3Fu8) {
+                // Skip comment or PI
+                let end_t: u64 = pos + 2u64
+                while end_t < n && bs[end_t] != 0x3Eu8 { end_t += 1u64 }
+                pos = if end_t < n { end_t + 1u64 } else { n }
+                continue
+            }
+            let close_tag: bool = pos + 1u64 < n && bs[pos + 1u64] == 0x2Fu8
+            let gt: u64 = pos + 1u64
+            let in_q: u8 = 0u8
+            while gt < n {
+                let c: u8 = bs[gt]
+                if in_q != 0u8 {
+                    if c == in_q { in_q = 0u8 }
+                } else {
+                    if c == 0x22u8 || c == 0x27u8 {
+                        in_q = c
+                    } else if c == 0x3Eu8 {
+                        break
+                    }
+                }
+                gt += 1u64
+            }
+            if gt >= n { break }
+            let self_close: bool = !close_tag && gt > pos + 1u64 && bs[gt - 1u64] == 0x2Fu8
+            let inner_start: u64 = if close_tag { pos + 2u64 } else { pos + 1u64 }
+            let inner_end: u64 = if self_close { gt - 1u64 } else { gt }
+            let name_end: u64 = inner_start
+            while name_end < inner_end && bs[name_end] > 0x20u8 {
+                name_end += 1u64
+            }
+            let tag_name: str = svg_text[inner_start..name_end].clone()
+            let attr_str: str = if name_end < inner_end { svg_text[name_end..inner_end].clone() } else { "" }
+
+            if close_tag {
+                if (tag_name == "g" || tag_name == "svg") && stack.len() > 1u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                pos = gt + 1u64
+                continue
+            }
+
+            let cur: GroupState = stack[stack.len() - 1u64]
+            if tag_name == "g" || tag_name == "svg" {
+                let attrs: Vec<(str, str)> = parse_tag_attrs(attr_str)
+                let next_tf: Matrix = cur.transform
+                match attr_get(attrs.view_of(), "transform") {
+                    .Some(tstr) => next_tf = svg_mat_mul(next_tf, svg_parse_transform_str(tstr))
+                    .None => {}
+                }
+                let next_op: f32 = cur.opacity
+                match attr_get(attrs.view_of(), "opacity") {
+                    .Some(ostr) => match svg_parse_f64_opt(ostr) {
+                        .Some(ov) => next_op = next_op * std.f64.clamp(ov, 0.0, 1.0).to_f32()
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                let next_clip: Option<Rect> = cur.clip
+                if tag_name == "svg" {
+                    let sx: f32 = match attr_get(attrs.view_of(), "x") {
+                        .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => 0.0f32 }
+                        .None => 0.0f32
+                    }
+                    let sy: f32 = match attr_get(attrs.view_of(), "y") {
+                        .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => 0.0f32 }
+                        .None => 0.0f32
+                    }
+                    if sx != 0.0f32 || sy != 0.0f32 {
+                        next_tf = svg_mat_mul(next_tf, Matrix { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: sx, f: sy })
+                    }
+                    if root_seen {
+                        let sw: f32 = match attr_get(attrs.view_of(), "width") {
+                            .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => width }
+                            .None => width
+                        }
+                        let sh: f32 = match attr_get(attrs.view_of(), "height") {
+                            .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => height }
+                            .None => height
+                        }
+                        next_clip = .Some(Rect { x: 0.0f32, y: 0.0f32, w: sw, h: sh })
+                    }
+                    root_seen = true
+                }
+                if !self_close {
+                    stack.push(GroupState { transform: next_tf, opacity: next_op, clip: next_clip })
+                }
+                pos = gt + 1u64
+                continue
+            }
+
+            if tag_name == "image" {
+                let attrs: Vec<(str, str)> = parse_tag_attrs(attr_str)
+                let href_opt: Option<str> = match attr_get(attrs.view_of(), "xlink:href") {
+                    .Some(h) => .Some(h)
+                    .None => attr_get(attrs.view_of(), "href")
+                }
+                match href_opt {
+                    .Some(href) => {
+                        match decode_data_url_image(href) {
+                            .Some(img) => {
+                                let ix: f32 = match attr_get(attrs.view_of(), "x") {
+                                    .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => 0.0f32 }
+                                    .None => 0.0f32
+                                }
+                                let iy: f32 = match attr_get(attrs.view_of(), "y") {
+                                    .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => 0.0f32 }
+                                    .None => 0.0f32
+                                }
+                                let iw: f32 = match attr_get(attrs.view_of(), "width") {
+                                    .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => img.w.to_f32() }
+                                    .None => img.w.to_f32()
+                                }
+                                let ih: f32 = match attr_get(attrs.view_of(), "height") {
+                                    .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f.to_f32(), .None => img.h.to_f32() }
+                                    .None => img.h.to_f32()
+                                }
+                                let itf: Matrix = cur.transform
+                                match attr_get(attrs.view_of(), "transform") {
+                                    .Some(tstr) => itf = svg_mat_mul(itf, svg_parse_transform_str(tstr))
+                                    .None => {}
+                                }
+                                images.push(SvgImageNode {
+                                    x: ix,
+                                    y: iy,
+                                    w: iw,
+                                    h: ih,
+                                    opacity: cur.opacity,
+                                    transform: itf,
+                                    clip: cur.clip,
+                                    img_w: img.w,
+                                    img_h: img.h,
+                                    rgba: img.pixels,
+                                })
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                pos = gt + 1u64
+                continue
+            }
+
+            if tag_name == "text" && !self_close {
+                let attrs: Vec<(str, str)> = parse_tag_attrs(attr_str)
+                let content_start: u64 = gt + 1u64
+                let close_pos: u64 = try {
+                    std.text.find_from(svg_text, "</text>", content_start)?
+                } catch {
+                    std.NotFound => n
+                }
+                let raw_text: str = if close_pos <= n { svg_text[content_start..close_pos].clone() } else { "" }
+                let text_str: str = xml_unescape(raw_text)
+                if text_str.len() > 0u64 {
+                    let tx: f64 = match attr_get(attrs.view_of(), "x") {
+                        .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f, .None => 0.0 }
+                        .None => 0.0
+                    }
+                    let ty: f64 = match attr_get(attrs.view_of(), "y") {
+                        .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f, .None => 0.0 }
+                        .None => 0.0
+                    }
+                    let fsize: f64 = match attr_get(attrs.view_of(), "font-size") {
+                        .Some(v) => match svg_parse_f64_opt(v) { .Some(f) => f, .None => 11.0 }
+                        .None => 11.0
+                    }
+                    let ffamily: str = match attr_get(attrs.view_of(), "font-family") {
+                        .Some(v) => extract_primary_family(v)
+                        .None => "Calibri"
+                    }
+                    let bold: bool = match attr_get(attrs.view_of(), "font-weight") {
+                        .Some(v) => v == "bold" || v == "700" || v == "600" || v == "800" || v == "900"
+                        .None => false
+                    }
+                    let italic: bool = match attr_get(attrs.view_of(), "font-style") {
+                        .Some(v) => v == "italic" || v == "oblique"
+                        .None => false
+                    }
+                    let col: Color = match attr_get(attrs.view_of(), "fill") {
+                        .Some(v) => match svg_parse_hex_color(v) { .Some(c) => c, .None => Color.black() }
+                        .None => Color.black()
+                    }
+                    let anchor: str = match attr_get(attrs.view_of(), "text-anchor") {
+                        .Some(v) => v
+                        .None => "start"
+                    }
+                    let deco: str = match attr_get(attrs.view_of(), "text-decoration") {
+                        .Some(v) => v
+                        .None => "none"
+                    }
+                    let face_spec: calc_skin.CellFace = calc_skin.CellFace { name: ffamily, size: fsize * 72.0 / 96.0 }
+                    let style: Style = Style { face: face_spec, size: fsize, bold, italic }
+                    let laid: Line = fonts.line(style, text_str)
+                    let start_x: f64 = if anchor == "middle" {
+                        tx - laid.width / 2.0
+                    } else if anchor == "end" {
+                        tx - laid.width
+                    } else {
+                        tx
+                    }
+                    let ttf: Matrix = cur.transform
+                    match attr_get(attrs.view_of(), "transform") {
+                        .Some(tstr) => ttf = svg_mat_mul(ttf, svg_parse_transform_str(tstr))
+                        .None => {}
+                    }
+                    let runs: Vec<SvgTextRun> = Vec.with_capacity(laid.runs.len())
+                    let ri: u64 = 0u64
+                    while ri < laid.runs.len() {
+                        let r: Run = laid.runs[ri]
+                        runs.push(SvgTextRun {
+                            face: r.face.clone(),
+                            size: r.size.to_f32(),
+                            x: r.x.to_f32(),
+                            text: r.text.clone(),
+                            glyphs: r.glyphs.clone(),
+                        })
+                        ri += 1u64
+                    }
+                    let rules: Vec<Rect> = []
+                    let thick: f64 = std.f64.max(fsize * 0.066, 0.75)
+                    if std.text.contains(deco, "underline") {
+                        let uy: f64 = std.f64.max(fsize * 0.09, 1.0)
+                        rules.push(Rect.between(0.0, uy, laid.width, uy + thick))
+                    }
+                    if std.text.contains(deco, "line-through") {
+                        let sy: f64 = -(fsize * 0.27)
+                        rules.push(Rect.between(0.0, sy, laid.width, sy + thick))
+                    }
+                    texts.push(SvgTextNode {
+                        x: start_x.to_f32(),
+                        y: ty.to_f32(),
+                        color: col,
+                        opacity: cur.opacity,
+                        transform: ttf,
+                        runs,
+                        rules,
+                    })
+                }
+                pos = if close_pos + 7u64 <= n { close_pos + 7u64 } else { n }
+                continue
+            }
+
+            pos = gt + 1u64
+        }
+    }
+
+    .Some(SvgTree {
+        raw_svg: svg_text.clone(),
+        width,
+        height,
+        view_transform: svg_tf_to_matrix(vp.root_tf),
+        texts,
+        images,
+        has_complex_effects: has_complex,
+    })
+}

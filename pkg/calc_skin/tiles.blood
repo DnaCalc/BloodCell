@@ -1,0 +1,491 @@
+namespace calc_skin
+
+// ---------------------------------------------------------------------------
+// Bounded, independent binary tile fragments (`DNATILE2`)
+// (mirrors crates/calc-skin/src/tiles.rs; Publication / TileBarrier / TileStamp
+// live in skin_core_types.blood, retained_bytes helpers live in workbook_core.blood)
+// ---------------------------------------------------------------------------
+
+pub trait TileCell {
+    fn key(c: Self) -> calc_session_types.Key
+    fn set_key(mut c: Self, at: calc_session_types.Key)
+    fn retained_bytes(c: Self) -> u64
+}
+
+pub trait TileGeometry {
+    fn retained_bytes(g: Self) -> u64
+}
+
+impl TileCell for WorkbookCell {
+    fn key(c: WorkbookCell) -> calc_session_types.Key {
+        c.at
+    }
+
+    fn set_key(mut c: WorkbookCell, at: calc_session_types.Key) {
+        c.at = at
+    }
+
+    fn retained_bytes(c: WorkbookCell) -> u64 {
+        WorkbookCell.retained_bytes(c)
+    }
+}
+
+impl TileGeometry for calc_session_types.Area {
+    fn retained_bytes(_g: calc_session_types.Area) -> u64 {
+        128u64
+    }
+}
+
+pub const MAX_SUBSCRIPTIONS: u64 = 32u64
+pub const MAX_TILE_CELLS: u64 = 65_536u64
+/// A delta can remove the old root and install a disjoint new root.
+pub const MAX_PUBLICATION_RECORDS: u64 = 131_072u64
+/// Sized so that MAX_TILE_CELLS ordinary cells fit: each is charged CELL_BYTES plus its text.
+pub const MAX_PUBLICATION_BYTES: u64 = 83_886_080u64
+/// What a Cell holds inline, rounded up (896 bytes on 64-bit native). Heap text is added on top.
+pub const CELL_BYTES: u64 = 1024u64
+pub const MAX_TILE_BYTES: u64 = 524_288u64
+pub const MAX_TILE_RECORDS: u64 = 256u64
+pub const MAX_PENDING_REQUESTS: u64 = 256u64
+
+pub const TILE_TAG: str = "dnacalc-tiles-v2"
+
+priv const TILE_MAGIC: [u8; 8] = [68u8, 78u8, 65u8, 84u8, 73u8, 76u8, 69u8, 50u8]
+
+/// One bounded binary fragment. Dictionary definitions precede its address/index records on
+/// the wire. Removals are explicit. No fragment is observable until the transaction closes.
+@derive(Eq, Show, std.Json)
+pub struct TileBatch<C, G> {
+    pub stamp: TileStamp
+    pub fragment: u32
+    pub final_fragment: bool
+    /// Geometry precedes or accompanies the first cell records and commits with its cells.
+    pub geometry: Vec<(calc_session_types.Sheet, G)>
+    pub cells: Vec<C>
+    pub removed: Vec<calc_session_types.Key>
+}
+
+priv fn tile_sat_add(a: u64, b: u64) -> u64 {
+    let max: u64 = 18_446_744_073_709_551_615u64
+    if a > max - b { max } else { a + b }
+}
+
+priv fn tile_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    let max: u64 = 18_446_744_073_709_551_615u64
+    if a > max / b { max } else { a * b }
+}
+
+pub fn TileBatch.retained_bytes<C: TileCell, G: TileGeometry>(batch: TileBatch<C, G>) -> u64 {
+    let total: u64 = 512u64
+    let i: u64 = 0u64
+    while i < batch.cells.len() {
+        total = tile_sat_add(total, TileCell.retained_bytes<C>(batch.cells[i]))
+        i += 1u64
+    }
+    total = tile_sat_add(total, tile_sat_mul(batch.removed.len(), 16u64))
+    let j: u64 = 0u64
+    while j < batch.geometry.len() {
+        let (_, g) = batch.geometry[j]
+        total = tile_sat_add(total, TileGeometry.retained_bytes<G>(g))
+        j += 1u64
+    }
+    total
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, n: u32) {
+    out.push((n & 255u32).to_u8())
+    out.push(((n >> 8u32) & 255u32).to_u8())
+    out.push(((n >> 16u32) & 255u32).to_u8())
+    out.push(((n >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, n: u64) {
+    out.push((n & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 32u64) & 255u64).to_u8())
+    out.push(((n >> 40u64) & 255u64).to_u8())
+    out.push(((n >> 48u64) & 255u64).to_u8())
+    out.push(((n >> 56u64) & 255u64).to_u8())
+}
+
+priv fn push_text_le(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    push_u32_le(mut out, bs.len().to_u32())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        out.push(bs[i])
+        i += 1u64
+    }
+}
+
+priv fn push_key_le(mut out: Vec<u8>, at: calc_session_types.Key) {
+    push_u32_le(mut out, at.slot)
+    push_u32_le(mut out, at.generation)
+    push_u32_le(mut out, at.row)
+    push_u32_le(mut out, at.column)
+}
+
+pub fn encode_tiles<C: TileCell + std.Json + std.Clone + std.Storable, G: TileGeometry + std.Json>(
+    batch: TileBatch<C, G>,
+) -> Result<Vec<u8>, str> {
+    if batch.cells.len() + batch.removed.len() > MAX_TILE_RECORDS
+        || TileBatch.retained_bytes<C, G>(batch) > MAX_TILE_BYTES
+    {
+        return .Err("The tile fragment exceeds its bounded budget")
+    }
+    let out: Vec<u8> = std.Vec.with_capacity<u8>(256u64)
+    let m: u64 = 0u64
+    while m < 8u64 {
+        out.push(TILE_MAGIC[m])
+        m += 1u64
+    }
+    let s: TileStamp = batch.stamp
+    push_u64_le(mut out, s.id)
+    push_u64_le(mut out, s.workbook)
+    push_u64_le(mut out, s.transaction)
+    push_u64_le(mut out, s.base)
+    push_u64_le(mut out, s.next)
+    push_u64_le(mut out, s.revision)
+    push_u64_le(mut out, s.geometry_version)
+    push_u64_le(mut out, s.style_version)
+    push_u64_le(mut out, s.dictionary)
+    match s.calculation_through {
+        .None => out.push(0u8)
+        .Some(unit) => {
+            out.push(1u8)
+            push_u64_le(mut out, unit.domain)
+            push_u64_le(mut out, unit.command)
+            push_u64_le(mut out, unit.sequence)
+        }
+    }
+    push_u32_le(mut out, batch.fragment)
+    let flags: u8 = (if s.reset { 1u8 } else { 0u8 }) | (if batch.final_fragment { 2u8 } else { 0u8 })
+    out.push(flags)
+
+    let dictionary: Vec<str> = []
+    let indexes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>()
+    let records: Vec<(calc_session_types.Key, u32)> = std.Vec.with_capacity<(calc_session_types.Key, u32)>(batch.cells.len())
+    let ci: u64 = 0u64
+    while ci < batch.cells.len() {
+        let cell_key: calc_session_types.Key = TileCell.key<C>(batch.cells[ci])
+        let atom: C = batch.cells[ci].clone()
+        TileCell.set_key<C>(mut atom, calc_session_types.Key.new(0u32, 0u32, 1u32, 1u32))
+        let text: str = std.json.encode<C>(atom)
+        let idx: u32 = match indexes.get_cloned(text) {
+            .Some(existing) => existing
+            .None => {
+                let next: u32 = dictionary.len().to_u32()
+                indexes.insert(text.clone(), next)
+                dictionary.push(text)
+                next
+            }
+        }
+        records.push((cell_key, idx))
+        ci += 1u64
+    }
+
+    // Definitions precede every use. Lengths are checked before decoder allocation.
+    push_u32_le(mut out, dictionary.len().to_u32())
+    let di: u64 = 0u64
+    while di < dictionary.len() {
+        push_text_le(mut out, dictionary[di])
+        di += 1u64
+    }
+    let geom_text: str = std.json.encode<Vec<(calc_session_types.Sheet, G)>>(batch.geometry)
+    push_text_le(mut out, geom_text)
+
+    push_u32_le(mut out, records.len().to_u32())
+    let ri: u64 = 0u64
+    while ri < records.len() {
+        let (at, index) = records[ri]
+        push_key_le(mut out, at)
+        push_u32_le(mut out, index)
+        ri += 1u64
+    }
+
+    push_u32_le(mut out, batch.removed.len().to_u32())
+    let rmi: u64 = 0u64
+    while rmi < batch.removed.len() {
+        push_key_le(mut out, batch.removed[rmi])
+        rmi += 1u64
+    }
+
+    if out.len() > MAX_TILE_BYTES {
+        return .Err("Encoded tile fragment exceeds its byte limit")
+    }
+    .Ok(out)
+}
+
+priv fn take_bytes(bytes: [u8], mut pos: u64, n: u64) -> Result<[u8], str> {
+    if n > bytes.len() - pos {
+        return .Err("Truncated tile fragment")
+    }
+    let start: u64 = pos
+    pos += n
+    .Ok(bytes[start..pos])
+}
+
+priv fn read_u8(bytes: [u8], mut pos: u64) -> Result<u8, str> {
+    let slice: [u8] = match take_bytes(bytes, mut pos, 1u64) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(slice[0u64])
+}
+
+priv fn read_u32_le(bytes: [u8], mut pos: u64) -> Result<u32, str> {
+    let s: [u8] = match take_bytes(bytes, mut pos, 4u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let v: u32 = (s[0u64].to_u32())
+        | ((s[1u64].to_u32()) << 8u32)
+        | ((s[2u64].to_u32()) << 16u32)
+        | ((s[3u64].to_u32()) << 24u32)
+    .Ok(v)
+}
+
+priv fn read_u64_le(bytes: [u8], mut pos: u64) -> Result<u64, str> {
+    let s: [u8] = match take_bytes(bytes, mut pos, 8u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let v: u64 = (s[0u64].to_u64())
+        | ((s[1u64].to_u64()) << 8u64)
+        | ((s[2u64].to_u64()) << 16u64)
+        | ((s[3u64].to_u64()) << 24u64)
+        | ((s[4u64].to_u64()) << 32u64)
+        | ((s[5u64].to_u64()) << 40u64)
+        | ((s[6u64].to_u64()) << 48u64)
+        | ((s[7u64].to_u64()) << 56u64)
+    .Ok(v)
+}
+
+priv fn read_count(bytes: [u8], mut pos: u64, limit: u64) -> Result<u64, str> {
+    let n: u64 = match read_u32_le(bytes, mut pos) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if n > limit {
+        return .Err("Tile count exceeds its bounded budget")
+    }
+    .Ok(n)
+}
+
+priv fn read_text(bytes: [u8], mut pos: u64) -> Result<str, str> {
+    let n: u64 = match read_count(bytes, mut pos, MAX_TILE_BYTES) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let slice: [u8] = match take_bytes(bytes, mut pos, n) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let text: str = match try { std.bytes.to_str(slice)? } {
+        .Ok(s) => s
+        .Err(_) => return .Err("Tile dictionary is not UTF-8")
+    }
+    .Ok(text)
+}
+
+priv fn read_key_le(bytes: [u8], mut pos: u64) -> Result<calc_session_types.Key, str> {
+    let slot: u32 = match read_u32_le(bytes, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let gen: u32 = match read_u32_le(bytes, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let row: u32 = match read_u32_le(bytes, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let col: u32 = match read_u32_le(bytes, mut pos) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let at: calc_session_types.Key = calc_session_types.Key.new(slot, gen, row, col)
+    match at.cell() {
+        .Some(_) => .Ok(at)
+        .None => .Err("Tile address is outside the worksheet")
+    }
+}
+
+priv fn decode_atom<T: std.Json>(text: str) -> Result<T, str> {
+    match try { std.json.decode<T>(text)? } {
+        .Ok(v) => .Ok(v)
+        .Err(bad) => .Err(bad.format())
+    }
+}
+
+pub fn decode_tiles<C: TileCell + std.Json + std.Clone + std.Storable, G: TileGeometry + std.Json>(
+    bytes: [u8],
+) -> Result<TileBatch<C, G>, str> {
+    if bytes.len() > MAX_TILE_BYTES {
+        return .Err("Tile fragment exceeds its byte limit")
+    }
+    let pos: u64 = 0u64
+    let hdr: [u8] = match take_bytes(bytes, mut pos, 8u64) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if hdr[mi] != TILE_MAGIC[mi] {
+            return .Err("Unknown tile wire version")
+        }
+        mi += 1u64
+    }
+    let id: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let workbook: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let transaction: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let base: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let next: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let revision: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let geometry_version: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let style_version: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dictionary_id: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let marker: u8 = match read_u8(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let calculation_through: Option<Publication> = if marker == 0u8 {
+        .None
+    } else if marker == 1u8 {
+        let domain: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let command: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let sequence: u64 = match read_u64_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        .Some(Publication { domain, command, sequence })
+    } else {
+        return .Err("Unknown calculation publication marker")
+    }
+
+    let fragment: u32 = match read_u32_le(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let flags: u8 = match read_u8(bytes, mut pos) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if (flags & 252u8) != 0u8 {
+        return .Err("Unknown tile flags")
+    }
+    let stamp: TileStamp = TileStamp {
+        calculation_through,
+        id,
+        workbook,
+        transaction,
+        base,
+        next,
+        revision,
+        geometry_version,
+        style_version,
+        dictionary: dictionary_id,
+        reset: (flags & 1u8) != 0u8,
+    }
+
+    let dict_count: u64 = match read_count(bytes, mut pos, MAX_TILE_RECORDS) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let dictionary: Vec<C> = std.Vec.with_capacity<C>(dict_count)
+    let dictionary_bytes: u64 = 0u64
+    let di: u64 = 0u64
+    while di < dict_count {
+        let raw_text: str = match read_text(bytes, mut pos) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let atom: C = match decode_atom<C>(raw_text) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        dictionary_bytes = tile_sat_add(dictionary_bytes, TileCell.retained_bytes<C>(atom))
+        if dictionary_bytes > MAX_TILE_BYTES {
+            return .Err("Decoded tile dictionary exceeds its retention limit")
+        }
+        dictionary.push(atom)
+        di += 1u64
+    }
+
+    let geom_raw: str = match read_text(bytes, mut pos) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let geometry: Vec<(calc_session_types.Sheet, G)> = match decode_atom<Vec<(calc_session_types.Sheet, G)>>(geom_raw) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let retained: u64 = 512u64
+    let gi: u64 = 0u64
+    while gi < geometry.len() {
+        let (_, g) = geometry[gi]
+        retained = tile_sat_add(retained, TileGeometry.retained_bytes<G>(g))
+        gi += 1u64
+    }
+    if retained > MAX_TILE_BYTES {
+        return .Err("Decoded tile geometry exceeds its retention limit")
+    }
+
+    let cell_count: u64 = match read_count(bytes, mut pos, MAX_TILE_RECORDS) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cells: Vec<C> = std.Vec.with_capacity<C>(cell_count)
+    let ci: u64 = 0u64
+    while ci < cell_count {
+        let at: calc_session_types.Key = match read_key_le(bytes, mut pos) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let index: u64 = match read_u32_le(bytes, mut pos) {
+            .Ok(v) => v.to_u64()
+            .Err(e) => return .Err(e)
+        }
+        if index >= dictionary.len() {
+            return .Err("Undefined tile dictionary reference")
+        }
+        // A small dictionary can fan out into large records. Charge each reference before
+        // cloning its strings, rather than allocating the entire expansion and checking later.
+        retained = tile_sat_add(retained, TileCell.retained_bytes<C>(dictionary[index]))
+        if retained > MAX_TILE_BYTES {
+            return .Err("Decoded tile exceeds its retention limit")
+        }
+        let cell: C = dictionary[index].clone()
+        TileCell.set_key<C>(mut cell, at)
+        cells.push(cell)
+        ci += 1u64
+    }
+
+    let rem_count: u64 = match read_count(bytes, mut pos, MAX_TILE_RECORDS - cells.len()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if tile_sat_add(retained, tile_sat_mul(rem_count, 16u64)) > MAX_TILE_BYTES {
+        return .Err("Decoded tile removals exceed their retention limit")
+    }
+    let removed: Vec<calc_session_types.Key> = std.Vec.with_capacity<calc_session_types.Key>(rem_count)
+    let rmi: u64 = 0u64
+    while rmi < rem_count {
+        let rk: calc_session_types.Key = match read_key_le(bytes, mut pos) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        removed.push(rk)
+        rmi += 1u64
+    }
+
+    if pos < bytes.len() {
+        return .Err("Trailing bytes in tile fragment")
+    }
+
+    let batch: TileBatch<C, G> = TileBatch {
+        stamp,
+        fragment,
+        final_fragment: (flags & 2u8) != 0u8,
+        geometry,
+        cells,
+        removed,
+    }
+    if TileBatch.retained_bytes<C, G>(batch) > MAX_TILE_BYTES {
+        return .Err("Decoded tile exceeds its retention limit")
+    }
+    .Ok(batch)
+}
